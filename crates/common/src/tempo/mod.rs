@@ -274,6 +274,7 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
         "aws" => WalletOpts { aws: true, ..Default::default() }.signer().await,
         "gcp" => WalletOpts { gcp: true, ..Default::default() }.signer().await,
         "turnkey" => WalletOpts { turnkey: true, ..Default::default() }.signer().await,
+        "azure" => WalletOpts { azure: true, ..Default::default() }.signer().await,
         "browser" => {
             let alternative = if sponsor { "--tempo.sponsor-sig or " } else { "" };
             eyre::bail!(
@@ -289,7 +290,7 @@ pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<W
                 "value without a scheme".to_string()
             };
             eyre::bail!(
-                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, azure://, or private-key://KEY"
             );
         }
     }
