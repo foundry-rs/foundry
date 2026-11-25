@@ -388,5 +388,9 @@ mod tests {
         for spec in monad_evm2::MonadHardfork::ALL {
             assert_adds_only_instrumentation::<monad_evm2::MonadEvmFactory>(spec);
         }
+        #[cfg(feature = "arc")]
+        for spec in arc_evm2::ArcHardfork::ALL {
+            assert_adds_only_instrumentation::<arc_evm2::ArcEvmFactory>(spec);
+        }
     }
 }
