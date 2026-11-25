@@ -499,9 +499,9 @@ pub struct Config {
     ///
     /// Accepts a plain Ethereum hardfork name, such as `osaka` or `cancun`, or a hardfork
     /// namespaced by network, such as `optimism:holocene`, `base:Beryl` or `tempo:T6`. The
-    /// namespaces are `ethereum` (`eth`), `optimism` (`op`), `base`, `tempo` (`t`) and `monad`
-    /// (`m`); the non-Ethereum namespaces other than `tempo` are only available in builds compiled
-    /// with the matching network feature.
+    /// namespaces are `ethereum` (`eth`), `optimism` (`op`), `base`, `tempo` (`t`), `monad` (`m`)
+    /// and `arc`; the non-Ethereum namespaces other than `tempo` are only available in builds
+    /// compiled with the matching network feature.
     ///
     /// A namespaced hardfork also selects the matching network. A hardfork that conflicts with an
     /// explicitly configured network, such as `hardfork = "shanghai"` with `network = "tempo"`, is

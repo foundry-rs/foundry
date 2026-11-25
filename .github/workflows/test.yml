@@ -210,7 +210,7 @@ jobs:
             args+=(--partition "$NEXTEST_PARTITION")
           fi
           args+=(--no-fail-fast)
-          cargo nextest run --locked --features base,monad --profile ci "${args[@]}"
+          cargo nextest run --locked --features arc,base,monad --profile ci "${args[@]}"
       - name: Save Foundry test cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.foundry-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

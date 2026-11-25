@@ -290,7 +290,7 @@
         "DAPP_HARDFORK",
         "DAPP_TEST_HARDFORK"
       ],
-      "description": "The EVM hardfork used to execute tests, scripts and other local EVM runs.\n\nAccepts a plain Ethereum hardfork name, such as `osaka` or `cancun`, or a hardfork\nnamespaced by network, such as `optimism:holocene`, `base:Beryl` or `tempo:T6`. The\nnamespaces are `ethereum` (`eth`), `optimism` (`op`), `base`, `tempo` (`t`) and `monad`\n(`m`); the non-Ethereum namespaces other than `tempo` are only available in builds compiled\nwith the matching network feature.\n\nA namespaced hardfork also selects the matching network. A hardfork that conflicts with an\nexplicitly configured network, such as `hardfork = \"shanghai\"` with `network = \"tempo\"`, is\nrejected.\n\nWhen unset, execution follows `evm_version`, or the forked endpoint's own hardfork when\nforking. This setting only changes execution: contracts are still compiled for\n`evm_version`. The `--hardfork` flag overrides it.\n\n```toml\n[profile.default]\nhardfork = \"tempo:T6\"\n```\n\nFor Tempo projects, prefer `network = \"tempo\"` or a live Tempo fork for current behavior,\nand pin a Tempo hardfork only when you need deterministic behavior at a specific activation\npoint."
+      "description": "The EVM hardfork used to execute tests, scripts and other local EVM runs.\n\nAccepts a plain Ethereum hardfork name, such as `osaka` or `cancun`, or a hardfork\nnamespaced by network, such as `optimism:holocene`, `base:Beryl` or `tempo:T6`. The\nnamespaces are `ethereum` (`eth`), `optimism` (`op`), `base`, `tempo` (`t`), `monad` (`m`)\nand `arc`; the non-Ethereum namespaces other than `tempo` are only available in builds\ncompiled with the matching network feature.\n\nA namespaced hardfork also selects the matching network. A hardfork that conflicts with an\nexplicitly configured network, such as `hardfork = \"shanghai\"` with `network = \"tempo\"`, is\nrejected.\n\nWhen unset, execution follows `evm_version`, or the forked endpoint's own hardfork when\nforking. This setting only changes execution: contracts are still compiled for\n`evm_version`. The `--hardfork` flag overrides it.\n\n```toml\n[profile.default]\nhardfork = \"tempo:T6\"\n```\n\nFor Tempo projects, prefer `network = \"tempo\"` or a live Tempo fork for current behavior,\nand pin a Tempo hardfork only when you need deterministic behavior at a specific activation\npoint."
     },
     {
       "key": "gas_reports",
@@ -3769,9 +3769,11 @@
         "base",
         "optimism",
         "tempo",
-        "monad"
+        "monad",
+        "arc"
       ],
       "valueFeatures": {
+        "arc": "arc",
         "base": "base",
         "monad": "monad",
         "optimism": "optimism"
