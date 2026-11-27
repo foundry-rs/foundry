@@ -1,6 +1,6 @@
 use alloy_primitives::U256;
 use foundry_compilers::artifacts::{BytecodeHash, output_selection::ContractOutputSelection};
-use foundry_test_utils::util::OutputExt;
+use foundry_test_utils::util::{OutputExt, SOLC_VERSION};
 use itertools::Itertools;
 use std::path::Path;
 
@@ -757,6 +757,81 @@ uint256 {variable} = 1 [slot 0x0]
             "src/b/Token.sol:Token"
         ]
     );
+}
+
+// Scripts keep absolute source paths. In a project at `<dir>/lib/x`, the path of `src/Token.sol`
+// also ends with `lib/x/src/Token.sol`, so its source map must come from the exact path.
+#[forgetest]
+fn script_debugger_soldb_same_name_in_nested_lib(prj: _, cmd: _) {
+    let root = prj.root().join("lib/x");
+    let write = |path: &str, contents: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!(
+                "// SPDX-License-Identifier: MIT\npragma solidity ={SOLC_VERSION};\n{contents}"
+            ),
+        )
+        .unwrap();
+    };
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("foundry.toml"), "[profile.default]\n").unwrap();
+    write(
+        "src/Token.sol",
+        r#"
+contract Token {
+    uint256 public stored;
+
+    function set(uint256 value) external {
+        stored = value;
+    }
+}
+"#,
+    );
+    // Line 8 holds no code here.
+    write(
+        "lib/x/src/Token.sol",
+        r#"
+contract Token {
+    uint256 public doubled;
+
+
+
+    function set(uint256 value) external {
+        doubled = value * 2;
+    }
+}
+"#,
+    );
+    write(
+        "script/Deploy.s.sol",
+        r#"
+import {Token} from "../src/Token.sol";
+import {Token as LibToken} from "../lib/x/src/Token.sol";
+
+contract Deploy {
+    function run() public {
+        new LibToken().set(1);
+        new Token().set(7);
+    }
+}
+"#,
+    );
+
+    cmd.current_dir(&root)
+        .args(["script", "script/Deploy.s.sol", "--debug"])
+        .stdin("break src/Token.sol:8\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Breakpoint #1 set at src/Token.sol:8
+Breakpoint #1 hit at step [..], src/Token.sol:8
+src/Token.sol:8 in set  (step [..])
+    8 |         stored = value;
+Exiting debugger.
+
+"#]]);
 }
 
 // A creation that reverts has no deployed code to compare, so only its init code tells apart

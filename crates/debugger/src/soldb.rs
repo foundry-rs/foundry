@@ -658,12 +658,11 @@ fn select_artifact<'a>(
         if init { artifact.source_map.is_some() } else { artifact.source_map_runtime.is_some() }
     });
     let ContractIdentity::Local(id) = identity else { return candidates.next() };
-    // `id.source` can be absolute, so match by path suffix, where the longest match is the file.
-    candidates
-        .filter(|(artifact, source)| {
-            artifact.build_id == id.build_id && id.source.ends_with(&source.path)
-        })
-        .max_by_key(|(_, source)| source.path.components().count())
+    // Known contracts keep the compiler's source path or strip the project root from it.
+    let path = id.source.as_path();
+    candidates.find(|(artifact, source)| {
+        artifact.build_id == id.build_id && (artifact.source == path || source.path == path)
+    })
 }
 
 /// Adapts the source map of `program` to its instructions, in the ETHDebug shape soldb reads.
@@ -1073,6 +1072,7 @@ mod tests {
                 pc_ic_map_runtime: Some(PcIcMap::new(&CODE)),
                 build_id: "build".to_string(),
                 file_id: 0,
+                source: PathBuf::from("src/C.sol"),
                 via_ir: Some(false),
                 functions: Default::default(),
                 functions_runtime: Default::default(),
@@ -1258,5 +1258,55 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().ends_with("the directory is not empty"));
+    }
+
+    #[test]
+    fn selects_artifact_by_exact_source_path() {
+        // A project at `/work/lib/x` whose `src/Token.sol` also ends `lib/x/src/Token.sol`.
+        let artifact = |source: &str| ArtifactData {
+            source_map: None,
+            source_map_runtime: Some(sourcemap::parse("0:1:0:-").unwrap()),
+            pc_ic_map: None,
+            pc_ic_map_runtime: None,
+            build_id: "build".to_string(),
+            file_id: 0,
+            source: PathBuf::from(format!("/work/lib/x/{source}")),
+            via_ir: Some(false),
+            functions: Default::default(),
+            functions_runtime: Default::default(),
+            selectors: Default::default(),
+        };
+        let source_data = |path: &str| SourceData {
+            source: Arc::new(String::new()),
+            language: Default::default(),
+            path: PathBuf::from(path),
+            functions: Default::default(),
+            call_sites: Default::default(),
+            contract_bases: Vec::new(),
+            contract_libraries: Vec::new(),
+            source_edits: Vec::new(),
+        };
+        let artifacts = [artifact("lib/x/src/Token.sol"), artifact("src/Token.sol")];
+        let sources = [source_data("lib/x/src/Token.sol"), source_data("src/Token.sol")];
+        let id = |source: &str| ArtifactId {
+            path: PathBuf::from("out/Token.sol/Token.json"),
+            name: "Token".to_string(),
+            source: PathBuf::from(source),
+            version: "0.8.30".parse().unwrap(),
+            build_id: "build".to_string(),
+            profile: "default".to_string(),
+        };
+
+        // Known contracts keep the absolute source path, or strip the project root.
+        for source in ["/work/lib/x/src/Token.sol", "src/Token.sol"] {
+            let id = id(source);
+            let (_, selected) = select_artifact(
+                &ContractIdentity::Local(&id),
+                artifacts.iter().zip(&sources),
+                false,
+            )
+            .unwrap();
+            assert_eq!(selected.path, Path::new("src/Token.sol"));
+        }
     }
 }
