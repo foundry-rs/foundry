@@ -12614,6 +12614,8 @@ contract SymbolicFeeOnRemainder {
 // `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
 // written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
 // reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
+// The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
+// product fits.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -12800,6 +12802,17 @@ library FixedPointMathLib {
                     revert(0x1c, 0x04)
                 }
             }
+        }
+    }
+
+    function mulDiv(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            if iszero(mul(or(iszero(x), eq(div(z, x), y)), d)) {
+                mstore(0x00, 0xad251c27)
+                revert(0x1c, 0x04)
+            }
+            z := div(z, d)
         }
     }
 }
@@ -13048,6 +13061,26 @@ contract FullPrecisionMulDivTest {
         }
     }
 
+    function proveSoladyMulDivPow2DenominatorFits(uint256 x, uint256 y) external pure {
+        FixedPointMathLib.mulDiv(x, y, 2 ** 96);
+        assert(high(x, y) < 2 ** 96);
+    }
+
+    function proveSoladyMulDivPow2DenominatorFitsAsZero(uint256 x, uint256 y) external pure {
+        uint256 q = FixedPointMathLib.mulDiv(x, y, 2 ** 96);
+        assert(high(x, y) < 2 ** 96 && q == 0);
+    }
+
+    function proveSolmateGuardedHighWordIsZero(uint256 x, uint256 y) external pure {
+        if (y != 0 && x > type(uint256).max / y) return;
+        assert(high(x, y) == 0);
+    }
+
+    function proveSolmateGuardedHighWordIsZeroOnlyAtZero(uint256 x, uint256 y) external pure {
+        if (y != 0 && x > type(uint256).max / y) return;
+        assert(high(x, y) == 0 && x == 0);
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -13123,6 +13156,8 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredSubZeroCheck", "uint256,uint256"),
             ("proveLoweredAddZeroCheck", "uint256,uint256"),
             ("proveV4FloorUnderLoweredZeroCheck", "uint256,uint256,uint256"),
+            ("proveSoladyMulDivPow2DenominatorFits", "uint256,uint256"),
+            ("proveSolmateGuardedHighWordIsZero", "uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -13154,6 +13189,8 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
             ("proveNarrowedOperandIsTheOperand", "uint256"),
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
+            ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
+            ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
