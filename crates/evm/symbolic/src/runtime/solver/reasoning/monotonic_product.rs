@@ -178,12 +178,12 @@ fn collect_order_facts<'a>(expr: &'a SymBoolExpr, facts: &mut OrderFacts<'a>) {
     }
 }
 
-/// Returns `1 << n` for each left shift amount `n` of the constraints.
+/// Returns `1 << n` for each shift amount `n` of the constraints.
 fn shift_powers(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> ShiftPowers {
     let mut shifts = HashSet::<SymExpr>::default();
     for constraint in constraints {
         let _ = constraint.visit_exprs::<()>(&mut |expr| {
-            if let SymExprKind::BinOp(SymBinOp::Shl, _, shift) = expr.kind() {
+            if let SymExprKind::BinOp(SymBinOp::Shl | SymBinOp::Shr, _, shift) = expr.kind() {
                 shifts.insert(shift.clone());
             }
             ControlFlow::Continue(())
@@ -360,8 +360,8 @@ fn expr_less_or_equal_uncached<'a>(
         }
         // Equal full products have equal low words, such as `q * d` and `x * y` for the quotient
         // `q` of `x * y / d` with no remainder.
-        if is_quotient_product(left_a, left_b, right_a, right_b, bounds)
-            || is_quotient_product(right_a, right_b, left_a, left_b, bounds)
+        if is_quotient_product(left_a, left_b, right_a, right_b, facts, bounds)
+            || is_quotient_product(right_a, right_b, left_a, left_b, facts, bounds)
         {
             return wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
                 && wide_product_less_or_equal(right_a, right_b, left_a, left_b, facts, bounds);
@@ -521,7 +521,7 @@ fn quotient_upper_bound<'a>(
     bounds: &ConstraintContext,
 ) -> Option<RoundedQuotient<'a>> {
     // A truncated quotient is still at most `floor(x * y / d)`.
-    if let Some((x, y, denominator)) = quotient_operands(expr, bounds) {
+    if let Some((x, y, denominator)) = quotient_operands(expr, facts, bounds) {
         return Some((x, y, denominator, Rounding::Floor));
     }
     // Wrapping only lowers `q + 1`.
@@ -535,7 +535,7 @@ fn successor_upper_bound<'a>(
     facts: &OrderFacts<'a>,
     bounds: &ConstraintContext,
 ) -> Option<RoundedQuotient<'a>> {
-    let (x, y, denominator) = quotient_operands(quotient, bounds)?;
+    let (x, y, denominator) = quotient_operands(quotient, facts, bounds)?;
     if has_remainder(x, y, denominator, facts) != Some(true) {
         return None;
     }
@@ -591,7 +591,7 @@ fn quotient_lower_bound<'a>(
     bounds: &ConstraintContext,
 ) -> Option<RoundedQuotient<'a>> {
     // A quotient that fits is `floor(x * y / d)`, which is also the ceiling when `r == 0`.
-    if let Some((x, y, denominator)) = quotient_operands(expr, bounds) {
+    if let Some((x, y, denominator)) = quotient_operands(expr, facts, bounds) {
         if !quotient_fits(expr, facts) {
             return None;
         }
@@ -600,7 +600,7 @@ fn quotient_lower_bound<'a>(
     }
     // `q + 1 == floor(x * y / d) + 1 >= ceil(x * y / d)` when the increment does not wrap.
     let quotient = increment_operand(expr)?;
-    let (x, y, denominator) = quotient_operands(quotient, bounds)?;
+    let (x, y, denominator) = quotient_operands(quotient, facts, bounds)?;
     let below_max = bounds.word_range(quotient).is_some_and(|(_, max)| max < U256::MAX)
         // A word division `x * y / d` reaches `MAX` only for `d == 1`, which leaves no remainder.
         || (matches!(quotient.kind(), SymExprKind::BinOp(SymBinOp::UDiv, ..))
@@ -652,7 +652,7 @@ fn wide_product_less_or_equal<'a>(
 ) -> bool {
     product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds)
         // `floor(x * y / d) * d <= x * y`.
-        || is_quotient_product(left_a, left_b, right_a, right_b, bounds)
+        || is_quotient_product(left_a, left_b, right_a, right_b, facts, bounds)
         || [(right_a, right_b), (right_b, right_a)].into_iter().any(|(quotient, divisor)| {
             // `x * y <= ceil(x * y / d) * d` for `d != 0`.
             quotient_lower_bound(quotient, facts, bounds).is_some_and(
@@ -669,18 +669,21 @@ fn wide_product_less_or_equal<'a>(
 /// Returns `(x, y, d)` when `expr` is `floor(x * y / d)` truncated to a word, or zero for `d == 0`.
 fn quotient_operands<'a>(
     expr: &'a SymExpr,
+    facts: &OrderFacts<'a>,
     bounds: &ConstraintContext,
 ) -> Option<(&'a SymExpr, &'a SymExpr, &'a SymExpr)> {
-    match expr.kind() {
+    let (product, denominator) = match expr.kind() {
         SymExprKind::TernOp(SymTernOp::MulDiv, left, right, denominator) => {
-            Some((left, right, denominator))
+            return Some((left, right, denominator));
         }
-        SymExprKind::BinOp(SymBinOp::UDiv, product, denominator) => {
-            let (left, right) = mul_operands(product)?;
-            bounds.mul_cannot_overflow_256(left, right).then_some((left, right, denominator))
-        }
-        _ => None,
-    }
+        SymExprKind::BinOp(SymBinOp::UDiv, product, denominator) => (product, denominator),
+        // `P >> n` is `floor(P / 2**n)`. For `n >= 256` it is zero and so is `1 << n`, which the
+        // `Rounding` convention reads as a zero quotient.
+        SymExprKind::BinOp(SymBinOp::Shr, product, shift) => (product, facts.power(shift)?),
+        _ => return None,
+    };
+    let (left, right) = mul_operands(product)?;
+    bounds.mul_cannot_overflow_256(left, right).then_some((left, right, denominator))
 }
 
 /// Returns whether a quotient is known not to be truncated to a word.
@@ -724,10 +727,11 @@ fn is_quotient_product(
     b: &SymExpr,
     x: &SymExpr,
     y: &SymExpr,
+    facts: &OrderFacts<'_>,
     bounds: &ConstraintContext,
 ) -> bool {
     [(a, b), (b, a)].into_iter().any(|(quotient, divisor)| {
-        quotient_operands(quotient, bounds).is_some_and(|(left, right, denominator)| {
+        quotient_operands(quotient, facts, bounds).is_some_and(|(left, right, denominator)| {
             denominator == divisor && same_factors(left, right, x, y)
         })
     })
