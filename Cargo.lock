@@ -6800,6 +6800,7 @@ dependencies = [
  "async-trait",
  "base-common-precompiles",
  "ciborium",
+ "ephyra",
  "evm2",
  "evm2-inspectors",
  "eyre",
