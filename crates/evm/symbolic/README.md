@@ -348,14 +348,15 @@ decide. Before querying the solver, the normalizer recognizes two exact shapes:
   512-bit product `a * b`;
 - the full quotient, built from `mulmod(a, b, d)`, the lowest set bit of `d`,
   and at least six Newton steps over the `(3 * d) ^ 2` seed, becomes
-  `floor(a * b / d)` computed over 512 bits, but only when the other path
-  constraints contain the library's `d > high(a * b)` check, under which the
-  algorithm computes exactly that value.
+  `floor(a * b / d)` computed over 512 bits and truncated to a word, once the
+  library's `d > high(a * b)` check or the range of `d` shows `d != 0`. For a
+  constant `d` the same value is recognized in the form the Newton steps fold
+  to.
 
 Recognition is structural: every operand must bind the same `a`, `b`, and `d`,
 and any other shape, such as fewer Newton steps, is left unchanged. For any
-nonzero `d` the algorithm computes `floor(a * b / d)` modulo `2**256`; requiring
-the library's check keeps the rewrite to inputs where that quotient fits a word.
+nonzero `d` the algorithm computes `floor(a * b / d)` modulo `2**256`, and the
+library's check states that the quotient fits a word.
 The rounding-up variants, such as `mulDivRoundingUp` and `fullMulDivUp`, add one
 on a nonzero `mulmod(a, b, d)`, which construction folds to zero when `d` is
 `a` or `b`. Two guards around these libraries are also rewritten exactly:
