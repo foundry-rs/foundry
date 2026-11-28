@@ -13,6 +13,8 @@ use mul_div::{
 };
 use polynomial::polynomial_identity;
 
+pub(super) use mul_div::{shift_power, shifted_operands};
+
 /// Per-expression normalization facts reused across solver queries.
 ///
 /// Keys are strong hash-consed handles, so each map is bounded like the SAT cache.

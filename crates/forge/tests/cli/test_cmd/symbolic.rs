@@ -12614,6 +12614,7 @@ contract SymbolicFeeOnRemainder {
 // `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
 // written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
 // reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
+// Products by a power of two, built as shifts, order as products.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -13048,6 +13049,16 @@ contract FullPrecisionMulDivTest {
         }
     }
 
+    function proveShiftedFactorQuotientMonotone(uint256 x1, uint256 x2, uint256 d) external pure {
+        if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
+        assert((x1 << 96) / d <= (x2 << 96) / d);
+    }
+
+    function proveShiftedFactorQuotientAntitone(uint256 x1, uint256 x2, uint256 d) external pure {
+        if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
+        assert((x1 << 96) / d >= (x2 << 96) / d);
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -13123,6 +13134,7 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredSubZeroCheck", "uint256,uint256"),
             ("proveLoweredAddZeroCheck", "uint256,uint256"),
             ("proveV4FloorUnderLoweredZeroCheck", "uint256,uint256,uint256"),
+            ("proveShiftedFactorQuotientMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -13154,6 +13166,7 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
             ("proveNarrowedOperandIsTheOperand", "uint256"),
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
+            ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
