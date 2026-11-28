@@ -35,6 +35,8 @@ pub enum BlockchainError {
     EmptyRawTransactionData,
     #[error("Failed to decode signed transaction")]
     FailedToDecodeSignedTransaction,
+    #[error("Transaction data has trailing bytes")]
+    TrailingRawTransactionData,
     #[error("Failed to decode transaction")]
     FailedToDecodeTransaction,
     #[error("Failed to decode receipt")]
@@ -527,6 +529,9 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
         }
         BlockchainError::FailedToDecodeSignedTransaction => {
             RpcError::invalid_params("Failed to decode transaction")
+        }
+        BlockchainError::TrailingRawTransactionData => {
+            RpcError::invalid_params("Transaction data has trailing bytes")
         }
         BlockchainError::FailedToDecodeTransaction => {
             RpcError::invalid_params("Failed to decode transaction")
