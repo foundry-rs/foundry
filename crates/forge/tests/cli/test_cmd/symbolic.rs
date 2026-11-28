@@ -13395,8 +13395,8 @@ contract SymbolicFeeOnRemainder {
 // The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
 // product fits; Solmate's says nothing of another product sharing one factor.
 // Products by a power of two, built as shifts, order as products.
-// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
-// still wraps.
+// Constant denominators, odd, even, a power of two or a factor, prove too, and without the guard
+// their quotient still wraps.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -13917,6 +13917,100 @@ contract FullPrecisionMulDivTest {
         );
     }
 
+    function proveSoladyUncheckedPow2Floor(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveSoladyUncheckedPow2Monotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2 || high(x2, y) >= 2 ** 96) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveSoladyUncheckedPow2UnguardedMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveOtherShiftedFactorHighWord(uint256 x, uint256 y) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(96, y)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveOtherShiftedPowerHighWord(uint256 x) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(95, x)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveUnevenWideShiftIsTheQuotient(uint256 x, uint256 y) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 uneven;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            uneven := or(shl(161, hi), shr(96, lo))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(uneven == quotient);
+    }
+
+    function proveOtherProductWideShiftIsTheQuotient(uint256 x, uint256 y, uint256 z) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 other;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            other := or(shl(160, hi), shr(96, mul(x, z)))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(other == quotient);
+    }
+
+    function proveFactorWideShiftByOtherInverseIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 1e18);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(or(shr(18, lo), shl(238, hi)), 3)
+        }
+        assert(z == x);
+    }
+
+    function proveFactorWideShiftByOtherTrailingZerosIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 28);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(
+                or(shr(3, lo), shl(253, hi)),
+                0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab
+            )
+        }
+        assert(z == x);
+    }
+
+    function proveSoladyUncheckedPow2Ceiling(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertCeiling(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveOzConstantIdentityAntitone(uint256 x1, uint256 x2) external pure {
+        if (x1 > x2) return;
+        assert(Math.mulDiv(x1, 1e18, 1e18) >= Math.mulDiv(x2, 1e18, 1e18));
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -13998,6 +14092,8 @@ contract FullPrecisionMulDivTest {
             ("proveOzConstantIdentityFloor", "uint256"),
             ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
             ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedPow2Floor", "uint256,uint256"),
+            ("proveSoladyUncheckedPow2Monotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -14034,6 +14130,15 @@ contract FullPrecisionMulDivTest {
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedPow2UnguardedMonotone", "uint256,uint256,uint256"),
+            ("proveOtherShiftedFactorHighWord", "uint256,uint256"),
+            ("proveOtherShiftedPowerHighWord", "uint256"),
+            ("proveUnevenWideShiftIsTheQuotient", "uint256,uint256"),
+            ("proveOtherProductWideShiftIsTheQuotient", "uint256,uint256,uint256"),
+            ("proveFactorWideShiftByOtherInverseIsTheFactor", "uint256"),
+            ("proveFactorWideShiftByOtherTrailingZerosIsTheFactor", "uint256"),
+            ("proveSoladyUncheckedPow2Ceiling", "uint256,uint256"),
+            ("proveOzConstantIdentityAntitone", "uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(

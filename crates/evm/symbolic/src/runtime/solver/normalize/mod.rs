@@ -9,7 +9,7 @@ mod rounding;
 use mul_div::{
     checked_product_guard_operands, full_mul_div_operands, mul_high_operands,
     normalize_mul_high_factor_cmp, normalize_quotient_offset_eq, rounded_down_dividend,
-    word_division_operands,
+    wide_shift_quotient_operands, word_division_operands,
 };
 use polynomial::polynomial_identity;
 
@@ -1085,7 +1085,9 @@ impl ConstraintContext {
                 mask.as_const().and_then(mask_low_bits).is_some()
             }
             SymExprKind::BinOp(SymBinOp::Or, left, right) => {
-                left.as_const() == Some(U256::ONE) || right.as_const() == Some(U256::ONE)
+                left.as_const() == Some(U256::ONE)
+                    || right.as_const() == Some(U256::ONE)
+                    || wide_shift_quotient_operands(expr).is_some()
             }
             SymExprKind::BinOp(SymBinOp::Mul, _, _) => Self::constant_mul_operands(expr)
                 .is_some_and(|(value, _)| Self::constant_mul_operands(value).is_some()),
@@ -1128,6 +1130,16 @@ impl ConstraintContext {
             && !self.facts.contains(&SymBoolExpr::eq_word_const(cx, &expr, U256::ZERO))
         {
             return SymExpr::zero(cx);
+        }
+        if let Some((left, right, shift)) = wide_shift_quotient_operands(&expr) {
+            let denominator = SymExpr::constant(cx, U256::ONE << shift);
+            return SymExpr::ternop(
+                cx,
+                SymTernOp::MulDiv,
+                left.clone(),
+                right.clone(),
+                denominator,
+            );
         }
         if let SymExprKind::BinOp(SymBinOp::And, value, mask) = expr.kind()
             && let Some(bits) = mask.as_const().and_then(mask_low_bits)
