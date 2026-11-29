@@ -1372,7 +1372,7 @@ impl Cheatcode for broadcastRawTransactionCall {
         ccx: &mut CheatsCtxt<'_, '_, FEN>,
         executor: &mut dyn CheatcodesExecutor<FEN>,
     ) -> Result {
-        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.data[..])
+        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.data)
             .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
 
         let sender =
@@ -1475,7 +1475,7 @@ impl Cheatcode for executeTransactionCall {
         }
 
         // Decode the RLP-encoded signed transaction.
-        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.rawTx[..])
+        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.rawTx)
             .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
 
         ensure!(

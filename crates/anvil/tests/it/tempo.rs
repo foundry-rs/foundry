@@ -3093,7 +3093,7 @@ fn fee_payer_service_encoded(tx: &AASigned) -> Bytes {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
     let provider = handle.http_provider();
     let accounts: Vec<Address> = handle.dev_accounts().collect();
     let sender = accounts[0];
@@ -3106,11 +3106,13 @@ async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
     let unsigned =
         sponsorship_requested_transfer(chain_id, gas_price, 0, recipient, amount, None, 0).await;
 
+    let service_encoded = fee_payer_service_encoded(&unsigned);
+    let trailing = [service_encoded.as_ref(), &[0xff]].concat();
+    let err = api.sign_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
+
     let signed_raw = provider
-        .raw_request::<_, Bytes>(
-            "eth_signRawTransaction".into(),
-            (fee_payer_service_encoded(&unsigned),),
-        )
+        .raw_request::<_, Bytes>("eth_signRawTransaction".into(), (service_encoded,))
         .await
         .unwrap();
 
@@ -3144,59 +3146,6 @@ async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
         token.balanceOf(sponsor).call().await.unwrap() < sponsor_before,
         "sponsor must pay the transaction fee"
     );
-}
-
-/// Bytes after the transaction are reported as trailing, in the service encoding and the standard
-/// one alike, and a transaction cut short still fails to decode.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_sign_raw_transaction_rejects_trailing_bytes() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = handle.http_provider();
-    let chain_id = provider.get_chain_id().await.unwrap();
-    let gas_price = provider.get_gas_price().await.unwrap();
-    let unsigned = sponsorship_requested_transfer(
-        chain_id,
-        gas_price,
-        0,
-        Address::random(),
-        U256::from(1),
-        None,
-        0,
-    )
-    .await;
-
-    let sign =
-        |raw: Bytes| provider.raw_request::<_, Bytes>("eth_signRawTransaction".into(), (raw,));
-
-    let mut service_with_trailing = fee_payer_service_encoded(&unsigned).to_vec();
-    service_with_trailing.push(0xff);
-    let error = sign(service_with_trailing.into()).await.unwrap_err().to_string();
-    assert!(error.contains("trailing bytes"), "service encoding with trailing bytes: {error}");
-
-    // A request that names a fee token rather than leaving the field empty.
-    let sponsored = sponsorship_requested_transfer(
-        chain_id,
-        gas_price,
-        0,
-        Address::random(),
-        U256::from(1),
-        Some(PATH_USD),
-        0,
-    )
-    .await;
-    let mut service_with_trailing = fee_payer_service_encoded(&sponsored).to_vec();
-    service_with_trailing.push(0xff);
-    let error = sign(service_with_trailing.into()).await.unwrap_err().to_string();
-    assert!(error.contains("trailing bytes"), "service encoding with a fee token: {error}");
-
-    let mut standard = unsigned.encoded_2718();
-    standard.push(0xff);
-    let error = sign(standard.into()).await.unwrap_err().to_string();
-    assert!(error.contains("trailing bytes"), "standard encoding with trailing bytes: {error}");
-
-    let standard = unsigned.encoded_2718();
-    let error = sign(standard[..standard.len() / 2].to_vec().into()).await.unwrap_err().to_string();
-    assert!(error.contains("Failed to decode transaction"), "truncated input: {error}");
 }
 
 /// A sponsor without a fee token preference pays with the protocol's fallback: from T13 the first

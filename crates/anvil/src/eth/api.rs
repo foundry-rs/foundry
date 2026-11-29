@@ -46,7 +46,7 @@ use alloy_consensus::{
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{
-    eip2718::{EIP4844_TX_TYPE_ID, Eip2718Error, Encodable2718},
+    eip2718::{EIP4844_TX_TYPE_ID, Encodable2718},
     eip4844::DATA_GAS_PER_BLOB,
     eip7910::{EthConfig, EthForkConfig},
 };
@@ -59,7 +59,7 @@ use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
     map::{AddressSet, B256Set, HashMap, HashSet},
 };
-use alloy_rlp::{Encodable, Header};
+use alloy_rlp::{Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     AccessListResult, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
     EIP1186AccountProofResponse, FeeHistory, Filter, FilteredParams, Index, Log, Work,
@@ -120,7 +120,7 @@ use tempo_alloy::rpc::{ForkInfo, ForkSchedule};
 use tempo_evm::account_access_gas;
 use tempo_hardfork::{TempoHardfork, gas_params};
 use tempo_primitives::{
-    AASigned, TEMPO_TX_TYPE_ID, TempoTxEnvelope,
+    AASigned, TEMPO_TX_TYPE_ID,
     transaction::{FEE_PAYER_SIGNATURE_MARKER, calc_gas_balance_spending},
 };
 use tokio::{
@@ -1906,12 +1906,12 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<TraceResults> {
         node_info!("trace_rawTransaction");
 
-        let data = tx.as_ref();
-        if data.is_empty() {
+        if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
 
-        let transaction = decode_2718_rejecting_trailing(data)?;
+        let transaction = FoundryTxEnvelope::decode_2718_exact(&tx)
+            .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
         self.ensure_typed_transaction_supported(&transaction)?;
 
         #[cfg(feature = "base")]
@@ -3414,29 +3414,26 @@ impl EthApi<FoundryNetwork> {
         // Built-in Tempo fee payer: raw transactions submitted in the fee payer service encoding
         // or carrying the sponsorship placeholder ask the node to sponsor them before submission
         // (the sign-and-relay mode of the fee payer service contract).
-        let mut transaction = None;
-        if self.backend.is_tempo()
-            && let Some(read) = normalize_fee_payer_service_encoding(tx.as_ref())
-        {
-            transaction = Some(match read? {
-                ServiceRead::Service(frame, end) => decode_service_frame(&frame, end)?,
-                ServiceRead::Standard => decode_2718_rejecting_trailing(&tx)?,
-            });
-        }
-        let transaction = match transaction {
-            Some(transaction) => transaction,
-            None if tx.first() == Some(&EIP4844_TX_TYPE_ID) => {
-                // Pooled EIP-4844 decoding uses large stack frames for inline blobs. Isolate it
-                // from the already-large RPC dispatcher without increasing every worker's stack.
-                let raw = tx.clone();
-                tokio::task::spawn_blocking(move || decode_2718_rejecting_trailing(&raw))
-                    .await
-                    .map_err(|_| {
-                    BlockchainError::Internal("transaction decoding task panicked".into())
-                })??
-            }
-            None => decode_2718_rejecting_trailing(&tx)?,
+        let service_encoded = if self.backend.is_tempo() {
+            normalize_fee_payer_service_encoding(tx.as_ref())
+        } else {
+            None
         };
+        let raw = service_encoded.map(Bytes::from).unwrap_or(tx);
+
+        let transaction = if raw.first() == Some(&EIP4844_TX_TYPE_ID) {
+            // Pooled EIP-4844 decoding uses large stack frames for inline blobs. Isolate it from
+            // the already-large RPC dispatcher without increasing every worker's stack.
+            let raw = raw.clone();
+            tokio::task::spawn_blocking(move || FoundryTxEnvelope::decode_2718_exact(&raw))
+                .await
+                .map_err(|_| {
+                    BlockchainError::Internal("transaction decoding task panicked".into())
+                })?
+        } else {
+            FoundryTxEnvelope::decode_2718_exact(&raw)
+        }
+        .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
 
         self.ensure_typed_transaction_supported(&transaction)?;
 
@@ -3451,7 +3448,7 @@ impl EthApi<FoundryNetwork> {
         };
 
         if self.backend.is_tempo() && TempoHardfork::from(self.backend.hardfork()).is_t5() {
-            let classification = classify_payment_lane(tx.as_ref());
+            let classification = classify_payment_lane(raw.as_ref());
             trace!(target: "node", tx = ?transaction.hash(), ?classification, "classified transaction lane");
         }
 
@@ -3483,12 +3480,12 @@ impl EthApi<FoundryNetwork> {
     /// Classifies a raw transaction with the active Anvil Tempo/T5 payment-lane classifier.
     pub fn anvil_classify_transaction(&self, tx: Bytes) -> Result<PaymentLaneClassification> {
         node_info!("anvil_classifyTransaction");
-        let data = tx.as_ref();
-        if data.is_empty() {
+        if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
 
-        decode_2718_rejecting_trailing(data)?;
+        FoundryTxEnvelope::decode_2718_exact(&tx)
+            .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
 
         Ok(self.classify_transaction_lane(tx.as_ref()))
     }
@@ -3540,15 +3537,12 @@ impl EthApi<FoundryNetwork> {
         }
 
         // Fee payer service clients submit the request in the service encoding, which carries a
-        // `0x00` placeholder in the fee payer signature field. A standard encoding is decoded as
-        // it came, so any bytes after either one are reported as such.
-        let transaction = match normalize_fee_payer_service_encoding(tx.as_ref()) {
-            Some(read) => match read? {
-                ServiceRead::Service(frame, end) => decode_service_frame(&frame, end)?,
-                ServiceRead::Standard => decode_2718_rejecting_trailing(tx.as_ref())?,
-            },
-            None => decode_2718_rejecting_trailing(tx.as_ref())?,
-        };
+        // `0x00` placeholder in the fee payer signature field.
+        let service_encoded = normalize_fee_payer_service_encoding(tx.as_ref());
+        let data = service_encoded.as_deref().unwrap_or(tx.as_ref());
+
+        let transaction = FoundryTxEnvelope::decode_2718_exact(data)
+            .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
 
         let FoundryTxEnvelope::Tempo(aa_tx) = transaction else {
             return Err(RpcError::invalid_params(
@@ -3732,11 +3726,11 @@ impl EthApi<FoundryNetwork> {
             .txs
             .iter()
             .map(|raw| {
-                let data = raw.as_ref();
-                if data.is_empty() {
+                if raw.is_empty() {
                     return Err(BlockchainError::EmptyRawTransactionData);
                 }
-                let transaction = decode_2718_rejecting_trailing(data)?;
+                let transaction = FoundryTxEnvelope::decode_2718_exact(raw)
+                    .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
                 self.ensure_typed_transaction_supported(&transaction)?;
                 PendingTransaction::new(transaction).map_err(Into::into)
             })
@@ -4820,8 +4814,8 @@ impl EthApi<FoundryNetwork> {
 
                 let pending = match tx_data {
                     TransactionData::Raw(bytes) => {
-                        let data = bytes.as_ref();
-                        let decoded = decode_2718_rejecting_trailing(data)?;
+                        let decoded = FoundryTxEnvelope::decode_2718_exact(bytes.as_ref())
+                            .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
                         if matches!(&decoded, FoundryTxEnvelope::Celo(_)) {
                             self.ensure_typed_transaction_supported(&decoded)?;
                         }
@@ -6064,110 +6058,31 @@ fn eip8130_replay_marker(replay_id: B256) -> TxMarker {
     marker
 }
 
-/// Decodes the one transaction in a raw input and reports bytes after it as such, rather than
-/// as a failed decode: `decode_2718` stops at the end of the first item, `decode_2718_exact`
-/// then fails on whatever is left, and an input cut short fails in the decoder before that.
-fn decode_2718_rejecting_trailing(raw: &[u8]) -> Result<FoundryTxEnvelope> {
-    // A Tempo payload is read with Tempo's own decoder, which reads the fields straight off the
-    // input: the RLP one takes a byte after them for the start of a string. Its exact form
-    // reports the bytes after the transaction as an RLP error, where the other errors are ones
-    // of the payload itself.
-    if raw.first() == Some(&TEMPO_TX_TYPE_ID) {
-        return match TempoTxEnvelope::decode_2718_exact(raw) {
-            Ok(transaction) => Ok(transaction.into()),
-            Err(Eip2718Error::RlpError(alloy_rlp::Error::UnexpectedLength)) => {
-                Err(BlockchainError::TrailingRawTransactionData)
-            }
-            Err(_) => Err(BlockchainError::FailedToDecodeSignedTransaction),
-        };
-    }
-
-    FoundryTxEnvelope::decode_2718_exact(raw).map_err(|err| match err {
-        // The decoder consumes the transaction on its own, so this error is only the bytes
-        // after it, never input cut short.
-        Eip2718Error::RlpError(alloy_rlp::Error::UnexpectedLength) => {
-            BlockchainError::TrailingRawTransactionData
-        }
-        _ => BlockchainError::FailedToDecodeSignedTransaction,
-    })
-}
-
-/// Reads the Tempo fee payer service encoding of a raw transaction as the standard envelope
+/// Rewrites the Tempo fee payer service encoding of a raw transaction into the standard envelope
 /// encoding.
 ///
 /// Fee payer service clients submit sponsorship requests with a `0x00` placeholder in the fee
 /// payer signature field (and the fee token left empty for the sponsor to fill), which the
 /// standard envelope decoder rejects. The placeholder is rewritten to the standard encoding of
 /// [`FEE_PAYER_SIGNATURE_MARKER`], preserving the sponsored signing state the sender committed
-/// to. A standard encoding is none of that, so `None` comes back for any other input.
-/// The input read as an EIP-2718 transaction, either a service encoding and the frame that is
-/// its standard encoding, or a standard encoding already, whose frame is the input.
-enum ServiceRead {
-    Service(Vec<u8>, usize),
-    Standard,
-}
-
-fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Result<ServiceRead>> {
-    let (tx_type, encoded_fields) = raw.split_first()?;
+/// to. Returns the normalized raw transaction when the input carries the placeholder and `None`
+/// for any other encoding.
+fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Vec<u8>> {
+    let (tx_type, mut encoded_fields) = raw.split_first()?;
     if *tx_type != TEMPO_TX_TYPE_ID {
         return None;
     }
-    let mut list = encoded_fields;
-    // The payload is all that is read of the list, so a placeholder found in it is whole even
-    // with bytes after the list: those are told by the service read itself.
-    let fields = match decode_fields(&mut list) {
-        Some(fields) => fields,
-        None => return Some(Err(BlockchainError::FailedToDecodeSignedTransaction)),
+    let PayloadView::List(fields) = Header::decode_raw(&mut encoded_fields).ok()? else {
+        return None;
     };
-
-    Some(match fields.get(11) {
-        Some([0x00]) => {
-            read_service_fields(&fields, list).map(|(frame, end)| ServiceRead::Service(frame, end))
-        }
-        // Only the placeholder is an empty byte string; a fee payer signature is a list.
-        _ => match list.is_empty() {
-            true => Ok(ServiceRead::Standard),
-            false => Err(BlockchainError::TrailingRawTransactionData),
-        },
-    })
-}
-
-/// The fields of the list payload at the head of `list`, with its header and payload taken off
-/// it. A payload that is not a list is none.
-///
-/// [`Header::decode_raw`] splits the fields the same way, but reads on past the payload, so a
-/// byte after the list makes it fail on that byte instead of leaving it.
-fn decode_fields<'a>(list: &mut &'a [u8]) -> Option<Vec<&'a [u8]>> {
-    let mut head = *list;
-    let header = Header::decode(&mut head).ok()?;
-    if !header.list || header.payload_length > head.len() {
+    if !encoded_fields.is_empty() {
         return None;
     }
-    let total = header.payload_length + list.len() - head.len();
-    let mut payload = &list[list.len() - head.len()..total];
-    *list = &list[total..];
-
-    let mut fields = Vec::new();
-    while !payload.is_empty() {
-        let mut rest = payload;
-        let length = Header::decode(&mut rest).ok()?.payload_length;
-        let taken = payload.len() - rest.len() + length;
-        if taken > payload.len() {
-            return None;
-        }
-        fields.push(&payload[..taken]);
-        payload = &payload[taken..];
+    // The fee payer signature is the twelfth field of a Tempo AA transaction.
+    if fields.get(11).is_none_or(|field| *field != [0x00]) {
+        return None;
     }
 
-    Some(fields)
-}
-
-/// The frame of a transaction in the service encoding, whose twelfth field is the `0x00`
-/// placeholder, written as the standard encoding of the signed transaction decodes.
-///
-/// The frame is the type byte and the payload, so its length until the transaction ends is the
-/// payload's own plus one, whatever the input carries after it.
-fn read_service_fields(fields: &[&[u8]], trailing: &[u8]) -> Result<(Vec<u8>, usize)> {
     // The standard encoding of the marker signature, mirroring the fee payer signature closure of
     // `TempoTransaction::rlp_encode_fields_default`.
     let marker = FEE_PAYER_SIGNATURE_MARKER;
@@ -6177,46 +6092,17 @@ fn read_service_fields(fields: &[&[u8]], trailing: &[u8]) -> Result<(Vec<u8>, us
     marker.write_rlp_vrs(&mut marker_field, marker.v());
 
     let mut payload = Vec::new();
-    for (index, input) in fields.iter().enumerate() {
-        match index {
-            // The placeholder is written as the empty string its field decodes to: one byte long,
-            // the decoder would take a byte after the fields for the start of a string.
-            11 => payload.extend_from_slice(&marker_field),
-            _ => payload.extend_from_slice(input),
+    for (index, field) in fields.into_iter().enumerate() {
+        if index == 11 {
+            payload.extend_from_slice(&marker_field);
+        } else {
+            payload.extend_from_slice(field);
         }
     }
-
-    // The fields are framed as a list, as a transaction payload is.
-    let mut body = Vec::with_capacity(payload.len() + 3);
-    Header { list: true, payload_length: payload.len() }.encode(&mut body);
-    body.extend_from_slice(&payload);
-    // The end is the type byte and the payload, as far as the frame body goes without the
-    // bytes after the transaction.
-    let end = body.len() + 1;
-    body.extend_from_slice(trailing);
-
-    Ok((framed_2718(&body), end))
-}
-
-/// Reads a frame from [`read_service_fields`] back as its signed transaction, and reports the
-/// bytes the frame carries past `end`, which is where it ends, as trailing.
-fn decode_service_frame(frame: &[u8], end: usize) -> Result<FoundryTxEnvelope> {
-    let mut body = frame;
-    Header::decode(&mut body).map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
-    // The frame is the header, the type byte and the payload, and `end` is the frame body
-    // without the bytes after the transaction.
-    let inner_trailing = body.len() != end;
-
-    FoundryTxEnvelope::decode_2718_exact(body).map_err(|err| {
-        if inner_trailing {
-            BlockchainError::TrailingRawTransactionData
-        } else if matches!(err, Eip2718Error::RlpError(alloy_rlp::Error::UnexpectedLength)) {
-            // The decoder takes the payload to its end, so only bytes after it are left for it.
-            BlockchainError::TrailingRawTransactionData
-        } else {
-            BlockchainError::FailedToDecodeSignedTransaction
-        }
-    })
+    let mut normalized = vec![TEMPO_TX_TYPE_ID];
+    Header { list: true, payload_length: payload.len() }.encode(&mut normalized);
+    normalized.extend_from_slice(&payload);
+    Some(normalized)
 }
 
 /// EIP-2718 encodes a transaction held in its JSON-RPC form, reporting the types anvil cannot
@@ -6354,15 +6240,6 @@ fn rpc_header(block: AnyRpcBlock) -> WithOtherFields<AnyRpcHeader> {
     header.size = None;
     header.total_difficulty = None;
     WithOtherFields { inner: header, other }
-}
-
-/// Frames an EIP-2718 payload with its type byte.
-fn framed_2718(payload: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(payload.len() + 4);
-    Header { list: false, payload_length: payload.len() + 1 }.encode(&mut framed);
-    framed.push(TEMPO_TX_TYPE_ID);
-    framed.extend_from_slice(payload);
-    framed
 }
 
 #[cfg(test)]

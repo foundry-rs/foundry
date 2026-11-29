@@ -1659,7 +1659,7 @@ impl<N: Network> Backend<N> {
     }
 
     #[cfg(not(feature = "monad"))]
-    const fn active_monad_context_for_mined_block(
+    fn active_monad_context_for_mined_block(
         &self,
         _block: &Block,
     ) -> Result<Option<MonadReplayContext>, BlockchainError> {
@@ -1667,7 +1667,7 @@ impl<N: Network> Backend<N> {
     }
 
     #[cfg(not(feature = "monad"))]
-    const fn active_monad_context_before_mined_transaction(
+    fn active_monad_context_before_mined_transaction(
         &self,
         _parent_hash: B256,
         _transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
