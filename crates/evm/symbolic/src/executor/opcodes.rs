@@ -130,7 +130,7 @@ impl SymbolicExecutor {
                 {
                     SymBoolExpr::eq(&mut self.cx, key.clone(), hash.clone())
                 } else {
-                    key.storage_key_eq(&mut self.cx, &hash)
+                    self.with_folded_resolver(|cx, r| key.storage_key_eq(cx, &hash, Some(r)))
                 };
                 let matches = if let Some(constrained_root) =
                     state.constrained_word(&mut self.cx, &root)
@@ -1012,18 +1012,12 @@ impl SymbolicExecutor {
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
                 if let Some(slot) = key.as_const()
-                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, self.deadline)
+                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, None, self.deadline)
                 {
                     self.defer_incomplete("folded mapping slot search incomplete");
                 }
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
-                let value = state.world.sload(
-                    &mut self.cx,
-                    executor,
-                    state.storage_address,
-                    key.clone(),
-                    concrete_key,
-                )?;
+                let value = self.sload_resolved(state, executor, key.clone(), concrete_key)?;
                 state.stack.push(value.clone())?;
                 if !state.storage_hook_active
                     && let Some(hook) =
@@ -1055,7 +1049,7 @@ impl SymbolicExecutor {
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
                 if let Some(slot) = key.as_const()
-                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, self.deadline)
+                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, None, self.deadline)
                 {
                     self.defer_incomplete("folded mapping slot search incomplete");
                 }
@@ -1094,13 +1088,7 @@ impl SymbolicExecutor {
                 state.record_sstore(state.storage_address, key.clone());
                 let old_value = if hook.is_some() || mapping.is_some() {
                     let concrete_key = state.constrained_word(&mut self.cx, &key);
-                    Some(state.world.sload(
-                        &mut self.cx,
-                        executor,
-                        state.storage_address,
-                        key.clone(),
-                        concrete_key,
-                    )?)
+                    Some(self.sload_resolved(state, executor, key.clone(), concrete_key)?)
                 } else {
                     None
                 };
@@ -1723,6 +1711,35 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)
+    }
+
+    fn sload_resolved(
+        &mut self,
+        state: &mut PathState,
+        executor: &ExecutorView<'_>,
+        key: SymExpr,
+        concrete_key: Option<U256>,
+    ) -> Result<SymExpr, SymbolicError> {
+        let address = state.storage_address;
+        self.with_folded_resolver(|cx, resolver| {
+            state.world.sload_resolved(cx, executor, address, key, concrete_key, Some(resolver))
+        })
+    }
+
+    pub(super) fn with_folded_resolver<T>(
+        &mut self,
+        f: impl FnOnce(&mut SymCx, &mut FoldedSlotResolver<'_>) -> T,
+    ) -> T {
+        let mut resolver = FoldedSlotResolver {
+            slots: &mut self.folded_slots,
+            deadline: self.deadline,
+            incomplete: false,
+        };
+        let value = f(&mut self.cx, &mut resolver);
+        if resolver.incomplete {
+            self.defer_incomplete("folded mapping slot search incomplete");
+        }
+        value
     }
 }
 

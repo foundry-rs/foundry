@@ -2243,6 +2243,7 @@ impl StorageWrite {
         address: Address,
         key: SymExpr,
         base: SymExpr,
+        mut resolver: Option<&mut FoldedSlotResolver<'_>>,
     ) -> SymExpr {
         let mut value = base;
         for write in writes.iter().filter(|write| write.address == address) {
@@ -2250,7 +2251,9 @@ impl StorageWrite {
                 Some(guard) => SymExpr::ite(cx, guard.clone(), write.value.clone(), value.clone()),
                 None => write.value.clone(),
             };
-            value = key.clone().select_storage_write(cx, write.key.clone(), write_value, value);
+            let res = resolver.as_deref_mut();
+            value =
+                key.clone().select_storage_write(cx, write.key.clone(), write_value, value, res);
         }
         value
     }
@@ -2357,9 +2360,21 @@ impl SymbolicWorld {
         key: SymExpr,
         concrete_key: Option<U256>,
     ) -> Result<SymExpr, SymbolicError> {
+        self.sload_resolved(cx, executor, address, key, concrete_key, None)
+    }
+
+    pub(crate) fn sload_resolved(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: SymExpr,
+        concrete_key: Option<U256>,
+        resolver: Option<&mut FoldedSlotResolver<'_>>,
+    ) -> Result<SymExpr, SymbolicError> {
         let base = self.storage_base(cx, executor, address, &key, concrete_key)?;
         let read_key = concrete_key.map(|key| SymExpr::constant(cx, key)).unwrap_or(key);
-        Ok(StorageWrite::select_from(cx, &self.storage, address, read_key, base))
+        Ok(StorageWrite::select_from(cx, &self.storage, address, read_key, base, resolver))
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
@@ -2390,7 +2405,7 @@ impl SymbolicWorld {
             .map(|value| SymExpr::constant(cx, value))
             .map_err(|err| SymbolicError::Backend(err.to_string()))?;
         let key = SymExpr::constant(cx, GLOBAL_FAIL_SLOT);
-        Ok(StorageWrite::select_from(cx, &self.storage, CHEATCODE_ADDRESS, key, base))
+        Ok(StorageWrite::select_from(cx, &self.storage, CHEATCODE_ADDRESS, key, base, None))
     }
 
     /// Returns the distinct storage keys written to `address` in this world, oldest first.
@@ -2468,7 +2483,7 @@ impl SymbolicWorld {
 
     pub(crate) fn tload(&self, cx: &mut SymCx, address: Address, key: SymExpr) -> SymExpr {
         let base = SymExpr::zero(cx);
-        StorageWrite::select_from(cx, &self.transient_storage, address, key, base)
+        StorageWrite::select_from(cx, &self.transient_storage, address, key, base, None)
     }
 
     pub(crate) fn tstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
@@ -2838,7 +2853,7 @@ impl SymbolicWorld {
                 }
                 let slot = SymExpr::constant(cx, slot);
                 let slot_value = SymExpr::constant(cx, slot_value);
-                value = key.clone().select_storage_write(cx, slot, slot_value, value);
+                value = key.clone().select_storage_write(cx, slot, slot_value, value, None);
             }
             Arc::make_mut(&mut self.state)
                 .symbolic_key_base_reads
@@ -3349,13 +3364,17 @@ impl SymbolicWorld {
         address_expr: SymExpr,
         key: SymExpr,
         concrete_key: Option<U256>,
+        mut resolver: Option<&mut FoldedSlotResolver<'_>>,
     ) -> Result<SymExpr, SymbolicError> {
         self.select_symbolic_account(
             cx,
             executor,
             address_expr,
             |world, address| world.storage.iter().any(|write| write.address == address),
-            |world, cx, address| world.sload(cx, executor, address, key.clone(), concrete_key),
+            |world, cx, addr| {
+                let res = resolver.as_deref_mut();
+                world.sload_resolved(cx, executor, addr, key.clone(), concrete_key, res)
+            },
         )
     }
 

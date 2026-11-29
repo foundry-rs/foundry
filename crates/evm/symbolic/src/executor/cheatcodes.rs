@@ -1969,8 +1969,9 @@ impl SymbolicExecutor {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
-                let value =
-                    state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                let value = self.with_folded_resolver(|cx, r| {
+                    state.world.sload_word(cx, executor, target, slot, concrete_slot, Some(r))
+                })?;
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
             getNonce_0Call::SELECTOR => {

@@ -8,6 +8,7 @@ const MAX_CONSTANT_DIFFERENCE_VISITS: usize = 256;
 // bases only while the offset stays below `2^64`, the bound Solidity's `push` enforces on
 // dynamic array lengths.
 pub(crate) const STORAGE_LAYOUT_OFFSET_BITS: usize = 64;
+const MAX_STORAGE_MAPPING_DEPTH: usize = 32;
 
 impl SymExpr {
     pub(crate) fn select_storage_write(
@@ -16,11 +17,12 @@ impl SymExpr {
         write_key: Self,
         write_value: Self,
         base: Self,
+        resolver: Option<&mut FoldedSlotResolver<'_>>,
     ) -> Self {
         if write_value == base {
             return base;
         }
-        let condition = self.storage_key_eq(cx, &write_key);
+        let condition = self.storage_key_eq(cx, &write_key, resolver);
         match condition.as_const() {
             Some(true) => write_value,
             Some(false) => base,
@@ -28,15 +30,42 @@ impl SymExpr {
         }
     }
 
-    pub(crate) fn storage_key_eq(&self, cx: &mut SymCx, write_key: &Self) -> SymBoolExpr {
+    pub(crate) fn storage_key_eq(
+        &self,
+        cx: &mut SymCx,
+        write_key: &Self,
+        mut resolver: Option<&mut FoldedSlotResolver<'_>>,
+    ) -> SymBoolExpr {
         if let (Some(read), Some(write)) = (self.as_const(), write_key.as_const()) {
             return SymBoolExpr::constant(cx, read == write);
         }
-        if let (Some(read_root), Some(write_root)) =
-            (self.storage_mapping_root_slot(cx), write_key.storage_mapping_root_slot(cx))
+        if let (Some((read_root, read_depth)), Some((write_root, write_depth))) =
+            (self.storage_mapping_root_slot(cx, 1), write_key.storage_mapping_root_slot(cx, 1))
             && read_root != write_root
         {
-            return SymBoolExpr::constant(cx, false);
+            // A shallower chain's constant root may be one folded nested mapping level of the
+            // deeper chain (`depth_diff == 2`). Resolve it on demand against that root before
+            // treating the roots as disjoint.
+            if read_depth.abs_diff(write_depth) == 2
+                && let Some(res) = resolver.as_deref_mut()
+            {
+                let (shallow, deep) = if read_depth < write_depth {
+                    (read_root, write_root)
+                } else {
+                    (write_root, read_root)
+                };
+                if res.resolve_mapping_root(cx, shallow, Some(deep))
+                    && let (Some((r, _)), Some((w, _))) = (
+                        self.storage_mapping_root_slot(cx, 1),
+                        write_key.storage_mapping_root_slot(cx, 1),
+                    )
+                    && r != w
+                {
+                    return SymBoolExpr::constant(cx, false);
+                }
+            } else {
+                return SymBoolExpr::constant(cx, false);
+            }
         }
         // The hash assumption only rules out aliasing for small offsets: an offset chosen as
         // `slot - keccak(..)` reaches any slot, so large offsets keep real word equality.
@@ -56,8 +85,11 @@ impl SymExpr {
                 {
                     return SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 }
-                let read_base = read_base.storage_base_eq(cx, &write_base);
                 let read_offset = SymBoolExpr::eq(cx, read_offset, write_offset);
+                if large_offset.as_const() == Some(false) && read_offset.as_const() == Some(false) {
+                    return read_offset;
+                }
+                let read_base = read_base.storage_base_eq(cx, &write_base, resolver);
                 let same_layout_slot = SymBoolExpr::and(cx, vec![read_base, read_offset]);
                 if large_offset.as_const() == Some(false) {
                     return same_layout_slot;
@@ -84,15 +116,21 @@ impl SymExpr {
     }
 
     /// Compares two storage hash bases, assuming different Keccak preimages never collide.
-    fn storage_base_eq(&self, cx: &mut SymCx, other: &Self) -> SymBoolExpr {
+    fn storage_base_eq(
+        &self,
+        cx: &mut SymCx,
+        other: &Self,
+        mut resolver: Option<&mut FoldedSlotResolver<'_>>,
+    ) -> SymBoolExpr {
         // Dynamic array data slots `keccak(slot)` are equal when their slots are.
         if let (Some(read), Some(write)) =
             (self.keccak_preimage(cx, 32), other.keccak_preimage(cx, 32))
         {
             let read = Self::from_bytes(cx, read[..32].iter().cloned());
             let write = Self::from_bytes(cx, write[..32].iter().cloned());
-            return read.storage_base_eq(cx, &write);
+            return read.storage_base_eq(cx, &write, resolver);
         }
+        resolve_folded_nested_base(&mut resolver, cx, self, other);
         let (Some(read), Some(write)) =
             (self.storage_mapping_key(cx), other.storage_mapping_key(cx))
         else {
@@ -106,13 +144,16 @@ impl SymExpr {
                 && !is_unresolved_slot(cx, self, other)
                 && !is_unresolved_slot(cx, other, self)
             {
-                return self.storage_key_eq(cx, other);
+                return self.storage_key_eq(cx, other, resolver);
             }
             return SymBoolExpr::eq(cx, self.clone(), other.clone());
         };
 
         let key_eq = storage_mapping_key_eq(cx, &read, &write);
-        let slot_eq = read.slot.storage_base_eq(cx, &write.slot);
+        if key_eq.as_const() == Some(false) {
+            return key_eq;
+        }
+        let slot_eq = read.slot.storage_base_eq(cx, &write.slot, resolver);
         SymBoolExpr::and(cx, vec![key_eq, slot_eq])
     }
 
@@ -158,15 +199,18 @@ impl SymExpr {
         }
     }
 
-    fn storage_mapping_root_slot(&self, cx: &mut SymCx) -> Option<U256> {
+    fn storage_mapping_root_slot(&self, cx: &mut SymCx, depth: usize) -> Option<(U256, usize)> {
+        if depth > MAX_STORAGE_MAPPING_DEPTH {
+            return None;
+        }
         let bytes = self.keccak_preimage(cx, 64)?;
         let slot = Self::from_bytes(cx, bytes[32..64].iter().cloned());
         match slot.kind() {
             SymExprKind::Const(_) if slot.keccak_preimage(cx, 64).is_some() => {
-                slot.storage_mapping_root_slot(cx)
+                slot.storage_mapping_root_slot(cx, depth + 1)
             }
-            SymExprKind::Const(slot) => Some(*slot),
-            SymExprKind::Keccak { .. } => slot.storage_mapping_root_slot(cx),
+            SymExprKind::Const(root) => Some((*root, depth)),
+            SymExprKind::Keccak { .. } => slot.storage_mapping_root_slot(cx, depth + 1),
             _ => None,
         }
     }
@@ -280,6 +324,31 @@ fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
         .last()
         .and_then(SymExpr::as_const)
         .is_some_and(|root| slot.abs_diff(root) < U256::ONE << STORAGE_LAYOUT_OFFSET_BITS)
+}
+
+/// Resolves one folded nested mapping level on demand when paired with a nested mapping base.
+fn resolve_folded_nested_base(
+    resolver: &mut Option<&mut FoldedSlotResolver<'_>>,
+    cx: &mut SymCx,
+    left: &SymExpr,
+    right: &SymExpr,
+) {
+    let Some(res) = resolver.as_deref_mut() else { return };
+    for (const_side, other_side) in [(left, right), (right, left)] {
+        if let Some(slot) = const_side.as_const()
+            && is_unresolved_slot(cx, const_side, other_side)
+            && let Some((base, _)) = other_side.storage_layout_key(cx)
+            && let Some(bytes) = base.keccak_preimage(cx, 64)
+        {
+            let inner = SymExpr::from_bytes(cx, bytes[32..64].iter().cloned());
+            if inner.keccak_preimage(cx, 64).is_some()
+                || matches!(inner.kind(), SymExprKind::Keccak { .. } | SymExprKind::BinOp(..))
+            {
+                let target_root = base.storage_mapping_root_slot(cx, 1).map(|(root, _)| root);
+                res.resolve_mapping_root(cx, slot, target_root);
+            }
+        }
+    }
 }
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`

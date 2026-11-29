@@ -35,7 +35,32 @@ pub(crate) struct FoldedSlots {
     contracts: Vec<FoldedContract>,
     /// Slots already searched for a nested preimage.
     searched: HashSet<U256>,
+    /// `(slot, target_root)` pairs already searched across depth-3+ mapping roots.
+    searched_mapping_roots: HashSet<(U256, Option<U256>)>,
     nested_hashes: usize,
+}
+
+/// Demand-driven folded-slot resolver threaded through storage-key comparisons.
+pub(crate) struct FoldedSlotResolver<'a> {
+    pub(crate) slots: &'a mut FoldedSlots,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) incomplete: bool,
+}
+
+impl FoldedSlotResolver<'_> {
+    pub(crate) fn resolve_mapping_root(
+        &mut self,
+        cx: &mut SymCx,
+        slot: U256,
+        target: Option<U256>,
+    ) -> bool {
+        if self.incomplete {
+            return false;
+        }
+        let ok = self.slots.resolve_nested(cx, slot, Some(target), self.deadline);
+        self.incomplete = !ok;
+        ok
+    }
 }
 
 struct FoldedContract {
@@ -128,6 +153,7 @@ impl FoldedSlots {
         &mut self,
         cx: &mut SymCx,
         slot: U256,
+        mapping_root: Option<Option<U256>>,
         deadline: Option<Instant>,
     ) -> bool {
         let max_offset = U256::ONE << STORAGE_LAYOUT_OFFSET_BITS;
@@ -138,6 +164,8 @@ impl FoldedSlots {
         if high.is_zero()
             || high == U256::MAX >> 128
             || self.searched.contains(&slot)
+            || mapping_root
+                .is_some_and(|target| self.searched_mapping_roots.contains(&(slot, target)))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
         {
             return true;
@@ -151,6 +179,11 @@ impl FoldedSlots {
         {
             for entry in &contract.layout.storage {
                 let Ok(root) = entry.slot.parse::<U256>() else { continue };
+                if let Some(target) = mapping_root
+                    && !has_mapping_at_depth(&contract.layout, root, &entry.storage_type, 3, target)
+                {
+                    continue;
+                }
                 let completed = walk_mapping_slots(
                     cx,
                     &contract.layout,
@@ -180,8 +213,39 @@ impl FoldedSlots {
                 }
             }
         }
-        self.searched.insert(slot);
+        match mapping_root {
+            Some(target) => self.searched_mapping_roots.insert((slot, target)),
+            None => self.searched.insert(slot),
+        };
         true
+    }
+}
+
+/// Returns whether `type_id` at `slot` has a mapping nested at least `depth` levels at `target`.
+fn has_mapping_at_depth(
+    layout: &StorageLayout,
+    slot: U256,
+    type_id: &str,
+    depth: usize,
+    target: Option<U256>,
+) -> bool {
+    let Some(ty) = layout.types.get(type_id) else { return false };
+    if ty.encoding == ENCODING_MAPPING {
+        let next = |v| has_mapping_at_depth(layout, U256::ZERO, v, depth - 1, None);
+        target.is_none_or(|t| t == slot) && (depth <= 1 || ty.value.as_deref().is_some_and(next))
+    } else if ty.encoding == ENCODING_INPLACE
+        && let Some(members) = ty
+            .other
+            .get("members")
+            .and_then(|v| serde_json::from_value::<Vec<Storage>>(v.clone()).ok())
+    {
+        members.iter().any(|m| {
+            m.slot.parse::<U256>().is_ok_and(|o| {
+                has_mapping_at_depth(layout, slot.wrapping_add(o), &m.storage_type, depth, target)
+            })
+        })
+    } else {
+        false
     }
 }
 
