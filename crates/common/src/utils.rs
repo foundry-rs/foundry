@@ -3,12 +3,12 @@
 use alloy_primitives::{B256, Bytes, U256, hex, keccak256};
 use foundry_compilers::{
     Project,
-    artifacts::{BytecodeObject, Offsets, SolcLanguage},
+    artifacts::{BytecodeObject, SolcLanguage},
     error::SolcError,
     flatten::{Flattener, FlattenerError},
 };
 use regex::Regex;
-use std::{path::Path, sync::LazyLock};
+use std::{ops::Range, path::Path, sync::LazyLock};
 
 /// Library placeholders: `__$<hash>$__`, or before solc 0.5 `__<path>:<library>__` with the name
 /// cut or padded with `_` to 36 characters. Both are 40 characters, and hex has no `_`.
@@ -52,18 +52,21 @@ pub fn erc7201(id: &str) -> B256 {
     keccak256(B256::from(x)) & B256::from(!U256::from(0xff))
 }
 
+/// Returns the range of the CBOR metadata that ends `bytecode`, without its length.
+/// Solidity appends the CBOR encoding, then its length as two big-endian bytes, which this reads.
+/// See <https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode>
+pub fn find_metadata(bytecode: &[u8]) -> Option<Range<usize>> {
+    let (cbor_end, len) = bytecode.split_last_chunk::<2>()?;
+    let start = cbor_end.len().checked_sub(u16::from_be_bytes(*len) as usize)?;
+    ciborium::from_reader::<ciborium::Value, _>(&cbor_end[start..])
+        .is_ok()
+        .then_some(start..cbor_end.len())
+}
+
 /// Utility function to find the start of the metadata in the bytecode.
 /// This assumes that the metadata is at the end of the bytecode.
 pub fn find_metadata_start(bytecode: &[u8]) -> Option<usize> {
-    // Get the last two bytes of the bytecode to find the length of CBOR metadata.
-    let (rest, metadata_len_bytes) = bytecode.split_last_chunk()?;
-    let metadata_len = u16::from_be_bytes(*metadata_len_bytes) as usize;
-    if metadata_len > rest.len() {
-        return None;
-    }
-    ciborium::from_reader::<ciborium::Value, _>(&rest[rest.len() - metadata_len..])
-        .is_ok()
-        .then(|| rest.len() - metadata_len)
+    find_metadata(bytecode).map(|metadata| metadata.start)
 }
 
 /// Utility function to ignore metadata hash of the given bytecode.
@@ -86,29 +89,6 @@ pub fn has_metadata_hash(bytecode: &[u8]) -> bool {
         return false;
     };
     entries.iter().any(|(key, _)| matches!(key.as_text(), Some("ipfs" | "bzzr0" | "bzzr1")))
-}
-
-/// Returns the byte ranges of all solc or solar metadata hashes in `bytecode`.
-/// Creation code can hold several: its runtime's and those of contracts it deploys.
-pub fn metadata_hash_offsets(bytecode: &[u8]) -> Vec<Offsets> {
-    // Each key starts with its CBOR length byte. See
-    // <https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode>
-    const KEYS: [&[u8]; 3] = [b"\x64ipfs", b"\x65bzzr0", b"\x65bzzr1"];
-    let mut offsets = Vec::new();
-    for key in KEYS {
-        let mut start = 0;
-        while let Some(found) = bytecode[start..].windows(key.len()).position(|w| w == key) {
-            let header = start + found + key.len();
-            // `0x58` marks bytes with a one-byte length. Then come the length and the hash.
-            if let [0x58, len, ..] = bytecode[header..]
-                && header + 2 + len as usize <= bytecode.len()
-            {
-                offsets.push(Offsets { start: (header + 2) as u32, length: len as u32 });
-            }
-            start = header;
-        }
-    }
-    offsets
 }
 
 /// Strips all library placeholders from the bytecode if it's an unlinked bytecode.

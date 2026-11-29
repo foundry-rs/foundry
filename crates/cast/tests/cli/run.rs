@@ -1319,6 +1319,100 @@ No sources matched the executed contracts; stepping is by instruction.
 "#]]);
 }
 
+// Without the metadata hash, a constant that looks like an IPFS hash entry is the only
+// metadata-like part of the code. After the constant was edited, the deployed code is another
+// contract, so the edited source must not describe it.
+#[forgetest]
+async fn cast_run_debug_soldb_metadata_look_alike_constant(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    prj.update_config(|config| config.bytecode_hash = BytecodeHash::None);
+    let token = |value: &str| {
+        format!(
+            r#"
+contract Token {{
+    uint256 public stored;
+
+    constructor() {{
+        stored = 0x64697066735819{value};
+    }}
+}}
+"#
+        )
+    };
+    prj.add_source("Token.sol", &token(&"11".repeat(25)));
+
+    let deploy = forge_create(&mut cmd, &endpoint, &["src/Token.sol:Token"]);
+    prj.add_source("Token.sol", &token(&"22".repeat(25)));
+
+    cast_run_debug(&mut cmd, &prj, &endpoint, &deploy, "break src/Token.sol:8\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+No sources matched the executed contracts; stepping is by instruction.
+...
+"#]]);
+}
+
+// `InCtor` embeds the creation code of `Inner`, with its metadata hash. Editing `Inner.sol` changes
+// that hash, so the creation still matches `InCtor` only with the embedded metadata skipped.
+#[forgetest]
+async fn cast_run_debug_soldb_edited_embedded_contract(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    prj.add_source("Inner.sol", EMBEDDED_INNER);
+    prj.add_source(
+        "InCtor.sol",
+        r#"
+import {Inner} from "./Inner.sol";
+
+contract InCtor {
+    Inner public inner;
+
+    constructor() {
+        inner = new Inner();
+    }
+}
+"#,
+    );
+
+    let deploy = forge_create(&mut cmd, &endpoint, &["src/InCtor.sol:InCtor"]);
+    prj.add_source("Inner.sol", &format!("{EMBEDDED_INNER}// A comment.\n"));
+
+    cast_run_debug(
+        &mut cmd,
+        &prj,
+        &endpoint,
+        &deploy,
+        "break src/InCtor.sol:10\nbreak src/Inner.sol:8\ncontinue\ncontinue\nquit\n",
+    )
+    .assert_success()
+    .stdout_eq(str![[r#"
+...
+Breakpoint #1 set at src/InCtor.sol:10
+Breakpoint #2 set at src/Inner.sol:8
+Breakpoint #1 hit at step [..], src/InCtor.sol:10
+src/InCtor.sol:10 in constructor  (step [..])
+   10 |         inner = new Inner();
+...
+Breakpoint #2 hit at step [..], src/Inner.sol:8
+src/Inner.sol:8 in constructor  (step [..])
+    8 |         x = 1;
+...
+"#]]);
+}
+
+// A contract that other contracts create with `new`.
+const EMBEDDED_INNER: &str = r#"
+contract Inner {
+    uint256 public x;
+
+    constructor() {
+        x = 1;
+    }
+}
+"#;
+
 // Returns a `Token` whose constructor stores `value`. Tokens with different values share their
 // runtime except for metadata.
 fn metadata_only_token(value: u32) -> String {

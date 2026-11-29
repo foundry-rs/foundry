@@ -1,8 +1,7 @@
 //! Commonly used contract types and functions.
 
 use crate::{
-    compile::PathOrContractInfo, find_metadata_start, metadata_hash_offsets,
-    strip_bytecode_placeholders,
+    compile::PathOrContractInfo, find_metadata, find_metadata_start, strip_bytecode_placeholders,
 };
 use alloy_dyn_abi::JsonAbiExt;
 use alloy_json_abi::{Event, Function, JsonAbi};
@@ -17,10 +16,11 @@ use foundry_compilers::{
     },
     utils::canonicalized,
 };
+use memchr::memmem;
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    ops::Deref,
+    ops::{Deref, Range},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -70,6 +70,14 @@ fn has_call_protection(code: &BytecodeObject) -> bool {
     }
 }
 
+/// Returns the length in bytes of `object`, whose unlinked form is hex.
+fn object_len(object: &BytecodeObject) -> usize {
+    match object {
+        BytecodeObject::Bytecode(bytes) => bytes.len(),
+        BytecodeObject::Unlinked(hex) => hex.len() / 2,
+    }
+}
+
 /// Sorts and merges overlapping or adjacent byte ranges.
 fn normalize_offsets(offsets: &mut Vec<Offsets>) {
     offsets.sort_by_key(|o| o.start);
@@ -109,6 +117,15 @@ fn matches_outside(a: &[u8], b: &[u8], ignored: &[Offsets]) -> bool {
 /// compiler versions has one artifact per build, named with a `.<profile>` or `.<version>` suffix.
 fn is_same_contract(a: &ArtifactId, b: &ArtifactId) -> bool {
     a.source == b.source && a.name.split('.').next() == b.name.split('.').next()
+}
+
+/// Returns where the runtime code `runtime` starts in `code`, and the range of the metadata that
+/// ends the runtime code, read from the length the compiler appends.
+fn runtime_metadata(runtime: &[u8], code: &[u8]) -> Option<(usize, Offsets)> {
+    let metadata = find_metadata(runtime)?;
+    let start = memmem::find(code, runtime)?;
+    let offsets = Offsets { start: (start + metadata.start) as u32, length: metadata.len() as u32 };
+    Some((start, offsets))
 }
 
 /// How deployed-code lookups handle exact matches of several contracts.
@@ -302,7 +319,8 @@ impl ContractsByArtifact {
     /// by constructor arguments.
     /// Library addresses are skipped, so unlinked artifacts match. The longest creation code wins,
     /// and nothing is returned if several contracts share it.
-    /// If nothing matches, metadata hashes are skipped too, and only one contract may match.
+    /// If nothing matches, metadata located from the artifacts is skipped too, and only one
+    /// contract may match.
     pub fn find_by_creation_code_prefix_unlinked(
         &self,
         code: &[u8],
@@ -312,11 +330,7 @@ impl ContractsByArtifact {
             self.iter().filter_map(move |(id, contract)| {
                 let bytecode = contract.bytecode.as_ref()?;
                 let object = bytecode.object.as_ref()?;
-                let len = match object {
-                    BytecodeObject::Bytecode(bytes) => bytes.len(),
-                    BytecodeObject::Unlinked(hex) => hex.len() / 2,
-                };
-                let code = code.get(..len).filter(|code| !code.is_empty())?;
+                let code = code.get(..object_len(object)).filter(|code| !code.is_empty())?;
                 let creation = strip_bytecode_placeholders(object)?;
                 let mut ignored = bytecode
                     .link_references
@@ -350,15 +364,76 @@ impl ContractsByArtifact {
                 .then_some(artifact);
         }
 
-        // Skips library addresses and metadata hashes.
-        // Finding the hashes reads the whole code, so this runs last.
-        let mut partial = candidates().filter_map(|(artifact, code, creation, mut ignored)| {
-            ignored.extend(metadata_hash_offsets(&creation));
-            normalize_offsets(&mut ignored);
-            matches_outside(&creation, code, &ignored).then_some(artifact)
-        });
+        // Skips library addresses and metadata, located from the artifacts rather than from bytes
+        // that look like metadata, which a `PUSH` constant can hold.
+        let mut partial =
+            candidates().filter_map(|((id, contract), code, creation, mut ignored)| {
+                // Without metadata in the runtime code, the build has none to skip.
+                let runtime = contract.deployed_bytecode_without_placeholders()?;
+                find_metadata(&runtime)?;
+                // A constructor that returns other code, e.g. from assembly, drops its own runtime
+                // code.
+                let own = runtime_metadata(&runtime, &creation);
+                // Constructor code holds no metadata. Comparing it first skips the search for
+                // embedded contracts in code that differs anyway.
+                if let Some((runtime, _)) = own
+                    && !matches_outside(&creation[..runtime], &code[..runtime], &ignored)
+                {
+                    return None;
+                }
+                ignored.extend(own.map(|(_, offsets)| offsets));
+                ignored.extend(self.embedded_metadata(id, &creation));
+                normalize_offsets(&mut ignored);
+                matches_outside(&creation, code, &ignored).then_some((id, contract))
+            });
         let artifact = partial.next()?;
         partial.all(|(id, _)| is_same_contract(id, artifact.0)).then_some(artifact)
+    }
+
+    /// Returns the metadata ranges of contracts whose code is embedded in `code`, the code of
+    /// `id`, including the contracts those embed. `new C()` and `type(C).creationCode` embed the
+    /// creation code, `type(C).runtimeCode` the runtime code.
+    fn embedded_metadata(&self, id: &ArtifactId, code: &[u8]) -> Vec<Offsets> {
+        // Only the compiler version and profile set the bytes. An incremental build keeps the
+        // artifacts of unchanged files from an earlier build, so the build id can differ.
+        let compiled_alike =
+            |other: &ArtifactId| other.version == id.version && other.profile == id.profile;
+        let mut offsets = Vec::new();
+        for (other, contract) in self.iter().filter(|(other, _)| compiled_alike(other)) {
+            // Where the creation code is embedded. Its runtime code there is found by recursing
+            // into it, unless the constructor returns other code.
+            let mut creations = Vec::<Range<usize>>::new();
+            let objects = [(&contract.bytecode, true), (&contract.deployed_bytecode, false)];
+            for (bytecode, is_creation) in objects {
+                // Only shorter code fits, which also excludes `code` itself and ends the
+                // recursion. The length is checked first, since stripping copies the code.
+                if let Some(object) =
+                    bytecode.as_ref().and_then(|bytecode| bytecode.object.as_ref())
+                    && (1..code.len()).contains(&object_len(object))
+                    && let Some(embedded) = strip_bytecode_placeholders(object)
+                    && let starts = memmem::find_iter(code, &embedded)
+                        .filter(|start| !creations.iter().any(|creation| creation.contains(start)))
+                        .collect::<Vec<_>>()
+                    && !starts.is_empty()
+                {
+                    let mut ranges = self.embedded_metadata(other, &embedded);
+                    if is_creation {
+                        creations.extend(starts.iter().map(|&start| start..start + embedded.len()));
+                    } else if let Some(metadata) = find_metadata(&embedded) {
+                        ranges.push(Offsets {
+                            start: metadata.start as u32,
+                            length: metadata.len() as u32,
+                        });
+                    }
+                    for start in starts {
+                        offsets.extend(
+                            ranges.iter().map(|o| Offsets { start: o.start + start as u32, ..*o }),
+                        );
+                    }
+                }
+            }
+        }
+        offsets
     }
 
     /// Finds a contract which has a similar deployed bytecode as `code`.
@@ -485,10 +560,7 @@ impl ContractsByArtifact {
                 continue;
             };
 
-            let len = match deployed_code {
-                BytecodeObject::Bytecode(bytes) => bytes.len(),
-                BytecodeObject::Unlinked(bytes) => bytes.len() / 2,
-            };
+            let len = object_len(deployed_code);
 
             // Vyper artifacts contain the complete runtime, but omit the immutable data
             // appended on deployment. Compare that runtime in full, without treating any of
@@ -904,11 +976,24 @@ mod tests {
         (id, artifact)
     }
 
-    /// `PUSH1 0`, then CBOR metadata. The IPFS hash is `hash` repeated 34 times.
-    fn creation_with_metadata(hash: u8) -> Bytes {
-        [&[0x60, 0x00, 0xa2, 0x64][..], b"ipfs", &[0x58, 0x22], &[hash; 34], &[0x00, 0x2a]]
-            .concat()
-            .into()
+    /// Artifact with creation code `creation` and runtime code `runtime`.
+    fn contract_artifact(
+        name: &str,
+        creation: Bytes,
+        runtime: Bytes,
+    ) -> (ArtifactId, CompactContractBytecode) {
+        let (id, mut artifact) = deployed_artifact(name, runtime);
+        artifact.bytecode = Some(CompactBytecode {
+            object: BytecodeObject::Bytecode(creation),
+            source_map: None,
+            link_references: Default::default(),
+        });
+        (id, artifact)
+    }
+
+    /// Runtime code `body`, then CBOR metadata whose IPFS hash is `hash` repeated 34 times.
+    fn runtime_with_metadata(body: &[u8], hash: u8) -> Bytes {
+        [body, &[0xa1, 0x64], b"ipfs", &[0x58, 0x22], &[hash; 34], &[0x00, 0x2a]].concat().into()
     }
 
     #[test]
@@ -1205,14 +1290,10 @@ mod tests {
 
     #[test]
     fn find_by_creation_code_prefix_unlinked_accepts_only_unique_metadata_mismatch() {
-        let artifact = |name, hash| {
-            creation_artifact(
-                name,
-                BytecodeObject::Bytecode(creation_with_metadata(hash)),
-                Default::default(),
-            )
-        };
-        let code = creation_with_metadata(0x22);
+        let runtime = |hash| runtime_with_metadata(&[0x60, 0x00], hash);
+        let creation = |hash| -> Bytes { [&[0x60, 0x01][..], &runtime(hash)].concat().into() };
+        let artifact = |name, hash| contract_artifact(name, creation(hash), runtime(hash));
+        let code = creation(0x22);
 
         let contracts = ContractsByArtifact::new([artifact("A", 0x11)]);
         assert_eq!(contracts.find_by_creation_code_prefix_unlinked(&code).unwrap().0.name, "A");
@@ -1226,6 +1307,134 @@ mod tests {
             artifact("C", 0x22),
         ]);
         assert_eq!(contracts.find_by_creation_code_prefix_unlinked(&code).unwrap().0.name, "C");
+    }
+
+    // `new` embeds the created contract's creation code with its metadata: after the runtime code
+    // when the constructor creates it, inside the runtime code when a function does.
+    #[test]
+    fn find_by_creation_code_prefix_unlinked_skips_metadata_of_embedded_contracts() {
+        let inner_runtime = |hash| runtime_with_metadata(&[0x60, 0x01], hash);
+        let inner = |hash| -> Bytes { [&[0x60, 0x02][..], &inner_runtime(hash)].concat().into() };
+        let in_ctor_runtime = |hash| runtime_with_metadata(&[0x60, 0x03], hash);
+        let in_ctor = |hash, inner_hash| -> Bytes {
+            [&[0x60, 0x04][..], &in_ctor_runtime(hash), &inner(inner_hash)].concat().into()
+        };
+        let in_fn_runtime = |hash, inner_hash| {
+            runtime_with_metadata(&[&[0x60, 0x05][..], &inner(inner_hash)].concat(), hash)
+        };
+        let in_fn = |hash, inner_hash| -> Bytes {
+            [&[0x60, 0x06][..], &in_fn_runtime(hash, inner_hash)].concat().into()
+        };
+        let in_ctor_artifact = contract_artifact("InCtor", in_ctor(1, 1), in_ctor_runtime(1));
+        // An incremental build keeps the artifact of the unchanged `Inner` from an earlier build.
+        let (mut inner_id, inner_artifact) = contract_artifact("Inner", inner(1), inner_runtime(1));
+        inner_id.build_id = "earlier".to_owned();
+        let contracts = ContractsByArtifact::new([
+            (inner_id.clone(), inner_artifact.clone()),
+            in_ctor_artifact.clone(),
+            contract_artifact("InFn", in_fn(1, 1), in_fn_runtime(1, 1)),
+        ]);
+
+        // Editing `Inner` changes its hash and those of its creators.
+        let found = contracts.find_by_creation_code_prefix_unlinked(&in_ctor(2, 2)).unwrap();
+        assert_eq!(found.0.name, "InCtor");
+        let found = contracts.find_by_creation_code_prefix_unlinked(&in_fn(2, 2)).unwrap();
+        assert_eq!(found.0.name, "InFn");
+
+        // Without the `Inner` artifact, nothing shows where its metadata is.
+        let contracts = ContractsByArtifact::new([in_ctor_artifact.clone()]);
+        assert!(contracts.find_by_creation_code_prefix_unlinked(&in_ctor(2, 2)).is_none());
+
+        // `Inner` compiled under another profile can't be the embedded code.
+        inner_id.profile = "other".to_owned();
+        let contracts = ContractsByArtifact::new([(inner_id, inner_artifact), in_ctor_artifact]);
+        assert!(contracts.find_by_creation_code_prefix_unlinked(&in_ctor(2, 2)).is_none());
+    }
+
+    // The runtime code of an embedded creation code is inside it, so its metadata is found once.
+    #[test]
+    fn embedded_metadata_finds_each_range_once() {
+        let inner_runtime = |hash| runtime_with_metadata(&[0x60, 0x01], hash);
+        let inner = |hash| -> Bytes { [&[0x60, 0x02][..], &inner_runtime(hash)].concat().into() };
+        let outer_runtime = runtime_with_metadata(&[0x60, 0x03], 1);
+        let outer: Bytes = [&[0x60, 0x04][..], &outer_runtime, &inner(1)].concat().into();
+        let contracts = ContractsByArtifact::new([
+            contract_artifact("Inner", inner(1), inner_runtime(1)),
+            contract_artifact("Outer", outer.clone(), outer_runtime),
+        ]);
+        let (outer_id, _) = contracts.iter().find(|(id, _)| id.name == "Outer").unwrap();
+
+        // `Inner`'s metadata at 48 + 4, then `Outer`'s own at 2 + 2.
+        assert_eq!(
+            contracts.embedded_metadata(outer_id, &outer),
+            vec![Offsets { start: 52, length: 42 }, Offsets { start: 4, length: 42 }]
+        );
+    }
+
+    // `type(Inner).runtimeCode` embeds the runtime code of `Inner` with its metadata hash.
+    #[test]
+    fn find_by_creation_code_prefix_unlinked_skips_metadata_of_embedded_runtime_code() {
+        let inner_runtime = |hash| runtime_with_metadata(&[0x60, 0x01], hash);
+        let inner = |hash| -> Bytes { [&[0x60, 0x02][..], &inner_runtime(hash)].concat().into() };
+        let outer_runtime = |hash| runtime_with_metadata(&[0x60, 0x03], hash);
+        let outer = |hash, inner_hash| -> Bytes {
+            [&[0x60, 0x04][..], &outer_runtime(hash), &inner_runtime(inner_hash)].concat().into()
+        };
+        let contracts = ContractsByArtifact::new([
+            contract_artifact("Inner", inner(1), inner_runtime(1)),
+            contract_artifact("Outer", outer(1, 1), outer_runtime(1)),
+        ]);
+
+        let found = contracts.find_by_creation_code_prefix_unlinked(&outer(2, 2)).unwrap();
+        assert_eq!(found.0.name, "Outer");
+
+        // A constructor that returns `Inner`'s runtime code drops its own.
+        let returns_inner = |inner_hash| -> Bytes {
+            [&[0x60, 0x05][..], &inner_runtime(inner_hash)].concat().into()
+        };
+        let creator_runtime = |hash| runtime_with_metadata(&[0x60, 0x06], hash);
+        let creator = |hash, inner_hash| -> Bytes {
+            [&[0x60, 0x07][..], &creator_runtime(hash), &returns_inner(inner_hash)].concat().into()
+        };
+        let contracts = ContractsByArtifact::new([
+            contract_artifact("Inner", inner(1), inner_runtime(1)),
+            contract_artifact("Returns", returns_inner(1), outer_runtime(1)),
+            contract_artifact("Creator", creator(1, 1), creator_runtime(1)),
+        ]);
+        let found = contracts.find_by_creation_code_prefix_unlinked(&returns_inner(2)).unwrap();
+        assert_eq!(found.0.name, "Returns");
+        // `Creator` embeds `Returns`, whose metadata is only `Inner`'s.
+        let found = contracts.find_by_creation_code_prefix_unlinked(&creator(2, 2)).unwrap();
+        assert_eq!(found.0.name, "Creator");
+    }
+
+    // A `PUSH32` constant can hold bytes that look like an IPFS hash entry. They are code, so
+    // constants that differ there are different contracts.
+    #[test]
+    fn find_by_creation_code_prefix_unlinked_compares_metadata_look_alikes() {
+        // `PUSH32` of the constant, then `POP`.
+        let push =
+            |value| [&[0x7f, 0x64][..], b"ipfs", &[0x58, 0x19], &[value; 25], &[0x50]].concat();
+        // Metadata under `bytecode_hash = "none"` holds only the compiler version.
+        let runtime = |body: &[u8]| -> Bytes {
+            [body, &[0xa1, 0x64], b"solc", &[0x43, 0x00, 0x08, 0x26, 0x00, 0x0a]].concat().into()
+        };
+
+        // The constant is in the constructor.
+        let creation = |value| -> Bytes { [&push(value)[..], &runtime(&[0x00])].concat().into() };
+        let contracts =
+            ContractsByArtifact::new([contract_artifact("A", creation(0x11), runtime(&[0x00]))]);
+        assert!(contracts.find_by_creation_code_prefix_unlinked(&creation(0x22)).is_none());
+
+        // The constant is in a function.
+        let creation =
+            |value| -> Bytes { [&[0x60, 0x01][..], &runtime(&push(value))].concat().into() };
+        let contracts = ContractsByArtifact::new([contract_artifact(
+            "A",
+            creation(0x11),
+            runtime(&push(0x11)),
+        )]);
+        assert!(contracts.find_by_creation_code_prefix_unlinked(&creation(0x22)).is_none());
     }
 
     // Contracts with the same body share their creation code under `bytecode_hash = "none"`.
