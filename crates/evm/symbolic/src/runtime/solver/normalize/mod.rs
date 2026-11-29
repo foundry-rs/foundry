@@ -120,7 +120,7 @@ fn normalize_bounded_comparisons(
         let previous = constraints.clone();
         let mut index = 0;
         while index < constraints.len() {
-            let context = ConstraintContext::for_rewrite(cx, &constraints, index);
+            let context = ConstraintContext::from_supporting(cx, &constraints, Some(index));
             constraints[index] = context.normalize_bool(cx, constraints[index].clone(), false);
             // Revisit each newly exposed conjunct with the retained supporting facts. Otherwise a
             // division rewrite can leave a simple contradiction hidden until the SMT fallback.
@@ -740,13 +740,22 @@ impl ConstraintContext {
         context
     }
 
-    /// Builds a rewrite context from the other retained conjuncts, never the predicate itself.
-    fn for_rewrite(cx: &mut SymCx, constraints: &[SymBoolExpr], index: usize) -> Self {
+    /// Builds a context from the retained conjuncts other than `excluded`. A rewrite excludes the
+    /// predicate it rewrites, never using it as its own support; a check of the whole conjunction
+    /// excludes none.
+    pub(super) fn from_supporting(
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        excluded: Option<usize>,
+    ) -> Self {
         let supporting = constraints
             .iter()
             .enumerate()
-            .filter_map(|(i, constraint)| (i != index).then_some(constraint));
-        let mut context = Self::from_constraints(supporting.clone(), constraints.len() - 1);
+            .filter_map(|(i, constraint)| (Some(i) != excluded).then_some(constraint));
+        let mut context = Self::from_constraints(
+            supporting.clone(),
+            constraints.len() - usize::from(excluded.is_some()),
+        );
         // One successful product guard may bound an operand used in another guard.
         for _ in 0..MAX_CONTEXTUAL_PASSES {
             let mut changed = false;
