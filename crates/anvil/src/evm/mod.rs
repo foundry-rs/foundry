@@ -109,4 +109,72 @@ mod tests {
         let output = call(EthereumHardfork::Osaka, None);
         assert!(output.is_empty());
     }
+
+    #[test]
+    fn celo_transfer_rejects_static_context_in_anvil() {
+        use alloy_primitives::U256;
+        use alloy_sol_types::SolValue;
+        use evm2::{
+            BaseEvmTypes,
+            interpreter::{Host, InstrStop, Message, MessageKind},
+        };
+        use foundry_evm_networks::celo::transfer::CELO_TRANSFER_ADDRESS;
+
+        let from = Address::with_last_byte(0xa1);
+        let to = Address::with_last_byte(0xb2);
+        let mut db = CacheDB::new(EmptyDb);
+        db.insert_account_info(
+            from,
+            evm2::evm::AccountInfo::default().with_balance(U256::from(10)),
+        );
+        let mut env = EvmEnv::new(
+            CfgEnv {
+                chain_id: 42220,
+                spec: FoundryHardfork::Ethereum(EthereumHardfork::Osaka).into(),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        env.cfg_env.disable_base_fee = true;
+        let opts = EvmOptions {
+            hardfork: FoundryHardfork::Ethereum(EthereumHardfork::Osaka),
+            celo_transfer: true,
+            ..Default::default()
+        };
+        let mut evm = build_evm::<EthEvmNetwork>(&db, &env, &opts).unwrap();
+
+        for (kind, caller_is_static) in
+            [(MessageKind::StaticCall, false), (MessageKind::Call, true)]
+        {
+            let mut message = Message::<BaseEvmTypes> {
+                kind,
+                caller_is_static,
+                destination: CELO_TRANSFER_ADDRESS,
+                call_target: CELO_TRANSFER_ADDRESS,
+                code_address: CELO_TRANSFER_ADDRESS,
+                gas_limit: 9000,
+                input: Bytes::from((from, to, U256::from(4u64)).abi_encode()).into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                Host::execute_message(&mut evm, &mut message).unwrap().stop,
+                InstrStop::PrecompileError
+            );
+            assert_eq!(evm.state_mut().account(&from).unwrap().balance(), U256::from(10));
+            assert_eq!(evm.state_mut().account(&to).unwrap().balance(), U256::ZERO);
+        }
+
+        // Non-static call succeeds as expected.
+        let mut message = Message::<BaseEvmTypes> {
+            destination: CELO_TRANSFER_ADDRESS,
+            call_target: CELO_TRANSFER_ADDRESS,
+            code_address: CELO_TRANSFER_ADDRESS,
+            gas_limit: 9000,
+            input: Bytes::from((from, to, U256::from(4u64)).abi_encode()).into(),
+            ..Default::default()
+        };
+        assert_eq!(Host::execute_message(&mut evm, &mut message).unwrap().stop, InstrStop::Return);
+        assert_eq!(evm.state_mut().account(&from).unwrap().balance(), U256::from(6));
+        assert_eq!(evm.state_mut().account(&to).unwrap().balance(), U256::from(4));
+    }
 }
