@@ -520,6 +520,36 @@ Error: solar reported errors:
     cmd.assert_failure().stdout_eq("");
 }
 
+// <https://github.com/foundry-rs/foundry/issues/18361>
+#[forgetest]
+fn fmt_check_reports_parse_errors_with_diffs(prj: _, cmd: _) {
+    const BROKEN: &str = r#"contract B {
+    function f() public {
+        uint256 x = ;
+    }
+}
+"#;
+    prj.add_raw_source("A.sol", "contract  A  { uint256  x ; }\n");
+    prj.add_raw_source("B.sol", BROKEN);
+    cmd.args(["fmt", "--check"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Diff in src/A.sol:
+1        |-contract  A  { uint256  x ; }
+    1    |+contract A {
+    2    |+    uint256 x;
+    3    |+}
+
+"#]])
+        .stderr_eq(str![[r#"
+Error: solar reported errors:
+
+error: expected one of [..], found `;`
+...
+"#]]);
+    assert_data_eq!(std::fs::read_to_string(prj.root().join("src/B.sol")).unwrap(), BROKEN);
+}
+
 #[cfg(unix)]
 #[forgetest]
 fn fmt_skips_symlinked_default_source_root(prj: _, cmd: _) {

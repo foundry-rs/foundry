@@ -236,7 +236,11 @@ impl FmtArgs {
                 Input::Stdin => _ = pcx.load_stdin(),
             }
             pcx.parse();
-            convert_solar_errors(compiler.dcx())?;
+            // Never write files when any input failed to parse. In check mode, still print the
+            // diffs of the sources that parsed and report the parse errors afterwards.
+            if !self.check {
+                convert_solar_errors(compiler.dcx())?;
+            }
 
             let gcx = compiler.gcx();
             let fmt_config = Arc::new(config.fmt);
@@ -315,11 +319,13 @@ impl FmtArgs {
                     let _ = stdout.write_all(output.as_bytes());
                 }
             }
+            // Report errors before exiting so they are not hidden by diffs in other files.
+            convert_solar_errors(compiler.dcx())?;
             if self.check && outputs.iter().any(|(_, changed)| *changed) {
                 std::process::exit(1);
             }
 
-            convert_solar_errors(compiler.dcx())
+            Ok(())
         })
     }
 
