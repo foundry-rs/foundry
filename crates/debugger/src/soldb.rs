@@ -591,14 +591,17 @@ struct ExecutedProgram<'a> {
 }
 
 /// The programs `arenas` run that local artifacts describe, once per address and environment.
+///
+/// Frames that run one code at one address map to one program. If they run different artifacts,
+/// e.g. contracts sharing a runtime created at one address around a state revert, none is used.
 fn executed_programs<'a>(
     arenas: &'a [CallTraceArena],
     contract_identities: &'a [Vec<Option<ContractIdentity<'a>>>],
     sources: &'a ContractSources,
     known_contracts: &ContractsByArtifact,
 ) -> Vec<ExecutedProgram<'a>> {
-    let mut seen = HashSet::<(Address, bool, B256)>::default();
-    let mut programs = Vec::new();
+    let mut programs = Vec::<Option<ExecutedProgram<'a>>>::new();
+    let mut indices = HashMap::<(Address, bool, B256), usize>::new();
     for (node, identity) in arenas
         .iter()
         .zip(contract_identities)
@@ -610,11 +613,19 @@ fn executed_programs<'a>(
             && let name = identity.name()
             && let Some(code) = &trace.bytecode
             && let code_hash = keccak256(code)
-            && seen.insert((trace.address, init, code_hash))
             && let Some(sources_for_name) = sources.get_sources(name)
             && let Some((artifact, source)) = select_artifact(identity, sources_for_name, init)
             && let Some(build_sources) = sources.sources_by_id.get(&artifact.build_id)
         {
+            let key = (trace.address, init, code_hash);
+            if let Some(&index) = indices.get(&key) {
+                let program = &mut programs[index];
+                if program.as_ref().is_some_and(|program| !std::ptr::eq(program.artifact, artifact))
+                {
+                    *program = None;
+                }
+                continue;
+            }
             let (source_map, pc_ic_map) = if init {
                 (artifact.source_map.as_ref(), artifact.pc_ic_map.as_ref())
             } else {
@@ -628,7 +639,8 @@ fn executed_programs<'a>(
                     .and_then(|layout| serde_json::to_value(layout).ok()),
                 ContractIdentity::External(_) => None,
             };
-            programs.push(ExecutedProgram {
+            indices.insert(key, programs.len());
+            programs.push(Some(ExecutedProgram {
                 address: trace.address,
                 name,
                 code,
@@ -641,10 +653,10 @@ fn executed_programs<'a>(
                 pc_ic_map,
                 build_sources,
                 storage_layout,
-            });
+            }));
         }
     }
-    programs
+    programs.into_iter().flatten().collect()
 }
 
 /// Selects the artifact of `identity` among the `candidates` of its name, which must have a source
@@ -769,31 +781,37 @@ pub(crate) fn write_bundle(
     // One entry per deployed code, so code replaced at an address keeps its own source maps.
     let mut contracts = BTreeMap::<(Address, B256), CombinedJson>::new();
     let mut written_sources = HashSet::<PathBuf>::default();
+    // A contract's creation and runtime share an entry, which can't hold two artifacts.
+    let mut artifacts = HashMap::<(Address, B256), &ArtifactData>::new();
+    let mut conflicting = HashSet::<(Address, B256)>::default();
     for program in executed_programs(&arenas, contract_identities, sources, known_contracts) {
         // soldb reads legacy source maps by instruction counter, which Vyper's are not.
         if !program.solc {
             continue;
         }
-        let contract =
-            contracts.entry((program.address, program.deployed_hash)).or_insert_with(|| {
-                let path = |id: &u32| {
-                    program.build_sources.get(id).map(|source| source.path.to_string_lossy())
-                };
-                let max_id = program.build_sources.keys().max().copied().unwrap_or_default();
-                CombinedJson {
-                    name: program.name.to_string(),
-                    key: format!(
-                        "{}:{}",
-                        path(&program.artifact.file_id).unwrap_or_default(),
-                        program.name
-                    ),
-                    // Ids without a build source stay unreadable placeholders.
-                    source_list: (0..=max_id)
-                        .map(|id| path(&id).map_or_else(|| format!("<missing-{id}>"), Into::into))
-                        .collect(),
-                    fields: Map::new(),
-                }
-            });
+        let key = (program.address, program.deployed_hash);
+        if !std::ptr::eq(*artifacts.entry(key).or_insert(program.artifact), program.artifact) {
+            conflicting.insert(key);
+        }
+        let contract = contracts.entry(key).or_insert_with(|| {
+            let path = |id: &u32| {
+                program.build_sources.get(id).map(|source| source.path.to_string_lossy())
+            };
+            let max_id = program.build_sources.keys().max().copied().unwrap_or_default();
+            CombinedJson {
+                name: program.name.to_string(),
+                key: format!(
+                    "{}:{}",
+                    path(&program.artifact.file_id).unwrap_or_default(),
+                    program.name
+                ),
+                // Ids without a build source stay unreadable placeholders.
+                source_list: (0..=max_id)
+                    .map(|id| path(&id).map_or_else(|| format!("<missing-{id}>"), Into::into))
+                    .collect(),
+                fields: Map::new(),
+            }
+        });
         let (source_map_key, bytecode_key) =
             if program.init { ("srcmap", "bin") } else { ("srcmap-runtime", "bin-runtime") };
         let source_map = program
@@ -834,6 +852,7 @@ pub(crate) fn write_bundle(
         }
     }
 
+    contracts.retain(|key, _| !conflicting.contains(key));
     let mut programs_at = HashMap::<Address, usize>::new();
     for (address, _) in contracts.keys() {
         *programs_at.entry(*address).or_default() += 1;

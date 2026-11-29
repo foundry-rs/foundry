@@ -15,6 +15,10 @@ use foundry_evm_traces::{
 };
 use std::path::Path;
 
+/// Identities of the code run at an address, by the artifact that created the address.
+type IdentifiedCode<'a> =
+    HashMap<(Address, Option<&'a ArtifactId>, Bytes), Option<ContractIdentity<'a>>>;
+
 /// Debugger builder.
 #[derive(Debug, Default)]
 #[must_use = "builders do nothing unless you call `run` on them"]
@@ -178,7 +182,7 @@ fn node_contract_identity<'a>(
     node: &CallTraceNode,
     known_contracts: &'a ContractsByArtifact,
     identified_contracts: &AddressHashMap<String>,
-    identified_code: &mut HashMap<(Address, Bytes), Option<ContractIdentity<'a>>>,
+    identified_code: &mut IdentifiedCode<'a>,
     created: &mut AddressHashMap<&'a ArtifactId>,
 ) -> Option<ContractIdentity<'a>> {
     let trace = &node.trace;
@@ -192,17 +196,12 @@ fn node_contract_identity<'a>(
         }
         return identity;
     }
+    let creator = created.get(&trace.address).copied();
     match &trace.bytecode {
+        // After a state revert, another artifact can create the address with the same code.
         Some(code) if !code.is_empty() => identified_code
-            .entry((trace.address, code.clone()))
-            .or_insert_with(|| {
-                identify_code(
-                    known_contracts,
-                    address_name,
-                    created.get(&trace.address).copied(),
-                    code,
-                )
-            })
+            .entry((trace.address, creator, code.clone()))
+            .or_insert_with(|| identify_code(known_contracts, address_name, creator, code))
             .clone(),
         _ => None,
     }

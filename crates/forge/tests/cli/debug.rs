@@ -902,11 +902,26 @@ import {A} from "../src/A.sol";
 import {B} from "../src/B.sol";
 import {A as OtherA} from "../src/b/A.sol";
 
+interface Vm {
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 snapshotId) external returns (bool);
+}
+
 contract IdenticalRuntimesTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
     function test_runtimes() public {
         new A().set(4);
         new B().set(5);
         new OtherA().set(6);
+    }
+
+    // `A` and `B` are created at one address, so their runtime frames can't be told apart.
+    function test_reverted_creations() public {
+        uint256 snapshot = vm.snapshotState();
+        new A().set(4);
+        vm.revertToState(snapshot);
+        new B().set(5);
     }
 }
 "#,
@@ -926,6 +941,23 @@ src/B.sol:12 in set  (step [..])
 Breakpoint #1 hit at step [..]
 src/b/A.sol:12 in set  (step [..])
    12 |         stored = value;
+Exiting debugger.
+
+"#]]);
+
+    // Only the creations, which run different init code, show their sources.
+    cmd.forge_fuse()
+        .args(["test", "--debug", "--mt", "^test_reverted_creations\\("])
+        .stdin("break src/A.sol:8\nbreak src/B.sol:8\nbreak src/A.sol:12\nbreak src/B.sol:12\ncontinue\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Breakpoint #1 hit at step [..]
+src/A.sol:8 in constructor  (step [..])
+    8 |         stored = 1;
+Breakpoint #2 hit at step [..]
+src/B.sol:8 in constructor  (step [..])
+    8 |         stored = 2;
 Exiting debugger.
 
 "#]]);
