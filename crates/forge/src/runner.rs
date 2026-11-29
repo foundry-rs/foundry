@@ -982,7 +982,6 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
 
         let setup_time = Instant::now();
         let mut setup = self.setup(call_setup);
-        setup.logs.share_setup();
         debug!("finished setting up in {:?}", setup_time.elapsed());
 
         if let Some(prev_tracer) = prev_tracer {
@@ -1001,6 +1000,8 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
                 self.failed_suite(start, warnings, &selected_functions, results)
             };
         }
+        // A failed setup returns one result that owns the logs, so share them only now.
+        setup.logs.share_setup();
 
         // Filter out functions sequentially since it's very fast and there is no need to do it
         // in parallel.

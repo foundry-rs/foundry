@@ -2403,7 +2403,11 @@ mod tests {
         setup.logs.share_setup();
         let mut first = TestResult::new(&setup);
         let second = TestResult::new(&setup);
-        assert!(Arc::ptr_eq(&first.logs.setup, &second.logs.setup));
+        // Both results point at the same setup log, not at copies.
+        assert!(std::ptr::eq(
+            first.logs.iter().next().unwrap(),
+            second.logs.iter().next().unwrap()
+        ));
         first.logs.execution.push(event(2));
         assert_eq!(second.logs.iter().collect::<Vec<_>>(), [&event(1)]);
         let json = serde_json::to_value(&first.logs).unwrap();
