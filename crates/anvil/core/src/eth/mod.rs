@@ -666,7 +666,12 @@ pub enum EthRequest {
     SetCoinbase(Address),
 
     /// Sets the `prevrandao` value of the next block
-    #[serde(rename = "anvil_setNextBlockPrevRandao", with = "sequence")]
+    #[serde(
+        rename = "anvil_setNextBlockPrevRandao",
+        alias = "anvil_setPrevRandao",
+        alias = "hardhat_setPrevRandao",
+        with = "sequence"
+    )]
     SetNextBlockPrevRandao(B256),
 
     /// Sets the parent beacon block root of the next block
