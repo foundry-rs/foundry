@@ -10,6 +10,7 @@ use comfy_table::{
     presets::{ASCII_FULL, ASCII_MARKDOWN},
 };
 use eyre::Result;
+use foundry_block_explorers::contract::Metadata as ContractMetadata;
 use foundry_cli::{
     opts::{BuildOpts, EtherscanOpts, RpcOpts},
     utils,
@@ -32,7 +33,7 @@ use foundry_config::{
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, str::FromStr};
+use std::{collections::BTreeSet, path::Path, str::FromStr};
 
 /// The minimum Solc version for outputting storage layouts.
 ///
@@ -165,67 +166,86 @@ impl StorageArgs {
             eyre::bail!("Contract at provided address is not a valid Solidity contract");
         }
 
-        // Create or reuse a persistent cache for Etherscan sources; fall back to a temp dir.
-        // Key it by the address the sources were fetched from, so that `--proxy` runs with
-        // different implementations never write their trees into the same directory.
-        let mut root_path = Config::foundry_etherscan_chain_cache_dir(chain)
-            .map(|cache_root| cache_root.join("sources").join(source_address.to_string()));
-        if let Some(path) = &root_path
-            && let Err(err) = std::fs::create_dir_all(path)
-        {
-            sh_warn!("Could not create etherscan cache dir, falling back to temp: {err}")?;
-            root_path = None;
-        }
-        let _temp_dir;
-        let root_path = match root_path {
-            Some(path) => path,
-            None => {
-                _temp_dir = tempfile::tempdir()?;
-                _temp_dir.path().to_path_buf()
-            }
-        };
-        let mut project = etherscan_project(metadata, &root_path)?;
-        add_storage_layout_output(&mut project);
-
-        // Decide on compiler to use (user override -> metadata -> autodetect).
-        let meta_version = metadata.compiler_version()?;
-        let auto_detect = self.solc_version.is_none() && meta_version < MIN_SOLC;
-        project.compiler.solc = Some(match self.solc_version {
-            Some(user_version) => {
-                if user_version < MIN_SOLC {
-                    sh_warn!(
-                        "The provided --solc-version is {user_version} while the minimum version for \
-                         storage layouts is {MIN_SOLC} and as a result the output may be empty."
-                    )?;
-                }
-                SolcCompiler::Specific(Solc::find_or_install(&user_version)?)
-            }
-            None if auto_detect => SolcCompiler::AutoDetect,
-            None => SolcCompiler::Specific(Solc::find_or_install(&meta_version)?),
-        });
-
-        let find_artifact = |out: &ProjectCompileOutput| {
-            out.artifacts()
-                .find(|(name, _)| name == &metadata.contract_name)
-                .map(|(_, artifact)| artifact.clone())
-                .ok_or_else(|| eyre::eyre!("Could not find artifact"))
-        };
-        let out = ProjectCompiler::new().quiet(true).compile(&project)?;
-        let mut artifact = find_artifact(&out)?;
-        if auto_detect && artifact.storage_layout.as_ref().is_none_or(|l| l.storage.is_empty()) {
-            // Try recompiling with the minimum version.
-            sh_warn!(
-                "The requested contract was compiled with {meta_version} while the minimum version \
-                 for storage layouts is {MIN_SOLC} and as a result the output may be empty.",
-            )?;
-            project.compiler.solc = Some(SolcCompiler::Specific(Solc::find_or_install(&MIN_SOLC)?));
-            if let Ok(out) = ProjectCompiler::new().quiet(true).compile(&project) {
-                artifact = find_artifact(&out)?;
-            }
-        }
-
+        let artifact = compile_etherscan_storage_layout(
+            metadata,
+            source_address,
+            Config::foundry_etherscan_chain_cache_dir(chain).as_deref(),
+            self.solc_version,
+        )?;
         fetch_and_print_storage(provider, address, block, &artifact).await
     }
+}
+
+/// Compiles the verified sources of `source_address` and returns the artifact of the contract.
+///
+/// The sources are cached under `chain_cache_dir`, or in a temporary directory without one.
+fn compile_etherscan_storage_layout(
+    metadata: &ContractMetadata,
+    source_address: Address,
+    chain_cache_dir: Option<&Path>,
+    solc_version: Option<Version>,
+) -> Result<ConfigurableContractArtifact> {
+    // Create or reuse a persistent cache for Etherscan sources; fall back to a temp dir.
+    // Key it by the address the sources were fetched from, so that `--proxy` runs with different
+    // implementations never write their trees into the same directory. Older versions keyed
+    // `sources/` by the proxy address, so those entries can hold another contract's files.
+    let mut root_path = chain_cache_dir
+        .map(|cache_dir| cache_dir.join("storage_sources").join(source_address.to_string()));
+    if let Some(path) = &root_path
+        && let Err(err) = std::fs::create_dir_all(path)
+    {
+        sh_warn!("Could not create etherscan cache dir, falling back to temp: {err}")?;
+        root_path = None;
+    }
+    let _temp_dir;
+    let root_path = match root_path {
+        Some(path) => path,
+        None => {
+            _temp_dir = tempfile::tempdir()?;
+            _temp_dir.path().to_path_buf()
+        }
+    };
+    let mut project = etherscan_project(metadata, &root_path)?;
+    add_storage_layout_output(&mut project);
+
+    // Decide on compiler to use (user override -> metadata -> autodetect).
+    let meta_version = metadata.compiler_version()?;
+    let auto_detect = solc_version.is_none() && meta_version < MIN_SOLC;
+    project.compiler.solc = Some(match solc_version {
+        Some(user_version) => {
+            if user_version < MIN_SOLC {
+                sh_warn!(
+                    "The provided --solc-version is {user_version} while the minimum version for \
+                     storage layouts is {MIN_SOLC} and as a result the output may be empty."
+                )?;
+            }
+            SolcCompiler::Specific(Solc::find_or_install(&user_version)?)
+        }
+        None if auto_detect => SolcCompiler::AutoDetect,
+        None => SolcCompiler::Specific(Solc::find_or_install(&meta_version)?),
+    });
+
+    let find_artifact = |out: &ProjectCompileOutput| {
+        out.artifacts()
+            .find(|(name, _)| name == &metadata.contract_name)
+            .map(|(_, artifact)| artifact.clone())
+            .ok_or_else(|| eyre::eyre!("Could not find artifact"))
+    };
+    let out = ProjectCompiler::new().quiet(true).compile(&project)?;
+    let mut artifact = find_artifact(&out)?;
+    if auto_detect && artifact.storage_layout.as_ref().is_none_or(|l| l.storage.is_empty()) {
+        // Try recompiling with the minimum version.
+        sh_warn!(
+            "The requested contract was compiled with {meta_version} while the minimum version \
+             for storage layouts is {MIN_SOLC} and as a result the output may be empty.",
+        )?;
+        project.compiler.solc = Some(SolcCompiler::Specific(Solc::find_or_install(&MIN_SOLC)?));
+        if let Ok(out) = ProjectCompiler::new().quiet(true).compile(&project) {
+            artifact = find_artifact(&out)?;
+        }
+    }
+
+    Ok(artifact)
 }
 
 /// Finds the local artifact matching `address_code` and produces its storage layout.
@@ -441,13 +461,13 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_block_explorers::contract::SourceCodeMetadata;
     use foundry_compilers::{PathStyle, artifacts::BytecodeHash};
     use foundry_config::{CompilationRestrictions, SettingsOverrides, filter::GlobMatcher};
     use foundry_test_utils::{
         TestProject,
         util::{OTHER_SOLC_VERSION, SOLC_VERSION},
     };
-    use std::path::Path;
 
     fn load_project(project: &TestProject) -> Project {
         load_project_with_config(project, Config::with_root(project.root()))
@@ -778,5 +798,54 @@ contract Pinned {
         }
         assert_eq!(config.etherscan_api_key, Some("dummykey".to_string()));
         assert_eq!(config.get_etherscan_api_key(None).unwrap(), "dummykey".to_string());
+    }
+
+    #[test]
+    fn etherscan_storage_layout_ignores_legacy_source_cache() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let source_address = Address::with_last_byte(1);
+        // Older versions cached the sources of `cast storage <source_address> --proxy <other>`
+        // here, so the directory can hold another implementation with the same contract name.
+        let legacy =
+            cache_dir.path().join("sources").join(source_address.to_string()).join("Token");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            legacy.join("Legacy.sol"),
+            format!("pragma solidity ={OTHER_SOLC_VERSION}; contract Token {{ bool legacy; }}"),
+        )
+        .unwrap();
+
+        let metadata = ContractMetadata {
+            source_code: SourceCodeMetadata::SourceCode(format!(
+                "pragma solidity ={SOLC_VERSION}; contract Token {{ uint256 value; }}"
+            )),
+            abi: "[]".to_string(),
+            contract_name: "Token".to_string(),
+            compiler_version: format!("v{SOLC_VERSION}"),
+            optimization_used: 0,
+            runs: 0,
+            constructor_arguments: Default::default(),
+            evm_version: String::new(),
+            library: String::new(),
+            license_type: String::new(),
+            proxy: 0,
+            implementation: None,
+            swarm_source: String::new(),
+        };
+        let artifact = compile_etherscan_storage_layout(
+            &metadata,
+            source_address,
+            Some(cache_dir.path()),
+            None,
+        )
+        .unwrap();
+        let labels = artifact
+            .storage_layout
+            .unwrap()
+            .storage
+            .into_iter()
+            .map(|slot| slot.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["value"]);
     }
 }
