@@ -677,6 +677,37 @@ impl WordInterval {
     }
 }
 
+/// An inclusive range of a word read as a two's complement signed integer.
+#[derive(Clone, Copy)]
+struct SignedInterval {
+    min: I256,
+    max: I256,
+}
+
+impl SignedInterval {
+    fn new(min: I256, max: I256) -> Option<Self> {
+        (min <= max).then_some(Self { min, max })
+    }
+
+    /// Reads an unsigned range that does not cross the sign bit.
+    fn from_unsigned(interval: WordInterval) -> Option<Self> {
+        (interval.min.bit(255) == interval.max.bit(255))
+            .then(|| Self { min: I256::from_raw(interval.min), max: I256::from_raw(interval.max) })
+    }
+
+    /// Returns the range of the product, or `None` when it may overflow. The corners bound the
+    /// product over the whole box.
+    fn checked_mul(self, other: Self) -> Option<Self> {
+        let corners = [
+            self.min.checked_mul(other.min)?,
+            self.min.checked_mul(other.max)?,
+            self.max.checked_mul(other.min)?,
+            self.max.checked_mul(other.max)?,
+        ];
+        Some(Self { min: corners.into_iter().min()?, max: corners.into_iter().max()? })
+    }
+}
+
 impl ConstraintContext {
     pub(super) fn new(constraints: &[SymBoolExpr]) -> Self {
         Self::from_constraints(constraints.iter(), constraints.len())
@@ -1136,6 +1167,21 @@ impl ConstraintContext {
                     && self.mul_cannot_overflow_256(right, divisor)
                 {
                     return Some(false);
+                }
+                // Signed ranges decide comparisons of signed arithmetic, such as a position's
+                // `size * (price - lastPrice)`, whose unsigned ranges straddle the sign bit.
+                if matches!(op, SymCmpOp::Slt | SymCmpOp::Sgt)
+                    && let Some(left) = self.signed_interval(left)
+                    && let Some(right) = self.signed_interval(right)
+                {
+                    let (small, large) =
+                        if *op == SymCmpOp::Slt { (left, right) } else { (right, left) };
+                    if small.max < large.min {
+                        return Some(true);
+                    }
+                    if small.min >= large.max {
+                        return Some(false);
+                    }
                 }
                 let left = self.interval(left)?;
                 let right = self.interval(right)?;
@@ -1913,6 +1959,109 @@ impl ConstraintContext {
             _ => None,
         }
     }
+
+    /// Returns the signed range of `expr` when its signed arithmetic cannot overflow.
+    fn signed_interval(&self, expr: &SymExpr) -> Option<SignedInterval> {
+        let mut signed = HashMap::default();
+        let mut intervals = HashMap::default();
+        let mut remaining = MAX_LOCAL_ANALYSIS_NODES;
+        self.signed_interval_cached(expr, &mut signed, &mut intervals, &mut remaining)
+    }
+
+    fn signed_interval_cached(
+        &self,
+        expr: &SymExpr,
+        signed: &mut HashMap<SymExpr, Option<SignedInterval>>,
+        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
+        remaining: &mut usize,
+    ) -> Option<SignedInterval> {
+        if let Some(interval) = signed.get(expr) {
+            return *interval;
+        }
+        let interval = match remaining.checked_sub(1) {
+            Some(left) => {
+                *remaining = left;
+                self.structural_signed_interval(expr, signed, intervals, remaining)
+            }
+            None => None,
+        }
+        .or_else(|| {
+            SignedInterval::from_unsigned(self.interval_cached(expr, intervals, remaining)?)
+        });
+        signed.insert(expr.clone(), interval);
+        interval
+    }
+
+    fn structural_signed_interval(
+        &self,
+        expr: &SymExpr,
+        signed: &mut HashMap<SymExpr, Option<SignedInterval>>,
+        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
+        remaining: &mut usize,
+    ) -> Option<SignedInterval> {
+        let mut operand = |value: &SymExpr, remaining: &mut usize| {
+            self.signed_interval_cached(value, signed, intervals, remaining)
+        };
+        match expr.kind() {
+            SymExprKind::BinOp(SymBinOp::Add, a, b) => {
+                let (a, b) = (operand(a, remaining)?, operand(b, remaining)?);
+                SignedInterval::new(a.min.checked_add(b.min)?, a.max.checked_add(b.max)?)
+            }
+            SymExprKind::BinOp(SymBinOp::Sub, a, b) => {
+                let (left, right) = (operand(a, remaining)?, operand(b, remaining)?);
+                let mut min = left.min.checked_sub(right.max)?;
+                let mut max = left.max.checked_sub(right.min)?;
+                // For non-negative operands unsigned order is signed order, so an asserted
+                // `a <= b` or `b <= a` fixes the sign of `a - b`, as for a price move.
+                if !left.min.is_negative() && !right.min.is_negative() {
+                    if self.asserted_upper_bounds(a).contains(b) {
+                        max = max.min(I256::ZERO);
+                    }
+                    if self.asserted_upper_bounds(b).contains(a) {
+                        min = min.max(I256::ZERO);
+                    }
+                }
+                SignedInterval::new(min, max)
+            }
+            SymExprKind::BinOp(SymBinOp::Mul, a, b) => {
+                let (a, b) = (operand(a, remaining)?, operand(b, remaining)?);
+                a.checked_mul(b)
+            }
+            // Truncating division by a positive constant is monotone, and cannot overflow.
+            SymExprKind::BinOp(SymBinOp::SDiv, value, divisor)
+                if let Some(divisor) = divisor
+                    .as_const()
+                    .map(I256::from_raw)
+                    .filter(|divisor| divisor.is_positive()) =>
+            {
+                let value = operand(value, remaining)?;
+                SignedInterval::new(value.min / divisor, value.max / divisor)
+            }
+            // The negative branch of a sign extension sets every bit from the sign bit up.
+            SymExprKind::BinOp(SymBinOp::Or, _, mask)
+                if let Some(mask) = mask.as_const().filter(|mask| mask.bit(255)) =>
+            {
+                SignedInterval::new(I256::from_raw(mask), I256::MINUS_ONE)
+            }
+            // A sign extension such as an ABI `int128` selects one of two branches. Bounds recorded
+            // for the selection itself, such as `0 < x`, hold for the selected branch, so clip each
+            // branch by them and join what remains.
+            SymExprKind::Ite(_, a, b) => {
+                let branches = [operand(a, remaining)?, operand(b, remaining)?];
+                let own = self
+                    .interval_cached(expr, intervals, remaining)
+                    .and_then(SignedInterval::from_unsigned)
+                    .unwrap_or(SignedInterval { min: I256::MIN, max: I256::MAX });
+                branches
+                    .into_iter()
+                    .filter_map(|branch| {
+                        SignedInterval::new(branch.min.max(own.min), branch.max.min(own.max))
+                    })
+                    .reduce(|a, b| SignedInterval { min: a.min.min(b.min), max: a.max.max(b.max) })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The other factor of a `(x * f) / x` quotient: an expression, or the `2**n` of a shift `x << n`.
@@ -2559,11 +2708,77 @@ impl ConstraintContext {
             return false;
         };
         [(left, right), (right, left)].into_iter().any(|(quotient, expected)| {
-            matches!(quotient.kind(), SymExprKind::Ite(_, _, _))
+            (matches!(quotient.kind(), SymExprKind::Ite(_, _, _))
                 && self
                     .checked_quotient_factors(quotient, expected, Some(zero_condition))
-                    .is_some_and(|(left, right)| self.mul_cannot_overflow_256(left, right))
+                    .is_some_and(|(left, right)| self.mul_cannot_overflow_256(left, right)))
+                || self.signed_checked_quotient(quotient, expected, zero_condition)
         })
+    }
+
+    /// Returns whether solc's checked signed `x * y` guard `x == 0 || sdiv(x * y, x) == y` holds
+    /// because the signed ranges of `x` and `y` rule out overflow: the wrapped product is then the
+    /// exact product, and dividing it by a nonzero `x` gives `y`. The `-1 * int256.min` overflow
+    /// is excluded with every other one. The quotient may carry the `x == 0` selection.
+    fn signed_checked_quotient(
+        &self,
+        quotient: &SymExpr,
+        expected: &SymExpr,
+        zero_condition: &SymBoolExpr,
+    ) -> bool {
+        let (quotient, branch_condition) = match quotient.kind() {
+            SymExprKind::Ite(condition, zero, quotient) if zero.as_const() == Some(U256::ZERO) => {
+                (quotient, Some(condition))
+            }
+            _ => (quotient, None),
+        };
+        let SymExprKind::BinOp(SymBinOp::SDiv, product, divisor) = quotient.kind() else {
+            return false;
+        };
+        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = product.kind() else { return false };
+        let other = if a == divisor {
+            b
+        } else if b == divisor {
+            a
+        } else {
+            return false;
+        };
+        other == expected
+            && self.signed_zero_check(zero_condition, divisor)
+            && branch_condition.is_none_or(|condition| self.signed_zero_check(condition, divisor))
+            && self
+                .signed_interval(divisor)
+                .zip(self.signed_interval(other))
+                .is_some_and(|(x, y)| x.checked_mul(y).is_some())
+    }
+
+    /// Checks a zero predicate against a divisor, also when the divisor is a sign extension
+    /// `ite(c, a, b)` and the predicate distributes over it as `(c && a == 0) || (!c && b == 0)`.
+    fn signed_zero_check(&self, condition: &SymBoolExpr, divisor: &SymExpr) -> bool {
+        if self.zero_check_for_operand(condition, divisor) {
+            return true;
+        }
+        if let SymExprKind::Ite(selector, a, b) = divisor.kind()
+            && let SymBoolExprKind::Not(inner) = condition.kind()
+            && let SymBoolExprKind::And(terms) = inner.kind()
+            && let [first, second] = &terms[..]
+        {
+            let negated = SymBoolExprKind::Not(selector.clone());
+            // Each disjunct is exactly the selection and the zero check of its branch.
+            let branch = |term: &SymBoolExpr, value: &SymExpr, positive: bool| {
+                let SymBoolExprKind::Not(term) = term.kind() else { return false };
+                let SymBoolExprKind::And(parts) = term.kind() else { return false };
+                let [p, q] = &parts[..] else { return false };
+                let selects = |part: &SymBoolExpr| {
+                    if positive { part == selector } else { *part.kind() == negated }
+                };
+                (selects(p) && q.zero_check_operand() == Some(value))
+                    || (selects(q) && p.zero_check_operand() == Some(value))
+            };
+            return (branch(first, a, true) && branch(second, b, false))
+                || (branch(second, a, true) && branch(first, b, false));
+        }
+        false
     }
 
     /// Matches the quotient side shared by multiplication guard proofs and retained guard facts.
