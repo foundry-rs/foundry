@@ -9334,6 +9334,67 @@ contract SymbolicMinRatioNested {
     }
 }
 
+// A TWAP over a Uniswap V2 cumulative-price window stays at most a ceiling `m` once
+// `m * (t2 - t1) >= c2 - c1`. The guard's revert branch has the small witness `m = 0`, `t2 = 1`,
+// `c2 = 1`, but its preferred search over `m`, `t1` and `t2` completes `c1 == c2`, so the local
+// search retries all five inputs instead of handing the branch to the solver, which is slow on it.
+// Without the guard the average exceeds `m`.
+#[forgetest_init]
+fn symbolic_finds_twap_ceiling_guard_witness(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_finds_twap_ceiling_guard_witness");
+    prj.add_test(
+        "SymbolicTwapCeiling.t.sol",
+        r#"
+contract SymbolicTwapCeiling {
+    function checkTwapBelowCeiling(uint32 t1, uint32 t2, uint224 c1, uint224 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) >= c2 - c1);
+        assert((c2 - c1) / (t2 - t1) <= m);
+    }
+
+    function checkTwapWithoutCeiling(uint32 t1, uint32 t2, uint224 c1, uint224 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        assert((c2 - c1) / (t2 - t1) <= m);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicTwapCeiling"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(
+            &output,
+            "checkTwapBelowCeiling(uint32,uint32,uint224,uint224,uint256)",
+        );
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        let result = json_test_result(
+            &output,
+            "checkTwapWithoutCeiling(uint32,uint32,uint224,uint224,uint256)",
+        );
+        assert_eq!(
+            result["symbolic"]["status"], "fail_counterexample",
+            "optimized={optimized}: {result}"
+        );
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
 // An EMA or weighted average `(p * u + q * v) / k` with `u + v <= k` stays at most a bound on
 // `p` and `q`. A lerp or a two-step fee written as `a + (b - a) * t / k` stays at most `b` once
 // `a <= b` and `t <= k`, but not strictly, not at most `a`, not without either guard, and not
