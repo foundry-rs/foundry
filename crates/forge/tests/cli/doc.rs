@@ -973,6 +973,7 @@ fn custom_tags_and_source_comments_render_as_text(prj: _, cmd: _) {
         r#"
 /// @custom:{x} tagged
 /// @custom:a`b{<Foo/>} ticked
+/// @notice a`b{<Baz/>} notice
 contract Injected {
     struct Fenced {
         /*
@@ -991,14 +992,17 @@ contract Injected {
         str![[r#"
 ---
 title: "Injected"
+description: "a`b&#123;&lt;Baz/>} notice"
 ---
 
 # Injected
 
+a`b&#123;&lt;Baz/>} notice
+
 **Notes:**
 
 - **`x`:** tagged
-- **a&#96;b`<Foo/>`:** ticked
+- **a`b&#123;&lt;Foo/>}:** ticked
 
 ## Structs
 

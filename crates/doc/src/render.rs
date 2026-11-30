@@ -589,9 +589,7 @@ fn collect_comments(docs: &DocComments<'_>, links: Links<'_>) -> CommentData {
                         if !KNOWN_CUSTOM.contains(&tag) && !is_known_custom_tag(tag) {
                             warn!("unknown natspec custom tag: @custom:{tag}");
                         }
-                        // A backtick in the tag name would pair with the code span that the
-                        // sanitizer emits for an unresolved `{...}` reference.
-                        data.customs.push((tag.replace('`', "&#96;"), content));
+                        data.customs.push((tag.to_string(), content));
                     }
                 }
                 NatSpecKind::Internal { .. } => {}
