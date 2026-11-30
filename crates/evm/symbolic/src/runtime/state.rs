@@ -2404,6 +2404,18 @@ impl SymbolicWorld {
         keys
     }
 
+    /// Returns the key of every storage write in this world, only of writes to `address` when
+    /// given.
+    pub(crate) fn written_storage_keys(
+        &self,
+        address: Option<Address>,
+    ) -> impl Iterator<Item = &SymExpr> {
+        self.storage
+            .iter()
+            .filter(move |write| address.is_none_or(|address| write.address == address))
+            .map(|write| &write.key)
+    }
+
     /// Returns every account whose balance this world changed or destroyed.
     pub(crate) fn balance_addresses(&self) -> Vec<Address> {
         let mut addresses = self.balances.keys().copied().collect::<Vec<_>>();
