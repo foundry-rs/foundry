@@ -450,6 +450,16 @@ fn expr_less_or_equal_uncached<'a>(
             SymExprKind::BinOp(SymBinOp::MulHigh, left_a, left_b),
             SymExprKind::BinOp(SymBinOp::MulHigh, right_a, right_b),
         ) => wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds),
+        // `x <= x * y` for `y >= 1` when the product does not wrap, as for Ampleforth's gons or
+        // Uniswap V2's `kLast`; `x << n` is `x * 2**n`.
+        _ if let Some((a, b)) = product_operands(right, facts)
+            && let Some(factor) = (a == left).then_some(b).or((b == left).then_some(a))
+            && (facts.positive.contains(factor)
+                || bounds.word_range(factor).is_some_and(|(min, _)| !min.is_zero()))
+            && bounds.mul_cannot_overflow_256(a, b) =>
+        {
+            true
+        }
         // `x <= x * a / d` for `0 < d <= a` when `x * a` does not wrap, as for a balance scaled by
         // a grown index.
         (_, SymExprKind::BinOp(SymBinOp::UDiv, product, divisor))
