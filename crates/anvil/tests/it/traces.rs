@@ -3765,9 +3765,11 @@ async fn test_debug_trace_block_without_history() {
         "tracer": "callTracer", "tracerConfig": {"withLog": "invalid"},
     }))
     .unwrap();
+    // An empty block has nothing to replay, so its tracer options are not checked.
+    api.mine_one().await.unwrap();
     assert!(
         api.backend
-            .debug_trace_block_by_number(0.into(), invalid.clone())
+            .debug_trace_block_by_number(1.into(), invalid.clone())
             .await
             .unwrap()
             .is_empty()
@@ -3825,6 +3827,42 @@ async fn test_debug_trace_block_without_history() {
                 .await
                 .unwrap(),
             expected,
+        );
+    }
+}
+
+// Like geth, the genesis block cannot be traced, as it has no parent state to replay from. This
+// holds for a custom genesis number too.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_genesis_block_errors() {
+    for genesis_number in [0u64, 5] {
+        let (api, handle) =
+            spawn(NodeConfig::test().with_genesis_block_number(Some(genesis_number))).await;
+        let provider = handle.http_provider();
+        let genesis = api.backend.get_block(BlockId::number(genesis_number)).unwrap();
+        let mut rlp_block = Vec::new();
+        genesis.encode(&mut rlp_block);
+        for (method, block) in [
+            ("debug_traceBlockByNumber", json!(format!("{genesis_number:#x}"))),
+            ("debug_traceBlockByNumber", json!("earliest")),
+            ("debug_traceBlockByHash", json!(genesis.header.hash_slow())),
+            ("debug_traceBlock", json!(Bytes::from(rlp_block))),
+        ] {
+            let error =
+                provider.raw_request::<_, Value>(method.into(), (block,)).await.unwrap_err();
+            let error = error.as_error_resp().unwrap();
+            assert_eq!(error.code, -32000, "{method}");
+            assert_eq!(error.message, "genesis is not traceable", "{method}");
+        }
+
+        // The next block is empty and traceable.
+        api.mine_one().await.unwrap();
+        assert!(
+            api.backend
+                .debug_trace_block_by_number((genesis_number + 1).into(), Default::default())
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }
