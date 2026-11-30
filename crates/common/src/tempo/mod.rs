@@ -261,8 +261,14 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
             );
         }
         _ => {
+            // Only name the scheme; the value itself may be a key.
+            let scheme = if spec.contains("://") {
+                format!("scheme `{scheme}://`")
+            } else {
+                "value without a scheme".to_string()
+            };
             eyre::bail!(
-                "unsupported Tempo sponsor signer `{spec}`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo sponsor signer {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
             );
         }
     }
