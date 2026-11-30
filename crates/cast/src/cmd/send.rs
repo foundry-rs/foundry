@@ -309,14 +309,15 @@ impl SendTxArgs {
                     .1;
         }
 
-        // Access-key sends select and pin the key from the encoded call before estimating gas.
-        // Only externally signed sends need the estimation hint here.
+        // An access-key send keeps the account's first unscoped key, which an externally signed
+        // send requires. Without one, wallet preparation selects a key from the encoded call.
         let externally_signed = unlocked || browser_wallet;
-        if externally_signed
-            && !print_sponsor_hash
-            && let Some(ak) = &access_key
-        {
-            tx.tempo.key_id = Some(ak.key_id()?);
+        if let Some(ak) = &access_key {
+            if externally_signed {
+                tx.tempo.key_id = Some(ak.key_id()?);
+            } else if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = ak.key_id().ok();
+            }
         }
 
         // A configurable account sender signs with its owners, which the RPC, a browser wallet or
