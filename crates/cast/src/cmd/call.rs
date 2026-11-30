@@ -631,9 +631,33 @@ impl CallArgs {
         }
 
         if trace {
-            if let Some(BlockId::Number(BlockNumberOrTag::Number(block_number))) = block {
-                // Override Config `fork_block_number` (if set) with CLI value.
-                config.fork_block_number = Some(block_number);
+            // Override Config `fork_block_number` (if set) with the CLI block. The local fork is
+            // pinned by number, so resolve hashes and tags such as `safe` to their block number.
+            if let Some(block) = block
+                && !block.is_pending()
+                && !block.is_latest()
+            {
+                config.fork_block_number = Some(match block {
+                    BlockId::Number(BlockNumberOrTag::Number(number)) => number,
+                    _ => {
+                        let fetched = provider
+                            .get_block(block)
+                            .await?
+                            .ok_or_else(|| eyre::eyre!("block {block} not found"))?;
+                        let resolved = block_num_hash(&fetched);
+                        if block.is_hash() {
+                            let canonical =
+                                provider.get_block_by_number(resolved.number.into()).await?;
+                            eyre::ensure!(
+                                canonical.as_ref().map(block_num_hash) == Some(resolved),
+                                "block {} is not canonical; `--trace` forks the canonical chain at block {}",
+                                resolved.hash,
+                                resolved.number,
+                            );
+                        }
+                        resolved.number
+                    }
+                });
             }
 
             let create2_deployer = evm_opts.create2_deployer;
