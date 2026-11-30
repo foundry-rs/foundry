@@ -459,6 +459,32 @@ Error: AccountKeychain transaction must be signed by root account 0x3C44CdDdB6a9
 
 "#]]);
 
+    // The root signer must still match a requested `--from`.
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "policy",
+            "add-call",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR3,
+            "--target",
+            &path_usd,
+            "--selector",
+            "approve(address,uint256)",
+            "--private-key",
+            accounts::PK3,
+            "--from",
+            accounts::ADDR1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: AccountKeychain transaction must be signed by root account 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266; resolved signer is 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
+
+"#]]);
+
     let output = cmd
         .cast_fuse()
         .args([

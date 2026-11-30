@@ -3092,11 +3092,15 @@ pub(crate) async fn resolve_keychain_root_signer(
     print_sponsor_hash: bool,
 ) -> Result<KeychainRootSigner> {
     const WHAT: &str = "AccountKeychain transaction";
-    let expected_from = expected_from.or(send_tx.eth.wallet.from);
+    // The signer must match both the caller's expected root and any requested `--from`.
+    let ensure_sender = |actual| {
+        ensure_root_sender(actual, expected_from, WHAT)?;
+        ensure_root_sender(actual, send_tx.eth.wallet.from, WHAT)
+    };
     let (signer, tempo_access_key) =
         foundry_common::tempo::maybe_signer(&send_tx.eth.wallet, None).await?;
     if let Some(browser) = send_tx.browser.run::<TempoNetwork>().await? {
-        ensure_root_sender(browser.address(), expected_from, WHAT)?;
+        ensure_sender(browser.address())?;
         return Ok(KeychainRootSigner::Browser(browser));
     }
 
@@ -3123,7 +3127,7 @@ pub(crate) async fn resolve_keychain_root_signer(
         ),
         None => send_tx.eth.wallet.signer().await?,
     };
-    ensure_root_sender(signer.address(), expected_from, WHAT)?;
+    ensure_sender(signer.address())?;
     Ok(KeychainRootSigner::Wallet(Box::new(signer)))
 }
 
