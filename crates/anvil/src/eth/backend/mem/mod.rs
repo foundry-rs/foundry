@@ -56,7 +56,7 @@ use crate::{
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
     mem::{
-        inspector::{AnvilInspector, FrameGuard, InspectorTxConfig},
+        inspector::{AnvilInspector, InspectorTxConfig},
         storage::{BlockchainStorage, InMemoryBlockStates, MinedBlockOutcome},
     },
 };
@@ -4519,7 +4519,7 @@ impl<N: Network> Backend<N> {
             let executed = self.replay_envelope_with_inspector_ref_and_context(
                 &cache_db,
                 &evm_env,
-                &mut FrameGuard::new(&mut inspector),
+                &mut inspector,
                 &target_tx,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
@@ -8696,7 +8696,7 @@ where
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
                     &evm_env,
-                    &mut FrameGuard::new(&mut inspector),
+                    &mut inspector,
                     &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
