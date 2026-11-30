@@ -346,6 +346,39 @@ async fn test_simulate_v1_moves_precompiles_per_block_rpc() {
     assert_eq!(blocks[1]["calls"][1]["returnData"], "0x");
 }
 
+// A code override replaces a precompile only in its block, as in the execution-apis fixture
+// `ethSimulate-override-precompile-code-without-move`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_v1_code_override_replaces_precompile_rpc() {
+    let (_, handle) = spawn(NodeConfig::test()).await;
+    let identity = "0x0000000000000000000000000000000000000004";
+    let call = json!({
+        "from": "0xc000000000000000000000000000000000000000",
+        "to": identity,
+        "input": "0x1234"
+    });
+
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [
+                {
+                    "stateOverrides": {identity: {"code": "0x602a60005260206000f3"}},
+                    "calls": [call]
+                },
+                {"calls": [call]}
+            ]
+        }, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+
+    let blocks = response["result"].as_array().unwrap();
+    assert_eq!(blocks[0]["calls"][0]["returnData"], format!("0x{:064x}", 42));
+    assert_eq!(blocks[1]["calls"][0]["returnData"], "0x1234");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_v1_preserves_precompile_warming_rpc() {
     let (_, handle) = spawn(NodeConfig::test()).await;
