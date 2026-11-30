@@ -1100,7 +1100,8 @@ contract SymbolicDeferredExternalCall {
             .contains("solver query limit exceeded (10)")
     );
     assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 10);
-    assert!(result["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap() > 2);
+    // Preserve completed top-level paths from the first pass when the retry hits the query limit.
+    assert!(result["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap() >= 1);
 }
 
 #[forgetest_init]

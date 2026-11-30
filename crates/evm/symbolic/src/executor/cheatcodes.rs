@@ -313,7 +313,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         selector: [u8; 4],
         in_offset: usize,
         out_offset: SymExpr,
@@ -353,7 +353,7 @@ impl SymbolicExecutor {
             executor,
             state,
             worklist,
-            completed_paths,
+            used_paths,
             artifact,
             constructor_args,
             out_offset,
@@ -368,7 +368,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         artifact: String,
         constructor_args: Vec<u8>,
         out_offset: SymExpr,
@@ -454,7 +454,7 @@ impl SymbolicExecutor {
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
 
-        let outcomes = self.execute_external_call(executor, child, &initcode, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }

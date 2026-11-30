@@ -6,7 +6,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CreateKind,
     ) -> Result<StepOutcome, SymbolicError> {
         if state.is_static {
@@ -204,7 +204,7 @@ impl SymbolicExecutor {
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 
-        let outcomes = self.execute_external_call(executor, child, &initcode, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -299,7 +299,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         initial: PathState,
         code: &SymCode,
-        completed_paths: &mut usize,
+        used_paths: usize,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
         // Each nested frame recurses on the native stack, so grow it on demand.
         stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
@@ -310,8 +310,7 @@ impl SymbolicExecutor {
                 code,
                 &mut worklist,
                 &mut deferred_worklist,
-                completed_paths,
-                CallPathKind::External,
+                CallPathBudget::External(used_paths),
             )
         })
     }

@@ -9,7 +9,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
         let free_write_targets = self.free_address_write_targets(executor, state, kind)?;
@@ -225,7 +225,7 @@ impl SymbolicExecutor {
                 executor,
                 state,
                 worklist,
-                completed_paths,
+                used_paths,
                 kind,
                 to,
                 Some(target),
@@ -239,18 +239,8 @@ impl SymbolicExecutor {
         }
 
         self.call_symbolic_target(
-            executor,
-            state,
-            worklist,
-            completed_paths,
-            kind,
-            target,
-            value,
-            gas,
-            in_offset,
-            in_size,
-            out_offset,
-            out_size,
+            executor, state, worklist, used_paths, kind, target, value, gas, in_offset, in_size,
+            out_offset, out_size,
         )
     }
 
@@ -929,7 +919,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
         to: Address,
         target_word: Option<SymExpr>,
@@ -1097,7 +1087,7 @@ impl SymbolicExecutor {
                     executor,
                     state,
                     worklist,
-                    completed_paths,
+                    used_paths,
                     selector,
                     concrete_in_offset,
                     out_offset.clone(),
@@ -1573,7 +1563,7 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
-        let outcomes = self.execute_external_call(executor, child, &child_code, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -1960,7 +1950,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
         target: SymExpr,
         value: SymExpr,
@@ -2201,7 +2191,7 @@ impl SymbolicExecutor {
                     executor,
                     &mut branch,
                     &mut branch_worklist,
-                    completed_paths,
+                    used_paths.saturating_add(parents.len()),
                     kind,
                     to,
                     None,
