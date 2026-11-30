@@ -668,8 +668,8 @@ pub enum EthRequest {
     /// Sets the `prevrandao` value of the next block
     #[serde(
         rename = "anvil_setNextBlockPrevRandao",
-        alias = "anvil_setPrevRandao",
         alias = "hardhat_setPrevRandao",
+        alias = "anvil_setPrevRandao",
         with = "sequence"
     )]
     SetNextBlockPrevRandao(B256),
@@ -1635,6 +1635,17 @@ mod tests {
         let s = r#"{"method": "anvil_setNextBlockPrevRandao", "params": ["0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+    }
+
+    #[test]
+    fn test_serde_custom_set_prev_randao_aliases() {
+        let s = r#"{"method": "hardhat_setPrevRandao", "params": ["0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
+        let req = serde_json::from_str::<EthRequest>(s).unwrap();
+        assert!(matches!(req, EthRequest::SetNextBlockPrevRandao(_)));
+
+        let s = r#"{"method": "anvil_setPrevRandao", "params": ["1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
+        let req = serde_json::from_str::<EthRequest>(s).unwrap();
+        assert!(matches!(req, EthRequest::SetNextBlockPrevRandao(_)));
     }
 
     #[test]

@@ -994,25 +994,6 @@ async fn test_set_next_block_prevrandao_restored_on_revert() {
     assert_eq!(block.header.mix_hash, Some(prevrandao));
 }
 
-// Tests that the Hardhat-style `hardhat_setPrevRandao` and `anvil_setPrevRandao` names set the
-// `prevrandao` of the next block like `anvil_setNextBlockPrevRandao`.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_set_prev_randao_aliases() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    for (method, prevrandao) in [
-        ("hardhat_setPrevRandao", B256::with_last_byte(1)),
-        ("anvil_setPrevRandao", B256::with_last_byte(2)),
-    ] {
-        provider.raw_request::<_, ()>(method.into(), (prevrandao,)).await.unwrap();
-        api.mine_one().await.unwrap();
-
-        let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-        assert_eq!(block.header.mix_hash, Some(prevrandao), "{method}");
-    }
-}
-
 // Tests that `anvil_setNextBlockParentBeaconBlockRoot` sets the parent beacon block root of the
 // next mined block only, and that the EIP-4788 contract stores it for that block's timestamp.
 #[tokio::test(flavor = "multi_thread")]
