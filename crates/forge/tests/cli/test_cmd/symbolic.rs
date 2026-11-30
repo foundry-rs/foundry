@@ -14159,3 +14159,40 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed");
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
+
+#[forgetest_init]
+fn symbolic_preserves_whole_query_witnesses(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_preserves_whole_query_witnesses");
+
+    prj.add_test(
+        "WholeQueryWitnesses.t.sol",
+        r#"
+contract WholeQueryWitnesses {
+    /// forge-config: default.symbolic.max_solver_queries = 8
+    function checkArrayBounds(uint8[32] calldata values) external pure {
+        assert(uint256(values[0]) < 256);
+    }
+
+    function checkHash(uint256 x, uint256 y) external pure {
+        // The literal is keccak256(abi.encode(uint256(1))). Its preimage is unknown to the solver.
+        bytes32 digest = 0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6;
+        if (y != 0 && keccak256(abi.encode(x)) == digest) assert(false);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "WholeQueryWitnesses"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let bounds = json_test_result(&output, "checkArrayBounds(uint8[32])");
+    assert_eq!(bounds["symbolic"]["status"], "pass");
+    assert_eq!(bounds["symbolic"]["solver"]["stats"]["smt_queries"], 0);
+
+    let hash = json_test_result(&output, "checkHash(uint256,uint256)");
+    assert_eq!(hash["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(hash["symbolic"]["replay"]["status"], "confirmed");
+}
