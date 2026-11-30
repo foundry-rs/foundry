@@ -166,8 +166,10 @@ impl StorageArgs {
         }
 
         // Create or reuse a persistent cache for Etherscan sources; fall back to a temp dir.
+        // Key it by the address the sources were fetched from, so that `--proxy` runs with
+        // different implementations never write their trees into the same directory.
         let mut root_path = Config::foundry_etherscan_chain_cache_dir(chain)
-            .map(|cache_root| cache_root.join("sources").join(address.to_string()));
+            .map(|cache_root| cache_root.join("sources").join(source_address.to_string()));
         if let Some(path) = &root_path
             && let Err(err) = std::fs::create_dir_all(path)
         {
