@@ -10869,6 +10869,116 @@ contract SymbolicConstantMultiplyGuard {
     }
 }
 
+// A product that cannot wrap leaves no remainder modulo either factor, also a zero one, so Aave's
+// `wadToRay` then `rayToWad` round trip returns its input, and checked `x * 1e9 % 1e9` is zero
+// without the solver. In unoptimized builds the checked multiply guard `x == 0 || x <= MAX / c`
+// reduces to its bound. A wrapping product, a modulus that does not divide the factor, and a
+// shifted round trip all fail.
+#[forgetest_init]
+fn symbolic_proves_scaled_remainder_zero(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_scaled_remainder_zero");
+    prj.add_test(
+        "SymbolicScaledRemainder.t.sol",
+        r#"
+library WadRayMath {
+    uint256 internal constant WAD_RAY_RATIO = 1e9;
+
+    function rayToWad(uint256 a) internal pure returns (uint256 b) {
+        assembly {
+            b := div(a, WAD_RAY_RATIO)
+            let remainder := mod(a, WAD_RAY_RATIO)
+            if iszero(lt(remainder, div(WAD_RAY_RATIO, 2))) { b := add(b, 1) }
+        }
+    }
+
+    function wadToRay(uint256 a) internal pure returns (uint256 b) {
+        assembly {
+            b := mul(a, WAD_RAY_RATIO)
+            if iszero(eq(div(b, WAD_RAY_RATIO), a)) { revert(0, 0) }
+        }
+    }
+}
+
+contract SymbolicScaledRemainder {
+    function checkWadRayRoundTrip(uint256 a) public pure {
+        assert(WadRayMath.rayToWad(WadRayMath.wadToRay(a)) == a);
+    }
+
+    function checkCheckedRemainder(uint256 x) public pure {
+        assert((x * 1e9) % 1e9 == 0);
+    }
+
+    function checkSymbolicFactor(uint128 a, uint128 b) public pure {
+        assert((uint256(a) * b) % b == 0);
+    }
+
+    function checkPossiblyZeroModulus(uint128 a, uint128 b) public pure {
+        uint256 remainder;
+        assembly {
+            remainder := mod(mul(a, b), b)
+        }
+        assert(remainder == 0);
+    }
+
+    function checkShiftedRoundTrip(uint256 a) public pure {
+        assert(WadRayMath.rayToWad(WadRayMath.wadToRay(a) + 6e8) == a);
+    }
+
+    function checkWrappingRemainder(uint256 x) public pure {
+        unchecked {
+            assert((x * 1e9) % 1e9 == 0);
+        }
+    }
+
+    function checkOtherModulus(uint128 x) public pure {
+        assert((uint256(x) * 1e9) % 7 == 0);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicScaledRemainder"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkWadRayRoundTrip(uint256)",
+            "checkCheckedRemainder(uint256)",
+            "checkSymbolicFactor(uint128,uint128)",
+            "checkPossiblyZeroModulus(uint128,uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkShiftedRoundTrip(uint256)",
+            "checkWrappingRemainder(uint256)",
+            "checkOtherModulus(uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // An ERC4626 vault rounds `previewMint` up, so converting those assets back to shares never
 // returns fewer shares than were minted. A quotient bounded by a threshold still orders against
 // other bounds and quotients by the same divisor. Rounding down instead, demanding strictly more

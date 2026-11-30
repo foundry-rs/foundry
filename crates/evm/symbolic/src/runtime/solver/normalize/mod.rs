@@ -371,9 +371,10 @@ fn bitwise_bool_word_fact(cx: &mut SymCx, constraint: &SymBoolExpr) -> Option<Sy
 }
 
 /// Drops a conjunct `!b` from a disjunct when `b` is another disjunct: `b || (!b && d)` is
-/// `b || d`. Unoptimized checked `x * c` reverts unless `bool(x != 0 && x <= MAX / c) |
-/// bool(x == 0)` is nonzero, which is then `x == 0 || x <= MAX / c`. Only disjuncts that stay
-/// unchanged absorb, so every step is an equivalence of the whole disjunction.
+/// `b || d`. Only disjuncts that stay unchanged absorb, so every step is an equivalence of the
+/// whole disjunction. Then drops a disjunct `x == 0` when another disjunct is `x <= c`, since zero
+/// is at most every `c`. Unoptimized checked `x * c` reverts unless `bool(x != 0 && x <= MAX / c)
+/// | bool(x == 0)` is nonzero, which is then `x == 0 || x <= MAX / c` and finally `x <= MAX / c`.
 fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<SymBoolExpr> {
     let SymBoolExprKind::Not(inner) = condition.kind() else { return None };
     let SymBoolExprKind::And(negated) = inner.kind() else { return None };
@@ -397,6 +398,19 @@ fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<S
         changed |= kept.len() < terms.len();
         absorbed.push(SymBoolExpr::and(cx, kept));
     }
+    // `x == 0 || x <= c` is `x <= c`, since zero is at most every `c`.
+    let bounded = absorbed
+        .iter()
+        .filter_map(|disjunct| match disjunct.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ule, value, _) => Some(value.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let len = absorbed.len();
+    absorbed.retain(|disjunct| {
+        disjunct.zero_check_operand().is_none_or(|value| !bounded.contains(value))
+    });
+    changed |= absorbed.len() < len;
     changed.then(|| SymBoolExpr::or(cx, absorbed))
 }
 
@@ -1930,6 +1944,14 @@ impl ConstraintContext {
             }
             // `a % d <= a`, and `a % d < d` for a positive `d`.
             SymExprKind::BinOp(SymBinOp::URem, dividend, divisor) => {
+                // `(x * d) % d == 0` when the product cannot wrap, as in Aave's `wadToRay` then
+                // `rayToWad`; a zero `d` makes the product zero.
+                if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind()
+                    && (left == divisor || right == divisor)
+                    && self.mul_cannot_overflow_256_cached(left, right, intervals, remaining)
+                {
+                    return Some(WordInterval::exact(U256::ZERO));
+                }
                 let dividend = self.interval_cached(dividend, intervals, remaining);
                 let divisor = self
                     .interval_cached(divisor, intervals, remaining)
