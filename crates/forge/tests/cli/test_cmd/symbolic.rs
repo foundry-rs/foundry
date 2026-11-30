@@ -11155,6 +11155,121 @@ contract SymbolicPayoutShare {
     }
 }
 
+// A perpetuals position's profit and loss, `size * (price - lastPrice) / UNIT` in checked `int256`
+// as in Synthetix v3's `Position.getPnl`, stays non-negative for a long when the price rises and
+// non-positive when it falls: signed ranges show the checked multiplication cannot overflow and fix
+// the sign of the price move from the asserted order. A gain or a loss may round to zero, a long
+// loses on a fall and a short on a rise, and a wider size can overflow, checked or not.
+#[forgetest_init]
+fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_signed_position_pnl");
+    prj.add_test(
+        "SymbolicSignedPnl.t.sol",
+        r#"
+contract SymbolicSignedPnl {
+    int256 internal constant UNIT = 1e18;
+
+    function pnl(int128 size, uint128 lastPrice, uint128 price) internal pure returns (int256) {
+        int256 priceShift = int256(uint256(price)) - int256(uint256(lastPrice));
+        return int256(size) * priceShift / UNIT;
+    }
+
+    function checkLongGainsOnRise(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size > 0 && price >= lastPrice);
+        assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function checkLongLosesOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size > 0 && price < lastPrice);
+        assert(pnl(size, lastPrice, price) <= 0);
+    }
+
+    function checkLongStrictlyLosesOnFall(int128 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(size > 0 && price < lastPrice);
+        assert(pnl(size, lastPrice, price) < 0);
+    }
+
+    function checkLongStrictlyGainsOnRise(int128 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(size > 0 && price >= lastPrice);
+        assert(pnl(size, lastPrice, price) > 0);
+    }
+
+    function checkLongGainsOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size > 0 && price < lastPrice);
+        assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function checkShortGainsOnRise(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price > lastPrice);
+        assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function scale(int136 size, int128 priceShift) external pure returns (int256) {
+        return int256(size) * priceShift;
+    }
+
+    function checkCheckedWideSizeOverflows(int136 size, int128 priceShift) public view {
+        try this.scale(size, priceShift) returns (int256) {}
+        catch {
+            assert(false);
+        }
+    }
+
+    function checkUncheckedFullSize(int256 size, uint128 lastPrice, uint128 price) public pure {
+        require(size > 0 && price >= lastPrice);
+        unchecked {
+            assert(size * (int256(uint256(price)) - int256(uint256(lastPrice))) >= 0);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSignedPnl"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkLongGainsOnRise(int128,uint128,uint128)",
+            "checkLongLosesOnFall(int128,uint128,uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkLongStrictlyGainsOnRise(int128,uint128,uint128)",
+            "checkLongStrictlyLosesOnFall(int128,uint128,uint128)",
+            "checkLongGainsOnFall(int128,uint128,uint128)",
+            "checkShortGainsOnRise(int128,uint128,uint128)",
+            "checkUncheckedFullSize(int256,uint128,uint128)",
+            "checkCheckedWideSizeOverflows(int136,int128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // A Chainlink `int256 answer` checked positive and at most the feed scale, or a rate cast by
 // SafeCast's `toUint256`, is a non-negative word equal to its unsigned value, so scaling an amount
 // by it cannot overflow and stays below the amount. A signed cap alone, or a negative floor,
