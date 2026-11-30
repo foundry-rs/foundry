@@ -9,7 +9,8 @@
 //! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
 //! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
 //! the literals and immediates, so it is searched only when the run accesses a large constant slot
-//! that the contract's code pushes, and only the match is recorded. A registered preimage is a
+//! that the contract's code pushes, or a mapping entry rooted at one, as `values[7][9][id]` is at
+//! the folded `values[7][9]`, and only the match is recorded. A registered preimage is a
 //! real one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967
 //! and ERC-7201 roots, stay fixed slots. Each contract skips its own ERC-7201 namespace members. An
 //! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
@@ -35,6 +36,8 @@ pub(crate) struct FoldedSlots {
     contracts: Vec<FoldedContract>,
     /// Slots already searched for a nested preimage.
     searched: HashSet<U256>,
+    /// Mapping roots already searched for a nested preimage.
+    searched_roots: HashSet<U256>,
     nested_hashes: usize,
 }
 
@@ -123,11 +126,14 @@ impl FoldedSlots {
     /// `keccak(inner . keccak(outer . root))` plus a struct offset below `2^64`, of a contract
     /// whose code pushes `slot`. The code, not the storage account, decides the layout, so this
     /// also covers a proxy that delegates to the contract. Each constant slot is searched once, so
-    /// a run that never accesses such a slot pays nothing for the key product.
+    /// a run that never accesses such a slot pays nothing for the key product. A `mapping_root`
+    /// slot, the constant root of an accessed mapping chain, is only searched in variables whose
+    /// nested level holds a mapping.
     pub(crate) fn resolve_nested(
         &mut self,
         cx: &mut SymCx,
         slot: U256,
+        mapping_root: bool,
         deadline: Option<Instant>,
     ) -> bool {
         let max_offset = U256::ONE << STORAGE_LAYOUT_OFFSET_BITS;
@@ -138,6 +144,7 @@ impl FoldedSlots {
         if high.is_zero()
             || high == U256::MAX >> 128
             || self.searched.contains(&slot)
+            || (mapping_root && self.searched_roots.contains(&slot))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
         {
             return true;
@@ -151,6 +158,9 @@ impl FoldedSlots {
         {
             for entry in &contract.layout.storage {
                 let Ok(root) = entry.slot.parse::<U256>() else { continue };
+                if mapping_root && !has_nested_mapping(&contract.layout, &entry.storage_type, 3) {
+                    continue;
+                }
                 let completed = walk_mapping_slots(
                     cx,
                     &contract.layout,
@@ -180,7 +190,7 @@ impl FoldedSlots {
                 }
             }
         }
-        self.searched.insert(slot);
+        if mapping_root { &mut self.searched_roots } else { &mut self.searched }.insert(slot);
         true
     }
 }
@@ -311,4 +321,22 @@ fn record_mapping_preimage(cx: &mut SymCx, key: U256, slot: U256) -> U256 {
 fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8; 64]) {
     let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
     cx.record_concrete_keccak_preimage(hash, preimage);
+}
+
+/// Returns whether `type_id` holds a mapping `depth` mapping levels deep, through struct members.
+fn has_nested_mapping(layout: &StorageLayout, type_id: &str, depth: usize) -> bool {
+    let Some(ty) = layout.types.get(type_id) else { return false };
+    if ty.encoding == ENCODING_MAPPING {
+        depth <= 1
+            || ty.value.as_deref().is_some_and(|value| has_nested_mapping(layout, value, depth - 1))
+    } else if ty.encoding == ENCODING_INPLACE
+        && let Some(members) = ty
+            .other
+            .get("members")
+            .and_then(|members| serde_json::from_value::<Vec<Storage>>(members.clone()).ok())
+    {
+        members.iter().any(|member| has_nested_mapping(layout, &member.storage_type, depth))
+    } else {
+        false
+    }
 }

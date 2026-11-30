@@ -1954,6 +1954,7 @@ impl SymbolicExecutor {
                 }
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
+                self.resolve_folded_slot(&slot);
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
@@ -1968,6 +1969,7 @@ impl SymbolicExecutor {
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
+                self.resolve_folded_slot(&slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;

@@ -1011,11 +1011,7 @@ impl SymbolicExecutor {
             opcode::SLOAD => {
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                if let Some(slot) = key.as_const()
-                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, self.deadline)
-                {
-                    self.defer_incomplete("folded mapping slot search incomplete");
-                }
+                self.resolve_folded_slot(&key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1054,11 +1050,7 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                if let Some(slot) = key.as_const()
-                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, self.deadline)
-                {
-                    self.defer_incomplete("folded mapping slot search incomplete");
-                }
+                self.resolve_folded_slot(&key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1723,6 +1715,22 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)
+    }
+
+    /// Registers the preimage of a folded nested mapping entry that an accessed storage key uses,
+    /// either as the constant key itself or as the constant root of its mapping chain, such as the
+    /// folded `C = values[7][9]` in `values[7][9][id] = keccak(id . C)`.
+    pub(super) fn resolve_folded_slot(&mut self, key: &SymExpr) {
+        let (slot, mapping_root) = match key.as_const() {
+            Some(slot) => (slot, false),
+            None => {
+                let Some(root) = key.storage_mapping_root(&mut self.cx) else { return };
+                (root, true)
+            }
+        };
+        if !self.folded_slots.resolve_nested(&mut self.cx, slot, mapping_root, self.deadline) {
+            self.defer_incomplete("folded mapping slot search incomplete");
+        }
     }
 }
 

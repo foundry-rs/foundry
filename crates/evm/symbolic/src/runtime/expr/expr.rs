@@ -211,6 +211,12 @@ impl SymExpr {
             _ => None,
         }
     }
+
+    /// Returns the constant root slot of the mapping chain of a storage key, such as `C` in
+    /// `keccak(id . C) + 1`.
+    pub(crate) fn storage_mapping_root(&self, cx: &mut SymCx) -> Option<U256> {
+        storage_mapping_slot_words(cx, self).last().and_then(Self::as_const)
+    }
 }
 
 pub(crate) struct StorageMappingKey {
@@ -276,9 +282,8 @@ fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
 /// Returns whether `slot` is within `2^64` of the root of the mapping chain of `entry`, a range no
 /// entry of that chain reaches.
 fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
-    storage_mapping_slot_words(cx, entry)
-        .last()
-        .and_then(SymExpr::as_const)
+    entry
+        .storage_mapping_root(cx)
         .is_some_and(|root| slot.abs_diff(root) < U256::ONE << STORAGE_LAYOUT_OFFSET_BITS)
 }
 
