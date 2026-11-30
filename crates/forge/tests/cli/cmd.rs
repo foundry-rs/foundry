@@ -1694,6 +1694,35 @@ Error: duplicate entry in snapshot file "legacy.snap" at line 2; regenerate it w
     ]);
 }
 
+#[cfg(unix)]
+#[forgetest]
+fn snapshot_escapes_newlines_in_paths(prj: _, cmd: _) {
+    prj.add_test("a\nb/Same.t.sol", "contract Same { function testGas() public {} }");
+    prj.add_test(
+        "a%0Ab/Same.t.sol",
+        "contract Same { uint n; function testGas() public { n = 1; } }",
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"test/a%0Ab/Same.t.sol:Same:testGas() (gas: [..])
+test/a%250Ab/Same.t.sol:Same:testGas() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--check", "--match-path", "test/a\nb/Same.t.sol"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff", "--match-path", "test/a%0Ab/Same.t.sol"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ test/a%250Ab/Same.t.sol:Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+}
+
 #[forgetest]
 fn snapshot_expands_invariant_campaign_predicates(prj: _, cmd: _) {
     prj.add_test(
