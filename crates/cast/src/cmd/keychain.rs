@@ -3044,13 +3044,17 @@ async fn run_policy_add_call(
         };
     }
 
-    send_keychain_call(
-        &IAccountKeychain::setAllowedCallsCall { keyId: key_address, scopes: vec![scope] },
+    // The merged scope was read from `root_account`, so only that root may install it.
+    send_keychain_tx(
+        IAccountKeychain::setAllowedCallsCall { keyId: key_address, scopes: vec![scope] }
+            .abi_encode(),
         tx_opts,
         &send_tx,
+        Some(root_account),
         force,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
