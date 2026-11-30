@@ -55,13 +55,13 @@ impl<N: Network> BrowserWalletServer<N> {
 
     /// Start the server and open browser.
     pub async fn start(&mut self) -> Result<(), BrowserWalletError> {
-        let router = build_router(self.state.clone(), self.port).await;
-
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| BrowserWalletError::ServerError(e.to_string()))?;
         self.port = listener.local_addr().unwrap().port();
+
+        let router = build_router(self.state.clone(), self.port).await;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         *self.shutdown_tx.lock().await = Some(shutdown_tx);

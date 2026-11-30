@@ -84,7 +84,28 @@ pub async fn build_router<N: Network>(state: Arc<BrowserWalletState<N>>, port: u
         .route("/logo.png", get(handlers::serve_logo_png))
         .nest("/api", api)
         .layer(security_headers)
+        .layer(middleware::from_fn_with_state(port, require_loopback_host))
         .with_state(state)
+}
+
+/// Rejects requests whose `Host` is not the loopback address and port the bridge serves.
+async fn require_loopback_host(
+    State(port): State<u16>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    // Browsers omit the default HTTP port from `Host`.
+    let name = host.and_then(|host| match host.strip_suffix(&format!(":{port}")) {
+        Some(name) => Some(name),
+        None if port == 80 => Some(host),
+        None => None,
+    });
+    if !matches!(name, Some("127.0.0.1" | "localhost")) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Ok(next.run(req).await)
 }
 
 async fn require_session_token<N: Network>(
@@ -113,4 +134,36 @@ async fn require_session_token<N: Network>(
     }
 
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_network::Ethereum;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_non_loopback_host() {
+        for (port, host, status) in [
+            (9545, "evil.example:9545", StatusCode::FORBIDDEN),
+            (9545, "127.0.0.1:9546", StatusCode::FORBIDDEN),
+            (9545, "127.0.0.1", StatusCode::FORBIDDEN),
+            (9545, "127.0.0.1:9545", StatusCode::OK),
+            (9545, "localhost:9545", StatusCode::OK),
+            (80, "evil.example", StatusCode::FORBIDDEN),
+            (80, "127.0.0.1:81", StatusCode::FORBIDDEN),
+            (80, "127.0.0.1", StatusCode::OK),
+            (80, "localhost", StatusCode::OK),
+            (80, "127.0.0.1:80", StatusCode::OK),
+        ] {
+            let state = Arc::new(BrowserWalletState::<Ethereum>::new("token".to_string(), false));
+            let router = build_router(state, port).await;
+            let req =
+                Request::get("/main.js").header(header::HOST, host).body(Body::empty()).unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{port} {host}");
+        }
+    }
 }
