@@ -538,3 +538,8 @@ function adjacentDisabledComments() {
     /* forgefmt: disable-end */
     uint256   d   =   4;
 }
+
+function mixedCommentOnDisabledLine() {
+    uint256 a = 1; // note
+    /* c */ uint256   x  =  1; // forgefmt: disable-line
+}
