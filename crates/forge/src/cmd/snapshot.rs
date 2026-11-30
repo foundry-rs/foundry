@@ -12,6 +12,7 @@ use foundry_common::shell;
 use itertools::Itertools;
 use regex::Regex;
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     fs,
     io::{self, BufRead},
@@ -217,18 +218,24 @@ impl GasSnapshotConfig {
             .iter()
             .map(|test| {
                 let short = test.contract_name();
+                // Keep qualified keys on one line and distinguish literal percent escapes.
+                let qualified = if test.artifact_id.contains(['%', '\n']) {
+                    Cow::Owned(test.artifact_id.replace('%', "%25").replace('\n', "%0A"))
+                } else {
+                    Cow::Borrowed(test.artifact_id.as_str())
+                };
                 // A filtered run can contain just one of the qualified entries in the baseline.
-                let contract = if counts[&(short, test.signature.as_str())] > 1
+                let contract_name = if counts[&(short, test.signature.as_str())] > 1
                     || baseline
-                        .get(&test.artifact_id)
+                        .get(qualified.as_ref())
                         .is_some_and(|suite| suite.contains_key(&test.signature))
                 {
-                    &test.artifact_id
+                    qualified.into_owned()
                 } else {
-                    short
+                    short.to_owned()
                 };
                 GasSnapshotEntry {
-                    contract_name: contract.to_owned(),
+                    contract_name,
                     signature: test.signature.clone(),
                     gas_used: test.result.kind.report(),
                 }
