@@ -27,7 +27,7 @@ use alloy_rpc_types::BlockId;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::Client;
+use foundry_block_explorers::{Client, source_tree::ExportMode};
 use foundry_cli::{
     json::{print_json_object, print_json_value_or_scalar, print_list, print_scalar, print_tokens},
     opts::RpcOpts,
@@ -1356,6 +1356,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Source {
             address,
             directory,
+            overwrite,
             explorer_api_url,
             explorer_url,
             etherscan,
@@ -1368,7 +1369,12 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let metadata = client.contract_source_code(address.parse()?).await?;
             match (directory, flatten) {
                 (Some(dir), false) => {
-                    metadata.source_tree()?.write_to(&dir)?;
+                    let sources = metadata.source_tree()?;
+                    if overwrite {
+                        sources.export_to(&dir, ExportMode::Overwrite)?;
+                    } else {
+                        sources.export_missing(&dir)?;
+                    }
                 }
                 (None, false) => sh_println!("{}", metadata.source_code())?,
                 (dir, true) => {

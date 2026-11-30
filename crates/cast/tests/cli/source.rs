@@ -369,7 +369,22 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
     cmd.args(args).assert_success().stdout_eq(format!("{source}\n"));
     let directory = prj.root().join("sources");
     cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
-    assert_eq!(fs::read_to_string(directory.join("Example/Contract.sol")).unwrap(), source);
+    let file = directory.join("Example/Contract.sol");
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
+
+    let edited = "// local edits\n";
+    fs::write(&file, edited).unwrap();
+    cmd.cast_fuse()
+        .args(args)
+        .arg("-d")
+        .arg(&directory)
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(format!("Error: source file already exists: {file:?}\n").raw());
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    cmd.cast_fuse().args(args).arg("-d").arg(&directory).arg("--overwrite").assert_empty_stdout();
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
     server.abort();
 }
 

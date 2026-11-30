@@ -1383,9 +1383,14 @@ pub enum MiscSubcommand {
         #[arg(long, short)]
         flatten: bool,
 
-        /// The output directory/file to expand source tree into.
+        /// Write sources into this directory, or to this file with --flatten.
+        /// Directory exports skip identical files and fail if an existing file differs.
         #[arg(short, value_hint = ValueHint::DirPath, alias = "path")]
         directory: Option<PathBuf>,
+
+        /// Replace existing source files when exporting to a directory.
+        #[arg(long, requires = "directory", conflicts_with = "flatten")]
+        overwrite: bool,
 
         #[command(flatten)]
         etherscan: EtherscanOpts,
