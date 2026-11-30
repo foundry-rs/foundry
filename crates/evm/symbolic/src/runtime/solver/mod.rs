@@ -291,6 +291,38 @@ impl SmtLibSubprocessSolver {
         if constraints.iter().any(SymBoolExpr::contains_gasleft) {
             return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
         }
+        // A model of groups over disjoint variables is the union of their models. A group that
+        // zeros satisfy keeps them, as a model of the whole conjunction would. The union is
+        // checked against `constraints`, and a miss asks for a model of the whole conjunction.
+        let normalized =
+            normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
+        let groups = independent_constraint_groups(&normalized);
+        if groups.len() > 1 {
+            let mut model = SymbolicModel::default();
+            for group in &groups {
+                if eval_model_constraints(group, &SymbolicModel::default()) {
+                    // Name each variable, as a solver model does, so replay sets it.
+                    let mut vars = SymbolicVars::default();
+                    for constraint in group {
+                        constraint.collect_eval_vars(&mut vars);
+                    }
+                    model.extend(vars.into_iter().map(|var| (var, U256::ZERO)));
+                } else {
+                    model.extend(self.model_group(cx, group)?);
+                }
+            }
+            if eval_model_constraints(constraints, &model) {
+                return Ok(model);
+            }
+        }
+        self.model_group(cx, constraints)
+    }
+
+    fn model_group(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+    ) -> Result<SymbolicModel, SymbolicError> {
         self.model_queries += 1;
         let smt_constraints =
             normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
@@ -400,7 +432,38 @@ impl SmtLibSubprocessSolver {
         }
     }
 
+    /// Decides the normalized groups of `constraints` that share no variable one at a time.
+    ///
+    /// Normalization rewrites each conjunct with the facts of the others, so a branch condition
+    /// that names many words can reduce to a comparison over a few, and the groups are taken
+    /// after it. The normalized conjunction is equivalent to `constraints`, and the solver sees
+    /// hashes as free symbols, so the conjunction is satisfiable exactly when each group is.
+    /// Each group then meets the caches, the local witnesses, and the solver on its own: a
+    /// branch reuses the cached result of the groups it leaves unchanged, and a witness for one
+    /// group no longer has to satisfy another group's conjuncts.
     fn is_sat_inner(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        defer_hard_arith_without_witness: bool,
+    ) -> Result<BranchFeasibility, SymbolicError> {
+        let normalized = normalize_sat_constraints(cx, constraints, &mut self.normalization_cache);
+        let groups = independent_constraint_groups(&normalized);
+        if groups.len() <= 1 {
+            return self.is_sat_group(cx, constraints, defer_hard_arith_without_witness);
+        }
+        let mut feasibility = BranchFeasibility::Sat;
+        for group in groups {
+            match self.is_sat_group(cx, &group, defer_hard_arith_without_witness)? {
+                BranchFeasibility::Unsat => return Ok(BranchFeasibility::Unsat),
+                BranchFeasibility::NeedsSolver => feasibility = BranchFeasibility::NeedsSolver,
+                BranchFeasibility::Sat => {}
+            }
+        }
+        Ok(feasibility)
+    }
+
+    fn is_sat_group(
         &mut self,
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
@@ -675,6 +738,45 @@ where
         }
         alloy_primitives::map::Entry::Vacant(_) => {}
     }
+}
+
+/// Splits `constraints` into groups that share no variable, each in the given order. A group
+/// keeps each hash with its input variables.
+fn independent_constraint_groups(constraints: &[SymBoolExpr]) -> Vec<Vec<SymBoolExpr>> {
+    const fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+
+    let mut parent = (0..constraints.len()).collect::<Vec<_>>();
+    let mut first_with_var = HashMap::<Symbol, usize>::default();
+    for (index, constraint) in constraints.iter().enumerate() {
+        let mut vars = SymbolicVars::default();
+        constraint.collect_vars(&mut vars);
+        for var in vars {
+            let Some(&first) = first_with_var.get(&var) else {
+                first_with_var.insert(var, index);
+                continue;
+            };
+            let (left, right) = (root(&mut parent, first), root(&mut parent, index));
+            parent[left.max(right)] = left.min(right);
+        }
+    }
+
+    let mut groups = Vec::<Vec<SymBoolExpr>>::new();
+    let mut group_of_root = HashMap::<usize, usize>::default();
+    for (index, constraint) in constraints.iter().enumerate() {
+        let root = root(&mut parent, index);
+        let group = *group_of_root.entry(root).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(constraint.clone());
+    }
+    groups
 }
 
 /// Normalizes satisfiability constraints and removes soundly redundant constraints.

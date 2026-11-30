@@ -14103,3 +14103,59 @@ contract SymbolicAddSubCancel {
         }
     }
 }
+
+// The overflow branch of a checked product only constrains its factors, but the path also pins a
+// packed word that no local witness completes. Deciding the groups of conjuncts over disjoint
+// words separately finds the overflow without the solver.
+#[forgetest_init]
+fn symbolic_decides_independent_constraint_groups_separately(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_decides_independent_constraint_groups_separately");
+
+    prj.add_test(
+        "SymbolicIndependentGroups.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PackedConfigProduct {
+    uint256 public factor;
+    uint256 public amount;
+    // Low 160 bits: an owner, top byte: a nonzero mode.
+    uint256 public config;
+
+    function product(address owner) external view returns (uint256) {
+        require(address(uint160(config)) == owner && uint8(config >> 240) != 0, "disabled");
+        if (factor == 0) return 0;
+        return factor * amount;
+    }
+}
+
+contract SymbolicIndependentGroups is Test {
+    PackedConfigProduct internal stored;
+
+    function setUp() public {
+        stored = new PackedConfigProduct();
+        vm.setArbitraryStorage(address(stored));
+    }
+
+    function checkEnabledProductCanOverflow() public view {
+        address owner = address(0xBEEF);
+        uint256 config = stored.config();
+        if (address(uint160(config)) != owner || uint8(config >> 240) == 0) return;
+        (bool ok,) = address(stored).staticcall(abi.encodeCall(stored.product, (owner)));
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIndependentGroups"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkEnabledProductCanOverflow()");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
+}
