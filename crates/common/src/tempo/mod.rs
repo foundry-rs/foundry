@@ -212,8 +212,8 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
             if value.is_empty() {
                 eyre::bail!("env:// sponsor signer requires an environment variable name");
             }
-            let private_key = std::env::var(value)
-                .wrap_err_with(|| format!("{value} environment variable is required"))?;
+            let private_key =
+                std::env::var(value).wrap_err("environment variable named by env:// is not set")?;
             foundry_wallets::utils::create_private_key_signer(&private_key)
         }
         "private-key" => {

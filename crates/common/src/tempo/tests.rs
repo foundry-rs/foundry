@@ -863,4 +863,10 @@ async fn unsupported_sponsor_signer_error_omits_key() {
         err,
         "unsupported Tempo sponsor signer scheme `pk://`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
     );
+
+    let err = resolve_tempo_sponsor_signer(&format!("env://{key}")).await.unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "environment variable named by env:// is not set: environment variable not found"
+    );
 }
