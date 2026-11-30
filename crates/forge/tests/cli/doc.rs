@@ -965,6 +965,66 @@ Outside &lt; and &#123;
     );
 }
 
+// Custom tag names and comments inside rendered source must stay plain text in the generated MDX.
+#[forgetest_init]
+fn custom_tags_and_source_comments_render_as_text(prj: _, cmd: _) {
+    prj.add_source(
+        "Injected.sol",
+        r#"
+/// @custom:{x} tagged
+/// @custom:a`b{<Foo/>} ticked
+contract Injected {
+    struct Fenced {
+        /*
+```
+{1+1}
+*/
+        uint256 value;
+    }
+}
+"#,
+    );
+
+    cmd.args(["doc"]).assert_success();
+    prj.assert_doc_page(
+        "src/contract.Injected.mdx",
+        str![[r#"
+---
+title: "Injected"
+---
+
+# Injected
+
+**Notes:**
+
+- **`x`:** tagged
+- **a&#96;b`<Foo/>`:** ticked
+
+## Structs
+
+### Fenced
+
+````solidity
+struct Fenced {
+        /*
+```
+{1+1}
+*/
+        uint256 value;
+    }
+````
+
+**Properties**
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| value | `uint256` |  |
+
+
+"#]],
+    );
+}
+
 #[forgetest_init]
 fn multiline_notice_populates_frontmatter_description(prj: _, cmd: _) {
     prj.add_source(

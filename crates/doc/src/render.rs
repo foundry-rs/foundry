@@ -589,7 +589,9 @@ fn collect_comments(docs: &DocComments<'_>, links: Links<'_>) -> CommentData {
                         if !KNOWN_CUSTOM.contains(&tag) && !is_known_custom_tag(tag) {
                             warn!("unknown natspec custom tag: @custom:{tag}");
                         }
-                        data.customs.push((tag.to_string(), content));
+                        // A backtick in the tag name would pair with the code span that the
+                        // sanitizer emits for an unresolved `{...}` reference.
+                        data.customs.push((tag.replace('`', "&#96;"), content));
                     }
                 }
                 NatSpecKind::Internal { .. } => {}
@@ -601,7 +603,7 @@ fn collect_comments(docs: &DocComments<'_>, links: Links<'_>) -> CommentData {
         .titles
         .iter_mut()
         .chain(&mut data.authors)
-        .chain(data.customs.iter_mut().map(|(_, content)| content))
+        .chain(data.customs.iter_mut().flat_map(|(tag, content)| [tag, content]))
     {
         *content = sanitize_description_prose(content, links.names, links.page, links.local);
     }
@@ -868,9 +870,12 @@ fn write_comment_block(out: &mut String, data: &CommentData) {
 }
 
 fn write_code_block(out: &mut String, snippet: &str) {
-    writeln!(out, "```solidity").unwrap();
+    // A backtick run in the snippet, such as one in a comment, must not close the fence.
+    let longest_run = snippet.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    writeln!(out, "{fence}solidity").unwrap();
     writeln!(out, "{}", snippet.trim_end()).unwrap();
-    writeln!(out, "```").unwrap();
+    writeln!(out, "{fence}").unwrap();
     writeln!(out).unwrap();
 }
 
