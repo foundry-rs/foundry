@@ -992,6 +992,14 @@ impl ConstraintContext {
         {
             return if keep { SymBoolExpr::and(cx, vec![expr, normalized]) } else { normalized };
         }
+        if let Some(ordered) = self.order_guarded_difference_comparison(cx, &expr) {
+            return ordered;
+        }
+        if let SymBoolExprKind::Not(value) = expr.kind()
+            && let Some(ordered) = self.order_guarded_difference_comparison(cx, value)
+        {
+            return ordered.not(cx);
+        }
 
         match expr.kind() {
             SymBoolExprKind::Not(value) if self.unsigned_bool_always_true(value) => {
@@ -1842,6 +1850,64 @@ impl ConstraintContext {
     /// Returns the words that another conjunct asserts `small` is at most, including strict `<`.
     fn asserted_upper_bounds(&self, small: &SymExpr) -> &[SymExpr] {
         self.order_facts.get(small).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns whether a conjunct of the context itself states `small <= large` or `small <
+    /// large`. Unlike [`Self::asserted_upper_bounds`], this ignores the closure over order chains,
+    /// which a comparison being rewritten may take part in.
+    fn literally_asserts_at_most(&self, small: &SymExpr, large: &SymExpr) -> bool {
+        self.facts.iter().any(|fact| match fact.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
+                left == small && right == large
+            }
+            SymBoolExprKind::Not(inner) => matches!(
+                inner.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if left == large && right == small
+            ),
+            _ => false,
+        })
+    }
+
+    /// Orders the subtrahend and the other operand of `a - b < c`, `c < a - b`, and their `<=`
+    /// forms, once other conjuncts state `b <= a` and `c <= a`. Neither subtraction wraps then,
+    /// so `a - b < c` and `a - c < b` both state `a < b + c` over the integers, and `c < a - b`
+    /// and `b < a - c` both state `b + c < a`. A comparison and the negation of its mirrored form
+    /// then become syntactic opposites instead of a bit-vector problem for the solver.
+    fn order_guarded_difference_comparison(
+        &self,
+        cx: &mut SymCx,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        let SymBoolExprKind::Cmp(op @ (SymCmpOp::Ult | SymCmpOp::Ule), left, right) = expr.kind()
+        else {
+            return None;
+        };
+        let (difference, other, difference_on_left) = match (left.kind(), right.kind()) {
+            (SymExprKind::BinOp(SymBinOp::Sub, _, _), _) => (left, right, true),
+            (_, SymExprKind::BinOp(SymBinOp::Sub, _, _)) => (right, left, false),
+            _ => return None,
+        };
+        let SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) = difference.kind() else {
+            return None;
+        };
+        let (first, _) = SymExpr::ordered_commutative_operands(subtrahend.clone(), other.clone());
+        if first == *subtrahend
+            || !self.literally_asserts_at_most(subtrahend, minuend)
+            || !self.literally_asserts_at_most(other, minuend)
+        {
+            return None;
+        }
+        let difference = SymExpr::binop(cx, SymBinOp::Sub, minuend.clone(), other.clone());
+        let other = subtrahend.clone();
+        let ordered = if difference_on_left {
+            SymBoolExpr::cmp(cx, *op, difference, other)
+        } else {
+            SymBoolExpr::cmp(cx, *op, other, difference)
+        };
+        // Only rewrite towards a conjunct that states the ordered form or its negation: the
+        // solver can find either form of the comparison much harder than the other.
+        let negated = ordered.clone().not(cx);
+        (self.facts.contains(&ordered) || self.facts.contains(&negated)).then_some(ordered)
     }
 
     fn interval(&self, expr: &SymExpr) -> Option<WordInterval> {
