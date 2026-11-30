@@ -1717,11 +1717,11 @@ impl SymbolicExecutor {
         Ok(StepOutcome::Revert)
     }
 
-    /// Registers the preimage of a folded nested mapping entry that comparing `key` with the
-    /// storage written in `world`, to `address` when given, needs: a constant `key` itself, and a
-    /// constant chain root two mapping levels shallower than the chain it is compared with, such as
-    /// the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)` against a write to
-    /// `values[k1][k2][id]`.
+    /// Registers the folded nested mapping preimages needed to compare `key` with the storage
+    /// written in `world`, only with writes to `address` when given: that of a constant `key`
+    /// itself, and that of a constant chain root two mapping levels shallower than a chain it is
+    /// compared with, such as the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)`
+    /// against a write to `values[k1][k2][id]`.
     pub(super) fn resolve_folded_slot(
         &mut self,
         world: &SymbolicWorld,
@@ -1732,6 +1732,9 @@ impl SymbolicExecutor {
             && !self.folded_slots.resolve_nested(&mut self.cx, slot, false, self.deadline)
         {
             self.defer_incomplete("folded mapping slot search incomplete");
+            return;
+        }
+        if !self.folded_slots.has_three_level_mapping() {
             return;
         }
         let Some((root, depth)) = key.storage_mapping_root(&mut self.cx) else { return };

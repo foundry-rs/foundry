@@ -39,6 +39,9 @@ pub(crate) struct FoldedSlots {
     /// Mapping roots already searched for a nested preimage.
     searched_roots: HashSet<U256>,
     nested_hashes: usize,
+    /// Whether a registered contract declares a mapping nested three levels deep, the only kind
+    /// whose entries can be rooted at a folded nested mapping root.
+    has_three_level_mapping: bool,
 }
 
 struct FoldedContract {
@@ -111,6 +114,10 @@ impl FoldedSlots {
                     }
                 }
                 let namespace_slots = namespace_slots(layout);
+                folded.has_three_level_mapping |= layout
+                    .storage
+                    .iter()
+                    .any(|entry| has_nested_mapping(layout, &entry.storage_type, 3));
                 folded.contracts.push(FoldedContract {
                     layout: layout.clone(),
                     keys,
@@ -120,6 +127,11 @@ impl FoldedSlots {
             }
         }
         folded
+    }
+
+    /// Returns whether a registered contract declares a mapping nested three levels deep.
+    pub(crate) const fn has_three_level_mapping(&self) -> bool {
+        self.has_three_level_mapping
     }
 
     /// Records the preimage of `slot` when it is a folded entry of a nested mapping,
