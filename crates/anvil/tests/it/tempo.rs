@@ -3093,7 +3093,7 @@ fn fee_payer_service_encoded(tx: &AASigned) -> Bytes {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
     let provider = handle.http_provider();
     let accounts: Vec<Address> = handle.dev_accounts().collect();
     let sender = accounts[0];
@@ -3106,11 +3106,13 @@ async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
     let unsigned =
         sponsorship_requested_transfer(chain_id, gas_price, 0, recipient, amount, None, 0).await;
 
+    let service_encoded = fee_payer_service_encoded(&unsigned);
+    let trailing = [service_encoded.as_ref(), &[0xff]].concat();
+    let err = api.sign_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
+
     let signed_raw = provider
-        .raw_request::<_, Bytes>(
-            "eth_signRawTransaction".into(),
-            (fee_payer_service_encoded(&unsigned),),
-        )
+        .raw_request::<_, Bytes>("eth_signRawTransaction".into(), (service_encoded,))
         .await
         .unwrap();
 
