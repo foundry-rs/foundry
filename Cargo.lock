@@ -6641,6 +6641,7 @@ dependencies = [
  "base-common-network",
  "base-common-rpc-types",
  "base-evm2",
+ "ephyra",
  "evm2",
  "evm2-macros",
  "eyre",
