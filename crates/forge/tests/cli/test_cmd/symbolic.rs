@@ -12616,6 +12616,7 @@ contract SymbolicFeeOnRemainder {
 // reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
 // The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
 // product fits.
+// Products by a power of two, built as shifts, order as products.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -13081,6 +13082,16 @@ contract FullPrecisionMulDivTest {
         assert(high(x, y) == 0 && x == 0);
     }
 
+    function proveShiftedFactorQuotientMonotone(uint256 x1, uint256 x2, uint256 d) external pure {
+        if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
+        assert((x1 << 96) / d <= (x2 << 96) / d);
+    }
+
+    function proveShiftedFactorQuotientAntitone(uint256 x1, uint256 x2, uint256 d) external pure {
+        if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
+        assert((x1 << 96) / d >= (x2 << 96) / d);
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -13158,6 +13169,7 @@ contract FullPrecisionMulDivTest {
             ("proveV4FloorUnderLoweredZeroCheck", "uint256,uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorFits", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZero", "uint256,uint256"),
+            ("proveShiftedFactorQuotientMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -13191,6 +13203,7 @@ contract FullPrecisionMulDivTest {
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
             ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
+            ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
