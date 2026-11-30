@@ -350,8 +350,8 @@ decide. Before querying the solver, the normalizer recognizes two exact shapes:
   and at least six Newton steps over the `(3 * d) ^ 2` seed, becomes
   `floor(a * b / d)` computed over 512 bits and truncated to a word, once the
   library's `d > high(a * b)` check or the range of `d` shows `d != 0`. For a
-  constant `d` the same value is recognized in the form the Newton steps fold
-  to.
+  constant `d` other than a power of two, the same value is recognized in the
+  form the Newton steps fold to.
 
 Recognition is structural: every operand must bind the same `a`, `b`, and `d`,
 and any other shape, such as fewer Newton steps, is left unchanged. For any

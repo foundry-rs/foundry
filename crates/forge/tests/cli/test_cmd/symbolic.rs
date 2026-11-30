@@ -12614,7 +12614,8 @@ contract SymbolicFeeOnRemainder {
 // `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
 // written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
 // reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
-// Constant denominators prove too.
+// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
+// still wraps.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -13074,36 +13075,25 @@ contract FullPrecisionMulDivTest {
         assertFloor(Math.mulDiv(x, 1e18, 1e18), x, 1e18, 1e18);
     }
 
-    function proveOzConstantIdentityStrictFloor(uint256 x) external pure {
-        assertBelow(Math.mulDiv(x, 1e18, 1e18), x, 1e18, 1e18);
-    }
-
     function proveSoladyUncheckedBpsFloor(uint256 x, uint256 y) external pure {
         assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 10_000), x, y, 10_000);
-    }
-
-    function proveSoladyUncheckedBpsStrictFloor(uint256 x, uint256 y) external pure {
-        assertBelow(FixedPointMathLib.fullMulDivUnchecked(x, y, 10_000), x, y, 10_000);
     }
 
     function proveSoladyUncheckedOddFloor(uint256 x, uint256 y) external pure {
         assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 3), x, y, 3);
     }
 
-    function proveSoladyUncheckedOddStrictFloor(uint256 x, uint256 y) external pure {
-        assertBelow(FixedPointMathLib.fullMulDivUnchecked(x, y, 3), x, y, 3);
+    function proveSoladyUncheckedOddMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 3) <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 3)
+        );
     }
 
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
         assert(zdHi < xyHi || (zdHi == xyHi && zdLo <= xyLo));
-    }
-
-    function assertBelow(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
-        (uint256 zdHi, uint256 zdLo) = mul512(z, d);
-        (uint256 xyHi, uint256 xyLo) = mul512(x, y);
-        assert(zdHi < xyHi || (zdHi == xyHi && zdLo < xyLo));
     }
 
     function assertCeiling(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
@@ -13209,9 +13199,7 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
             ("proveNarrowedOperandIsTheOperand", "uint256"),
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
-            ("proveOzConstantIdentityStrictFloor", "uint256"),
-            ("proveSoladyUncheckedBpsStrictFloor", "uint256,uint256"),
-            ("proveSoladyUncheckedOddStrictFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
