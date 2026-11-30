@@ -508,17 +508,6 @@ impl ContractsByArtifact {
         Ok(first)
     }
 
-    /// Finds abi by name or source path
-    ///
-    /// Returns the abi and the contract name.
-    pub fn find_abi_by_name_or_src_path(&self, name_or_path: &str) -> Option<(JsonAbi, String)> {
-        self.iter()
-            .find(|(artifact, _)| {
-                artifact.name == name_or_path || artifact.source == Path::new(name_or_path)
-            })
-            .map(|(_, contract)| (contract.abi.clone(), contract.name.clone()))
-    }
-
     /// Flattens the contracts into functions, events and errors.
     pub fn flatten(&self) -> (BTreeMap<Selector, Function>, BTreeMap<B256, Event>, JsonAbi) {
         let mut funcs = BTreeMap::new();
