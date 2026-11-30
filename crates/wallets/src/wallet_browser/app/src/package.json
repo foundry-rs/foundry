@@ -16,10 +16,10 @@
   },
   "dependencies": {
     "accounts": "^0.21.1",
-    "ox": "^1.8.16",
+    "ox": "^1.8.20",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "viem": "^2.57.20"
+    "viem": "^2.58.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
