@@ -8449,7 +8449,9 @@ contract SymbolicSqrt {
 
 // Lending checks cross-multiply `debt * BPS <= collateral * ltv`, and an `ltv` of at most `BPS`
 // then bounds the debt by the collateral. A rate limit `x <= m * d` bounds the quotient `x / d` by
-// `m` for a nonzero `d`, even when the product wraps.
+// `m` for a nonzero `d`, even when the product wraps. Conversely, Synthetix's `notifyRewardAmount`
+// checks `rewardRate <= balance / duration`, which bounds `rewardRate * duration` by the balance,
+// but not with a larger numerator, a smaller divisor, or another rate in the guard.
 #[forgetest_init]
 fn symbolic_proves_scaled_order(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_scaled_order");
@@ -8553,6 +8555,61 @@ contract SymbolicScaledOrder {
         require(x <= uint256(m) * d);
         assert(x / d < m);
     }
+
+    function checkRewardRateWithinBalance(uint256 reward, uint256 balance, uint256 duration)
+        public
+        pure
+    {
+        require(duration > 0);
+        uint256 rewardRate = reward / duration;
+        require(rewardRate <= balance / duration);
+        assert(rewardRate * duration <= balance);
+    }
+
+    function checkRewardRateWithLeftover(
+        uint256 reward,
+        uint256 balance,
+        uint64 remaining,
+        uint256 oldRate,
+        uint64 duration
+    ) public pure {
+        require(duration > 0 && remaining <= duration);
+        uint256 rewardRate = (reward + remaining * oldRate) / duration;
+        require(rewardRate <= balance / duration);
+        assert(rewardRate * duration <= balance);
+    }
+
+    function checkRewardRateWithLargerNumerator(uint256 reward, uint256 balance, uint256 duration)
+        public
+        pure
+    {
+        require(duration > 0);
+        uint256 rewardRate = reward / duration;
+        require(rewardRate <= (balance + duration) / duration);
+        assert(rewardRate * duration <= balance);
+    }
+
+    function checkOtherRateWithinBalance(
+        uint256 reward,
+        uint256 other,
+        uint256 balance,
+        uint256 duration
+    ) public pure {
+        require(duration > 0);
+        uint256 rewardRate = reward / duration;
+        require(other <= balance / duration);
+        assert(rewardRate * duration <= balance);
+    }
+
+    function checkRewardRateWithSmallerDivisor(uint256 reward, uint256 balance, uint256 duration)
+        public
+        pure
+    {
+        require(duration > 1);
+        uint256 rewardRate = reward / duration;
+        require(rewardRate <= balance / (duration - 1));
+        assert(rewardRate * duration <= balance);
+    }
 }
 "#,
     );
@@ -8575,6 +8632,8 @@ contract SymbolicScaledOrder {
             "checkQuotientWithinWrappingBound(uint256,uint256,uint256)",
             "checkShareStrictlyBelowWithCrossBound(uint256,uint112,uint112)",
             "checkProductStrictlyBelowWithCrossBound(uint256,uint256,uint256,uint128,uint256)",
+            "checkRewardRateWithinBalance(uint256,uint256,uint256)",
+            "checkRewardRateWithLeftover(uint256,uint256,uint64,uint256,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -8587,6 +8646,9 @@ contract SymbolicScaledOrder {
             "checkQuotientWithoutBound(uint256,uint128,uint128)",
             "checkQuotientBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
             "checkQuotientStrictlyBelowScaledBound(uint256,uint128,uint128)",
+            "checkRewardRateWithLargerNumerator(uint256,uint256,uint256)",
+            "checkRewardRateWithSmallerDivisor(uint256,uint256,uint256)",
+            "checkOtherRateWithinBalance(uint256,uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");

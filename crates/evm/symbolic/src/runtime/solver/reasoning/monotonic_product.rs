@@ -364,6 +364,15 @@ fn expr_less_or_equal<'a>(
         {
             true
         }
+        // `q * d <= n` once `q <= n / d`, as when Synthetix's `notifyRewardAmount` checks
+        // `rewardRate <= balance / duration`: `q * d <= (n / d) * d <= n`, so the product cannot
+        // wrap either, and a zero `d` makes it zero.
+        (SymExprKind::BinOp(SymBinOp::Mul, a, b), _)
+            if asserted_below_quotient(a, b, right, facts)
+                || asserted_below_quotient(b, a, right, facts) =>
+        {
+            true
+        }
         // A failed bounded proof falls through: later arms can still order non-wrapping products.
         (
             SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
@@ -642,6 +651,20 @@ fn product_quotient_fits(
     facts: &OrderFacts<'_>,
 ) -> bool {
     facts.less_than.iter().any(|(high, bound)| *bound == denominator && is_mul_high_of(high, x, y))
+}
+
+/// Returns whether the facts assert `x <= numerator / y`.
+fn asserted_below_quotient(
+    x: &SymExpr,
+    y: &SymExpr,
+    numerator: &SymExpr,
+    facts: &OrderFacts<'_>,
+) -> bool {
+    facts.less_or_equal.iter().any(|(small, large)| {
+        *small == x
+            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::UDiv, n, d)
+                if n == numerator && d == y)
+    })
 }
 
 /// Returns whether `a * b` is `q * d` for a quotient `q` of `x * y / d`, where `(x, y)` are the
