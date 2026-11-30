@@ -1984,6 +1984,12 @@ contract SymbolicFoldedNestedMapping is Test {
         assert(store.getConst(42) == a);
     }
 
+    function checkConcreteOuterKeyAliases(uint256 k1, uint256 k2, uint256 a, uint256 b) public {
+        store.setConst(42, a);
+        store.set(k1, k2, 42, b);
+        assert(store.getConst(42) == a);
+    }
+
     function checkCheatcodeLoadAliases(uint256 k1, uint256 k2, uint256 id, uint256 b) public {
         require(b != 0);
         bytes32 slot = store.constEntrySlot(id);
@@ -2025,23 +2031,26 @@ contract SymbolicFoldedNestedMapping is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 8 tests for test/SymbolicFoldedNestedMapping.t.sol:SymbolicFoldedNestedMapping
+Ran 9 tests for test/SymbolicFoldedNestedMapping.t.sol:SymbolicFoldedNestedMapping
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkAlias(uint256,uint256,uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkCheatcodeLoadAliases(uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkCheatcodeLoadDisjoint(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkConcreteOuterKeyAliases(uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkConcreteOuterKeyDisjoint(uint256,uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkOtherKeyKeepsValue(uint256,uint256,uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkReadBeforeWrite(uint256,uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkStructMemberAliases(uint256,uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkStructMemberDisjoint(uint256,uint256,uint256,uint256,uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
 
-// A constant mapping root is only searched in variables that nest a mapping three levels deep, and
-// ERC-7201 namespace roots are skipped, so high pushed bases in contracts with two-level mappings
-// or namespaces do not exhaust the nested folded-slot budget even with many project literals.
+// A constant mapping root is only searched when it is compared with a written key under another
+// root, only in variables that nest a mapping three levels deep, and ERC-7201 namespace roots are
+// skipped, so high pushed bases in contracts with two-level mappings, namespaces, or unused
+// three-level mappings do not exhaust the nested folded-slot budget even with many project
+// literals.
 #[forgetest_init]
 fn symbolic_mapping_root_resolution_skips_non_matching_layouts(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_mapping_root_resolution_skips_non_matching_layouts");
@@ -2124,9 +2133,35 @@ contract ThreeLevelWithNamespace {
     }
 }
 
+contract UnusedThreeLevelAndDiamond {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    mapping(uint256 => uint256) other;
+    bytes32 private constant DIAMOND_SLOT =
+        0x5555555555555555555555555555555555555555555555555555555555555555;
+
+    function setDiamond(uint256 k, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function setOther(uint256 k, uint256 v) external {
+        other[k] = v;
+    }
+
+    function getDiamond(uint256 k) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+}
+
 contract SymbolicBudgetSafeMappingRoots {
     TwoLevelAndDiamond twoLevel = new TwoLevelAndDiamond();
     ThreeLevelWithNamespace namespaced = new ThreeLevelWithNamespace();
+    UnusedThreeLevelAndDiamond unusedThreeLevel = new UnusedThreeLevelAndDiamond();
 
     function checkDiamondAgainstThreeLevelInTwoLevelContract(
         uint256 k,
@@ -2153,6 +2188,12 @@ contract SymbolicBudgetSafeMappingRoots {
         namespaced.set(k1, k2, id, b);
         assert(namespaced.getNamespaced(k) == a);
     }
+
+    function checkDiamondNextToUnusedThreeLevel(uint256 k, uint256 a, uint256 b) public {
+        unusedThreeLevel.setDiamond(k, a);
+        unusedThreeLevel.setOther(k, b);
+        assert(unusedThreeLevel.getDiamond(k) == a);
+    }
 }
 "#,
     );
@@ -2166,10 +2207,11 @@ contract SymbolicBudgetSafeMappingRoots {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicBudgetSafeMappingRoots.t.sol:SymbolicBudgetSafeMappingRoots
+Ran 3 tests for test/SymbolicBudgetSafeMappingRoots.t.sol:SymbolicBudgetSafeMappingRoots
 [PASS] checkDiamondAgainstThreeLevelInTwoLevelContract(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkDiamondNextToUnusedThreeLevel(uint256,uint256,uint256) ([METRICS])
 [PASS] checkNestedErc7201AgainstThreeLevelWithManyLiterals(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

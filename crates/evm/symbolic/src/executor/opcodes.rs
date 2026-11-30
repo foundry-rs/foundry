@@ -1011,7 +1011,7 @@ impl SymbolicExecutor {
             opcode::SLOAD => {
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                self.resolve_folded_slot(&key);
+                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1050,7 +1050,7 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                self.resolve_folded_slot(&key);
+                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1717,19 +1717,43 @@ impl SymbolicExecutor {
         Ok(StepOutcome::Revert)
     }
 
-    /// Registers the preimage of a folded nested mapping entry that an accessed storage key uses,
-    /// either as the constant key itself or as the constant root of its mapping chain, such as the
-    /// folded `C = values[7][9]` in `values[7][9][id] = keccak(id . C)`.
-    pub(super) fn resolve_folded_slot(&mut self, key: &SymExpr) {
-        let (slot, mapping_root) = match key.as_const() {
-            Some(slot) => (slot, false),
-            None => {
-                let Some(root) = key.storage_mapping_root(&mut self.cx) else { return };
-                (root, true)
-            }
-        };
-        if !self.folded_slots.resolve_nested(&mut self.cx, slot, mapping_root, self.deadline) {
+    /// Registers the preimage of a folded nested mapping entry that comparing `key` with the
+    /// storage written in `world`, to `address` when given, needs: a constant `key` itself, and a
+    /// constant chain root two mapping levels shallower than the chain it is compared with, such as
+    /// the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)` against a write to
+    /// `values[k1][k2][id]`.
+    pub(super) fn resolve_folded_slot(
+        &mut self,
+        world: &SymbolicWorld,
+        address: Option<Address>,
+        key: &SymExpr,
+    ) {
+        if let Some(slot) = key.as_const()
+            && !self.folded_slots.resolve_nested(&mut self.cx, slot, false, self.deadline)
+        {
             self.defer_incomplete("folded mapping slot search incomplete");
+            return;
+        }
+        let Some((root, depth)) = key.storage_mapping_root(&mut self.cx) else { return };
+        // The search only finds roots folded from two mapping levels, as level-one roots are
+        // registered up front, so only chains two levels apart can alias through one.
+        let mut roots = Vec::new();
+        for write in world.written_storage_keys(address) {
+            if let Some((write_root, write_depth)) = write.storage_mapping_root(&mut self.cx)
+                && write_root != root
+                && write_depth.abs_diff(depth) == 2
+            {
+                let shallow = if write_depth < depth { write_root } else { root };
+                if !roots.contains(&shallow) {
+                    roots.push(shallow);
+                }
+            }
+        }
+        for root in roots {
+            if !self.folded_slots.resolve_nested(&mut self.cx, root, true, self.deadline) {
+                self.defer_incomplete("folded mapping slot search incomplete");
+                return;
+            }
         }
     }
 }

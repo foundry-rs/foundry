@@ -9,12 +9,12 @@
 //! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
 //! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
 //! the literals and immediates, so it is searched only when the run accesses a large constant slot
-//! that the contract's code pushes, or a mapping entry rooted at one, as `values[7][9][id]` is at
-//! the folded `values[7][9]`, and only the match is recorded. A registered preimage is a
-//! real one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967
-//! and ERC-7201 roots, stay fixed slots. Each contract skips its own ERC-7201 namespace members. An
-//! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
-//! still be searched.
+//! that the contract's code pushes, or compares a mapping entry rooted at one, as
+//! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
+//! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
+//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. Each contract
+//! skips its own ERC-7201 namespace members. An explicit Solidity layout base can be chosen to
+//! coincide with a folded mapping entry and must still be searched.
 
 use super::*;
 use foundry_common::{
@@ -127,7 +127,7 @@ impl FoldedSlots {
     /// whose code pushes `slot`. The code, not the storage account, decides the layout, so this
     /// also covers a proxy that delegates to the contract. Each constant slot is searched once, so
     /// a run that never accesses such a slot pays nothing for the key product. A `mapping_root`
-    /// slot, the constant root of an accessed mapping chain, is only searched in variables whose
+    /// slot, the constant root of a compared mapping chain, is only searched in variables whose
     /// nested level holds a mapping.
     pub(crate) fn resolve_nested(
         &mut self,

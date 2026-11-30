@@ -212,10 +212,11 @@ impl SymExpr {
         }
     }
 
-    /// Returns the constant root slot of the mapping chain of a storage key, such as `C` in
-    /// `keccak(id . C) + 1`.
-    pub(crate) fn storage_mapping_root(&self, cx: &mut SymCx) -> Option<U256> {
-        storage_mapping_slot_words(cx, self).last().and_then(Self::as_const)
+    /// Returns the constant root slot of the mapping chain of a storage key and the chain's number
+    /// of mapping levels, such as `C` and one for `keccak(id . C) + 1`.
+    pub(crate) fn storage_mapping_root(&self, cx: &mut SymCx) -> Option<(U256, usize)> {
+        let words = storage_mapping_slot_words(cx, self);
+        Some((words.last()?.as_const()?, words.len()))
     }
 }
 
@@ -284,7 +285,7 @@ fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
 fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
     entry
         .storage_mapping_root(cx)
-        .is_some_and(|root| slot.abs_diff(root) < U256::ONE << STORAGE_LAYOUT_OFFSET_BITS)
+        .is_some_and(|(root, _)| slot.abs_diff(root) < U256::ONE << STORAGE_LAYOUT_OFFSET_BITS)
 }
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
