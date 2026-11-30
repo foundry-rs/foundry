@@ -1638,6 +1638,92 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
+    prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
+    prj.add_test(
+        "b/Same.t.sol",
+        "contract Same { uint n; function testGas() public { n = 1; } function testUnique() public {} }",
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"Same:testUnique() (gas: [..])
+test/a/Same.t.sol:Same:testGas() (gas: [..])
+test/b/Same.t.sol:Same:testGas() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--check", "--match-path", "test/a/Same.t.sol"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff", "--match-path", "test/a/Same.t.sol"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ test/a/Same.t.sol:Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+
+    cmd.forge_fuse().args(["snapshot", "--min", "1000", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--snap", "filtered.snap"])
+        .assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join("filtered.snap")),
+        str!["Same:testGas() (gas: [..])"]
+    );
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--check", "filtered.snap"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--diff", "filtered.snap"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+
+    prj.create_file("legacy.snap", "Same:testGas() (gas: 1)\nSame:testGas() (gas: 2)");
+    cmd.forge_fuse().args(["snapshot", "--check", "legacy.snap"]).assert_failure().stderr_eq(str![
+        [r#"
+Error: duplicate entry in snapshot file "legacy.snap" at line 2; regenerate it with `forge snapshot`
+
+"#]
+    ]);
+}
+
+#[cfg(unix)]
+#[forgetest]
+fn snapshot_escapes_newlines_in_paths(prj: _, cmd: _) {
+    prj.add_test("a\nb/Same.t.sol", "contract Same { function testGas() public {} }");
+    prj.add_test(
+        "a%0Ab/Same.t.sol",
+        "contract Same { uint n; function testGas() public { n = 1; } }",
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"test/a%0Ab/Same.t.sol:Same:testGas() (gas: [..])
+test/a%250Ab/Same.t.sol:Same:testGas() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--check", "--match-path", "test/a\nb/Same.t.sol"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff", "--match-path", "test/a%0Ab/Same.t.sol"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ test/a%250Ab/Same.t.sol:Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+}
+
+#[forgetest]
 fn snapshot_expands_invariant_campaign_predicates(prj: _, cmd: _) {
     prj.add_test(
         "InvariantSnapshot.t.sol",
