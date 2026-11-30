@@ -1769,13 +1769,17 @@ impl ConstraintContext {
                     .map_or(mask, |value| value.max.min(mask));
                 Some(WordInterval { min: U256::ZERO, max })
             }
-            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                let left = self.interval_cached(left, intervals, remaining)?;
-                let right = self.interval_cached(right, intervals, remaining)?;
-                Some(WordInterval {
-                    min: left.min.checked_add(right.min)?,
-                    max: left.max.checked_add(right.max)?,
-                })
+            SymExprKind::BinOp(SymBinOp::Add, a, b) => {
+                let left = self.interval_cached(a, intervals, remaining)?;
+                let right = self.interval_cached(b, intervals, remaining)?;
+                // A checked addition's `b <= ~a` guard rules out wrapping even when the operand
+                // ranges allow it, so the sum stays at least the sum of the minimums.
+                let max = match left.max.checked_add(right.max) {
+                    Some(max) => max,
+                    None if self.sum_cannot_wrap(a, b, intervals, remaining) => U256::MAX,
+                    None => return None,
+                };
+                Some(WordInterval { min: left.min.checked_add(right.min)?, max })
             }
             SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) => {
                 let relation =
