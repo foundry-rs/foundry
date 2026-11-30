@@ -1790,12 +1790,8 @@ impl TestResult {
 
     /// Returns the invariant test result.
     pub fn invariant_result(&mut self, kind: TestKind, outcome: InvariantOutcome) {
-        // For optimization mode (Some value), always succeed. For check mode (None), use success.
-        let optimizing =
-            matches!(kind, TestKind::Invariant { optimization_best_value: Some(_), .. });
         self.kind = kind;
-        self.status =
-            if optimizing || outcome.success { TestStatus::Success } else { TestStatus::Failure };
+        self.status = if outcome.success { TestStatus::Success } else { TestStatus::Failure };
         self.fork_block_number = outcome.fork_block_number;
         self.invariant_predicate_results = outcome.predicate_results;
         self.invariant_failure_dir = outcome.failure_dir;
