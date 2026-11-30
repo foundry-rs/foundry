@@ -632,37 +632,38 @@ impl CallArgs {
 
         if trace {
             // Override Config `fork_block_number` (if set) with the CLI block. The local fork is
-            // pinned by number, so resolve hashes and tags such as `safe` to their block number.
-            if let Some(block) = block
-                && !block.is_pending()
-                && !block.is_latest()
-            {
-                config.fork_block_number = Some(match block {
-                    BlockId::Number(BlockNumberOrTag::Number(number)) => number,
-                    _ => {
-                        let fetched = provider
-                            .get_block(block)
-                            .await?
-                            .ok_or_else(|| eyre::eyre!("block {block} not found"))?;
-                        let resolved = block_num_hash(&fetched);
-                        if block.is_hash() {
-                            let canonical =
-                                provider.get_block_by_number(resolved.number.into()).await?;
-                            eyre::ensure!(
-                                canonical.as_ref().map(block_num_hash) == Some(resolved),
-                                "block {} is not canonical; `--trace` forks the canonical chain at block {}",
-                                resolved.hash,
-                                resolved.number,
-                            );
-                        }
-                        resolved.number
-                    }
-                });
+            // pinned by number, so resolve hashes and tags such as `safe` to their block, and
+            // check below that the fork landed on that exact block.
+            let mut resolved_block = None;
+            match block {
+                Some(BlockId::Number(BlockNumberOrTag::Number(number))) => {
+                    config.fork_block_number = Some(number);
+                }
+                Some(block) if !block.is_pending() && !block.is_latest() => {
+                    let fetched = provider
+                        .get_block(block)
+                        .await?
+                        .ok_or_else(|| eyre::eyre!("block {block} not found"))?;
+                    let resolved = block_num_hash(&fetched);
+                    config.fork_block_number = Some(resolved.number);
+                    resolved_block = Some(resolved);
+                }
+                _ => {}
             }
 
             let create2_deployer = evm_opts.create2_deployer;
             let fork_prefetch = evm_opts.fork_prefetch;
             let mut fork = TracingExecutor::<FEN>::get_fork(&mut config, evm_opts).await?;
+            if let Some(resolved) = resolved_block {
+                let forked = fork.block_hash();
+                eyre::ensure!(
+                    forked == Some(resolved.hash),
+                    "block {} at {} is not canonical: the trace fork resolved that height to {}; retry the command",
+                    resolved.hash,
+                    resolved.number,
+                    forked.map_or_else(|| "no block".to_string(), |hash| hash.to_string()),
+                );
+            }
             // Modify settings usually set in eth_call while keeping execution gas bounded.
             fork.evm_env.set_feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK, false);
             fork.evm_env.version.tx_gas_limit_cap = u64::MAX;

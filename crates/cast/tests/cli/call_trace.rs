@@ -2,7 +2,7 @@
 
 use super::*;
 use alloy_primitives::bytes;
-use foundry_test_utils::TestCommand;
+use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_mapping_method};
 
 // https://github.com/foundry-rs/foundry/issues/9476
 #[forgetest]
@@ -1106,15 +1106,13 @@ async fn cast_call_trace_block_hash(cmd: _) {
             .assert_success();
     };
     send(&mut cmd);
-    let old_hash = handle
+    let old_block = handle
         .http_provider()
         .get_block_by_number(BlockNumberOrTag::Latest)
         .await
         .unwrap()
-        .unwrap()
-        .header
-        .hash
-        .to_string();
+        .unwrap();
+    let old_hash = old_block.header.hash.to_string();
     send(&mut cmd);
     for _ in 0..3 {
         api.evm_mine(None).await.unwrap();
@@ -1146,6 +1144,27 @@ Transaction successfully executed.
     let missing = B256::repeat_byte(0x42).to_string();
     cmd.cast_fuse().args(args).args(["--block", &missing]).assert_failure().stderr_eq(str![[r#"
 Error: block hash 0x4242424242424242424242424242424242424242424242424242424242424242 not found
+
+"#]]);
+
+    // A reorg after `--block` was resolved makes the fork see another block at that height.
+    let old_number = format!("{:#x}", old_block.header.number);
+    let reorged = spawn_rpc_proxy_mapping_method(
+        endpoint.clone(),
+        "eth_getBlockByNumber",
+        move |params, mut block| {
+            if params[0] == old_number.as_str() {
+                block["hash"] = B256::repeat_byte(0x88).to_string().into();
+            }
+            block
+        },
+    )
+    .await;
+    cmd.cast_fuse()
+        .args(["call", target, "--trace", "--rpc-url", &reorged, "--block", &old_hash])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: block [..] at 1 is not canonical: the trace fork resolved that height to 0x8888888888888888888888888888888888888888888888888888888888888888; retry the command
 
 "#]]);
 }
