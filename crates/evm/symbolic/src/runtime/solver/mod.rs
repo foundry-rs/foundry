@@ -458,7 +458,7 @@ impl SmtLibSubprocessSolver {
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
         }
-        if product_monotonic_unsat_normalized(&smt_constraints) {
+        if product_monotonic_unsat_normalized(cx, &smt_constraints) {
             trace!("is_sat: monotonic product contradiction");
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
