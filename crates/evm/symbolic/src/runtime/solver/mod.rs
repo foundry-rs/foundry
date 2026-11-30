@@ -128,6 +128,9 @@ pub(crate) struct SmtLibSubprocessSolver {
     replayable_storage: SymbolicVars,
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
+    /// Normalized conjunctions that a branch check deferred because no local witness was found,
+    /// so a repeated check defers again without repeating the search.
+    deferred_groups: HashSet<Vec<SymBoolExpr>>,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     sat_queries: usize,
     model_queries: usize,
@@ -156,6 +159,7 @@ impl SmtLibSubprocessSolver {
             replayable_storage: SymbolicVars::default(),
             normalization_cache: NormalizationCache::default(),
             sat_cache: HashMap::default(),
+            deferred_groups: HashSet::default(),
             model_cache: HashMap::default(),
             sat_queries: 0,
             model_queries: 0,
@@ -198,6 +202,7 @@ impl SmtLibSubprocessSolver {
     pub(crate) fn clear_context_caches(&mut self) {
         self.normalization_cache.clear();
         self.sat_cache.clear();
+        self.deferred_groups.clear();
         self.model_cache.clear();
     }
 
@@ -473,13 +478,16 @@ impl SmtLibSubprocessSolver {
             trace!(result, "is_sat: normalized cache hit");
             return Ok(if *result { BranchFeasibility::Sat } else { BranchFeasibility::Unsat });
         }
-        if self.has_cached_unsat_subset(&cache_key) {
+        // The groups of a split conjunction skip the scans over the cache, which the whole
+        // conjunction already ran, and the branch shortcut, whose last conjunct is the branch.
+        if try_groups && self.has_cached_unsat_subset(&cache_key) {
             self.sat_cache_hits += 1;
             trace!("is_sat: normalized unsat subset cache hit");
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
         }
-        if defer_hard_arith_without_witness
+        if try_groups
+            && defer_hard_arith_without_witness
             && let Some((condition, base)) = constraints.split_last()
             && {
                 let normalized_base =
@@ -508,6 +516,8 @@ impl SmtLibSubprocessSolver {
         if try_groups && !zero_witness && smt_constraints.len() > 1 {
             let groups = independent_constraint_groups(smt_constraints);
             if groups.len() > 1 {
+                self.reserve_query()?;
+                self.queries += 1;
                 let mut feasibility = Ok(BranchFeasibility::Sat);
                 for group in &groups {
                     match self.is_sat_normalized(
@@ -539,8 +549,15 @@ impl SmtLibSubprocessSolver {
             }
         }
 
-        self.reserve_query()?;
-        self.queries += 1;
+        if defer_hard_arith_without_witness && self.deferred_groups.contains(&cache_key) {
+            trace!("is_sat: deferring a conjunction deferred before");
+            return Ok(BranchFeasibility::NeedsSolver);
+        }
+        // A split conjunction reserves one query for all of its groups.
+        if try_groups {
+            self.reserve_query()?;
+            self.queries += 1;
+        }
         let _span = trace_span!(
             "solver_query",
             query_id = self.queries,
@@ -608,6 +625,7 @@ impl SmtLibSubprocessSolver {
             // would leave a nested call incomplete.
             if defer_hard_arith_without_witness && vars <= HARD_ARITH_DEFER_MAX_VARS {
                 trace!("is_sat: deferring hard arithmetic branch without local witness");
+                self.deferred_groups.insert(cache_key);
                 return Ok(BranchFeasibility::NeedsSolver);
             }
         }
