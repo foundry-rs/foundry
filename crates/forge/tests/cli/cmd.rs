@@ -1665,6 +1665,26 @@ test/b/Same.t.sol:Same:testGas() (gas: [..])"#]]
 
 "#]]);
 
+    cmd.forge_fuse().args(["snapshot", "--min", "1000", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--snap", "filtered.snap"])
+        .assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join("filtered.snap")),
+        str!["Same:testGas() (gas: [..])"]
+    );
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--check", "filtered.snap"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--diff", "filtered.snap"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+
     prj.create_file("legacy.snap", "Same:testGas() (gas: 1)\nSame:testGas() (gas: 2)");
     cmd.forge_fuse().args(["snapshot", "--check", "legacy.snap"]).assert_failure().stderr_eq(str![
         [r#"

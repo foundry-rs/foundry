@@ -211,7 +211,11 @@ impl GasSnapshotConfig {
     }
 
     fn apply(&self, outcome: TestOutcome, baseline: &GasSnapshot) -> Vec<GasSnapshotEntry> {
-        let tests = outcome.into_tests().flat_map(expand_invariant_snapshot_entries).collect_vec();
+        let tests = outcome
+            .into_tests()
+            .filter(|test| self.is_in_gas_range(test.gas_used()))
+            .flat_map(expand_invariant_snapshot_entries)
+            .collect_vec();
         let counts =
             tests.iter().map(|test| (test.contract_name(), test.signature.as_str())).counts();
         let mut tests = tests
@@ -240,7 +244,6 @@ impl GasSnapshotConfig {
                     gas_used: test.result.kind.report(),
                 }
             })
-            .filter(|test| self.is_in_gas_range(test.gas_used.gas()))
             .collect_vec();
 
         if self.asc {
