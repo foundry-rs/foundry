@@ -9933,6 +9933,158 @@ contract SymbolicWeightedAverage {
     }
 }
 
+// Aave's WadRayMath and PercentageMath round half up, as `(a * b + half) / unit`, so multiplying
+// or dividing by the unit returns the input, and multiplying by two units doubles it: the offset
+// stays below one unit and the guards rule out wrapping. A multiplier one below the unit, an
+// offset of a whole unit, and an unchecked product or offset that wraps all fail.
+#[forgetest_init]
+fn symbolic_proves_half_up_unit_identity(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_half_up_unit_identity");
+    prj.add_test(
+        "SymbolicHalfUpIdentity.t.sol",
+        r#"
+library WadRayMath {
+    uint256 internal constant WAD = 1e18;
+    uint256 internal constant HALF_WAD = 0.5e18;
+    uint256 internal constant RAY = 1e27;
+    uint256 internal constant HALF_RAY = 0.5e27;
+
+    function wadMul(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly {
+            if iszero(or(iszero(b), iszero(gt(a, div(sub(not(0), HALF_WAD), b))))) {
+                revert(0, 0)
+            }
+            c := div(add(mul(a, b), HALF_WAD), WAD)
+        }
+    }
+
+    function rayMul(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly {
+            if iszero(or(iszero(b), iszero(gt(a, div(sub(not(0), HALF_RAY), b))))) {
+                revert(0, 0)
+            }
+            c := div(add(mul(a, b), HALF_RAY), RAY)
+        }
+    }
+
+    function rayDiv(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly {
+            if or(iszero(b), iszero(iszero(gt(a, div(sub(not(0), div(b, 2)), RAY))))) {
+                revert(0, 0)
+            }
+            c := div(add(mul(a, RAY), div(b, 2)), b)
+        }
+    }
+}
+
+library PercentageMath {
+    uint256 internal constant PERCENTAGE_FACTOR = 1e4;
+    uint256 internal constant HALF_PERCENTAGE_FACTOR = 0.5e4;
+
+    function percentMul(uint256 value, uint256 percentage) internal pure returns (uint256 result) {
+        assembly {
+            if iszero(
+                or(
+                    iszero(percentage),
+                    iszero(gt(value, div(sub(not(0), HALF_PERCENTAGE_FACTOR), percentage)))
+                )
+            ) {
+                revert(0, 0)
+            }
+            result := div(add(mul(value, percentage), HALF_PERCENTAGE_FACTOR), PERCENTAGE_FACTOR)
+        }
+    }
+}
+
+contract SymbolicHalfUpIdentity {
+    function checkRayMulOne(uint256 a) public pure {
+        assert(WadRayMath.rayMul(a, WadRayMath.RAY) == a);
+    }
+
+    function checkWadMulOne(uint256 a) public pure {
+        assert(WadRayMath.wadMul(a, WadRayMath.WAD) == a);
+    }
+
+    function checkRayDivOne(uint256 a) public pure {
+        assert(WadRayMath.rayDiv(a, WadRayMath.RAY) == a);
+    }
+
+    function checkPercentMulFull(uint256 value) public pure {
+        assert(PercentageMath.percentMul(value, PercentageMath.PERCENTAGE_FACTOR) == value);
+    }
+
+    function checkRayMulTwo(uint256 a) public pure {
+        assert(WadRayMath.rayMul(a, 2 * WadRayMath.RAY) == 2 * a);
+    }
+
+    function checkRayMulBelowOne(uint256 a) public pure {
+        assert(WadRayMath.rayMul(a, WadRayMath.RAY - 1) == a);
+    }
+
+    function checkWholeUnitOffset(uint128 x) public pure {
+        assert((uint256(x) * 1e4 + 1e4) / 1e4 == x);
+    }
+
+    function checkWrappingProduct(uint256 x) public pure {
+        unchecked {
+            assert((x * 1e4 + 5000) / 1e4 == x);
+        }
+    }
+
+    function checkWrappingOffset(uint256 x) public pure {
+        require(x <= type(uint256).max / 1e4);
+        unchecked {
+            assert((x * 1e4 + 9999) / 1e4 == x);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicHalfUpIdentity"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkRayMulOne(uint256)",
+            "checkWadMulOne(uint256)",
+            "checkRayDivOne(uint256)",
+            "checkPercentMulFull(uint256)",
+            "checkRayMulTwo(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkRayMulBelowOne(uint256)",
+            "checkWholeUnitOffset(uint128)",
+            "checkWrappingProduct(uint256)",
+            "checkWrappingOffset(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // OpenZeppelin's `VestingWallet` (MIT) vests `total * (t - start) / duration` once
 // `start <= t < start + duration`, so the elapsed time stays at most the duration. A stream with an
 // end time bounds `t - start` by `end - start` the same way. Order guards chain, so
