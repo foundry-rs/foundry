@@ -351,8 +351,8 @@ impl ConstraintContext {
         {
             return Some(false);
         }
-        let mut interval = |expr: &SymExpr| self.interval_cached(expr, intervals, remaining);
         let nonzero = |range: Option<WordInterval>| range.is_some_and(|range| !range.min.is_zero());
+        let mut interval = |expr: &SymExpr| self.interval_cached(expr, intervals, remaining);
         match small.kind() {
             SymExprKind::BinOp(SymBinOp::URem, dividend, divisor) => {
                 if dividend == large {
@@ -380,6 +380,7 @@ impl ConstraintContext {
                 // When `y + z` is nonzero and does not wrap, `x * y / (y + z) <= x`, strictly once
                 // `x` and `z` are nonzero, since `x * y < x * (y + z)`. A wrapped product only
                 // shrinks the dividend. `UDiv` by zero is all ones, so the divisor must be nonzero.
+                // A checked addition's guard rules out the wrap, as in Uniswap V2's `getAmountOut`.
                 if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind()
                     && let SymExprKind::BinOp(SymBinOp::Add, a, b) = divisor.kind()
                     && let Some(other) = [(left, right), (right, left)]
@@ -387,12 +388,13 @@ impl ConstraintContext {
                         .find_map(|(x, y)| (x == large).then_some(y))
                     && let Some(rest) =
                         [(a, b), (b, a)].into_iter().find_map(|(y, z)| (y == other).then_some(z))
-                    && let Some(other) = interval(other)
-                    && let Some(rest) = interval(rest)
-                    && other.max.checked_add(rest.max).is_some()
-                    && nonzero(interval(divisor))
+                    && self.sum_cannot_wrap(other, rest, intervals, remaining)
+                    && nonzero(self.interval_cached(divisor, intervals, remaining))
                 {
-                    return Some(nonzero(interval(large)) && !rest.min.is_zero());
+                    return Some(
+                        nonzero(self.interval_cached(large, intervals, remaining))
+                            && nonzero(self.interval_cached(rest, intervals, remaining)),
+                    );
                 }
                 // Rounding up adds at most `d - 1`, so `(x * y + c) / d <= x` still holds once
                 // `c <= d - 1`; a wrapped product or sum only shrinks the dividend. The quotient is
@@ -737,7 +739,7 @@ impl ConstraintContext {
 
     /// Returns whether `a + b` cannot wrap, from value ranges or a checked addition's `b <= ~a`
     /// guard.
-    fn sum_cannot_wrap(
+    pub(super) fn sum_cannot_wrap(
         &self,
         a: &SymExpr,
         b: &SymExpr,
