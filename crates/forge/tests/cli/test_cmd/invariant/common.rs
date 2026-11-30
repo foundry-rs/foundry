@@ -3278,6 +3278,55 @@ contract InvariantOptimizeNegativeTest is Test {
 "#]]);
 }
 
+// An optimization campaign must still fail when `afterInvariant` reverts.
+#[forgetest_init]
+fn invariant_optimization_after_invariant_failure(prj: _, cmd: _) {
+    prj.add_test(
+        "InvariantOptimizeAfterInvariant.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract OptimizeHandler {
+    int256 public value;
+
+    function increase() external {
+        value += 1;
+    }
+}
+
+contract InvariantOptimizeAfterInvariantTest is Test {
+    OptimizeHandler handler;
+
+    function setUp() public {
+        handler = new OptimizeHandler();
+        targetContract(address(handler));
+    }
+
+    function afterInvariant() public pure {
+        require(false, "afterInvariant failure");
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 3
+    function invariant_optimize_value() public view returns (int256) {
+        return handler.value();
+    }
+}
+"#,
+    );
+
+    cmd.args(["test"]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: afterInvariant failure]
+	[Sequence] (original: [..], shrunk: [..])
+...
+ invariant_optimize_value() (best: [..], runs: 1, calls: 3)
+...
+Encountered a total of 1 failing tests, 0 tests succeeded
+...
+"#]]);
+}
+
 // Test that optimization mode:
 // 1. Evaluates at every prefix regardless of check_interval (finds true max, not just last-call
 //    value)
