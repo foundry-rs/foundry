@@ -228,6 +228,16 @@ async fn can_get_header_by_number() {
     assert_eq!(header.number, block.header.number);
     assert_eq!(header.transactions_root, block.header.transactions_root);
 
+    // `size` and `totalDifficulty` belong to the block, not the header schema.
+    assert_eq!(header.size, None);
+    assert_eq!(header.total_difficulty, None);
+
+    let pending: Option<AnyRpcHeader> =
+        provider.client().request("eth_getHeaderByNumber", ("pending",)).await.unwrap();
+    let pending = pending.unwrap();
+    assert_eq!(pending.size, None);
+    assert_eq!(pending.total_difficulty, None);
+
     let missing: Option<AnyRpcHeader> =
         provider.client().request("eth_getHeaderByNumber", ("0x2",)).await.unwrap();
     assert_eq!(missing, None);
@@ -254,6 +264,8 @@ async fn can_get_header_by_hash() {
     assert_eq!(header.hash, block.header.hash);
     assert_eq!(header.number, block.header.number);
     assert_eq!(header.transactions_root, block.header.transactions_root);
+    assert_eq!(header.size, None);
+    assert_eq!(header.total_difficulty, None);
 
     let missing: Option<AnyRpcHeader> =
         provider.client().request("eth_getHeaderByHash", (B256::ZERO,)).await.unwrap();
@@ -322,7 +334,11 @@ async fn can_get_pending_block() {
 
     let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(100));
 
+    let balance = provider.get_balance(to).await.unwrap();
     let pending = provider.send_transaction(tx.clone()).await.unwrap().register().await.unwrap();
+
+    assert_eq!(provider.get_balance(to).pending().await.unwrap(), balance + U256::from(100));
+    assert_eq!(provider.get_balance(to).await.unwrap(), balance);
 
     let num = provider.get_block_number().await.unwrap();
     assert_eq!(num, 0);
@@ -838,6 +854,10 @@ async fn can_send_raw_tx_sync() {
     let mut encoded = Vec::new();
     tx.eip2718_encode(&mut encoded);
 
+    let trailing = [encoded.as_slice(), &[0xff]].concat();
+    let err = api.send_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
+
     let receipt = api.send_raw_transaction_sync(encoded.into(), None).await.unwrap();
     assert_eq!(receipt.from(), wallets[1].address());
     assert_eq!(receipt.to(), tx.to());
@@ -999,6 +1019,12 @@ async fn can_get_code_by_hash_from_fork() {
 
     let (api, _) = spawn(NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
     assert_eq!(api.debug_code_by_hash(code_hash, None).await.unwrap(), Some(code));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_code_by_hash_is_none() {
+    let (api, _) = spawn(NodeConfig::test()).await;
+    assert_eq!(api.debug_code_by_hash(B256::random(), None).await.unwrap(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

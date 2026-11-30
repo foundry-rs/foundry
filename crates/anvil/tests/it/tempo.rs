@@ -3093,7 +3093,7 @@ fn fee_payer_service_encoded(tx: &AASigned) -> Bytes {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
     let provider = handle.http_provider();
     let accounts: Vec<Address> = handle.dev_accounts().collect();
     let sender = accounts[0];
@@ -3106,11 +3106,13 @@ async fn test_tempo_sign_raw_transaction_sponsors_transaction() {
     let unsigned =
         sponsorship_requested_transfer(chain_id, gas_price, 0, recipient, amount, None, 0).await;
 
+    let service_encoded = fee_payer_service_encoded(&unsigned);
+    let trailing = [service_encoded.as_ref(), &[0xff]].concat();
+    let err = api.sign_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
+
     let signed_raw = provider
-        .raw_request::<_, Bytes>(
-            "eth_signRawTransaction".into(),
-            (fee_payer_service_encoded(&unsigned),),
-        )
+        .raw_request::<_, Bytes>("eth_signRawTransaction".into(), (service_encoded,))
         .await
         .unwrap();
 
@@ -3155,19 +3157,7 @@ async fn test_tempo_sponsor_without_preference_uses_fallback_fee_tokens() {
         let (api, handle) =
             spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
         let provider = handle.http_provider();
-        let accounts: Vec<Address> = handle.dev_accounts().collect();
-        let sponsor = *accounts.last().unwrap();
-        api.anvil_tempo_create_token(TempoCreateTokenRequest {
-            address: OUSD_ADDRESS,
-            name: "OUSD".into(),
-            symbol: "OUSD".into(),
-            currency: "USD".into(),
-            quote_token: PATH_USD,
-            admin: accounts[0],
-            mint: vec![],
-        })
-        .await
-        .unwrap();
+        let sponsor = handle.dev_accounts().last().unwrap();
         let slot = TipFeeManager::new().user_tokens[sponsor].slot();
         api.anvil_set_storage_at(TIP_FEE_MANAGER_ADDRESS, slot, B256::ZERO).await.unwrap();
         // PathUSD comes first but cannot cover the fee.
