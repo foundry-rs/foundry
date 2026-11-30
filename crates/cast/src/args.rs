@@ -27,7 +27,7 @@ use alloy_rpc_types::BlockId;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::{Client, source_tree::ExportMode};
+use foundry_block_explorers::Client;
 use foundry_cli::{
     json::{print_json_object, print_json_value_or_scalar, print_list, print_scalar, print_tokens},
     opts::RpcOpts,
@@ -1371,7 +1371,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 (Some(dir), false) => {
                     let sources = metadata.source_tree()?;
                     if overwrite {
-                        sources.export_to(&dir, ExportMode::Overwrite)?;
+                        sources.export_in_place(&dir)?;
                     } else {
                         sources.export_missing(&dir)?;
                     }

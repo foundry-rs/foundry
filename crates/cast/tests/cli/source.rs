@@ -6,6 +6,9 @@ use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
 use foundry_test_utils::TestCommand;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 // tests that `cast interface` excludes the constructor
 // <https://github.com/alloy-rs/core/issues/555>
 #[casttest]
@@ -369,9 +372,18 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
     cmd.args(args).assert_success().stdout_eq(format!("{source}\n"));
     let directory = prj.root().join("sources");
     cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
-    let file = directory.join("Example").join("Contract.sol");
+    let parent = directory.join("Example");
+    let file = parent.join("Contract.sol");
     assert_eq!(fs::read_to_string(&file).unwrap(), source);
-    cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
+    #[cfg(unix)]
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    cmd.cast_fuse()
+        .args(args)
+        .arg("-d")
+        .arg(&directory)
+        .assert_success()
+        .stdout_eq("")
+        .stderr_eq("");
 
     let edited = "// local edits\n";
     fs::write(&file, edited).unwrap();
@@ -384,6 +396,8 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
         .stderr_eq(format!("Error: source file already exists: {file:?}\n").raw());
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
     cmd.cast_fuse().args(args).arg("-d").arg(&directory).arg("--overwrite").assert_empty_stdout();
+    #[cfg(unix)]
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), source);
     server.abort();
 }
