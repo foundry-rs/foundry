@@ -2138,10 +2138,7 @@ contract SymbolicCallDepthNoIsolation is CallDepthFrames {}
         "--match-test",
         "check.*AtTheCallDepthLimit",
         "--symbolic-call-targets",
-        // Every nested frame completes a path for each outcome of the deepest call, and the
-        // depth budget spans all 1024 frames.
-        "--symbolic-max-paths",
-        "16384",
+        // The depth budget spans all 1024 frames.
         "--symbolic-max-depth",
         "1000000",
     ]))
@@ -2167,8 +2164,6 @@ Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
         "--symbolic",
         "--match-contract",
         "SymbolicCallDepthNoIsolation",
-        "--symbolic-max-paths",
-        "16384",
         "--symbolic-max-depth",
         "1000000",
     ]))
@@ -2193,8 +2188,6 @@ Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
         "--symbolic",
         "--match-test",
         "checkExpectedRevertOnCreateBeyondDepthLimit",
-        "--symbolic-max-paths",
-        "16384",
         "--symbolic-max-depth",
         "1000000",
     ]))
