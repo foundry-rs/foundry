@@ -655,12 +655,6 @@ impl<'sess> State<'sess, '_> {
     fn same_source_line(&self, a: BytePos, b: BytePos) -> bool {
         self.source_line(a) == self.source_line(b)
     }
-
-    /// Returns `true` if only whitespace precedes `pos` on its source line.
-    fn starts_source_line(&self, pos: BytePos) -> bool {
-        let Some(offset) = pos.0.checked_sub(self.file.start_pos.0) else { return false };
-        self.file.src[..offset as usize].rsplit('\n').next().is_some_and(|l| l.trim().is_empty())
-    }
 }
 
 /// Comment-related methods.
@@ -676,11 +670,11 @@ impl<'sess> State<'sess, '_> {
             if self.inline_config.is_disabled(cmnt.span) {
                 // The comment is copied verbatim below, which appends it to whatever was printed
                 // last. An isolated comment had a line of its own in the source, so give it that
-                // line back rather than gluing it to the previous statement. The same holds for a
-                // mixed comment that starts its line, such as `/* c */ code; // disable-line`.
-                if cmnt.style.is_isolated()
-                    || (cmnt.style.is_mixed() && self.starts_source_line(cmnt.span.lo()))
-                {
+                // line back rather than gluing it to the previous statement. Anything printed after
+                // a `//` comment also needs a new line, or it becomes part of that comment.
+                let after_line_comment = matches!(self.last_token(), Some(Token::String(s))
+                    if s.lines().last().is_some_and(|l| l.trim_start().starts_with("//")));
+                if cmnt.style.is_isolated() || after_line_comment {
                     self.hardbreak_if_not_bol();
                 } else if cmnt.style.is_trailing() && !self.last_token_is_space() {
                     self.nbsp();
