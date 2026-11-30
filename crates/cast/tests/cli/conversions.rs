@@ -422,7 +422,20 @@ fn from_fixed_point(cmd: _) {
 }
 
 #[casttest]
+fn to_hexdata(cmd: _) {
+    cmd.cast_fuse().args(["to-hexdata", "0xAB:cd:1"]).assert_success().stdout_eq("0xabcd1\n");
+    cmd.cast_fuse().args(["to-hexdata", "0x01:zz"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 01zz
+
+"#]]);
+}
+
+#[casttest]
 fn concat_hex(cmd: _) {
+    cmd.cast_fuse().args(["concat-hex", "0x01", "zz"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 01zz
+
+"#]]);
     cmd.cast_fuse().args(["concat-hex", "0x00", "0x01"]).assert_success().stdout_eq("0x0001\n");
     cmd.cast_fuse().args(["concat-hex", "1", "2"]).assert_success().stdout_eq("0x12\n");
 }

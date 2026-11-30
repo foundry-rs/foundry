@@ -198,6 +198,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 itertools::Either::Right(data.iter().map(String::as_str))
             };
             let out = values.map(strip_0x).collect::<String>();
+            eyre::ensure!(hex::check_raw(&out), "invalid hex data: {out}");
             print_scalar(format!("0x{out}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromBin) => {
@@ -210,6 +211,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
                 s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
             };
+            eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
