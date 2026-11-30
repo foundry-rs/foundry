@@ -286,15 +286,54 @@ impl SmtLibSubprocessSolver {
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
     ) -> Result<SymbolicModel, SymbolicError> {
+        self.model_queries += 1;
         // Local witnesses may decide the feasibility of gas-dependent branches, but a model assigns
         // `gasleft()` a concrete value the engine cannot replay faithfully, so fail closed here.
         if constraints.iter().any(SymBoolExpr::contains_gasleft) {
             return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
         }
-        self.model_queries += 1;
-        let smt_constraints =
+        // A model of groups over disjoint variables is the union of their models. A group that
+        // zeros satisfy keeps them, as a model of the whole conjunction would. The union is
+        // checked against `constraints`, and a miss asks for a model of the whole conjunction.
+        let normalized =
             normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
-        let cache_key = smt_constraints.clone();
+        let groups = independent_constraint_groups(&normalized);
+        if groups.len() > 1 {
+            let mut model = SymbolicModel::default();
+            for group in &groups {
+                if eval_model_constraints(group, &SymbolicModel::default()) {
+                    // Name each variable, as a solver model does, so replay sets it.
+                    let mut vars = SymbolicVars::default();
+                    for constraint in group {
+                        constraint.collect_eval_vars(&mut vars);
+                    }
+                    model.extend(vars.into_iter().map(|var| (var, U256::ZERO)));
+                } else {
+                    match self.model_normalized(cx, group, group) {
+                        Ok(assignments) => model.extend(assignments),
+                        // A group can miss a concrete witness (e.g. for an opaque Keccak) that
+                        // the bounded search over the original constraints would find.
+                        Err(SymbolicError::Solver(_) | SymbolicError::SolverUnknown) => {
+                            return self.model_normalized(cx, constraints, &normalized);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if eval_model_constraints(constraints, &model) {
+                return Ok(model);
+            }
+        }
+        self.model_normalized(cx, constraints, &normalized)
+    }
+
+    fn model_normalized(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+    ) -> Result<SymbolicModel, SymbolicError> {
+        let cache_key = smt_constraints.to_vec();
 
         if self.sat_cache.get(&cache_key) == Some(&false) {
             self.model_cache.remove(&cache_key);
@@ -347,14 +386,14 @@ impl SmtLibSubprocessSolver {
                 }
             }
         }
-        if let Some(model) = fallback_single_var_model(&smt_constraints)
+        if let Some(model) = fallback_single_var_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key.clone(), true);
             self.cache_model_result(cache_key, model.clone());
             return Ok(model);
         }
-        if let Some(model) = fallback_bounded_model(&smt_constraints)
+        if let Some(model) = fallback_bounded_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key.clone(), true);
@@ -363,7 +402,7 @@ impl SmtLibSubprocessSolver {
         }
         if let Some(model) = checked_mul_guard_branch_model(
             cx,
-            &smt_constraints,
+            smt_constraints,
             constraints,
             &self.replayable_storage,
         ) {
@@ -371,9 +410,9 @@ impl SmtLibSubprocessSolver {
             self.cache_sat_result(cache_key.clone(), true);
             return Ok(model);
         }
-        if hard_arith_fallback_first_vars(cx, &smt_constraints).is_some()
+        if hard_arith_fallback_first_vars(cx, smt_constraints).is_some()
             && let Some(model) =
-                validated_hard_arith_fallback_model(cx, &smt_constraints, constraints)
+                validated_hard_arith_fallback_model(cx, smt_constraints, constraints)
         {
             self.heuristic_witnesses += 1;
             trace!("model: validated hard arithmetic fallback model before solver");
@@ -381,7 +420,7 @@ impl SmtLibSubprocessSolver {
             self.cache_model_result(cache_key, model.clone());
             return Ok(model);
         }
-        let output = self.query_normalized(cx, &smt_constraints, true, constraints)?;
+        let output = self.query_normalized(cx, smt_constraints, true, constraints)?;
         let mut lines = output.lines();
         match lines.next().unwrap_or_default().trim() {
             "sat" => {
@@ -400,6 +439,15 @@ impl SmtLibSubprocessSolver {
         }
     }
 
+    /// Decides the normalized groups of `constraints` that share no variable one at a time.
+    ///
+    /// Normalization rewrites each conjunct with the facts of the others, so a branch condition
+    /// that names many words can reduce to a comparison over a few, and the groups are taken
+    /// after it. The normalized conjunction is equivalent to `constraints`, and the solver sees
+    /// hashes as free symbols, so the conjunction is satisfiable exactly when each group is.
+    /// Each group then meets the caches, the local witnesses, and the solver on its own: a
+    /// branch reuses the cached result of the groups it leaves unchanged, and a witness for one
+    /// group no longer has to satisfy another group's conjuncts.
     fn is_sat_inner(
         &mut self,
         cx: &mut SymCx,
@@ -407,9 +455,19 @@ impl SmtLibSubprocessSolver {
         defer_hard_arith_without_witness: bool,
     ) -> Result<BranchFeasibility, SymbolicError> {
         self.sat_queries += 1;
-        let smt_constraints =
-            normalize_sat_constraints(cx, constraints, &mut self.normalization_cache);
-        let cache_key = smt_constraints.clone();
+        let normalized = normalize_sat_constraints(cx, constraints, &mut self.normalization_cache);
+        self.is_sat_normalized(cx, constraints, &normalized, defer_hard_arith_without_witness, true)
+    }
+
+    fn is_sat_normalized(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+        defer_hard_arith_without_witness: bool,
+        try_groups: bool,
+    ) -> Result<BranchFeasibility, SymbolicError> {
+        let cache_key = smt_constraints.to_vec();
         if let Some(result) = self.sat_cache.get(&cache_key) {
             self.sat_cache_hits += 1;
             trace!(result, "is_sat: normalized cache hit");
@@ -443,6 +501,44 @@ impl SmtLibSubprocessSolver {
             return Ok(BranchFeasibility::Sat);
         }
 
+        let zero_witness = !constraints.is_empty()
+            && eval_model_constraints(constraints, &SymbolicModel::default())
+            && !constraints.iter().any(SymBoolExpr::contains_gasleft);
+        // Keep a single query for a whole path witnessed by zeros, including ABI width bounds.
+        if try_groups && !zero_witness && smt_constraints.len() > 1 {
+            let groups = independent_constraint_groups(smt_constraints);
+            if groups.len() > 1 {
+                let mut feasibility = Ok(BranchFeasibility::Sat);
+                for group in &groups {
+                    match self.is_sat_normalized(
+                        cx,
+                        group,
+                        group,
+                        defer_hard_arith_without_witness,
+                        false,
+                    ) {
+                        Ok(BranchFeasibility::Unsat) => {
+                            self.cache_sat_result(cache_key, false);
+                            return Ok(BranchFeasibility::Unsat);
+                        }
+                        Ok(BranchFeasibility::NeedsSolver) if feasibility.is_ok() => {
+                            feasibility = Ok(BranchFeasibility::NeedsSolver);
+                        }
+                        // A later group can still prove the conjunction unsatisfiable.
+                        Err(SymbolicError::SolverUnknown) => {
+                            feasibility = Err(SymbolicError::SolverUnknown)
+                        }
+                        Err(err) => return Err(err),
+                        Ok(_) => {}
+                    }
+                }
+                if matches!(feasibility, Ok(BranchFeasibility::Sat)) {
+                    self.cache_sat_result(cache_key, true);
+                }
+                return feasibility;
+            }
+        }
+
         self.reserve_query()?;
         self.queries += 1;
         let _span = trace_span!(
@@ -453,12 +549,12 @@ impl SmtLibSubprocessSolver {
         )
         .entered();
         trace!(query_id = self.queries, constraint_count = constraints.len(), "solver is_sat");
-        if constraints_are_directly_unsat(cx, &smt_constraints) {
+        if constraints_are_directly_unsat(cx, smt_constraints) {
             trace!("is_sat: direct contradiction");
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
         }
-        if product_monotonic_unsat_normalized(cx, &smt_constraints) {
+        if product_monotonic_unsat_normalized(cx, smt_constraints) {
             trace!("is_sat: monotonic product contradiction");
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
@@ -472,20 +568,17 @@ impl SmtLibSubprocessSolver {
             }
             return Ok(if sat { BranchFeasibility::Sat } else { BranchFeasibility::Unsat });
         }
-        if !constraints.is_empty()
-            && eval_model_constraints(constraints, &SymbolicModel::default())
-            && !constraints.iter().any(SymBoolExpr::contains_gasleft)
-        {
+        if zero_witness {
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
-        if let Some(model) = fallback_single_var_model(&smt_constraints)
+        if let Some(model) = fallback_single_var_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
-        if let Some(model) = fallback_bounded_model(&smt_constraints)
+        if let Some(model) = fallback_bounded_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key, true);
@@ -493,7 +586,7 @@ impl SmtLibSubprocessSolver {
         }
         if checked_mul_guard_branch_model(
             cx,
-            &smt_constraints,
+            smt_constraints,
             constraints,
             &self.replayable_storage,
         )
@@ -503,8 +596,8 @@ impl SmtLibSubprocessSolver {
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
-        if let Some(vars) = hard_arith_fallback_first_vars(cx, &smt_constraints) {
-            if validated_hard_arith_fallback_model(cx, &smt_constraints, constraints).is_some() {
+        if let Some(vars) = hard_arith_fallback_first_vars(cx, smt_constraints) {
+            if validated_hard_arith_fallback_model(cx, smt_constraints, constraints).is_some() {
                 self.heuristic_witnesses += 1;
                 trace!("is_sat: validated hard arithmetic fallback model before solver");
                 self.cache_sat_result(cache_key, true);
@@ -518,7 +611,7 @@ impl SmtLibSubprocessSolver {
                 return Ok(BranchFeasibility::NeedsSolver);
             }
         }
-        let output = self.query_normalized(cx, &smt_constraints, false, constraints)?;
+        let output = self.query_normalized(cx, smt_constraints, false, constraints)?;
         match output.lines().next().unwrap_or_default().trim() {
             "sat" => {
                 self.cache_sat_result(cache_key, true);
@@ -675,6 +768,45 @@ where
         }
         alloy_primitives::map::Entry::Vacant(_) => {}
     }
+}
+
+/// Splits `constraints` into groups that share no variable, each in the given order. A group
+/// keeps each hash with its input variables.
+fn independent_constraint_groups(constraints: &[SymBoolExpr]) -> Vec<Vec<SymBoolExpr>> {
+    const fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+
+    let mut parent = (0..constraints.len()).collect::<Vec<_>>();
+    let mut first_with_var = HashMap::<Symbol, usize>::default();
+    for (index, constraint) in constraints.iter().enumerate() {
+        let mut vars = SymbolicVars::default();
+        constraint.collect_vars(&mut vars);
+        for var in vars {
+            let Some(&first) = first_with_var.get(&var) else {
+                first_with_var.insert(var, index);
+                continue;
+            };
+            let (left, right) = (root(&mut parent, first), root(&mut parent, index));
+            parent[left.max(right)] = left.min(right);
+        }
+    }
+
+    let mut groups = Vec::<Vec<SymBoolExpr>>::new();
+    let mut group_of_root = HashMap::<usize, usize>::default();
+    for (index, constraint) in constraints.iter().enumerate() {
+        let root = root(&mut parent, index);
+        let group = *group_of_root.entry(root).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(constraint.clone());
+    }
+    groups
 }
 
 /// Normalizes satisfiability constraints and removes soundly redundant constraints.
