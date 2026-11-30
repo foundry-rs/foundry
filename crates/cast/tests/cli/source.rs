@@ -172,6 +172,30 @@ contract InterfaceTarget {
     assert_eq!(after, b"sentinel");
 }
 
+#[casttest]
+fn interface_selects_contract_from_requested_source(prj: _, cmd: _) {
+    prj.add_source("Base", "interface Token { function legacy() external; }");
+    prj.add_source(
+        "Derived",
+        r#"
+import {Token as BaseToken} from "./Base.sol";
+interface Other {}
+interface Token is BaseToken { function current() external; }
+"#,
+    );
+
+    cmd.args(["interface", "src/Derived.sol:Token"]).assert_success().stdout_eq(str![[r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.4;
+
+interface Token {
+    function current() external;
+    function legacy() external;
+}
+
+"#]]);
+}
+
 // tests that fetches WETH interface from etherscan
 // <https://etherscan.io/token/0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2>
 #[casttest]
