@@ -484,3 +484,43 @@ fn preflight_error(dir: &Path, path: &str, mode: ExportMode) -> ExportError {
 fn access_mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
+
+#[test]
+fn export_missing_preserves_identical_files_and_preflights_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("B.sol");
+    fs::write(&path, "original").unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let tree = source_tree([("A.sol", "new"), ("B", "original"), ("C.sol", "remote")]);
+    let conflict = dir.path().join("C.sol");
+    fs::write(&conflict, "edited").unwrap();
+    let error = tree.export_missing(dir.path()).unwrap_err();
+    assert!(matches!(error, ExportError::AlreadyExists(path) if path == conflict));
+    assert_eq!(fs::read(&conflict).unwrap(), b"edited");
+    assert!(!dir.path().join("A.sol").exists());
+
+    fs::remove_file(conflict).unwrap();
+    tree.export_missing(dir.path()).unwrap();
+    tree.export_missing(dir.path()).unwrap();
+    assert_eq!(fs::read(dir.path().join("A.sol")).unwrap(), b"new");
+    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn concurrent_identical_exports_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = "contract C {}".repeat(8192);
+    let tree = source_tree([("C.sol", contents.as_str())]);
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                tree.export_missing(dir.path()).unwrap();
+            });
+        }
+    });
+    assert_eq!(fs::read(dir.path().join("C.sol")).unwrap(), contents.as_bytes());
+}

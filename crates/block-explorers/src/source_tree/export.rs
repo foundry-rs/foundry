@@ -7,7 +7,7 @@ use std::{
     fs,
     hash::Hash,
     io::{
-        self,
+        self, BufRead, BufReader,
         ErrorKind::{AlreadyExists, IsADirectory, NotADirectory},
         Write,
     },
@@ -87,20 +87,40 @@ impl SourceTree {
     /// [`Self::write_to`], callers must control the output directory and its ancestors
     /// throughout the export.
     pub fn export_to(&self, dir: &Path, mode: ExportMode) -> Result<(), ExportError> {
+        self.export(dir, mode, false)
+    }
+
+    /// Creates missing sources, leaving byte-identical regular files untouched. A differing
+    /// file found during preflight returns [`ExportError::AlreadyExists`] before any source is
+    /// published. The filesystem and concurrency requirements of [`Self::export_to`] apply.
+    pub fn export_missing(&self, dir: &Path) -> Result<(), ExportError> {
+        self.export(dir, ExportMode::CreateNew, true)
+    }
+
+    fn export(
+        &self,
+        dir: &Path,
+        mode: ExportMode,
+        skip_identical: bool,
+    ) -> Result<(), ExportError> {
         let dir = dir.components().as_path();
-        let paths = self.output_paths();
-        mode.preflight(dir, &paths)?;
+        let entries =
+            self.output_paths().into_iter().zip(self.entries.iter().map(|e| e.contents.as_bytes()));
+        let pending = mode.preflight(dir, entries, skip_identical)?;
         fs::create_dir_all(dir).map_err(ExportError::io(dir))?;
 
         let files = &mut Builder::new();
         #[cfg(unix)]
         files.permissions(fs::Permissions::from_mode(0o666));
-        for (path, entry) in paths.iter().zip(&self.entries) {
-            let destination = dir.join(path);
+        for (path, contents) in pending {
+            let destination = dir.join(&path);
             let io_error = ExportError::io(&destination);
             let Some(parent) = destination.parent() else { continue };
             let (.., existing) =
-                validate_destination(dir, path).map_err(ExportError::at(&destination))?;
+                validate_destination(dir, &path).map_err(ExportError::at(&destination))?;
+            if skip_identical && matches_existing(&destination, existing, contents)? {
+                continue;
+            }
             mode.check_file(&destination, existing)?;
             fs::create_dir_all(parent).map_err(io_error)?;
             // A replacement stays owner-only until persist copies the existing file's permissions.
@@ -110,15 +130,28 @@ impl SourceTree {
                 files.tempfile_in(parent)
             };
             let mut file = file.map_err(io_error)?;
-            file.write_all(entry.contents.as_bytes()).map_err(io_error)?;
-            mode.persist(file, &destination)?;
+            file.write_all(contents).map_err(io_error)?;
+            let result = mode.persist(file, &destination);
+            if skip_identical && matches!(result, Err(ExportError::AlreadyExists(_))) {
+                let (.., winner) =
+                    validate_destination(dir, &path).map_err(ExportError::at(&destination))?;
+                if matches_existing(&destination, winner, contents)? {
+                    continue;
+                }
+            }
+            result?;
         }
         Ok(())
     }
 }
 
 impl ExportMode {
-    fn preflight(self, dir: &Path, paths: &[PathBuf]) -> Result<(), ExportError> {
+    fn preflight<'a>(
+        self,
+        dir: &Path,
+        entries: impl Iterator<Item = (PathBuf, &'a [u8])>,
+        skip_identical: bool,
+    ) -> Result<Vec<(PathBuf, &'a [u8])>, ExportError> {
         // Creating missing directories before `..` could reveal existing destinations.
         if let Some(parent) = dir.ancestors().find(|p| p.ends_with("..")) {
             fs::metadata(parent).map_err(ExportError::at(dir))?;
@@ -131,11 +164,15 @@ impl ExportMode {
         }
 
         let mut staging = HashMap::new();
-        for path in paths {
-            let destination = dir.join(path);
+        let mut pending = Vec::new();
+        for (path, contents) in entries {
+            let destination = dir.join(&path);
             let (directory, suffix, file_type) =
-                validate_destination(dir, path).map_err(ExportError::at(&destination))?;
-            self.check_file(&destination, file_type)?;
+                validate_destination(dir, &path).map_err(ExportError::at(&destination))?;
+            let identical = skip_identical && matches_existing(&destination, file_type, contents)?;
+            if !identical {
+                self.check_file(&destination, file_type)?;
+            }
 
             // Reserve names in a scratch directory on the target filesystem so case and Unicode
             // aliases follow its rules. Multiple spellings of one directory share a scratch tree.
@@ -156,8 +193,11 @@ impl ExportMode {
                     _ => io_error(source),
                 },
             )?;
+            if !identical {
+                pending.push((path, contents));
+            }
         }
-        Ok(())
+        Ok(pending)
     }
 
     fn persist(self, file: NamedTempFile, path: &Path) -> Result<(), ExportError> {
@@ -185,6 +225,28 @@ impl ExportMode {
             Some(_) if self == Self::CreateNew => Err(ExportError::AlreadyExists(path.into())),
             _ => Ok(()),
         }
+    }
+}
+
+fn matches_existing(
+    path: &Path,
+    file_type: Option<fs::FileType>,
+    mut expected: &[u8],
+) -> Result<bool, ExportError> {
+    if !file_type.is_some_and(|ty| ty.is_file()) {
+        return Ok(false);
+    }
+    let io_error = ExportError::io(path);
+    let mut reader = BufReader::new(fs::File::open(path).map_err(io_error)?);
+    loop {
+        let chunk = reader.fill_buf().map_err(io_error)?;
+        if chunk.is_empty() {
+            return Ok(expected.is_empty());
+        }
+        let Some(rest) = expected.strip_prefix(chunk) else { return Ok(false) };
+        expected = rest;
+        let len = chunk.len();
+        reader.consume(len);
     }
 }
 
