@@ -146,7 +146,9 @@ impl ConstraintContext {
     /// if `x * y` wraps. With a nonzero `y + z` that cannot wrap, `x * y / (y + z) <= x`, strictly
     /// for nonzero `x` and `z`. The Euclidean sum `(a / d) * d + a % d` is `a`, so each summand is
     /// at most the other's complement. With a nonzero divisor, `a / d <= (a - 1) / d + 1`, also
-    /// when selected by `a != 0`, and `(x * y + c) / d <= x` once `y <= d` and `c < d`, also with
+    /// when selected by `a != 0`, and `(x * y - 1) / d + 1 <= x` once `y <= d` and `x * y` is
+    /// nonzero or selected away when zero, even if `x * y` wraps. With a nonzero divisor,
+    /// `(x * y + c) / d <= x` once `y <= d` and `c < d`, also with
     /// `x * y` rounded down to a multiple `(x * y / t) * t` and with `x` replaced by a factor
     /// proved at most `x`.
     /// Another conjunct's cross-multiplied `x * k <= y * l` also decides `x <= y` once `k` is
@@ -230,6 +232,25 @@ impl ConstraintContext {
         if let SymExprKind::Not(base) = large.kind()
             && (euclidean_sum_dividend(base, small).is_some()
                 || self.shares_whole(base, small, None, intervals, remaining).is_some())
+        {
+            return Some(false);
+        }
+        // `ceil(x * y / d) <= x` for `y <= d`, as for Balancer's `mulUp` fee on an amount. A
+        // nonzero `p = x * y` is at most `x * d` over the integers, a wrapped product only shrinks,
+        // so `(p - 1) / d + 1 <= x`. The product must be nonzero, or selected away when zero:
+        // `ceil_div_operands` only accepts an `Ite` that selects zero for a zero product.
+        if let Some((product, divisor)) = ceil_div_operands(small)
+            && let SymExprKind::BinOp(SymBinOp::Mul, left, right) = product.kind()
+            && let Some(factor) =
+                (left == large).then_some(right).or((right == large).then_some(left))
+            && (matches!(small.kind(), SymExprKind::Ite(..))
+                || self
+                    .interval_cached(product, intervals, remaining)
+                    .is_some_and(|range| !range.min.is_zero()))
+            && self
+                .interval_cached(divisor, intervals, remaining)
+                .is_some_and(|range| !range.min.is_zero())
+            && self.factor_within_divisor(factor, divisor, intervals, remaining)
         {
             return Some(false);
         }
