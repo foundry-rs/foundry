@@ -38,7 +38,7 @@ use crate::cmd::{
 use alloy_ens::NameOrAddress;
 use alloy_primitives::{Address, B256, Selector, U256};
 use alloy_rpc_types::BlockId;
-use clap::{ArgAction, Parser, Subcommand, ValueHint};
+use clap::{ArgAction, ArgGroup, Parser, Subcommand, ValueHint};
 use eyre::Result;
 use foundry_cli::opts::{EtherscanOpts, GlobalArgs, RpcOpts};
 use foundry_common::version::{LONG_VERSION, SHORT_VERSION};
@@ -883,7 +883,10 @@ pub enum QuerySubcommand {
     },
 
     /// Compute the contract address from a given nonce and deployer address.
-    #[command(visible_alias = "ca")]
+    #[command(
+        visible_alias = "ca",
+        group(ArgGroup::new("create2_code").args(["init_code", "init_code_hash"]))
+    )]
     ComputeAddress {
         /// The deployer address.
         address: Option<Address>,
@@ -898,7 +901,7 @@ pub enum QuerySubcommand {
         nonce: Option<u64>,
 
         /// The salt for CREATE2 address computation.
-        #[arg(long, conflicts_with = "nonce")]
+        #[arg(long, conflicts_with = "nonce", requires = "create2_code")]
         salt: Option<B256>,
 
         /// The init code for CREATE2 address computation.
@@ -1611,6 +1614,20 @@ mod tests {
             }
             _ => unreachable!(),
         };
+    }
+
+    #[test]
+    fn compute_address_salt_requires_init_code() {
+        let hash = B256::ZERO.to_string();
+        let parse = |code: &[&str]| {
+            let args =
+                ["foundry-cli", "compute-address", "0x0000000000000000000000000000000000000000"];
+            Cast::try_parse_from(args.iter().chain(&["--salt", &hash]).chain(code))
+        };
+        let err = parse(&[]).err().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        parse(&["--init-code", "0x00"]).unwrap();
+        parse(&["--init-code-hash", &hash]).unwrap();
     }
 
     // <https://github.com/foundry-rs/book/issues/1019>
