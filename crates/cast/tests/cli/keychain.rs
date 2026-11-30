@@ -410,6 +410,106 @@ Error: AccountKeychain transaction must be signed by root account 0x3C44CdDdB6a9
 "#]]);
 }
 
+// `policy add-call` merges into the scope read from `--root-account`, so a signer for another root
+// must not install that scope on its own copy of the key.
+#[casttest]
+async fn keychain_policy_add_call_rejects_signer_for_other_root(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let root3_scopes = json!([{ "target": path_usd, "selectors": ["transfer(address,uint256)"] }]);
+    let root1_scopes = json!([{ "target": accounts::ADDR3 }]);
+
+    for (pk, scopes) in [(accounts::PK3, &root3_scopes), (accounts::PK1, &root1_scopes)] {
+        cmd.cast_fuse()
+            .args([
+                "keychain",
+                "authorize",
+                accounts::ADDR2,
+                "--scopes",
+                &scopes.to_string(),
+                "--private-key",
+                pk,
+                "--rpc-url",
+                &rpc,
+            ])
+            .assert_success();
+    }
+
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "policy",
+            "add-call",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR3,
+            "--target",
+            &path_usd,
+            "--selector",
+            "approve(address,uint256)",
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: AccountKeychain transaction must be signed by root account 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC; resolved signer is 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+
+"#]]);
+
+    // The root signer must still match a requested `--from`.
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "policy",
+            "add-call",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR3,
+            "--target",
+            &path_usd,
+            "--selector",
+            "approve(address,uint256)",
+            "--private-key",
+            accounts::PK3,
+            "--from",
+            accounts::ADDR1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: AccountKeychain transaction must be signed by root account 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266; resolved signer is 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
+
+"#]]);
+
+    let output = cmd
+        .cast_fuse()
+        .args([
+            "keychain",
+            "inspect",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR1,
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let parsed: serde_json::Value = parse_json(output.trim()).unwrap();
+    let scopes = parsed["data"]["allowed_calls"]["scopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1, "root 1 scopes changed: {output}");
+    assert_eq!(
+        scopes[0]["target"].as_str().map(str::to_lowercase),
+        Some(accounts::ADDR3.to_lowercase()),
+        "root 1 scopes changed: {output}"
+    );
+}
+
 #[casttest]
 async fn keychain_rejects_remote_sponsor_instead_of_ignoring_it(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
