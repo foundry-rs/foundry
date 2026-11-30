@@ -34,6 +34,7 @@ mod fork_prefetch;
 mod fork_state_by_number;
 mod fuzz;
 mod halts;
+mod internal_calls;
 mod invariant;
 mod logs;
 mod mutation;
@@ -1566,6 +1567,73 @@ fn test_json_trace_depth_removes_nested_nodes(prj: _, cmd: _) {
         assert_eq!(arena.len(), 1);
         assert!(arena[0]["children"].as_array().unwrap().is_empty());
     }
+}
+
+#[forgetest]
+fn json_output_suppresses_successful_traces(prj: _, cmd: _) {
+    prj.add_test(
+        "Mixed.t.sol",
+        r#"
+contract MixedTest {
+    function test_Pass() public pure {}
+
+    function test_Reverts() public pure {
+        require(false, "boom");
+    }
+}
+"#,
+    );
+    let traces = |results: &serde_json::Value, test: &str| {
+        results["test/Mixed.t.sol:MixedTest"]["test_results"][test]["traces"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    // Without `-s`, passing tests keep their traces.
+    let output = cmd.args(["test", "-vvv", "--json"]).assert_failure().get_output().stdout.clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_ne!(traces(&results, "test_Pass()"), 0);
+
+    // With `-s`, only failing tests keep their traces.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "-vvv", "--json", "-s"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    assert_ne!(traces(&results, "test_Reverts()"), 0);
+
+    let json_path = prj.root().join("results.json");
+    cmd.forge_fuse().args(["test", "-vvv", "-s", "--json-file"]).arg(&json_path).assert_failure();
+    let results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    assert_ne!(traces(&results, "test_Reverts()"), 0);
+
+    // With `--debug`, both JSON outputs still suppress traces while the debugger keeps them.
+    let dump_dir = prj.root().join("dump");
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "-vvv", "-s", "--json", "--mt", "test_Pass", "--debug", "--dump"])
+        .arg(&dump_dir)
+        .arg("--json-file")
+        .arg(&json_path)
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    let results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    let dump: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dump_dir.join("trace.json")).unwrap()).unwrap();
+    assert_ne!(dump, serde_json::Value::Null);
 }
 
 #[forgetest]
@@ -9590,4 +9658,21 @@ contract SecretTest {
 "#]]
         .is_json(),
     );
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_cli_flags(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testDefault() public view { require(vm.verbosity() == 0); }
+            function testVerbose() public view { require(vm.verbosity() == 3); }
+        }
+    "#,
+    );
+    cmd.args(["test", "--match-test", "testDefault"]).assert_success();
+    cmd.forge_fuse().args(["test", "-vvv", "--match-test", "testVerbose"]).assert_success();
 }

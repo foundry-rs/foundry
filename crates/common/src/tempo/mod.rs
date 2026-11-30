@@ -459,6 +459,32 @@ fn infer_fee_token_from_tip20_calls(
     target.is_tip20().then_some((target, spent))
 }
 
+/// Returns whether `calls` set their sender's fee token preference in the FeeManager, which the
+/// fee token of the sender's later transactions is resolved from.
+pub fn sets_user_fee_token(calls: &[(TxKind, &[u8])]) -> bool {
+    calls.iter().any(|(to, input)| {
+        *to == TxKind::Call(TIP_FEE_MANAGER_ADDRESS)
+            && input.starts_with(&IFeeManager::setUserTokenCall::SELECTOR)
+    })
+}
+
+/// Returns the TIP-20 the protocol infers as fee token from the calls of `tx`, sent and paid by
+/// the same account, when it stores none. Foundry pins it only if it covers `tx`'s gas limit and
+/// fees, so those must be set before resolving the fee token of such a request.
+pub fn inferred_fee_token<N>(tx: &N::TransactionRequest) -> Option<Address>
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    let calls = tx.tempo_calls();
+    let from = tx.from();
+    infer_fee_token_from_tip20_calls(&calls, from, from)
+        .or_else(|| {
+            infer_fee_token_from_stablecoin_dex_calls(&calls, tx.has_tempo_call_list(), from, from)
+        })
+        .map(|(token, _)| token)
+}
+
 fn infer_fee_token_from_set_user_token_call(
     calls: &[(TxKind, &[u8])],
     is_aa: bool,
@@ -623,17 +649,7 @@ where
             Some(token) => vec![token],
             None => {
                 // The node caps gas by the token the protocol infers from the calls first.
-                let calls = request.tempo_calls();
-                let inferred = infer_fee_token_from_tip20_calls(&calls, Some(payer), Some(payer))
-                    .or_else(|| {
-                        infer_fee_token_from_stablecoin_dex_calls(
-                            &calls,
-                            request.has_tempo_call_list(),
-                            Some(payer),
-                            Some(payer),
-                        )
-                    })
-                    .map(|(token, _)| token);
+                let inferred = inferred_fee_token::<N>(request);
                 let mut tokens = Vec::from_iter(inferred);
                 tokens.extend(FALLBACK_FEE_TOKENS.into_iter().filter(|t| Some(*t) != inferred));
                 tokens

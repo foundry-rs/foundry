@@ -24,7 +24,10 @@ use foundry_compilers::{
         BytecodeHash, Contract, DebuggingSettings, EvmVersion, Libraries, ModelCheckerSettings,
         ModelCheckerTarget, Optimizer, OptimizerDetails, RevertStrings, Settings, SettingsMetadata,
         Severity,
-        output_selection::{ContractOutputSelection, OutputSelection},
+        output_selection::{
+            BytecodeOutputSelection, ContractOutputSelection, DeployedBytecodeOutputSelection,
+            EvmOutputSelection, OutputSelection,
+        },
         remappings::{RelativeRemapping, Remapping},
         serde_helpers,
     },
@@ -2011,6 +2014,17 @@ pub const STANDALONE_FALLBACK_SECTIONS: &[(&str, &str)] = &[("invariant", "fuzz"
 pub const DEPRECATIONS: &[(&str, &str)] =
     &[("cancun", "evm_version = \"cancun\""), ("deny_warnings", "deny = \"warnings\"")];
 
+/// The compiler outputs that internal call decoding reads: the `functionDebugData` of the creation
+/// and the runtime code.
+pub const INTERNAL_CALL_OUTPUT: [ContractOutputSelection; 2] = [
+    ContractOutputSelection::Evm(EvmOutputSelection::ByteCode(
+        BytecodeOutputSelection::FunctionDebugData,
+    )),
+    ContractOutputSelection::Evm(EvmOutputSelection::DeployedByteCode(
+        DeployedBytecodeOutputSelection::FunctionDebugData,
+    )),
+];
+
 impl Config {
     /// The default profile: "default"
     pub const DEFAULT_PROFILE: Profile = Profile::Default;
@@ -2403,11 +2417,16 @@ impl Config {
         if !providers.is_dependency() {
             figment = figment
                 .merge(
-                    Env::prefixed("DAPP_").ignore(Self::DAPP_ENV_IGNORED).global().legacy_labels(),
+                    Env::prefixed("DAPP_")
+                        .ignore(Self::DAPP_ENV_IGNORED)
+                        .ignore_empty(true)
+                        .global()
+                        .legacy_labels(),
                 )
                 .merge(
                     Env::prefixed("DAPP_TEST_")
                         .ignore(Self::DAPP_TEST_ENV_IGNORED)
+                        .ignore_empty(true)
                         .global()
                         .legacy_labels(),
                 )
@@ -2416,8 +2435,12 @@ impl Config {
                 .merge(
                     Env::prefixed("FOUNDRY_")
                         .ignore(Self::FOUNDRY_ENV_IGNORED)
+                        .ignore_empty(true)
                         // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
-                        .filter(|key| key != "CHAIN" || Env::var("FOUNDRY_CHAIN_ID").is_none())
+                        .filter(|key| {
+                            key != "CHAIN"
+                                || Env::var("FOUNDRY_CHAIN_ID").is_none_or(|value| value.is_empty())
+                        })
                         .map(|key| Self::foundry_env_key(key.as_str()).into())
                         .global()
                         .legacy_labels(),
@@ -3540,6 +3563,19 @@ impl Config {
             CliSettings { extra_args: self.extra_args.clone(), ..Default::default() };
 
         Ok(SolcSettings { settings, cli_settings })
+    }
+
+    /// Requests what internal call decoding reads from the artifacts: the `functionDebugData` of
+    /// the creation and the runtime code, which lists the functions.
+    ///
+    /// The tables are small, but they change the compiler output selection, so the first run
+    /// that needs them compiles the files it runs again.
+    pub fn enable_internal_call_artifacts(&mut self) {
+        for selection in INTERNAL_CALL_OUTPUT {
+            if !self.extra_output.contains(&selection) {
+                self.extra_output.push(selection);
+            }
+        }
     }
 
     /// Enables build infos for a debug run, which reads the compiled sources from them. Unless
@@ -5141,6 +5177,8 @@ mod tests {
             assert_eq!(Config::load().unwrap().chain, Some(Chain::goerli()));
 
             jail.set_env("FOUNDRY_CHAIN", "10");
+            assert_eq!(Config::load().unwrap().chain, Some(Chain::optimism_mainnet()));
+            jail.set_env("FOUNDRY_CHAIN_ID", "");
             assert_eq!(Config::load().unwrap().chain, Some(Chain::optimism_mainnet()));
             jail.set_env("FOUNDRY_CHAIN_ID", "137");
             assert_eq!(Config::load().unwrap().chain, Some(Chain::from_id(137)));
@@ -7830,6 +7868,28 @@ mod tests {
         let mut config = Config { build_info: true, ..Config::default() };
         config.enable_debug_build_info().unwrap();
         assert!(requests_ast(&config));
+    }
+
+    #[test]
+    fn internal_call_artifacts_request_both_function_tables_only() {
+        let requested = |config: &Config| {
+            let settings = config.solc_settings().unwrap().settings;
+            let outputs = &settings.output_selection.as_ref()["*"];
+            (
+                outputs.contains_key(""),
+                outputs["*"].iter().any(|output| output == "evm.bytecode.functionDebugData"),
+                outputs["*"]
+                    .iter()
+                    .any(|output| output == "evm.deployedBytecode.functionDebugData"),
+            )
+        };
+
+        let mut config = Config::default();
+        assert_eq!(requested(&config), (false, false, false));
+        config.enable_internal_call_artifacts();
+        config.enable_internal_call_artifacts();
+        assert_eq!(requested(&config), (false, true, true));
+        assert_eq!(config.extra_output.len(), 2);
     }
 
     #[test]
@@ -11579,5 +11639,175 @@ mod tests {
             err.to_string(),
             "failed to extract foundry config:\nfoundry config error: could not determine project root: permission denied\n"
         );
+    }
+
+    // Empty `FOUNDRY_*` values must not override `foundry.toml` (issue #18153).
+    #[test]
+    fn empty_foundry_env_does_not_override_toml() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                optimizer = true
+                optimizer_runs = 999
+                evm_version = "cancun"
+                src = "contracts"
+                "#,
+            )?;
+
+            // A set-but-empty numeric var used to fall back to the 200 default.
+            jail.set_env("FOUNDRY_OPTIMIZER_RUNS", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.optimizer, Some(true));
+            assert_eq!(config.optimizer_runs, Some(999));
+
+            // A set-but-empty string var used to extract as a unit and fail the load.
+            jail.set_env("FOUNDRY_EVM_VERSION", "");
+            jail.set_env("FOUNDRY_SRC", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.optimizer_runs, Some(999));
+            assert_eq!(config.evm_version, EvmVersion::Cancun);
+            assert_eq!(config.src, PathBuf::from("contracts"));
+
+            Ok(())
+        });
+    }
+
+    // Empty `FOUNDRY_SOLC_VERSION` is read directly and must not replace toml `solc`.
+    #[test]
+    fn empty_foundry_solc_version_keeps_toml_solc() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                solc = "0.8.20"
+                "#,
+            )?;
+
+            jail.set_env("FOUNDRY_SOLC_VERSION", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.solc, Some(SolcReq::Version(Version::new(0, 8, 20))));
+
+            Ok(())
+        });
+    }
+
+    // Empty `DAPP_SOLC_VERSION` is read directly and must not replace toml `solc`.
+    #[test]
+    fn empty_dapp_solc_version_keeps_toml_solc() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                solc = "0.8.20"
+                "#,
+            )?;
+
+            jail.set_env("DAPP_SOLC_VERSION", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.solc, Some(SolcReq::Version(Version::new(0, 8, 20))));
+
+            Ok(())
+        });
+    }
+
+    // Empty values parsed from direct `DAPP_*` reads must not fail the load or override toml.
+    #[test]
+    fn empty_dapp_parsed_env_does_not_fail_load() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                optimizer = true
+                optimizer_runs = 999
+                block_number = 1
+                block_timestamp = 2
+                fork_block_number = 100
+                sender = "0x0000000000000000000000000000000000000001"
+                libraries = ["src/Lib.sol:Lib:0x0000000000000000000000000000000000000002"]
+
+                [fuzz]
+                runs = 64
+
+                [invariant]
+                depth = 15
+                "#,
+            )?;
+
+            let sender = address!("0x0000000000000000000000000000000000000001");
+            let libraries =
+                vec!["src/Lib.sol:Lib:0x0000000000000000000000000000000000000002".to_string()];
+
+            let baseline = Config::load().unwrap();
+            assert_eq!(baseline.optimizer, Some(true));
+            assert_eq!(baseline.optimizer_runs, Some(999));
+            assert_eq!(baseline.block_number, U256::from(1));
+            assert_eq!(baseline.block_timestamp, U256::from(2));
+            assert_eq!(baseline.fork_block_number, Some(100));
+            assert_eq!(baseline.sender, sender);
+            assert_eq!(baseline.fuzz.runs, 64);
+            assert_eq!(baseline.invariant.depth, 15);
+            assert_eq!(baseline.libraries, libraries);
+
+            // Report every empty var in one run so a parse failure does not hide the rest.
+            let mut failures = Vec::new();
+            for env in [
+                "DAPP_BUILD_OPTIMIZE_RUNS",
+                "DAPP_BUILD_OPTIMIZE",
+                "DAPP_TEST_NUMBER",
+                "DAPP_TEST_ADDRESS",
+                "DAPP_FORK_BLOCK",
+                "DAPP_TEST_TIMESTAMP",
+                "DAPP_TEST_FUZZ_RUNS",
+                "DAPP_TEST_DEPTH",
+            ] {
+                jail.clear_env();
+                jail.set_env(env, "");
+                match Config::load() {
+                    Err(err) => failures.push(format!("{env}: {err}")),
+                    Ok(config) => {
+                        let mut mismatched = Vec::new();
+                        if config.optimizer != Some(true) {
+                            mismatched.push(format!("optimizer={:?}", config.optimizer));
+                        }
+                        if config.optimizer_runs != Some(999) {
+                            mismatched.push(format!("optimizer_runs={:?}", config.optimizer_runs));
+                        }
+                        if config.block_number != U256::from(1) {
+                            mismatched.push(format!("block_number={}", config.block_number));
+                        }
+                        if config.block_timestamp != U256::from(2) {
+                            mismatched.push(format!("block_timestamp={}", config.block_timestamp));
+                        }
+                        if config.fork_block_number != Some(100) {
+                            mismatched
+                                .push(format!("fork_block_number={:?}", config.fork_block_number));
+                        }
+                        if config.sender != sender {
+                            mismatched.push(format!("sender={:?}", config.sender));
+                        }
+                        if config.fuzz.runs != 64 {
+                            mismatched.push(format!("fuzz.runs={}", config.fuzz.runs));
+                        }
+                        if config.invariant.depth != 15 {
+                            mismatched.push(format!("invariant.depth={}", config.invariant.depth));
+                        }
+                        if config.libraries != libraries {
+                            mismatched.push(format!("libraries={:?}", config.libraries));
+                        }
+                        if !mismatched.is_empty() {
+                            failures.push(format!("{env}: {}", mismatched.join(", ")));
+                        }
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "empty env overrode config:\n{}", failures.join("\n"));
+
+            Ok(())
+        });
     }
 }

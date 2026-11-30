@@ -7807,6 +7807,143 @@ contract RoundedProductTest {
             assert(balances[from] + balances[to] == fromBefore + toBefore);
         }
     }
+
+    function checkExactTickSpacing(uint24 tick, uint24 spacing) external pure {
+        require(spacing > 0);
+        require(tick % spacing == 0);
+        assert(tick / spacing * spacing == tick);
+    }
+
+    // The checked product's overflow guard divides the rounded product by the quotient.
+    function checkExactLot(uint256 amount, uint128 lot) external pure {
+        require(lot != 0);
+        require(amount % lot == 0);
+        assert(amount / lot * lot == amount);
+    }
+
+    function checkExactConstantLot(uint256 amount) external pure {
+        require(amount % 1e6 == 0);
+        assert(amount / 1e6 * 1e6 == amount);
+    }
+
+    function checkExactGranularity(uint256 amount, uint256 granularity) external pure {
+        require(granularity != 0);
+        require(amount % granularity == 0);
+        assert(amount == (amount / granularity) * granularity);
+    }
+
+    function checkExactEarlyReturn(uint256 x, uint256 d) external pure {
+        if (d == 0) return;
+        if (x % d != 0) return;
+        assert(x / d * d == x);
+    }
+
+    function checkExactAssembly(uint256 x, uint256 d) external pure {
+        bool ok = true;
+        assembly {
+            if iszero(iszero(d)) {
+                if iszero(mod(x, d)) { ok := eq(mul(div(x, d), d), x) }
+            }
+        }
+        assert(ok);
+    }
+
+    function checkExactDownstream(uint256 x, uint256 d) external pure {
+        require(d != 0);
+        require(x % d == 0);
+        uint256 q = x / d;
+        assert(q * d == x && q <= x);
+    }
+
+    // The guard `d == 0 || x % d == 0` and a separate `d != 0` make `x` a multiple of `d`.
+    function checkExactGuard(uint256 x, uint256 d) external pure {
+        require(d != 0);
+        bool ok = true;
+        assembly {
+            if or(iszero(d), iszero(mod(x, d))) { ok := eq(mul(div(x, d), d), x) }
+        }
+        assert(ok);
+    }
+
+    // Divisibility must not hide the rounded product from the enclosing quotient.
+    function checkExactCeilingRoundTrip(uint128 value, uint128 rate) external pure {
+        require(rate >= 37);
+        require((uint256(value) * rate + 36) % 37 == 0);
+        uint256 rounded = (uint256(value) * rate + 36) / 37 * 37;
+        assert(rounded / rate == value);
+    }
+
+    // Divisibility must not fold the remainder before `x - x % d` becomes `(x / d) * d`.
+    function checkExactRemainderSubtractionQuotient(uint256 x, uint8 d) external pure {
+        require(d != 0);
+        require(x >= 256);
+        require(x % d == 0);
+        unchecked {
+            uint256 rounded = x - x % d;
+            assert(rounded / (x / d) == d);
+        }
+    }
+
+    function checkExactConverse(uint256 x, uint256 d) external pure {
+        require(d != 0);
+        require(x / d * d == x);
+        assert(x % d == 0);
+    }
+
+    function checkExactWithoutDivisibility(uint256 x, uint256 d) external pure {
+        require(d != 0);
+        assert(x / d * d == x);
+    }
+
+    function checkExactOtherDivisor(uint256 x, uint256 d, uint256 e) external pure {
+        require(d != 0 && e != 0);
+        require(x % e == 0);
+        assert(x / d * d == x);
+    }
+
+    // EVM `mod(x, 0)` is zero, so a zero divisor passes the check but rounds `x` down to zero.
+    function checkExactZeroDivisor(uint256 x, uint256 d) external pure {
+        bool ok = true;
+        assembly {
+            if iszero(mod(x, d)) { ok := eq(mul(div(x, d), d), x) }
+        }
+        assert(ok);
+    }
+
+    // `flag || d == 0 || x % d == 0` holds without divisibility.
+    function checkExactThreeWayCheck(uint256 x, uint256 d, bool flag) external pure {
+        require(d != 0);
+        bool ok = true;
+        assembly {
+            if or(flag, or(iszero(d), iszero(mod(x, d)))) { ok := eq(mul(div(x, d), d), x) }
+        }
+        assert(ok);
+    }
+
+    // `d == 0 || x % 7 == 0` says nothing about multiples of `d`.
+    function checkExactMismatchedDivisor(uint256 x, uint256 d) external pure {
+        require(d != 0);
+        bool ok = true;
+        assembly {
+            if or(iszero(d), iszero(mod(x, 7))) { ok := eq(mul(div(x, d), d), x) }
+        }
+        assert(ok);
+    }
+
+    // Nor does it make `x` a multiple of 7 when `d` is zero.
+    function checkExactMismatchedZeroCheck(uint256 x, uint256 d) external pure {
+        bool ok = true;
+        assembly {
+            if or(iszero(d), iszero(mod(x, 7))) { ok := eq(mul(div(x, 7), 7), x) }
+        }
+        assert(ok);
+    }
+
+    function checkExactBoundedConverse(uint256 x, uint256 d) external pure {
+        require(d != 0);
+        require(x / d * d <= x);
+        assert(x % d == 0);
+    }
 }
 "#,
     );
@@ -7821,7 +7958,7 @@ contract RoundedProductTest {
                 "--symbolic-timeout",
                 "30",
                 "--match-test",
-                "check(FloorError|DividendRelation|WrappingDividendRelation|CeilingError|CeilingRoundTrip|SymbolicDivisorFacts|EuclideanIdentities|SymbolicEuclideanIdentity|NarrowFloorError|NestedConstantQuotient|ReversedNestedConstantQuotient|NestedFeeEuclideanIdentity|NestedFeeCeiling|BasisPointsFee|SlippageMinimum|TransferConservation)",
+                "check(Exact(TickSpacing|Lot|ConstantLot|Granularity|EarlyReturn|Assembly|Downstream|Guard|CeilingRoundTrip|RemainderSubtractionQuotient|Converse)|FloorError|DividendRelation|WrappingDividendRelation|CeilingError|CeilingRoundTrip|SymbolicDivisorFacts|EuclideanIdentities|SymbolicEuclideanIdentity|NarrowFloorError|NestedConstantQuotient|ReversedNestedConstantQuotient|NestedFeeEuclideanIdentity|NestedFeeCeiling|BasisPointsFee|SlippageMinimum|TransferConservation)",
             ])
             .assert_success()
             .get_output()
@@ -7832,6 +7969,17 @@ contract RoundedProductTest {
             "checkReversedNestedConstantQuotient(uint256)",
             "checkNestedFeeEuclideanIdentity(uint128,uint16)",
             "checkNestedFeeCeiling(uint128,uint16)",
+            "checkExactTickSpacing(uint24,uint24)",
+            "checkExactLot(uint256,uint128)",
+            "checkExactConstantLot(uint256)",
+            "checkExactGranularity(uint256,uint256)",
+            "checkExactEarlyReturn(uint256,uint256)",
+            "checkExactAssembly(uint256,uint256)",
+            "checkExactDownstream(uint256,uint256)",
+            "checkExactGuard(uint256,uint256)",
+            "checkExactCeilingRoundTrip(uint128,uint128)",
+            "checkExactRemainderSubtractionQuotient(uint256,uint8)",
+            "checkExactConverse(uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -7848,7 +7996,7 @@ contract RoundedProductTest {
                 "--symbolic-timeout",
                 "30",
                 "--match-test",
-                "check(CeilingIsNotExact|WrappingCeiling|ReversedFloorError|NestedQuotientIsNotFiner|NestedQuotientOfOtherValue|WrappedNestedDivisor|MixedEuclideanSum)",
+                "check(CeilingIsNotExact|WrappingCeiling|ReversedFloorError|NestedQuotientIsNotFiner|NestedQuotientOfOtherValue|WrappedNestedDivisor|MixedEuclideanSum|Exact(WithoutDivisibility|OtherDivisor|ZeroDivisor|ThreeWayCheck|MismatchedDivisor|MismatchedZeroCheck|BoundedConverse))",
             ])
             .assert_failure()
             .get_output()
@@ -7871,6 +8019,13 @@ contract RoundedProductTest {
         for signature in [
             "checkMixedEuclideanSum(uint256,uint256,uint256)",
             "checkNestedQuotientOfOtherValue(uint256,uint256)",
+            "checkExactWithoutDivisibility(uint256,uint256)",
+            "checkExactOtherDivisor(uint256,uint256,uint256)",
+            "checkExactZeroDivisor(uint256,uint256)",
+            "checkExactThreeWayCheck(uint256,uint256,bool)",
+            "checkExactMismatchedDivisor(uint256,uint256)",
+            "checkExactMismatchedZeroCheck(uint256,uint256)",
+            "checkExactBoundedConverse(uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -8293,7 +8448,8 @@ contract SymbolicSqrt {
 }
 
 // Lending checks cross-multiply `debt * BPS <= collateral * ltv`, and an `ltv` of at most `BPS`
-// then bounds the debt by the collateral.
+// then bounds the debt by the collateral. A rate limit `x <= m * d` bounds the quotient `x / d` by
+// `m` for a nonzero `d`, even when the product wraps.
 #[forgetest_init]
 fn symbolic_proves_scaled_order(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_scaled_order");
@@ -8331,6 +8487,72 @@ contract SymbolicScaledOrder {
         }
         assert(debt <= collateral);
     }
+
+    function checkQuotientWithinScaledBound(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= uint256(m) * d);
+        assert(x / d <= m);
+    }
+
+    function checkQuotientWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(x / d <= m);
+    }
+
+    // The guard also matches `x * y <= x * (y + z)`, which must not hide the strict share bound.
+    function checkShareStrictlyBelowWithCrossBound(uint256 x, uint112 y, uint112 z) public pure {
+        require(x > 0 && z > 0);
+        unchecked {
+            require(x * y <= x * (uint256(y) + z));
+            assert(x * y / (uint256(y) + z) < x);
+        }
+    }
+
+    // `p <= m` from the guard must not stop the factor search before the strict `s < m`.
+    function checkProductStrictlyBelowWithCrossBound(
+        uint256 m,
+        uint256 a,
+        uint256 n,
+        uint128 h,
+        uint256 k
+    ) public pure {
+        require(m > 0 && h > 0 && k > 0);
+        unchecked {
+            uint256 numerator = n + 1;
+            require(numerator <= m * h);
+            uint256 p = numerator / h;
+            uint256 s = a % m;
+            require(p <= k);
+            require(s <= k);
+            assert(p * s / k < m);
+        }
+    }
+
+    function checkQuotientWithoutBound(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        assert(x / d <= m);
+    }
+
+    function checkQuotientBoundByOtherDivisor(uint256 x, uint128 m, uint128 d, uint128 e)
+        public
+        pure
+    {
+        require(d != 0);
+        require(x <= uint256(m) * e);
+        assert(x / d <= m);
+    }
+
+    function checkQuotientStrictlyBelowScaledBound(uint256 x, uint128 m, uint128 d)
+        public
+        pure
+    {
+        require(d != 0);
+        require(x <= uint256(m) * d);
+        assert(x / d < m);
+    }
 }
 "#,
     );
@@ -8349,8 +8571,22 @@ contract SymbolicScaledOrder {
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
 
         for signature in [
+            "checkQuotientWithinScaledBound(uint256,uint128,uint128)",
+            "checkQuotientWithinWrappingBound(uint256,uint256,uint256)",
+            "checkShareStrictlyBelowWithCrossBound(uint256,uint112,uint112)",
+            "checkProductStrictlyBelowWithCrossBound(uint256,uint256,uint256,uint128,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+            assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{signature}");
+        }
+
+        for signature in [
             "checkBorrowAboveFullLtv(uint128,uint16,uint128)",
             "checkBorrowWithWrappingDebt(uint128,uint16,uint256)",
+            "checkQuotientWithoutBound(uint256,uint128,uint128)",
+            "checkQuotientBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
+            "checkQuotientStrictlyBelowScaledBound(uint256,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
@@ -8450,7 +8686,8 @@ contract SymbolicCeilDivTest {
 
 // Rounding a quotient up covers its dividend: `ceil(n / d) * d >= n`, so shares previewed with
 // rounding up always pay for the requested assets. OpenZeppelin's `Math.ceilDiv` (MIT) rounds up as
-// `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`.
+// `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`. The
+// next multiple `(a / b + 1) * b` is strictly above `a`.
 #[forgetest_init]
 fn symbolic_proves_ceil_multiple_covers_dividend(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_ceil_multiple_covers_dividend");
@@ -8536,6 +8773,66 @@ contract SymbolicCeilMultipleTest {
         }
         assert(x < 2 ** 255);
     }
+
+    // The next epoch boundary, as in ve tokens, gauges, and staking periods, is after `t`.
+    function checkNextEpochAfter(uint64 t) public pure {
+        assert((uint256(t) / 1 weeks + 1) * 1 weeks > t);
+        assert(uint256(t) - uint256(t) % 1 weeks + 1 weeks > t);
+        assert(uint256(t) / 1 weeks * 1 weeks + 1 weeks > t);
+        assert((uint256(t) + 1 weeks) / 1 weeks * 1 weeks > t);
+    }
+
+    function checkNextMultipleAfter(uint64 t, uint32 period) public pure {
+        if (period == 0) return;
+        assert((uint256(t) / period + 1) * period > t);
+        assert(uint256(t) / period * period + period > t);
+        assert((uint256(t) + period) / period * period > t);
+    }
+
+    // A multiple `t` is a whole period below the next boundary.
+    function checkNextEpochWithinPeriod(uint64 t) public pure {
+        assert((uint256(t) / 1 weeks + 1) * 1 weeks - t < 1 weeks);
+    }
+
+    function checkNextEpochAbovePeriod(uint64 t) public pure {
+        assert((uint256(t) / 1 weeks + 1) * 1 weeks > t + 1 weeks);
+    }
+
+    // The next multiple after a `t` near the word's end wraps around.
+    function checkWrappedNextEpoch(uint256 t) public pure {
+        unchecked {
+            assert((t / 1 weeks + 1) * 1 weeks > t);
+        }
+    }
+
+    function checkNextEpochOfOtherPeriod(uint64 t) public pure {
+        assert((uint256(t) / 1 weeks + 1) * 1 days > t);
+    }
+
+    function checkNextEpochPlusOtherPeriod(uint64 t) public pure {
+        assert(uint256(t) / 1 weeks * 1 weeks + 1 days > t);
+    }
+
+    function checkNextEpochOfOtherOffset(uint64 t) public pure {
+        assert((uint256(t) + 1 days) / 1 weeks * 1 weeks > t);
+    }
+
+    function checkNextEpochOverOtherPeriod(uint64 t) public pure {
+        assert((uint256(t) + 1 weeks) / 2 weeks * 1 weeks > t);
+    }
+
+    function checkNextEpochInOtherUnits(uint64 t) public pure {
+        assert(uint256(t) / 1 weeks * 1 days + 1 weeks > t);
+    }
+
+    // A zero period makes the next multiple zero.
+    function checkNextMultipleOfZeroPeriod(uint64 t, uint32 period) public pure {
+        uint256 next;
+        assembly {
+            next := mul(add(div(t, period), 1), period)
+        }
+        assert(next > t);
+    }
 }
 "#,
     );
@@ -8569,6 +8866,8 @@ contract SymbolicCeilMultipleTest {
         for signature in [
             "checkCeilDivV5MultipleCoversDividend(uint128,uint128)",
             "checkSharesCoverAssets(uint128,uint128,uint128)",
+            "checkNextEpochAfter(uint64)",
+            "checkNextMultipleAfter(uint64,uint32)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "{signature} optimized={optimized}");
@@ -8583,6 +8882,15 @@ contract SymbolicCeilMultipleTest {
             "checkWrappedCeil(uint256,uint256)",
             "checkWrappedCeilMultiple(uint256,uint256)",
             "checkNestedCeilRoundingErrors(uint256,uint256)",
+            "checkNextEpochWithinPeriod(uint64)",
+            "checkNextEpochAbovePeriod(uint64)",
+            "checkWrappedNextEpoch(uint256)",
+            "checkNextEpochOfOtherPeriod(uint64)",
+            "checkNextEpochPlusOtherPeriod(uint64)",
+            "checkNextEpochOfOtherOffset(uint64)",
+            "checkNextEpochOverOtherPeriod(uint64)",
+            "checkNextEpochInOtherUnits(uint64)",
+            "checkNextMultipleOfZeroPeriod(uint64,uint32)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -9008,7 +9316,9 @@ contract SymbolicMinRatioNested {
 // least another floor, not without either guard, and not with a span from another start. A time
 // ramp `a + (b - a) * (t - t0) / (t1 - t0)` stays at most `b` once `t0 <= t <= t1`, as a falling
 // one stays at least its end, but not strictly, not past `t1` or another deadline, not before `t0`,
-// and not over a span from another start.
+// and not over a span from another start. A remainder `x % (s + 1)` stays at most `s`, but not
+// strictly, so a value folded into a range, `a + x % (b - a + 1)`, stays at most `b` once `a <= b`,
+// but not strictly, not without the guard, and not modulo a wider span.
 #[forgetest_init]
 fn symbolic_proves_weighted_average_bound(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_weighted_average_bound");
@@ -9359,6 +9669,39 @@ contract SymbolicWeightedAverage {
         uint256 v = a + (uint256(b) - a) * (uint256(t) - t0) / (uint256(t1) - t0);
         assert(v <= b);
     }
+
+    function checkBoundIntoRange(uint256 x, uint128 lo, uint128 hi) public pure {
+        require(lo <= hi);
+        assert(uint256(lo) + x % (uint256(hi) - lo + 1) <= hi);
+    }
+
+    function checkRemainderWithinSpan(uint256 x, uint128 s) public pure {
+        assert(x % (uint256(s) + 1) <= s);
+    }
+
+    function checkRemainderBelowSpan(uint256 x, uint128 s) public pure {
+        assert(x % (uint256(s) + 1) < s);
+    }
+
+    function checkBoundStrictlyBelowEnd(uint256 x, uint128 lo, uint128 hi) public pure {
+        require(lo <= hi);
+        assert(uint256(lo) + x % (uint256(hi) - lo + 1) < hi);
+    }
+
+    // Unchecked, `hi - lo + 1` wraps once `lo > hi`: a zero modulus at `lo == hi + 1` reverts, but
+    // at `lo == hi + 2` it is `MAX`, and `x == 0` leaves `lo`.
+    function checkBoundIntoUnorderedRange(uint256 x, uint128 lo, uint128 hi) public pure {
+        uint256 r;
+        unchecked {
+            r = uint256(lo) + x % (uint256(hi) - lo + 1);
+        }
+        assert(r <= hi);
+    }
+
+    function checkBoundIntoWiderRange(uint256 x, uint128 lo, uint128 hi) public pure {
+        require(lo <= hi);
+        assert(uint256(lo) + x % (uint256(hi) - lo + 2) <= hi);
+    }
 }
 "#,
     );
@@ -9388,6 +9731,8 @@ contract SymbolicWeightedAverage {
             "checkRampBelowEnd(uint128,uint128,uint64,uint64,uint64)",
             "checkCurveRampWithinEnds(uint128,uint128,uint64,uint64,uint64)",
             "checkRampDownAboveEnd(uint128,uint128,uint64,uint64,uint64)",
+            "checkBoundIntoRange(uint256,uint128,uint128)",
+            "checkRemainderWithinSpan(uint256,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -9421,6 +9766,10 @@ contract SymbolicWeightedAverage {
             "checkRampOtherSpanStart(uint128,uint64,uint64,uint64,uint64)",
             "checkRampBeforeStart(uint128,uint64,uint64,uint64)",
             "checkRampOtherDeadline(uint128,uint128,uint64,uint64,uint64,uint64)",
+            "checkRemainderBelowSpan(uint256,uint128)",
+            "checkBoundStrictlyBelowEnd(uint256,uint128,uint128)",
+            "checkBoundIntoUnorderedRange(uint256,uint128,uint128)",
+            "checkBoundIntoWiderRange(uint256,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -10914,8 +11263,11 @@ contract SymbolicSignedPrice {
 
 // Synthetix and MasterChef reward accrual scale a staked balance by a per-token rate
 // `reward * 1e18 / supply`. With the balance at most the supply, `balance * rate` cannot overflow
-// and stays within `reward * 1e18`. A balance one above the supply, or a rate over another
-// supply, breaks the bound, and the latter product can overflow.
+// and stays within `reward * 1e18`, so the earned amount `balance * rate / 1e18` stays within
+// `reward`. A balance one above the supply, or a rate over another supply, breaks the bound, and
+// the latter product can overflow. The earned amount reaches `reward` at a balance equal to the
+// supply when the division is exact, and a rate over another reward is not bounded by `reward`. A
+// scale that can be zero breaks the strict bound.
 #[forgetest_init]
 fn symbolic_proves_balance_times_per_token_rate(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_balance_times_per_token_rate");
@@ -10962,6 +11314,43 @@ contract SymbolicRewardAccrual {
         if (other == 0 || balance > supply) return;
         try this.earned(balance, other, reward) {} catch { assert(false); }
     }
+
+    function checkEarnedWithinReward(uint128 balance, uint128 supply, uint128 reward) public pure {
+        if (supply == 0 || balance > supply) return;
+        assert(uint256(balance) * rewardPerToken(reward, supply) / 1e18 <= reward);
+    }
+
+    function checkPendingWithinReward(uint128 amount, uint128 supply, uint128 reward) public pure {
+        if (supply == 0 || amount > supply) return;
+        uint256 accPerShare = uint256(reward) * 1e12 / supply;
+        assert(uint256(amount) * accPerShare / 1e12 <= reward);
+    }
+
+    function checkEarnedAboveSupply(uint128 balance, uint128 supply, uint128 reward) public pure {
+        if (supply == 0 || balance > uint256(supply) + 1) return;
+        assert(uint256(balance) * rewardPerToken(reward, supply) / 1e18 <= reward);
+    }
+
+    function checkEarnedBelowReward(uint128 balance, uint128 supply, uint128 reward) public pure {
+        if (supply == 0 || balance > supply || reward == 0) return;
+        assert(uint256(balance) * rewardPerToken(reward, supply) / 1e18 < reward);
+    }
+
+    function checkEarnedOtherReward(uint128 balance, uint128 supply, uint128 other, uint128 reward)
+        public
+        pure
+    {
+        if (supply == 0 || balance > supply) return;
+        assert(uint256(balance) * rewardPerToken(other, supply) / 1e18 <= reward);
+    }
+
+    function checkEarnedZeroScale(uint128 balance, uint128 supply, uint128 x, uint128 k)
+        public
+        pure
+    {
+        if (supply == 0 || balance > supply) return;
+        assert(uint256(balance) * (uint256(x) * k / supply) < (uint256(x) + 1) * k);
+    }
 }
 "#,
     );
@@ -10977,9 +11366,31 @@ contract SymbolicRewardAccrual {
         let result = json_test_result(&output, "checkAccruedWithinReward(uint128,uint128,uint128)");
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
         for signature in [
+            "checkEarnedWithinReward(uint128,uint128,uint128)",
+            "checkPendingWithinReward(uint128,uint128,uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature}, optimized={optimized}: {result}"
+            );
+            // Without the optimizer, solc's `reward * 1e18` overflow guard, an OR of
+            // complementary bool words, still reaches the solver.
+            if optimized {
+                assert_eq!(
+                    result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                    "{signature}: {result}"
+                );
+            }
+        }
+        for signature in [
             "checkBalanceAboveSupply(uint128,uint128,uint128)",
             "checkOtherSupply(uint128,uint128,uint128,uint128)",
             "checkEarnedOverflowsOverOtherSupply(uint128,uint128,uint128,uint128)",
+            "checkEarnedAboveSupply(uint128,uint128,uint128)",
+            "checkEarnedBelowReward(uint128,uint128,uint128)",
+            "checkEarnedOtherReward(uint128,uint128,uint128,uint128)",
+            "checkEarnedZeroScale(uint128,uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -11731,7 +12142,9 @@ contract SymbolicDivisorOrder {
 // Rewards earned as `balance * (rewardPerToken - paid) / 1e18 + rewards` only grow with the index,
 // which takes ordering differences with a common subtrahend and sums with a common addend. A
 // checked sum does not wrap even for unbounded `rewards`, and an unchecked one does not when its
-// operands' ranges fit.
+// operands' ranges fit. Voting power `slope * (end - t)` decays the same way with a common minuend,
+// but not for swapped or unordered times, not strictly at equal times, and a difference past `end`
+// wraps.
 #[forgetest_init]
 fn symbolic_orders_earned_rewards_by_index(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_orders_earned_rewards_by_index");
@@ -11803,6 +12216,42 @@ contract SymbolicEarnedOrder {
     function checkOtherAddend(uint128 b, uint128 x, uint128 c, uint128 d) public pure {
         assert(uint256(c) + uint256(b) * x / 1e18 <= uint256(d) + uint256(b) * x / 1e18);
     }
+
+    function checkVotingPowerDecays(uint128 slope, uint64 t1, uint64 t2, uint64 end) public pure {
+        require(t1 <= t2 && t2 <= end);
+        assert(uint256(slope) * (end - t2) <= uint256(slope) * (end - t1));
+    }
+
+    function checkVotingPowerSwappedTimes(uint128 slope, uint64 t1, uint64 t2, uint64 end)
+        public
+        pure
+    {
+        require(t1 <= t2 && t2 <= end);
+        assert(uint256(slope) * (end - t1) <= uint256(slope) * (end - t2));
+    }
+
+    function checkVotingPowerUnorderedTimes(uint128 slope, uint64 t1, uint64 t2, uint64 end)
+        public
+        pure
+    {
+        require(t1 <= end && t2 <= end);
+        assert(uint256(slope) * (end - t2) <= uint256(slope) * (end - t1));
+    }
+
+    function checkDifferencePastEnd(uint64 t1, uint64 t2, uint64 end) public pure {
+        require(t1 <= t2);
+        unchecked {
+            assert(uint256(end) - t2 <= uint256(end) - t1);
+        }
+    }
+
+    function checkVotingPowerStrictlyDecays(uint128 slope, uint64 t1, uint64 t2, uint64 end)
+        public
+        pure
+    {
+        require(t1 <= t2 && t2 <= end);
+        assert(uint256(slope) * (end - t2) < uint256(slope) * (end - t1));
+    }
 }
 "#,
     );
@@ -11819,6 +12268,7 @@ contract SymbolicEarnedOrder {
         for signature in [
             "checkEarnedGrowsWithIndex(uint128,uint128,uint128,uint128,uint256)",
             "checkBoundedSum(uint128,uint128,uint128,uint128)",
+            "checkVotingPowerDecays(uint128,uint64,uint64,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "{signature} optimized={optimized}");
@@ -11835,6 +12285,10 @@ contract SymbolicEarnedOrder {
             "checkWrappedSum(uint128,uint128,uint128,uint256)",
             "checkGuardedSmallerSum(uint128,uint128,uint128,uint256)",
             "checkOtherAddend(uint128,uint128,uint128,uint128)",
+            "checkVotingPowerSwappedTimes(uint128,uint64,uint64,uint64)",
+            "checkVotingPowerUnorderedTimes(uint128,uint64,uint64,uint64)",
+            "checkDifferencePastEnd(uint64,uint64,uint64)",
+            "checkVotingPowerStrictlyDecays(uint128,uint64,uint64,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -12157,7 +12611,9 @@ contract SymbolicFeeOnRemainder {
 // of a larger product, at least the floor plus one, strictly above the product, or above it in
 // low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
 // `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
-// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero.
+// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
+// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
+// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -12551,6 +13007,47 @@ contract FullPrecisionMulDivTest {
         assert(zero == (high(a, b) == 0));
     }
 
+    function proveNarrowedOperandSpellings(uint256 g, uint256 x, uint256 d) external pure {
+        unchecked {
+            assert(low128(x) * g / d == (x & type(uint128).max) * g / d);
+        }
+    }
+
+    function proveBoundedNarrowedOperand(uint256 g, uint256 x, uint256 d) external pure {
+        if (x > type(uint128).max) return;
+        unchecked {
+            assert(low128(x) * g / d == x * g / d);
+        }
+    }
+
+    function proveNarrowedOperandIsTheOperand(uint256 x) external pure {
+        assert(low128(x) == x);
+    }
+
+    function proveReversedShiftPairIsTheLowMask(uint256 x) external pure {
+        uint256 cleared;
+        assembly ("memory-safe") {
+            cleared := shl(128, shr(128, x))
+        }
+        assert(cleared == x & type(uint128).max);
+    }
+
+    function proveShiftedWordRebuildsFromItsBytes(uint256 x) external pure {
+        uint256 w;
+        uint256 y;
+        assembly ("memory-safe") {
+            w := shl(8, x)
+            for { let i := 0 } lt(i, 32) { i := add(i, 1) } { y := or(y, shl(mul(8, sub(31, i)), byte(i, w))) }
+        }
+        assert(y == w);
+    }
+
+    function low128(uint256 x) internal pure returns (uint256 y) {
+        assembly ("memory-safe") {
+            y := shr(128, shl(128, x))
+        }
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -12631,6 +13128,18 @@ contract FullPrecisionMulDivTest {
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
         }
         for (name, args) in [
+            ("proveNarrowedOperandSpellings", "uint256,uint256,uint256"),
+            ("proveBoundedNarrowedOperand", "uint256,uint256,uint256"),
+            ("proveShiftedWordRebuildsFromItsBytes", "uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{name}, optimized={optimized}"
+            );
+        }
+        for (name, args) in [
             ("proveV4RoundingUpIsFloor", "uint256,uint256,uint256"),
             ("proveSoladyRoundingUpIsFloor", "uint256,uint256,uint256"),
             ("proveFiveStepIdentity", "uint256,uint256"),
@@ -12643,6 +13152,8 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithWrongOperand", "uint256,uint256"),
             ("proveLoweredZeroCheckWithWrongModulus", "uint256,uint256"),
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
+            ("proveNarrowedOperandIsTheOperand", "uint256"),
+            ("proveReversedShiftPairIsTheLowMask", "uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(

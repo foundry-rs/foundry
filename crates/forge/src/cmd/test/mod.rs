@@ -20,7 +20,7 @@ use crate::{
     },
     traces::{
         CallTraceDecoder, CallTraceDecoderBuilder, InternalTraceMode, TraceKind,
-        debug::{ContractSources, DebugTraceIdentifier},
+        debug::{ContractSources, DebugTraceIdentifier, lower_sources},
         decode_trace_arena, folded_stack_trace,
         identifier::SignaturesIdentifier,
         render_trace_arena_inner, speedscope,
@@ -1251,6 +1251,15 @@ impl TestArgs {
         {
             config.extra_output.push(ContractOutputSelection::StorageLayout);
         }
+        // The debugger decodes internal calls from compiler sources itself.
+        let decode_internal = config.tracing.decode_internal
+            || self.tracing.decode_internal
+            || self.flamegraph
+            || self.flamechart
+            || self.evm_profile.is_some();
+        if decode_internal && !self.debug {
+            config.enable_internal_call_artifacts();
+        }
         if self.debug {
             // Full build infos keep the sources the compiler saw, which dynamic test linking
             // rewrites in test files.
@@ -1902,6 +1911,18 @@ impl TestArgs {
             None => Arc::new(InlineConfig::new_parsed(&output, &config)?),
         };
 
+        // The types of the internal functions come from Solar's lowering of the sources.
+        let mut output = output;
+        if config.tracing.decode_internal
+            || self.tracing.decode_internal
+            || self.flamegraph
+            || self.flamechart
+            || self.evm_profile.is_some()
+            || self.debug
+        {
+            lower_sources(&mut output);
+        }
+
         Ok(CompiledTestProject {
             project_root,
             config,
@@ -2115,7 +2136,12 @@ impl TestArgs {
                 if let Some(path) = &self.json_file {
                     let mut results =
                         outcome.json_file_results.take().unwrap_or_else(|| outcome.results.clone());
-                    prepare_results_for_json(&mut results, verbosity, json_trace_depth);
+                    prepare_results_for_json(
+                        &mut results,
+                        verbosity,
+                        json_trace_depth,
+                        self.suppress_successful_traces,
+                    );
                     fs::write_json_file(path, &results)?;
                 }
 
@@ -2576,10 +2602,21 @@ impl TestArgs {
         if serialize_json || self.junit {
             let mut results = runner.test_collect(filter)?;
             if serialize_json {
-                prepare_results_for_json(&mut results, verbosity, tracing.trace_depth);
+                prepare_results_for_json(
+                    &mut results,
+                    verbosity,
+                    tracing.trace_depth,
+                    // The debugger reads traces from these results, so `-s` then applies only to
+                    // the printed copy below.
+                    self.suppress_successful_traces && !self.debug,
+                );
             }
             self.emit_symbolic_regressions(&config, &runner.known_contracts, &mut results)?;
-            let rendered = if serialize_json {
+            let rendered = if serialize_json && self.debug && self.suppress_successful_traces {
+                let mut printed = results.clone();
+                prepare_results_for_json(&mut printed, verbosity, None, true);
+                serde_json::to_string(&printed)?
+            } else if serialize_json {
                 serde_json::to_string(&results)?
             } else {
                 junit_xml_report(&results, verbosity).to_string()?
@@ -3068,9 +3105,13 @@ fn prepare_results_for_json(
     results: &mut BTreeMap<String, SuiteResult>,
     verbosity: u8,
     trace_depth: Option<usize>,
+    suppress_successful_traces: bool,
 ) {
     let decoder = CallTraceDecoder::new();
     for test_result in results.values_mut().flat_map(|suite| suite.test_results.values_mut()) {
+        if suppress_successful_traces && !test_result.status.is_failure() {
+            test_result.traces = Vec::new();
+        }
         if verbosity >= 2 {
             test_result.decoded_logs = decode_console_logs(&test_result.logs);
         } else {
@@ -3160,15 +3201,7 @@ fn ensure_mutation_workspace_safe(config: &Config) -> Result<()> {
                 max_path_len = path_len;
                 highest_permission = perm.access;
             } else if path_len == max_path_len {
-                highest_permission = match (highest_permission, perm.access) {
-                    (FsAccessPermission::ReadWrite, _)
-                    | (FsAccessPermission::Read, FsAccessPermission::Write)
-                    | (FsAccessPermission::Write, FsAccessPermission::Read) => {
-                        FsAccessPermission::ReadWrite
-                    }
-                    (FsAccessPermission::None, perm) => perm,
-                    (existing_perm, _) => existing_perm,
-                };
+                highest_permission = highest_permission.merge(perm.access);
             }
         }
         (max_path_len > 0).then_some(highest_permission)
@@ -3542,6 +3575,7 @@ fn merge_suite_results(
         if let Some(base_suite) = base.get_mut(&suite_id) {
             base_suite.test_results.extend(other_suite.test_results);
             base_suite.warnings.extend(other_suite.warnings);
+            base_suite.blocked_tests.extend(other_suite.blocked_tests);
             base_suite.duration = base_suite.duration.max(other_suite.duration);
         } else {
             base.insert(suite_id, other_suite);
@@ -3627,12 +3661,20 @@ fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
             .results
             .iter()
             .flat_map(|(contract, suite)| {
-                suite.test_results.iter().filter(|(_, result)| result.status.is_failure()).flat_map(
-                    move |(test_name, test_result)| {
+                // Tests blocked by a suite failure, such as a failed `setUp()`, rerun by name.
+                let blocked_tests = suite
+                    .blocked_tests
+                    .iter()
+                    .map(|test| test.split('(').next().unwrap_or(test).to_owned());
+                suite
+                    .test_results
+                    .iter()
+                    .filter(|(_, result)| result.status.is_failure())
+                    .flat_map(|(test_name, test_result)| {
                         rerun_filter_matches(test_name, test_result)
-                            .map(move |test| RerunFailure { contract: contract.clone(), test })
-                    },
-                )
+                    })
+                    .chain(blocked_tests)
+                    .map(move |test| RerunFailure { contract: contract.clone(), test })
             })
             .collect::<Vec<_>>();
 
@@ -3837,6 +3879,7 @@ impl JunitOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foundry_config::{FsPermissions, fs_permissions::PathPermission};
 
     #[test]
     fn parses_opcode_names_exactly() {
@@ -4215,5 +4258,24 @@ mod tests {
         assert_eq!(config.invariant.corpus.payable_value_weight, 34);
         assert_eq!(config.invariant.corpus.mutation_weights.mutation_weight_splice, 2);
         assert_eq!(config.invariant.corpus.mutation_weights.mutation_weight_cmp, 7);
+    }
+
+    #[test]
+    fn mutation_rejects_same_path_read_then_read_write_on_libs() {
+        let root = TempDir::new().unwrap();
+        let lib = root.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        for permissions in [
+            [PathPermission::read("./lib"), PathPermission::read_write("./lib")],
+            [PathPermission::read_write("./lib"), PathPermission::read("./lib")],
+        ] {
+            let config = Config {
+                root: root.path().to_path_buf(),
+                libs: vec![lib.clone()],
+                fs_permissions: FsPermissions::new(permissions),
+                ..Default::default()
+            };
+            assert!(ensure_mutation_workspace_safe(&config).is_err());
+        }
     }
 }

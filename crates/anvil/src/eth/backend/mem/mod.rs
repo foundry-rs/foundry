@@ -28,6 +28,7 @@ use crate::{
             executor::{
                 AnvilBlockExecutor, BlockExecutionKind, BlockExecutionResult,
                 EthereumBlockTransitions, ExecutedPoolTransactions, PoolTxGasConfig, build_receipt,
+                system_call_prefetch_keys,
             },
             fork::{ClientFork, ForkEndpointIdentity},
             genesis::GenesisConfig,
@@ -181,8 +182,8 @@ use tempo_contracts::precompiles::IConfigurableAccount;
 use tempo_evm::{FeePaymentError, TempoInvalidTransaction};
 use tempo_hardfork::TempoHardfork;
 use tempo_precompiles::{
-    CONFIGURABLE_ACCOUNT_ADDRESS, NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
-    configurable_account,
+    CONFIGURABLE_ACCOUNT_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS,
+    TIP_FEE_MANAGER_ADDRESS, configurable_account,
     nonce::NonceManager,
     storage::{Handler, account_config_commitment},
     tip_fee_manager::{IFeeManager, TipFeeManager},
@@ -1504,7 +1505,7 @@ impl<N: Network> Backend<N> {
     }
 
     /// Returns the chain ID that defines protocol behavior.
-    fn protocol_chain_id(&self) -> u64 {
+    pub(crate) fn protocol_chain_id(&self) -> u64 {
         self.get_fork().map_or_else(|| self.evm_env.read().cfg_env.chain_id, |fork| fork.chain_id())
     }
 
@@ -1668,7 +1669,8 @@ impl<N: Network> Backend<N> {
     #[cfg(not(feature = "monad"))]
     fn active_monad_context_before_mined_transaction(
         &self,
-        _block: &Block,
+        _parent_hash: B256,
+        _transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
         _current_tx_index: usize,
     ) -> Result<Option<MonadReplayContext>, BlockchainError> {
         Ok(None)
@@ -2062,12 +2064,15 @@ impl<N: Network> Backend<N> {
         }
     }
 
-    /// Returns the EIP-7825 cap enforced on a transaction's gas limit, if any.
+    /// Returns the cap enforced on a transaction's gas limit, such as EIP-7825's or Tempo's, or
+    /// `None` when it is lifted with `u64::MAX`.
     ///
     /// Under EIP-8037 the cap only bounds regular gas, and gas above it becomes the state gas
     /// reservoir, so the gas limit itself is not capped.
-    fn enforced_tx_gas_limit_cap(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if evm_env.cfg_env.tx_gas_limit_cap.is_some() || evm_env.cfg_env.spec >= SpecId::AMSTERDAM {
+    pub(crate) fn enforced_tx_gas_limit_cap(&self, evm_env: &EvmEnv) -> Option<u64> {
+        if evm_env.cfg_env.tx_gas_limit_cap == Some(u64::MAX)
+            || evm_env.cfg_env.spec >= SpecId::AMSTERDAM
+        {
             return None;
         }
         #[cfg(feature = "monad")]
@@ -2555,7 +2560,10 @@ impl<N: Network> Backend<N> {
         code_hash: B256,
         block_id: Option<BlockId>,
     ) -> Result<Option<Bytes>, BlockchainError> {
-        if let Ok(code) = self.db.read().await.code_by_hash_ref(code_hash) {
+        // `EmptyDb`-backed local state answers unknown hashes with empty code.
+        if let Ok(code) = self.db.read().await.code_by_hash_ref(code_hash)
+            && !code.is_empty()
+        {
             return Ok(Some(code.original_bytes()));
         }
         if let Some(fork) = self.get_fork() {
@@ -2672,9 +2680,10 @@ impl<N: Network> Backend<N> {
         let hash = known_hash.unwrap_or_else(|| header.hash_slow());
         let number = header.number();
         let withdrawals_root = header.withdrawals_root();
-        // Blocks mined before a Tempo header was stored report the defaults of one.
+        // Blocks mined before a Tempo header was stored report the defaults of one, with the lane
+        // gas limits of the hardfork.
         let header = match header {
-            FoundryHeader::Ethereum(header) if self.is_tempo() => FoundryHeader::tempo(header),
+            FoundryHeader::Ethereum(header) => foundry_header(self.fees.tempo_hardfork(), header),
             header => header,
         };
         let mut other = OtherFields::default();
@@ -3104,6 +3113,16 @@ impl<N: Network> Backend<N> {
     ) -> Result<ExecutedBlock, BlockchainError> {
         let transitions =
             self.ethereum_block_transitions(hardfork, parent_beacon_block_root, execution_kind);
+        if self.is_fork()
+            && let Some(transitions) = &transitions
+        {
+            let (accounts, slots) = system_call_prefetch_keys(
+                transitions,
+                evm_env.block_env.number.saturating_to(),
+                evm_env.block_env.timestamp.saturating_to(),
+            );
+            db.prefetch(&accounts, &slots);
+        }
         let opts = self.evm_options_at(evm_env, hardfork);
         #[cfg(feature = "monad")]
         let mut monad_context =
@@ -4741,7 +4760,7 @@ impl<N: Network> Backend<N> {
                     genesis.number,
                 )
             };
-            Blockchain::new(foundry_header(&networks, header))
+            Blockchain::new(foundry_header(fees.tempo_hardfork(), header))
         };
 
         // Sync EVM block.number with genesis for non-fork mode.
@@ -4836,6 +4855,8 @@ impl<N: Network> Backend<N> {
             StagedForkDbUser { db: Some(Arc::clone(&db)), cache_lease: startup_cache_lease };
         #[cfg(feature = "base")]
         let base_activation_admin = node_config.read().await.base_activation_admin;
+        let time = TimeManager::new(start_timestamp);
+        time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
         let backend = Self {
             db,
@@ -4849,7 +4870,7 @@ impl<N: Network> Backend<N> {
             fork,
             last_fork_cache_source: Arc::new(RwLock::new(last_fork_cache_source)),
             instance_id: Arc::new(RwLock::new(B256::random())),
-            time: TimeManager::new(start_timestamp),
+            time,
             cheats: Default::default(),
             new_block_listeners: Default::default(),
             fees,
@@ -5638,7 +5659,7 @@ impl<N: Network> Backend<N> {
             if preserve_live_base_fee { staged_fees.base_fee() } else { local_base_fee };
 
         let mut staged_cfg = CfgEnv::default();
-        staged_config.set_cfg_spec(&mut staged_cfg, local_spec);
+        staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
         staged_cfg.disable_eip3607 = true;
@@ -5661,7 +5682,8 @@ impl<N: Network> Backend<N> {
 
         let base_fee = staged_fees.is_eip1559().then_some(genesis_base_fee);
         let header = genesis_header(&staged_env, base_fee, genesis_timestamp, genesis_number);
-        let staged_storage = BlockchainStorage::new(foundry_header(&self.networks, header));
+        let staged_storage =
+            BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
         // Seed the next block's fee state. Tempo always advances through its hardfork rule, an
         // implicit in-memory Ethereum reset restores Anvil's default, and explicit or
@@ -6613,26 +6635,46 @@ where
         parent_beacon_block_root: Option<B256>,
         block_access_list: Option<&BlockAccessList>,
     ) -> BlockInfo<N> {
+        let header = self.executed_block_header(
+            evm_env,
+            parent_hash,
+            number,
+            &block_result,
+            parent_beacon_block_root,
+            block_access_list,
+        );
+        self.finish_block_info(
+            header,
+            state_root,
+            block_result.receipts,
+            transactions,
+            transaction_infos,
+        )
+    }
+
+    /// Builds the header fields known after execution, before computing the trie roots.
+    fn executed_block_header(
+        &self,
+        evm_env: &EvmEnv,
+        parent_hash: B256,
+        number: u64,
+        block_result: &BlockExecutionResult,
+        parent_beacon_block_root: Option<B256>,
+        block_access_list: Option<&BlockAccessList>,
+    ) -> Header {
         let spec_id = *evm_env.spec_id();
         let is_shanghai = spec_id >= SpecId::SHANGHAI;
         let is_cancun = spec_id >= SpecId::CANCUN;
         let is_prague = spec_id >= SpecId::PRAGUE;
 
-        let receipts_root = calculate_receipt_root(&block_result.receipts);
-        let cumulative_blob_gas_used = is_cancun.then_some(block_result.blob_gas_used);
-        let bloom = block_result.receipts.iter().fold(Bloom::default(), |mut b, r| {
-            b.accrue_bloom(r.logs_bloom());
-            b
-        });
-
-        let header = Header {
+        Header {
             parent_hash,
             ommers_hash: Default::default(),
             beneficiary: evm_env.block_env.beneficiary,
-            state_root,
+            state_root: Default::default(),
             transactions_root: Default::default(),
-            receipts_root,
-            logs_bloom: bloom,
+            receipts_root: Default::default(),
+            logs_bloom: Default::default(),
             difficulty: evm_env.block_env.difficulty,
             number,
             gas_limit: evm_env.block_env.gas_limit,
@@ -6644,17 +6686,33 @@ where
             base_fee_per_gas: (spec_id >= SpecId::LONDON).then_some(evm_env.block_env.basefee),
             parent_beacon_block_root: is_cancun
                 .then(|| parent_beacon_block_root.unwrap_or_default()),
-            blob_gas_used: cumulative_blob_gas_used,
+            blob_gas_used: is_cancun.then_some(block_result.blob_gas_used),
             excess_blob_gas: if is_cancun { evm_env.block_env.blob_excess_gas() } else { None },
             withdrawals_root: is_shanghai.then_some(EMPTY_WITHDRAWALS),
             requests_hash: is_prague.then(|| block_result.requests.requests_hash()),
             block_access_list_hash: block_access_list
                 .map(|bal| compute_block_access_list_hash(bal.as_slice())),
             slot_number: None,
-        };
+        }
+    }
 
-        let block = create_block(foundry_header(&self.networks, header), transactions);
-        BlockInfo { block, transactions: transaction_infos, receipts: block_result.receipts }
+    /// Computes the roots and logs bloom for a block that will be returned or published.
+    fn finish_block_info(
+        &self,
+        mut header: Header,
+        state_root: B256,
+        receipts: Vec<FoundryReceiptEnvelope>,
+        transactions: Vec<MaybeImpersonatedTransaction<FoundryTxEnvelope>>,
+        transaction_infos: Vec<TransactionInfo>,
+    ) -> BlockInfo<N> {
+        header.state_root = state_root;
+        header.receipts_root = calculate_receipt_root(&receipts);
+        for receipt in &receipts {
+            header.logs_bloom.accrue_bloom(receipt.logs_bloom());
+        }
+
+        let block = create_block(foundry_header(self.fees.tempo_hardfork(), header), transactions);
+        BlockInfo { block, transactions: transaction_infos, receipts }
     }
 
     async fn do_mine_block(
@@ -7129,6 +7187,29 @@ where
     where
         F: FnOnce(Box<dyn MaybeFullDatabase + '_>, BlockInfo<N>) -> T,
     {
+        self.with_pending_execution(pool_transactions, |state, header, pool, receipts| {
+            let root = state.maybe_state_root().unwrap_or_default();
+            let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+            f(Box::new(state), block)
+        })
+        .await
+    }
+
+    /// Executes and commits the pending transactions to a disposable overlay. State reads only
+    /// need its environment; consumers returning a block also compute its commitments.
+    async fn with_pending_execution<F, T>(
+        &self,
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            CacheDB<&dyn Db>,
+            Header,
+            ExecutedPoolTransactions<FoundryTxEnvelope>,
+            Vec<FoundryReceiptEnvelope>,
+        ) -> T,
+    {
         let db = self.db.read().await;
         let evm_env = self.next_evm_env(&**db)?;
 
@@ -7192,20 +7273,15 @@ where
 
         cache_db.commit(&state);
 
-        let state_root = cache_db.maybe_state_root().unwrap_or_default();
-        let block_info = self.build_block_info(
+        let header = self.executed_block_header(
             &evm_env,
             parent_hash,
             block_number,
-            state_root,
-            block_result,
-            pool_result.txs,
-            pool_result.tx_info,
+            &block_result,
             parent_beacon_block_root,
             None,
         );
-
-        Ok(f(Box::new(cache_db), block_info))
+        Ok(f(cache_db, header, pool_result, block_result.receipts))
     }
 
     /// Returns the account used to sponsor Tempo fee-payer requests handled by this node.
@@ -7218,32 +7294,70 @@ where
         self.node_config.read().await.tempo_fee_payer_address()
     }
 
-    /// Returns the fee token an account pays with, as stored in the Tempo fee manager.
+    /// Returns the fee token Tempo charges `fee_payer` for a transaction that names none and
+    /// costs at most `max_fee`.
     ///
-    /// Falls back to PathUSD when the account has no stored preference or the lookup fails.
-    pub async fn tempo_user_fee_token(&self, account: Address) -> Result<Address, BlockchainError> {
-        let calldata = IFeeManager::userTokensCall { user: account }.abi_encode();
+    /// This is the payer's preference stored in the fee manager. Without one, from T13 it is the
+    /// first fallback fee token whose balance covers `max_fee`, or else the one the payer holds
+    /// the most of, so validation reports the shortfall the protocol would. Before T13, or for a
+    /// zero `max_fee`, it is PathUSD. A failed lookup reads as no preference or a zero balance.
+    pub async fn tempo_fee_payer_token(
+        &self,
+        fee_payer: Address,
+        max_fee: U256,
+    ) -> Result<Address, BlockchainError> {
+        let preferred = self
+            .tempo_view_call(
+                TIP_FEE_MANAGER_ADDRESS,
+                IFeeManager::userTokensCall { user: fee_payer },
+            )
+            .await?
+            .unwrap_or_default();
+        if !preferred.is_zero() {
+            return Ok(preferred);
+        }
 
+        let hardfork = self.tempo_hardfork();
+        if !hardfork.is_t13() || max_fee.is_zero() {
+            return Ok(DEFAULT_FEE_TOKEN);
+        }
+
+        let (mut richest, mut highest_balance) = (DEFAULT_FEE_TOKEN, U256::ZERO);
+        for &token in hardfork.fallback_fee_tokens() {
+            // A token missing from this chain's genesis, like OUSD on a devnet, reads as a zero
+            // balance.
+            let balance = self
+                .tempo_view_call(token, ITIP20::balanceOfCall { account: fee_payer })
+                .await?
+                .unwrap_or_default();
+            if balance >= max_fee {
+                return Ok(token);
+            }
+            if balance > highest_balance {
+                (richest, highest_balance) = (token, balance);
+            }
+        }
+        Ok(richest)
+    }
+
+    /// Calls `to` with `call` on the latest state, returning `None` if it does not return or its
+    /// output does not decode.
+    async fn tempo_view_call<C: SolCall>(
+        &self,
+        to: Address,
+        call: C,
+    ) -> Result<Option<C::Return>, BlockchainError> {
         let request = WithOtherFields::new(TransactionRequest {
             from: Some(Address::ZERO),
-            to: Some(TxKind::Call(TIP_FEE_MANAGER_ADDRESS)),
-            input: calldata.into(),
+            to: Some(TxKind::Call(to)),
+            input: call.abi_encode().into(),
             ..Default::default()
         });
-
         let outcome = self.call(request, FeeDetails::zero(), None, Default::default()).await?;
-
-        let token = if outcome.exit == InstrStop::Return {
-            IFeeManager::userTokensCall::abi_decode_returns(&outcome.output)
-                .unwrap_or(Address::ZERO)
-        } else {
-            Address::ZERO
-        };
-
-        if token.is_zero() {
-            return Ok(foundry_evm_core::tempo::PATH_USD_ADDRESS);
+        if outcome.exit != InstrStop::Return {
+            return Ok(None);
         }
-        Ok(token)
+        Ok(C::abi_decode_returns(&outcome.output).ok())
     }
 
     /// Executes the [TransactionRequest] without writing to the DB
@@ -7419,7 +7533,11 @@ where
                 tracing_options,
                 state_overrides,
                 block_overrides,
-                self.active_monad_context_before_mined_transaction(block, tx_index)?,
+                self.active_monad_context_before_mined_transaction(
+                    block.header.parent_hash,
+                    &block.body.transactions,
+                    tx_index,
+                )?,
                 Some((evm_env, hardfork)),
             )
         };
@@ -7622,9 +7740,8 @@ where
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 let result = self
-                    .with_pending_block(pool_transactions, |state, block| {
-                        let block = block.block;
-                        f(state, self.block_env_from_header(&block.header))
+                    .with_pending_execution(pool_transactions, |state, header, _, _| {
+                        f(Box::new(state), self.block_env_from_header(&header))
                     })
                     .await?;
                 return Ok(result);
@@ -7713,13 +7830,13 @@ where
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 return self
-                    .with_pending_block(pool_transactions, |state, block_info| {
+                    .with_pending_execution(pool_transactions, |state, header, pool, _| {
                         let context = self.active_monad_context_before_mined_transaction(
-                            &block_info.block,
-                            block_info.block.body.transactions.len(),
+                            header.parent_hash,
+                            &pool.txs,
+                            pool.txs.len(),
                         )?;
-                        let block_env = self.block_env_from_header(&block_info.block.header);
-                        f(state, block_env, context)
+                        f(Box::new(state), self.block_env_from_header(&header), context)
                     })
                     .await?;
             }
@@ -9097,7 +9214,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
                     requests_hash: (spec_id >= SpecId::PRAGUE).then_some(EMPTY_REQUESTS_HASH),
                     ..Default::default()
                 };
-                let header = foundry_header(&self.networks, header);
+                let header = foundry_header(self.fees.tempo_hardfork(), header);
                 let best_hash = header.hash_slow();
                 selected_header = Some(header.clone());
                 checkpoint = Some(create_block(
@@ -10353,7 +10470,8 @@ impl Backend<FoundryNetwork> {
                     let optimism_jovian =
                         self.is_optimism_jovian_at_header(header, parent_fees.optimism_jovian);
                     let monad_context = self.active_monad_context_before_mined_transaction(
-                        &block.block,
+                        block.block.header.parent_hash,
+                        &block.block.body.transactions,
                         block.block.body.transactions.len(),
                     )?;
                     #[cfg(feature = "monad")]
@@ -10543,6 +10661,14 @@ impl Backend<FoundryNetwork> {
             let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
             token.balances[address].write(balance).map_err(tempo_db_err)?;
             Ok(true)
+        })
+        .await
+    }
+
+    /// Mints the testnet faucet tokens to `address`, like `tempo_fundAddress` (Tempo-only).
+    pub async fn fund_tempo_faucet_account(&self, address: Address) -> DatabaseResult<()> {
+        self.with_tempo_storage(|| {
+            crate::eth::backend::tempo::fund_faucet_account(address).map_err(tempo_db_err)
         })
         .await
     }
@@ -11642,9 +11768,25 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
     }
 }
 
-/// Wraps an Ethereum-shaped header in the selected network's consensus header.
-fn foundry_header(networks: &NetworkConfigs, header: Header) -> FoundryHeader {
-    if networks.is_tempo() { FoundryHeader::tempo(header) } else { header.into() }
+/// Wraps an Ethereum-shaped header in the consensus header of the network: a Tempo header when
+/// `tempo_hardfork` is set, with that hardfork's general and shared gas limits.
+fn foundry_header(tempo_hardfork: Option<TempoHardfork>, header: Header) -> FoundryHeader {
+    let Some(hardfork) = tempo_hardfork else { return header.into() };
+    let (general_gas_limit, shared_gas_limit) = tempo_lane_gas_limits(hardfork, header.gas_limit);
+    let mut header = FoundryHeader::tempo(header);
+    if let FoundryHeader::Tempo(header) = &mut header {
+        header.general_gas_limit = general_gas_limit;
+        header.shared_gas_limit = shared_gas_limit;
+    }
+    header
+}
+
+/// Returns the general (non-payment) and shared gas limits of a Tempo block, as Tempo's consensus
+/// requires them: the shared lane is a tenth of the block before T4, and the general lane is fixed
+/// from T1 and half of the rest before.
+fn tempo_lane_gas_limits(hardfork: TempoHardfork, gas_limit: u64) -> (u64, u64) {
+    let shared = hardfork.shared_gas_limit(gas_limit);
+    (hardfork.general_gas_limit().unwrap_or((gas_limit - shared) / 2), shared)
 }
 
 /// Adds the fields a Tempo header has beyond an Ethereum one to its RPC block, like a Tempo node.

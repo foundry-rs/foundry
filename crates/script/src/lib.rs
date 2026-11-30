@@ -491,6 +491,10 @@ impl ScriptArgs {
         if shell::is_json() {
             config.live_logs = false;
         }
+        // A cached run keeps the build it has: new outputs would make its sources stale.
+        if config.tracing.decode_internal && !args.debug && !args.no_compile {
+            config.enable_internal_call_artifacts();
+        }
         if args.debug {
             if !config.extra_output.contains(&ContractOutputSelection::StorageLayout) {
                 config.extra_output.push(ContractOutputSelection::StorageLayout);
@@ -1153,6 +1157,9 @@ pub struct ScriptResult<N: Network> {
     pub address: Option<Address>,
     #[serde(skip)]
     pub breakpoints: Breakpoints,
+    /// Labels by the chain ID of the RPC fork active when they were set.
+    #[serde(skip)]
+    pub chain_labels: HashMap<(u64, Address), String>,
     /// How the RPC request failed when a cheatcode error that failure caused is the revert data.
     #[serde(skip)]
     pub rpc_failure: Option<RpcFailure>,
@@ -1172,6 +1179,7 @@ impl<N: Network> Default for ScriptResult<N> {
             exit_reason: Default::default(),
             address: Default::default(),
             breakpoints: Default::default(),
+            chain_labels: Default::default(),
             rpc_failure: Default::default(),
         }
     }
