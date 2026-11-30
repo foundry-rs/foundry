@@ -27,7 +27,7 @@ use alloy_rpc_types::BlockId;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::Client;
+use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
     json::{print_json_object, print_json_value_or_scalar, print_list, print_scalar, print_tokens},
     opts::RpcOpts,
@@ -1373,7 +1373,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                     if overwrite {
                         sources.export_in_place(&dir)?;
                     } else {
-                        sources.export_missing(&dir)?;
+                        sources.export_missing(&dir).map_err(|err| match err {
+                            ExportError::AlreadyExists(path) => eyre::eyre!(
+                                "{} differs from the verified source; pass --overwrite to replace it",
+                                path.display()
+                            ),
+                            err => err.into(),
+                        })?;
                     }
                 }
                 (None, false) => sh_println!("{}", metadata.source_code())?,

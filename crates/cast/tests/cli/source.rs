@@ -383,9 +383,13 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
 
     let edited = "// local edits\n";
     fs::write(&file, edited).unwrap();
-    cmd.assert_failure()
-        .stdout_eq("")
-        .stderr_eq(format!("Error: source file already exists: {file:?}\n").raw());
+    cmd.assert_failure().stdout_eq("").stderr_eq(
+        format!(
+            "Error: {} differs from the verified source; pass --overwrite to replace it\n",
+            file.display()
+        )
+        .raw(),
+    );
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
     cmd.arg("--overwrite").assert_empty_stdout();
     #[cfg(unix)]
