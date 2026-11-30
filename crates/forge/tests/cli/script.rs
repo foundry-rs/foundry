@@ -8537,6 +8537,131 @@ contract TempoFeeTokenSwitch is Script {
     }
 }
 
+// A sponsor's stored fee token is read again for each batch, so a sponsored transaction pays with
+// the token the sponsor set outside the script after an earlier batch landed.
+#[forgetest_init]
+async fn tempo_script_rereads_sponsor_fee_token_between_batches(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "TempoSponsorFeeToken.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract TempoSponsorFeeTokenTarget {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract TempoSponsorFeeToken is Script {
+    function run() external {
+        vm.startBroadcast();
+        TempoSponsorFeeTokenTarget target = new TempoSponsorFeeTokenTarget();
+        target.set(1);
+        target.set(2);
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let wallets = handle.dev_wallets().take(2).collect::<Vec<_>>();
+    let sender_key = hex::encode_prefixed(wallets[0].credential().to_bytes());
+    let sponsor = wallets[1].address();
+    let sponsor_key =
+        format!("private-key://{}", hex::encode_prefixed(wallets[1].credential().to_bytes()));
+    let mut set_user_token = keccak256("setUserToken(address)")[..4].to_vec();
+    set_user_token.extend(
+        DynSolValue::Address(address!("0x20c0000000000000000000000000000000000000")).abi_encode(),
+    );
+    let set_user_token = Bytes::from(set_user_token);
+
+    // After the second transaction is sent, the sponsor sets its fee token to pathUSD.
+    let upstream = handle.http_endpoint();
+    let client = reqwest::Client::new();
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().fallback({
+        let submissions = submissions.clone();
+        move |body: BodyBytes| {
+            let upstream = upstream.clone();
+            let client = client.clone();
+            let submissions = submissions.clone();
+            let set_user_token = set_user_token.clone();
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let switch = request.get("method").and_then(Value::as_str)
+                    == Some("eth_sendRawTransaction")
+                    && submissions.fetch_add(1, Ordering::Relaxed) == 1;
+                let response = client
+                    .post(&upstream)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                if switch {
+                    let provider = ProviderBuilder::new().connect_http(upstream.parse().unwrap());
+                    let hash = provider
+                        .raw_request::<_, B256>(
+                            "eth_sendTransaction".into(),
+                            (serde_json::json!({
+                                "from": sponsor,
+                                "to": "0xfeEC000000000000000000000000000000000000",
+                                "input": set_user_token,
+                            }),),
+                        )
+                        .await
+                        .unwrap();
+                    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+                    assert!(receipt.status());
+                }
+                response.into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = format!("http://{}", listener.local_addr().unwrap());
+    let _proxy = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    cmd.arg("script")
+        .arg(&script)
+        .args([
+            "--tc",
+            "TempoSponsorFeeToken",
+            "--rpc-url",
+            &rpc,
+            "--private-key",
+            &sender_key,
+            "--broadcast",
+            "--tempo.sponsor",
+            &sponsor.to_string(),
+            "--tempo.sponsor-signer",
+            &sponsor_key,
+        ])
+        .assert_success();
+    assert_eq!(submissions.load(Ordering::Relaxed), 3);
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let fee_tokens = sequence["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|receipt| receipt["feeToken"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fee_tokens,
+        [
+            "0x20c0000000000000000000000000000000000002",
+            "0x20c0000000000000000000000000000000000002",
+            "0x20c0000000000000000000000000000000000000",
+        ]
+    );
+}
+
 // Tempo scripts keep script-specified gas and give ordinary transactions their simulated gas,
 // unless their intrinsic gas is not simulated, as for an expiring nonce.
 #[forgetest_init]

@@ -120,7 +120,7 @@ where
         estimate_multiplier: u64,
         hardfork: Option<FoundryHardfork>,
         tempo_sponsor: Option<&TempoSponsor>,
-        fee_tokens: Option<&mut StoredFeeTokens>,
+        fee_tokens: &mut StoredFeeTokens,
     ) -> Result<()> {
         let browser = matches!(self, Self::Browser(..));
         let (tx, tempo_wallet) = match self {
@@ -176,10 +176,12 @@ where
 
         let fee_token = if let Some(sponsor) = tempo_sponsor {
             let fee_payer = Some(sponsor.sponsor());
-            resolve_and_set_fee_token_cached(Some(provider), tx, fee_payer, fee_tokens).await?;
+            resolve_and_set_fee_token_cached(Some(provider), tx, fee_payer, Some(fee_tokens))
+                .await?;
             None
         } else {
-            resolve_and_set_fee_token_cached(Some(provider), tx, tx.from(), fee_tokens).await?
+            resolve_and_set_fee_token_cached(Some(provider), tx, tx.from(), Some(fee_tokens))
+                .await?
         };
 
         // A fee token, sponsor, validity window, or other Tempo field selects
@@ -221,7 +223,7 @@ where
         estimate_multiplier: u64,
         hardfork: Option<FoundryHardfork>,
         tempo_sponsor: Option<&TempoSponsor>,
-        fee_tokens: Option<&mut StoredFeeTokens>,
+        fee_tokens: &mut StoredFeeTokens,
     ) -> Result<PreparedTransaction<'a, N>> {
         self.prepare(
             provider,
@@ -407,19 +409,6 @@ where
             | SendTransactionKind::ConfigurableAccount(..)
             | SendTransactionKind::OfflineOwners(..) => true,
         })
-}
-
-/// Returns whether `tx` sets its sender's fee token in the FeeManager.
-fn sets_sender_fee_token<N: Network>(tx: &TransactionMaybeSigned<N>) -> bool
-where
-    N::TransactionRequest: FoundryTransactionBuilder<N> + From<N::TxEnvelope>,
-{
-    match tx {
-        TransactionMaybeSigned::Unsigned(request) => sets_user_fee_token(&request.tempo_calls()),
-        TransactionMaybeSigned::Signed { tx, .. } => sets_user_fee_token(
-            &<N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone()).tempo_calls(),
-        ),
-    }
 }
 
 fn is_definite_browser_non_submission(error: &eyre::Report) -> bool {
@@ -1422,12 +1411,6 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // is sent, and sent all at once.
                     let ordered = self.script_config.evm_opts.networks.is_tempo();
 
-                    // Each fee payer's stored fee token is read once, unless a transaction sets
-                    // its sender's fee token, which later transactions must then pay with.
-                    let mut fee_tokens =
-                        (!sequence.transactions.iter().any(|tx| sets_sender_fee_token(tx.tx())))
-                            .then(StoredFeeTokens::default);
-
                     for (batch_number, batch) in transactions.chunks(batch_size).enumerate() {
                         seq_progress.inner.write().set_status(&format!(
                             "Sending transactions [{} - {}]",
@@ -1435,6 +1418,10 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             batch_number * batch_size + std::cmp::min(batch_size, batch.len()) - 1
                         ));
 
+                        // Each fee payer's stored fee token is read once per batch, so a change
+                        // confirmed before the next batch is picked up. A transaction that sets
+                        // its sender's fee token is sent in a batch of its own.
+                        let mut fee_tokens = StoredFeeTokens::default();
                         let mut unsent = batch.iter();
                         let mut buffer = FuturesUnordered::new();
                         let mut fail_fast_index = None;
@@ -1463,7 +1450,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                         self.args.gas_estimate_multiplier,
                                         reported_hardfork,
                                         tempo_sponsor.as_deref(),
-                                        fee_tokens.as_mut(),
+                                        &mut fee_tokens,
                                     )
                                     .await?;
                                 if let PreparedTransaction::Raw(payload, hash) = &mut kind {
@@ -2936,7 +2923,19 @@ mod tests {
         let provider =
             RootProvider::<TempoNetwork>::new_http("http://localhost:8545".parse().unwrap());
 
-        sender.prepare(&provider, false, true, false, 100, None, None, None).await.unwrap();
+        sender
+            .prepare(
+                &provider,
+                false,
+                true,
+                false,
+                100,
+                None,
+                None,
+                &mut StoredFeeTokens::default(),
+            )
+            .await
+            .unwrap();
 
         match sender {
             SendTransactionKind::AccessKey(tx, _) => {
@@ -3253,7 +3252,16 @@ mod tests {
             SendTransactionKind::PreparedRaw(Bytes::from_static(SIGNED_TX), hash),
         ] {
             let prepared = input
-                .prepare_for_durable_send(&provider, true, false, true, 130, None, None, None)
+                .prepare_for_durable_send(
+                    &provider,
+                    true,
+                    false,
+                    true,
+                    130,
+                    None,
+                    None,
+                    &mut StoredFeeTokens::default(),
+                )
                 .await
                 .unwrap();
             let PreparedTransaction::Raw(payload, prepared_hash) = prepared else {
