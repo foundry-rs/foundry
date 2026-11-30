@@ -6134,7 +6134,7 @@ dependencies = [
 [[package]]
 name = "foundry-block-explorers"
 version = "0.26.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "alloy-chains",
  "alloy-json-abi",
@@ -6397,7 +6397,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6434,7 +6434,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "foundry-compilers-artifacts-solc",
  "foundry-compilers-artifacts-vyper",
@@ -6443,7 +6443,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-solc"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6463,7 +6463,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-vyper"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6476,7 +6476,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-core"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "alloy-primitives",
  "dunce",
@@ -6834,7 +6834,7 @@ dependencies = [
 [[package]]
 name = "foundry-fork-db"
 version = "0.27.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=1a809f28c273fc55a396331fd97aa59fea806186#1a809f28c273fc55a396331fd97aa59fea806186"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=e7b94519fc1946ed976ab493ecc53ef7fc317b5d#e7b94519fc1946ed976ab493ecc53ef7fc317b5d"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
