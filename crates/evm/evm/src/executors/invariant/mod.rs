@@ -1826,19 +1826,22 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // We'll assert the invariant in its initial state, and if it fails, we'll
         // already know if we can early exit the invariant run.
         // This does not count as a fuzz run. It will just register the revert.
+        // Optimization invariants never fail on revert during the campaign, so skip it for them.
         let mut failures = InvariantFailures::new();
         // Seed disk-recovered handler bugs so live counters reflect them from tick 0.
         for (&(addr, sel), err) in &campaign_seed.initial_handler_failures {
             failures.seed_handler_failure(addr, sel, err.clone());
         }
-        invariant_preflight_check(
-            invariant_contract,
-            config,
-            &targeted_contracts,
-            executor,
-            &[],
-            &mut failures,
-        )?;
+        if !invariant_contract.is_optimization() {
+            invariant_preflight_check(
+                invariant_contract,
+                config,
+                &targeted_contracts,
+                executor,
+                &[],
+                &mut failures,
+            )?;
+        }
         executor.inspector_mut().set_execution_cancellation(cancellation);
         if let Some(fuzzer) = executor.inspector_mut().fuzzer.as_mut() {
             let _ = fuzzer.take_observed_calls();

@@ -3327,6 +3327,51 @@ Encountered a total of 1 failing tests, 0 tests succeeded
 "#]]);
 }
 
+// An optimization invariant that reverts in the initial state is treated like a mid-campaign
+// revert: it is skipped, not reported as a failure.
+#[forgetest_init]
+fn invariant_optimization_initial_revert(prj: _, cmd: _) {
+    prj.add_test(
+        "InvariantOptimizeInitialRevert.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract OptimizeHandler {
+    int256 public value;
+
+    function increase() external {
+        value += 1;
+    }
+}
+
+contract InvariantOptimizeInitialRevertTest is Test {
+    OptimizeHandler handler;
+
+    function setUp() public {
+        handler = new OptimizeHandler();
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 3
+    function invariant_optimize_value() public view returns (int256) {
+        require(handler.value() > 0, "not started");
+        return handler.value();
+    }
+}
+"#,
+    );
+
+    cmd.args(["test"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS]
+	[Best sequence] (original: 3, shrunk: 3)
+...
+ invariant_optimize_value() (best: 3, runs: 1, calls: 3)
+...
+"#]]);
+}
+
 // Test that optimization mode:
 // 1. Evaluates at every prefix regardless of check_interval (finds true max, not just last-call
 //    value)
