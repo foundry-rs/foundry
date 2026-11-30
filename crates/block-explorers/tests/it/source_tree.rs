@@ -257,7 +257,7 @@ fn export_creates_sources_and_only_overwrites_on_request() {
     assert_eq!(fs::read(dir.join("C/Pair.sol")).unwrap(), b"companion");
 
     let update = source_tree([("New/B.sol", "new"), ("C/A", "replacement")]);
-    let existing = dir.join("C/A.sol");
+    let existing = dir.join("C").join("A.sol");
     fs::write(&existing, original).unwrap();
     let error = update.export_to(dir, ExportMode::default()).unwrap_err();
     assert_eq!(error.to_string(), format!("source file already exists: {existing:?}"));
