@@ -1178,6 +1178,9 @@ Error: [..] needs owner weight 2, but the local owner keys [..] reach weight 1. 
     roundtrip(&["--no-hash", &raw], &raw);
     roundtrip(&["0x68656c6c6f"], &message_hash);
     let signature = roundtrip(&["--data", typed], &typed_hash);
+    cmd.cast_fuse().args(verify).args(["0x00", &signature]).assert_failure().stderr_eq(format!(
+        "Error: Validation failed. Address {address} did not sign this message.\n"
+    ));
     assert_eq!(commitment.call().await.unwrap(), B256::ZERO);
 
     api.anvil_deal_tip20(account, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))

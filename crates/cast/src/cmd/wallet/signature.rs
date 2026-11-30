@@ -74,17 +74,30 @@ pub(super) async fn verify(
     signature: Bytes,
     rpc: &RpcOpts,
 ) -> Result<bool> {
-    match TempoSignature::from_bytes(&signature).map_err(eyre::Report::msg)? {
+    match TempoSignature::from_bytes(&signature)
+        .map_err(eyre::Report::msg)
+        .wrap_err("invalid signature")?
+    {
         TempoSignature::Primitive(PrimitiveSignature::Secp256k1(sig)) => {
             Ok(sig.recover_address_from_prehash(&hash)? == address)
         }
         TempoSignature::ConfigurableAccount(_) => {
             let (_, provider) = tempo_provider(rpc)?;
-            ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, provider)
+            match ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, provider)
                 .verifyConfigurableAccount(address, hash, signature)
                 .call()
                 .await
-                .wrap_err("could not verify the configurable account signature on the Tempo RPC")
+            {
+                // The verifier reverts when the owner approvals don't sign this hash.
+                Err(err)
+                    if err.as_decoded_error::<ISignatureVerifier::InvalidSignature>().is_some() =>
+                {
+                    Ok(false)
+                }
+                res => res.wrap_err(
+                    "could not verify the configurable account signature on the Tempo RPC",
+                ),
+            }
         }
         _ => eyre::bail!("expected an ECDSA or Tempo configurable account signature"),
     }
