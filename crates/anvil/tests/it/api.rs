@@ -854,6 +854,10 @@ async fn can_send_raw_tx_sync() {
     let mut encoded = Vec::new();
     tx.eip2718_encode(&mut encoded);
 
+    let trailing = [encoded.as_slice(), &[0xff]].concat();
+    let err = api.send_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
+
     let receipt = api.send_raw_transaction_sync(encoded.into(), None).await.unwrap();
     assert_eq!(receipt.from(), wallets[1].address());
     assert_eq!(receipt.to(), tx.to());
