@@ -865,8 +865,5 @@ async fn unsupported_sponsor_signer_error_omits_key() {
     );
 
     let err = resolve_tempo_sponsor_signer(&format!("env://{key}")).await.unwrap_err();
-    assert_eq!(
-        format!("{err:#}"),
-        "environment variable named by env:// is not set: environment variable not found"
-    );
+    assert_eq!(format!("{err:#}"), "environment variable named by env:// is not set");
 }
