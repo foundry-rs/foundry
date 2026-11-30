@@ -1242,18 +1242,36 @@ impl ConstraintContext {
             SymCmpOp::Sgt => (right, left),
             _ => return None,
         };
+        // `base <s base + inc` is `0 <s inc` when the sum cannot overflow.
+        if let Some((_, increment)) = base.add_with_operand(sum)
+            && self.signed_sum_fits(sum, increment)
+        {
+            let zero = SymExpr::zero(cx);
+            return Some(self.signed_comparison(cx, zero, increment.clone()));
+        }
         if let Some((_, increment)) = sum.add_with_operand(base) {
-            let base_range = self.interval(base)?;
-            let increment_range = self.interval(increment)?;
-            // Opposite-sign addition cannot overflow: adding a nonnegative value cannot make
-            // a negative summand smaller, and adding a negative value makes a nonnegative one
-            // smaller.
-            if base_range.min > SIGNED_MAX && increment_range.max <= SIGNED_MAX {
-                return Some(SymBoolExpr::constant(cx, false));
+            let base_range = self.interval(base);
+            let increment_range = self.interval(increment);
+            if let Some((base_range, increment_range)) = base_range.zip(increment_range) {
+                // Opposite-sign addition cannot overflow: adding a nonnegative value cannot make
+                // a negative summand smaller, and adding a negative value makes a nonnegative one
+                // smaller.
+                if base_range.min > SIGNED_MAX && increment_range.max <= SIGNED_MAX {
+                    return Some(SymBoolExpr::constant(cx, false));
+                }
+                if base_range.max <= SIGNED_MAX && increment_range.min > SIGNED_MAX {
+                    return Some(SymBoolExpr::constant(cx, true));
+                }
             }
-            if base_range.max <= SIGNED_MAX && increment_range.min > SIGNED_MAX {
-                return Some(SymBoolExpr::constant(cx, true));
+            // `base + inc <s base` is `inc <s 0` when the sum cannot overflow, as for a margin
+            // plus a position's profit and loss.
+            if self.signed_sum_fits(base, increment) {
+                let zero = SymExpr::zero(cx);
+                return Some(self.signed_comparison(cx, increment.clone(), zero));
             }
+            // Without unsigned ranges nothing below applies either.
+            base_range?;
+            increment_range?;
         } else if base.as_const() != Some(U256::ZERO) {
             return None;
         }
@@ -1289,6 +1307,22 @@ impl ConstraintContext {
         let limit = SymExpr::constant(cx, SIGNED_MAX);
         let remaining = SymExpr::binop(cx, SymBinOp::Sub, limit, base.clone());
         Some(SymBoolExpr::cmp(cx, SymCmpOp::Ult, remaining, increment.clone()))
+    }
+
+    /// Returns whether the signed sum `a + b` cannot overflow.
+    fn signed_sum_fits(&self, a: &SymExpr, b: &SymExpr) -> bool {
+        self.signed_interval(a).zip(self.signed_interval(b)).is_some_and(|(a, b)| {
+            a.min.checked_add(b.min).is_some() && a.max.checked_add(b.max).is_some()
+        })
+    }
+
+    /// Builds `left <s right`, decided when the signed ranges already order it.
+    fn signed_comparison(&self, cx: &mut SymCx, left: SymExpr, right: SymExpr) -> SymBoolExpr {
+        let comparison = SymBoolExpr::cmp(cx, SymCmpOp::Slt, left, right);
+        match self.bounded_bool_value(&comparison) {
+            Some(value) => SymBoolExpr::constant(cx, value),
+            None => comparison,
+        }
     }
 
     fn exact_ceil_div_factor<'a>(&self, expr: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
