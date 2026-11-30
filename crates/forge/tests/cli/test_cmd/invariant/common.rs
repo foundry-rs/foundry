@@ -3327,12 +3327,12 @@ Encountered a total of 1 failing tests, 0 tests succeeded
 "#]]);
 }
 
-// An optimization invariant that reverts in the initial state is treated like a mid-campaign
-// revert: it is skipped, not reported as a failure.
+// An optimization invariant that reverts in its initial state passes once a later evaluation
+// yields a value, and fails when no evaluation ever does.
 #[forgetest_init]
-fn invariant_optimization_initial_revert(prj: _, cmd: _) {
+fn invariant_optimization_preflight_revert(prj: _, cmd: _) {
     prj.add_test(
-        "InvariantOptimizeInitialRevert.t.sol",
+        "InvariantOptimizePreflightRevert.t.sol",
         r#"
 import {Test} from "forge-std/Test.sol";
 
@@ -3344,7 +3344,7 @@ contract OptimizeHandler {
     }
 }
 
-contract InvariantOptimizeInitialRevertTest is Test {
+contract InitialRevertTest is Test {
     OptimizeHandler handler;
 
     function setUp() public {
@@ -3359,10 +3359,26 @@ contract InvariantOptimizeInitialRevertTest is Test {
         return handler.value();
     }
 }
+
+contract AlwaysRevertTest is Test {
+    OptimizeHandler handler;
+
+    function setUp() public {
+        handler = new OptimizeHandler();
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 3
+    function invariant_optimize_value() public view returns (int256) {
+        require(handler.value() < 0, "no score");
+        return handler.value();
+    }
+}
 "#,
     );
 
-    cmd.args(["test"]).assert_success().stdout_eq(str![[r#"
+    cmd.args(["test", "--mc", "InitialRevertTest"]).assert_success().stdout_eq(str![[r#"
 ...
 [PASS]
 	[Best sequence] (original: 3, shrunk: 3)
@@ -3370,6 +3386,16 @@ contract InvariantOptimizeInitialRevertTest is Test {
  invariant_optimize_value() (best: 3, runs: 1, calls: 3)
 ...
 "#]]);
+
+    cmd.forge_fuse().args(["test", "--mc", "AlwaysRevertTest"]).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: no score][..]
+...
+Encountered a total of 1 failing tests, 0 tests succeeded
+...
+"#
+    ]]);
 }
 
 // Test that optimization mode:
