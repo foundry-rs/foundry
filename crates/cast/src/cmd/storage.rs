@@ -51,7 +51,7 @@ pub struct StorageArgs {
     base_slot: Option<B256>,
 
     /// The storage offset from the base slot. If not provided, it is assumed to be zero.
-    #[arg(value_parser = str::parse::<U256>, default_value_t = U256::ZERO)]
+    #[arg(value_parser = utils::parse_uint::<U256>, default_value_t = U256::ZERO)]
     offset: U256,
 
     /// The known proxy address. If provided, the storage layout is retrieved from this address.

@@ -19,7 +19,7 @@ use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
     eip191_hash_message, hex, keccak256,
-    utils::{ParseUnits, Unit},
+    utils::{ParseUnits, Unit, UnitsError},
 };
 use alloy_provider::Provider;
 use alloy_rlp::{decode_exact, encode};
@@ -166,7 +166,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
-            print_scalar(ParseUnits::parse_units(&value, Unit::from_str(&decimals)?)?.to_string())?;
+            print_scalar(ParseUnits::parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
@@ -236,7 +236,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 .as_uint()
                 .wrap_err("Could not convert to uint")?
                 .0;
-            let unit = unit.parse().wrap_err("could not parse units")?;
+            let unit = parse_unit(&unit).wrap_err("could not parse units")?;
             print_scalar(trim_empty_fraction(ParseUnits::U256(value).format_units(unit)))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ParseUnits { value, unit }) => {
@@ -250,11 +250,11 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromWei { value, unit }) => {
             let value = NumberWithBase::parse_int(&stdin::unwrap_line(value)?, None)?;
-            print_scalar(format_signed_units(value, unit.parse()?))?;
+            print_scalar(format_signed_units(value, parse_unit(&unit)?))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToWei { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
-            let unit = unit.parse().wrap_err("could not parse units")?;
+            let unit = parse_unit(&unit).wrap_err("could not parse units")?;
             print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromRlp { value, as_int }) => {
@@ -1582,6 +1582,16 @@ fn format_signed_units(value: NumberWithBase, unit: Unit) -> String {
     format!("-{}", ParseUnits::U256(magnitude).format_units(unit))
 }
 
+/// Parses a unit name or a number of decimals.
+///
+/// [`Unit`]'s `FromStr` reads a number without digits, such as `""`, `0x` or `_`, as 0 decimals.
+fn parse_unit(unit: &str) -> Result<Unit> {
+    if utils::is_empty_number(unit) {
+        return Err(UnitsError::InvalidUnit(unit.to_string()).into());
+    }
+    Ok(unit.parse()?)
+}
+
 fn trim_empty_fraction(mut formatted: String) -> String {
     if let Some(dot) = formatted.find('.')
         && formatted[dot + 1..].bytes().all(|digit| digit == b'0')
@@ -1794,6 +1804,21 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
 mod tests {
     use super::*;
     use alloy_sol_types::{EventTopic, sol_data};
+
+    #[test]
+    fn parse_unit_rejects_empty_digits() {
+        for s in ["", "0x", "_"] {
+            assert_eq!(
+                parse_unit(s).unwrap_err().to_string(),
+                format!("{s:?} is not a valid unit")
+            );
+        }
+        for (s, decimals) in
+            [("0", 0), ("18", 18), ("0x12", 18), ("1_8", 18), ("gwei", 9), ("ETH", 18)]
+        {
+            assert_eq!(parse_unit(s).unwrap().get(), decimals, "{s:?}");
+        }
+    }
 
     #[test]
     fn optimized_selector_search_terminates_without_a_match() {

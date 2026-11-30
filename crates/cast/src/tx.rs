@@ -16,7 +16,7 @@ use foundry_cli::{
     opts::{CliAuthorizationList, EthereumOpts, TempoOpts, TransactionOpts},
     utils::{
         self, apply_gas_estimate_multiplier, gas_cap_hardfork, parse_ether_value,
-        parse_function_args,
+        parse_function_args, parse_uint,
     },
 };
 use foundry_common::{
@@ -92,7 +92,7 @@ pub(crate) fn apply_poll_interval<N: Network>(
 #[command(next_help_heading = "Transaction options")]
 pub struct TxParams {
     /// Gas limit for the transaction.
-    #[arg(long, env = "ETH_GAS_LIMIT")]
+    #[arg(long, env = "ETH_GAS_LIMIT", value_parser = parse_uint::<U256>)]
     pub gas_limit: Option<U256>,
 
     /// Gas price for legacy transactions, or max fee per gas for EIP1559 transactions, either
@@ -117,7 +117,7 @@ pub struct TxParams {
     pub priority_gas_price: Option<U256>,
 
     /// Nonce for the transaction.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U64>)]
     pub nonce: Option<U64>,
 
     #[command(flatten)]

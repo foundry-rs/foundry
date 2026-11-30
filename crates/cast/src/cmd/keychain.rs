@@ -25,7 +25,7 @@ use eyre::Result;
 use foundry_cli::{
     json::{print_json_object, print_json_success},
     opts::{RpcOpts, TempoOpts, TransactionOpts},
-    utils::{LoadConfig, now, parse_fee_token_address, parse_json, resolve_lane},
+    utils::{LoadConfig, now, parse_fee_token_address, parse_json, parse_uint, resolve_lane},
 };
 use foundry_common::{
     provider::ProviderBuilder,
@@ -343,6 +343,7 @@ pub enum KeychainSubcommand {
         token: Address,
 
         /// The new spending limit.
+        #[arg(value_parser = parse_uint::<U256>)]
         new_limit: U256,
 
         /// Skip the EIP-7702 authorization disclosure confirmation.
@@ -564,7 +565,7 @@ pub enum KeychainPolicySubcommand {
         token: Address,
 
         /// New raw token-denominated limit.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_uint::<U256>)]
         amount: U256,
 
         /// Limit period such as 7d, 24h, or 3600s.
@@ -646,7 +647,7 @@ fn parse_auth_limit(s: &str) -> Result<AuthTokenLimit, String> {
     };
     Ok(AuthTokenLimit {
         token: token.parse().map_err(|e| format!("invalid token address '{token}': {e}"))?,
-        limit: amount.parse().map_err(|e| format!("invalid amount '{amount}': {e}"))?,
+        limit: parse_uint(amount).map_err(|e| format!("invalid amount '{amount}': {e}"))?,
         period: period.map_or(Ok(0), parse_period)?,
     })
 }

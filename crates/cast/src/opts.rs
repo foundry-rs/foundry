@@ -1537,7 +1537,8 @@ pub struct ToBaseArgs {
 }
 
 pub fn parse_slot(s: &str) -> Result<B256> {
-    let slot = U256::from_str(s).map_err(|e| eyre::eyre!("Could not parse slot number: {e}"))?;
+    let slot = foundry_cli::utils::parse_uint::<U256>(s)
+        .map_err(|e| eyre::eyre!("Could not parse slot number: {e}"))?;
     Ok(B256::from(slot))
 }
 

@@ -541,6 +541,46 @@ fn to_unit(cmd: _) {
     cmd.cast_fuse().args(["to-unit", "1", "wei"]).assert_success().stdout_eq("1\n");
 }
 
+// tests that a unit without digits is rejected instead of meaning 0 decimals.
+#[casttest]
+fn rejects_empty_unit(cmd: _) {
+    cmd.cast_fuse().args(["to-wei", "1", ""]).assert_failure().stderr_eq(str![[r#"
+Error: could not parse units
+
+Context:
+- "" is not a valid unit
+
+"#]]);
+    cmd.cast_fuse().args(["from-fixed-point", "0x", "5"]).assert_failure().stderr_eq(str![[r#"
+Error: "0x" is not a valid unit
+
+"#]]);
+}
+
+// tests that integer arguments without digits are rejected instead of read as zero.
+#[casttest]
+fn rejects_empty_integer_args(cmd: _) {
+    let addr = "0x0000000000000000000000000000000000000001";
+    for args in [
+        &["mktx", addr, "--nonce", ""][..],
+        &["mktx", addr, "--gas-limit", "0x"],
+        &["mktx", addr, "--value", "0x"],
+        &["erc4626", "convert-to-shares", addr, "_"],
+        &["storage", addr, "0x"],
+        &["erc20", "approve", addr, addr, "", "--rpc-url", "http://127.0.0.1:1"],
+    ] {
+        cmd.cast_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+[..]cannot parse integer from empty string
+...
+"#]]);
+    }
+    cmd.cast_fuse().env("ETH_GAS_LIMIT", "");
+    cmd.args(["mktx", addr]).assert_failure().stderr_eq(str![[r#"
+[..]cannot parse integer from empty string
+...
+"#]]);
+}
+
 #[casttest]
 fn to_wei(cmd: _) {
     cmd.cast_fuse().args(["to-wei", "100", "gwei"]).assert_success().stdout_eq("100000000000\n");
