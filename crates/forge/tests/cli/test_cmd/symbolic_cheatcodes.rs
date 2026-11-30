@@ -3824,6 +3824,23 @@ contract SymbolicFixedAddress is Test {
         if (who == address(target)) assert(address(this).balance != 7);
     }
 
+    function restoreThenRevert(address who) external {
+        uint256 id = vm.snapshotState();
+        vm.deal(who, 5);
+        require(vm.revertToState(id));
+        require(who == address(0xB0B));
+        vm.getNonce(address(0xB0B));
+        revert();
+    }
+
+    // Fails: the failed call replays the balance dealt before the restore onto the account a
+    // later settle fixed the address to.
+    function checkDealBeforeRestore(address who) public {
+        vm.revokePersistent(who);
+        try this.restoreThenRevert(who) {} catch {}
+        if (who == address(0xB0B)) assert(who.balance != 5);
+    }
+
     // `vm.deal` reaches 0xB0B, but the earlier `vm.store` through the address did not.
     function checkStoreBeforeAccountKnown(address who) public {
         vm.assume(uint160(who) > 0x200);
@@ -3849,7 +3866,8 @@ contract SymbolicFixedAddress is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 10 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
+Ran 11 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealBeforeRestore(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealSurvivesDroppedWrite(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtInFailedCall(address) ([METRICS])
 [PASS] checkDealtSenderCannotOverpay(address) ([METRICS])
@@ -3860,7 +3878,7 @@ Ran 10 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankThenDeal(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSaltedCreate(uint8) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStoreBeforeAccountKnown(address) ([METRICS])
-Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

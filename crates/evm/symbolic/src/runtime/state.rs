@@ -1068,14 +1068,29 @@ impl PathState {
             }
             // A failed frame replays these writes on a world that may not know the alias, so they
             // follow the state. A dropped write becomes a no-op in place, since frames replay from
-            // their index into the list.
-            for write in &mut self.persistent_writes {
+            // their index into the list. A write before a snapshot restore is not in the state
+            // the settle moves or drops, yet a failed frame still replays it, so it moves onto
+            // the account unless a guarded write may also have reached the account.
+            let last_restore = self
+                .persistent_writes
+                .iter()
+                .rposition(|write| matches!(write, PersistentWrite::Restore));
+            let guarded = self.world.is_guarded_at_all(&word, account);
+            for (index, write) in self.persistent_writes.iter_mut().enumerate() {
                 if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
                     write
                     && *address == representative
                 {
+                    let restored = last_restore.is_some_and(|restore| index < restore);
                     match to {
                         Some(to) => *address = to,
+                        None if restored && guarded => {
+                            return Err(SymbolicError::Unsupported(
+                                "symbolic address fixed after a snapshot restore undid state \
+                                 written through it",
+                            ));
+                        }
+                        None if restored => *address = account,
                         None => *write = PersistentWrite::Nonce(representative, 0),
                     }
                 }
@@ -2761,6 +2776,14 @@ impl SymbolicWorld {
         self.guarded_symbolic_addresses
             .get(expr)
             .is_some_and(|guarded| guarded.get(&address) == Some(&true))
+    }
+
+    /// Returns whether a guarded cheatcode write through the aliased word `expr` reached
+    /// `address`.
+    pub(crate) fn is_guarded_at_all(&self, expr: &SymExpr, address: Address) -> bool {
+        self.guarded_symbolic_addresses
+            .get(expr)
+            .is_some_and(|guarded| guarded.contains_key(&address))
     }
 
     /// Returns whether the run knows `address` or wrote state to it.
