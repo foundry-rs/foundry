@@ -361,41 +361,33 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let args = [
+    cmd.args([
         "source",
         "0x0000000000000000000000000000000000000001",
         "--explorer-api-url",
         &format!("{url}/api"),
         "--explorer-url",
         &url,
-    ];
-    cmd.args(args).assert_success().stdout_eq(format!("{source}\n"));
+    ])
+    .assert_success()
+    .stdout_eq(format!("{source}\n"));
+
     let directory = prj.root().join("sources");
-    cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
+    cmd.arg("-d").arg(&directory).assert_empty_stdout();
     let parent = directory.join("Example");
     let file = parent.join("Contract.sol");
     assert_eq!(fs::read_to_string(&file).unwrap(), source);
     #[cfg(unix)]
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
-    cmd.cast_fuse()
-        .args(args)
-        .arg("-d")
-        .arg(&directory)
-        .assert_success()
-        .stdout_eq("")
-        .stderr_eq("");
+    cmd.assert_success().stdout_eq("").stderr_eq("");
 
     let edited = "// local edits\n";
     fs::write(&file, edited).unwrap();
-    cmd.cast_fuse()
-        .args(args)
-        .arg("-d")
-        .arg(&directory)
-        .assert_failure()
+    cmd.assert_failure()
         .stdout_eq("")
         .stderr_eq(format!("Error: source file already exists: {file:?}\n").raw());
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
-    cmd.cast_fuse().args(args).arg("-d").arg(&directory).arg("--overwrite").assert_empty_stdout();
+    cmd.arg("--overwrite").assert_empty_stdout();
     #[cfg(unix)]
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), source);
