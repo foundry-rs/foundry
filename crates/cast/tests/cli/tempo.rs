@@ -2414,4 +2414,27 @@ Context:
 - [..]gas required exceeds allowance[..]
 
 "#]]);
+
+    // The protocol pays with the token a transfer infers, so its balance is named first.
+    let provider = handle.http_provider();
+    provider
+        .raw_request::<_, ()>(
+            "anvil_dealERC20".into(),
+            (sender.address(), PATH_USD_ADDRESS, U256::from(1_000_000_000u64)),
+        )
+        .await
+        .unwrap();
+    cmd.cast_fuse()
+        .args(["send", &ALPHA_USD_ADDRESS.to_string(), "transfer(address,uint256)"])
+        .args(["0x7373737373737373737373737373737373737373", "1"])
+        .args(["--private-key", &hex::encode_prefixed(sender.credential().to_bytes())])
+        .args(["--rpc-url", &handle.http_endpoint()])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to estimate gas: the Tempo fee payer [..] holds 0 AlphaUSD (0x20C0000000000000000000000000000000000001) and 1000 PathUSD (0x20C0000000000000000000000000000000000000) and 0 OUSD (0x20c0000000000000000000006a37DA5C996874BE), not enough for the transaction fee. Fund it, or pass --tempo.fee-token with a USD TIP-20 it holds; on a testnet, `cast rpc tempo_fundAddress [..]` mints test fee tokens
+
+Context:
+- [..]gas required exceeds allowance[..]
+
+"#]]);
 }

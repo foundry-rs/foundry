@@ -621,7 +621,23 @@ where
         Some(token) => vec![token],
         None => match stored_user_fee_token(provider, payer).await.ok().flatten() {
             Some(token) => vec![token],
-            None => FALLBACK_FEE_TOKENS.to_vec(),
+            None => {
+                // The node caps gas by the token the protocol infers from the calls first.
+                let calls = request.tempo_calls();
+                let inferred = infer_fee_token_from_tip20_calls(&calls, Some(payer), Some(payer))
+                    .or_else(|| {
+                        infer_fee_token_from_stablecoin_dex_calls(
+                            &calls,
+                            request.has_tempo_call_list(),
+                            Some(payer),
+                            Some(payer),
+                        )
+                    })
+                    .map(|(token, _)| token);
+                let mut tokens = Vec::from_iter(inferred);
+                tokens.extend(FALLBACK_FEE_TOKENS.into_iter().filter(|t| Some(*t) != inferred));
+                tokens
+            }
         },
     };
     let mut balances = Vec::with_capacity(tokens.len());
