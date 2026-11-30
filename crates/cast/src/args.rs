@@ -166,7 +166,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
-            print_scalar(ParseUnits::parse_units(&value, Unit::from_str(&decimals)?)?.to_string())?;
+            print_scalar(parse_units(&value, Unit::from_str(&decimals)?)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
@@ -243,7 +243,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let value = stdin::unwrap_line(value)?;
             let unit = Unit::new(unit).ok_or_else(|| eyre::eyre!("invalid unit"))?;
 
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FormatUnits { value, unit }) => {
             print_scalar(format_units(&stdin::unwrap_line(value)?, unit)?)?;
@@ -255,7 +255,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Conversion(ConversionSubcommand::ToWei { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
             let unit = unit.parse().wrap_err("could not parse units")?;
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromRlp { value, as_int }) => {
             let bytes = hex::decode(stdin::unwrap_line(value)?).wrap_err("Could not decode hex")?;
@@ -1591,6 +1591,17 @@ fn trim_empty_fraction(mut formatted: String) -> String {
     formatted
 }
 
+fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
+    let parsed = ParseUnits::parse_units(value, unit)?;
+    // `ParseUnits::parse_units` returns zero for input without digits, such as `.`, `_` or `-`,
+    // and drops fraction digits beyond `unit` before validating them.
+    eyre::ensure!(
+        value.bytes().any(|b| b.is_ascii_digit()),
+        "cannot parse integer from empty string"
+    );
+    Ok(parsed)
+}
+
 pub(super) fn format_units(value: &str, unit: u8) -> Result<String> {
     let value = NumberWithBase::parse_int(value, None)?;
     let unit = Unit::new(unit).ok_or_else(|| eyre::eyre!("invalid unit"))?;
@@ -1901,6 +1912,16 @@ mod tests {
         // Too few arguments never mention flags, even when one starts with `--`.
         assert_eq!(hint(2, &["--packed"]), "encode length mismatch");
         assert_eq!(hint(1, &[]), "encode length mismatch");
+    }
+
+    #[test]
+    fn parse_units_rejects_empty_digits() {
+        for s in ["", ".", "_", "-", "-_", ".x"] {
+            assert!(parse_units(s, Unit::new(0).unwrap()).is_err(), "{s:?}");
+        }
+        assert_eq!(parse_units("abc", Unit::ETHER).unwrap_err().to_string(), "invalid digit: a");
+        assert_eq!(parse_units(".5", Unit::new(1).unwrap()).unwrap().to_string(), "5");
+        assert_eq!(parse_units("1_000", Unit::new(0).unwrap()).unwrap().to_string(), "1000");
     }
 
     #[ephyra::test(tests = 256)]
