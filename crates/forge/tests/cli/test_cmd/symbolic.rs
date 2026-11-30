@@ -10631,7 +10631,9 @@ contract SymbolicConvertedShares {
 // nonzero factors that fit, intervals decide both conjuncts, so a scaled product such as Uniswap
 // V2's `reserveIn * amountOut * 1000` is proved without the solver. A nonzero factor that may not
 // fit leaves one conjunct undecided, and one that never fits decides it false; both still reach
-// the overflow.
+// the overflow. The guard word `bool(x != 0 && x <= MAX / c) | bool(x == 0)` absorbs the zero
+// check, so a factor that may be zero, as in Synthetix's `elapsed * rewardRate * 1e18`, is proved
+// too.
 #[forgetest_init]
 fn symbolic_decides_unoptimized_constant_multiply_guard(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_decides_unoptimized_constant_multiply_guard");
@@ -10650,6 +10652,11 @@ contract SymbolicConstantMultiplyGuard {
         require(reserveIn != 0 && amountOut != 0 && denominator != 0);
         uint256 numerator = uint256(reserveIn) * amountOut * 1000;
         assert(numerator / denominator <= numerator);
+    }
+
+    function checkPossiblyZeroFactors(uint32 elapsed, uint160 rewardRate) public pure {
+        uint256 scaled = uint256(elapsed) * rewardRate * 1e18;
+        assert(scaled / 1e18 == uint256(elapsed) * rewardRate);
     }
 
     function checkLargeFactor(uint256 value) public view {
@@ -10685,12 +10692,20 @@ contract SymbolicConstantMultiplyGuard {
             .get_output()
             .stdout
             .clone();
-        let result = json_test_result(&output, "checkScaledQuotient(uint112,uint112,uint112)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}: {result}"
-        );
+        for signature in [
+            "checkScaledQuotient(uint112,uint112,uint112)",
+            "checkPossiblyZeroFactors(uint32,uint160)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
         for signature in ["checkLargeFactor(uint256)", "checkOverflowingFactor(uint256)"] {
             let result = json_test_result(&output, signature);
             assert_eq!(

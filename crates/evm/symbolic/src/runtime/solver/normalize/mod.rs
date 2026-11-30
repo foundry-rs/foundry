@@ -370,6 +370,36 @@ fn bitwise_bool_word_fact(cx: &mut SymCx, constraint: &SymBoolExpr) -> Option<Sy
     }
 }
 
+/// Drops a conjunct `!b` from a disjunct when `b` is another disjunct: `b || (!b && d)` is
+/// `b || d`. Unoptimized checked `x * c` reverts unless `bool(x != 0 && x <= MAX / c) |
+/// bool(x == 0)` is nonzero, which is then `x == 0 || x <= MAX / c`. Only disjuncts that stay
+/// unchanged absorb, so every step is an equivalence of the whole disjunction.
+fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<SymBoolExpr> {
+    let SymBoolExprKind::Not(inner) = condition.kind() else { return None };
+    let SymBoolExprKind::And(negated) = inner.kind() else { return None };
+    let disjuncts = negated.iter().map(|term| term.clone().not(cx)).collect::<Vec<_>>();
+    let mut changed = false;
+    let mut absorbed = Vec::with_capacity(disjuncts.len());
+    for disjunct in &disjuncts {
+        let SymBoolExprKind::And(terms) = disjunct.kind() else {
+            absorbed.push(disjunct.clone());
+            continue;
+        };
+        let mut kept = Vec::with_capacity(terms.len());
+        for term in terms.iter() {
+            let complement = term.clone().not(cx);
+            if !disjuncts.iter().any(|other| {
+                *other == complement && !matches!(other.kind(), SymBoolExprKind::And(_))
+            }) {
+                kept.push(term.clone());
+            }
+        }
+        changed |= kept.len() < terms.len();
+        absorbed.push(SymBoolExpr::and(cx, kept));
+    }
+    changed.then(|| SymBoolExpr::or(cx, absorbed))
+}
+
 /// Returns whether every expression in `subset` appears in `superset`.
 pub(super) fn sorted_bool_exprs_are_subset(
     subset: &[SymBoolExpr],
@@ -2031,6 +2061,11 @@ impl SymBoolExpr {
                     if left.word_bool_always_true(cx) {
                         // `always_true_word == 0 => false`.
                         Some(Self::constant(cx, false))
+                    } else if let Some(condition) = left.bitwise_bool_word_condition(cx)
+                        && let Some(condition) = absorb_negated_disjuncts(cx, &condition)
+                    {
+                        let violated = condition.not(cx);
+                        Some(normalize_bool_for_solver(cx, violated))
                     } else {
                         let zero = SymExpr::zero(cx);
                         Self::normalize_udiv_eq_zero(cx, left, &zero)
