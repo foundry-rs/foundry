@@ -8907,6 +8907,8 @@ contract SymbolicCeilMultipleTest {
 
 // Uniswap V2's `getAmountOut` (GPL-3.0) divides `x * y` by `y + z`, which stays below `x` when
 // `x` and `z` are nonzero and the sum does not wrap, so a swap never drains the output reserve.
+// The checked sum's guard rules out the wrap even for a full-width input amount, but the output
+// is not bounded by half the reserve, and an unchecked sum may still wrap below its summands.
 #[forgetest_init]
 fn symbolic_proves_uniswap_v2_amount_out_below_reserve(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_uniswap_v2_amount_out_below_reserve");
@@ -8931,6 +8933,27 @@ library UniswapV2Library {
 contract SymbolicUniswapV2 {
     function checkOutBelowReserve(uint112 amountIn, uint112 rIn, uint112 rOut) public pure {
         assert(UniswapV2Library.getAmountOut(amountIn, rIn, rOut) < rOut);
+    }
+
+    function checkFullInputOutBelowReserve(uint256 amountIn, uint112 rIn, uint112 rOut)
+        public
+        pure
+    {
+        assert(UniswapV2Library.getAmountOut(amountIn, rIn, rOut) < rOut);
+    }
+
+    function checkFullInputOutBelowHalfReserve(uint256 amountIn, uint112 rIn, uint112 rOut)
+        public
+        pure
+    {
+        assert(UniswapV2Library.getAmountOut(amountIn, rIn, rOut) < rOut / 2);
+    }
+
+    function checkUncheckedSumAboveMinimums(uint256 a, uint112 b) public pure {
+        require(a > 0 && b > 0);
+        unchecked {
+            assert(a + b > 1);
+        }
     }
 
     function checkWrappedProductBelowX(uint256 x, uint112 y, uint112 z) public pure {
@@ -8980,6 +9003,7 @@ contract SymbolicUniswapV2 {
 
         for signature in [
             "checkOutBelowReserve(uint112,uint112,uint112)",
+            "checkFullInputOutBelowReserve(uint256,uint112,uint112)",
             "checkWrappedProductBelowX(uint256,uint112,uint112)",
         ] {
             let result = json_test_result(&output, signature);
@@ -8991,6 +9015,8 @@ contract SymbolicUniswapV2 {
             "checkOutWithEmptyReserveOut(uint112,uint112,uint112)",
             "checkOutWithOtherFee(uint112,uint112,uint112)",
             "checkOutWithWrappingSum(uint112,uint256,uint112)",
+            "checkFullInputOutBelowHalfReserve(uint256,uint112,uint112)",
+            "checkUncheckedSumAboveMinimums(uint256,uint112)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
