@@ -369,7 +369,7 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
     cmd.args(args).assert_success().stdout_eq(format!("{source}\n"));
     let directory = prj.root().join("sources");
     cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
-    let file = directory.join("Example/Contract.sol");
+    let file = directory.join("Example").join("Contract.sol");
     assert_eq!(fs::read_to_string(&file).unwrap(), source);
     cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
 
