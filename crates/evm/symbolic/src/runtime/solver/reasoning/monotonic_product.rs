@@ -430,6 +430,31 @@ fn expr_less_or_equal_uncached<'a>(
         {
             true
         }
+        // `t - f <= (t - b) + x` for `b - f <= x` when the sum does not wrap, as for MasterChef's
+        // reward multiplier split at the bonus end block. Word subtraction gives
+        // `(t - b) + (b - f) == t - f` modulo 2^256, and that integer sum is at most `(t - b) + x`,
+        // so it does not wrap either. `b - f` is `x` itself or a factor of it.
+        (SymExprKind::BinOp(SymBinOp::Sub, t, f), SymExprKind::BinOp(SymBinOp::Add, p, q))
+            if [(p, q), (q, p)].into_iter().any(|(span, x)| {
+                let SymExprKind::BinOp(SymBinOp::Sub, minuend, b) = span.kind() else {
+                    return false;
+                };
+                minuend == t
+                    && mul_operands(x)
+                        .map_or([Some(x), None], |(y, z)| [Some(y), Some(z)])
+                        .into_iter()
+                        .flatten()
+                        .any(|part| {
+                            matches!(part.kind(), SymExprKind::BinOp(SymBinOp::Sub, b2, f2)
+                                if b2 == b && f2 == f && expr_less_or_equal(part, x, facts, bounds))
+                        })
+            }) && bounds
+                .word_range(p)
+                .zip(bounds.word_range(q))
+                .is_some_and(|((_, p), (_, q))| p.checked_add(q).is_some()) =>
+        {
+            true
+        }
         // `~x <= ~y` for `y <= x`, as `~x` is `MAX - x`.
         (SymExprKind::Not(x), SymExprKind::Not(y)) => expr_less_or_equal(y, x, facts, bounds),
         // `x - e <= right` when `e <= x`, so the difference does not wrap, and either `x <= right`,

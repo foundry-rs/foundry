@@ -15302,3 +15302,102 @@ contract SymbolicFeeFromAccruedInterest {
         }
     }
 }
+
+// SushiSwap's `MasterChef.getMultiplier`, forked by PancakeSwap and others, pays `bonus` units per
+// block before `bonusEndBlock` and one after, so with a constant bonus such as 10 it never pays
+// less than one unit per block, without the solver: a span split at the bonus end is the whole
+// span. A bonus below one fails, and so do parts that start, meet, or end elsewhere and a split sum
+// that wraps.
+#[forgetest_init]
+fn symbolic_proves_split_span(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_split_span");
+    prj.add_test(
+        "SymbolicSplitSpan.t.sol",
+        r#"
+contract SymbolicSplitSpan {
+    function getMultiplier(uint64 from, uint64 to, uint64 bonusEnd, uint256 bonus)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (to <= bonusEnd) return (uint256(to) - from) * bonus;
+        else if (from >= bonusEnd) return uint256(to) - from;
+        else return (uint256(bonusEnd) - from) * bonus + (uint256(to) - bonusEnd);
+    }
+
+    function checkMultiplier(uint64 from, uint64 to, uint64 bonusEnd) public pure {
+        require(from <= to);
+        assert(getMultiplier(from, to, bonusEnd, 10) >= uint256(to) - from);
+    }
+
+    function checkSymbolicBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
+        require(from <= to);
+        assert(getMultiplier(from, to, bonusEnd, bonus) >= uint256(to) - from);
+    }
+
+    function checkSplitBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) * bonus + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherStart(uint64 from, uint64 to, uint64 bonusEnd, uint64 start) public pure {
+        require(from <= start && start < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - start) * 10 + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherMiddle(uint64 from, uint64 to, uint64 bonusEnd, uint64 mid) public pure {
+        require(from < mid && mid < bonusEnd && bonusEnd < to);
+        assert((uint256(mid) - from) * 10 + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherEnd(uint64 from, uint64 to, uint64 bonusEnd, uint64 end) public pure {
+        require(from < bonusEnd && bonusEnd < end && end < to);
+        assert((uint256(bonusEnd) - from) * 10 + (uint256(end) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkWrappedSplit(uint64 from, uint256 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && to > type(uint256).max - type(uint64).max);
+        uint256 total;
+        unchecked {
+            total = (uint256(bonusEnd) - from) * 3 + (to - bonusEnd);
+        }
+        assert(total >= to - from);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSplitSpan"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkMultiplier(uint64,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkSymbolicBonus(uint64,uint64,uint64,uint8)",
+            "checkSplitBonus(uint64,uint64,uint64,uint8)",
+            "checkOtherStart(uint64,uint64,uint64,uint64)",
+            "checkOtherMiddle(uint64,uint64,uint64,uint64)",
+            "checkOtherEnd(uint64,uint64,uint64,uint64)",
+            "checkWrappedSplit(uint64,uint256,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
