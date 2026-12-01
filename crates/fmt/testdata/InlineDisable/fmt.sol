@@ -566,6 +566,28 @@ function adjacentDisabledComments() {
     uint256 d = 4;
 }
 
+function disabledFirstLineInIfBody(bool a) {
+    if (a) {
+        x  =  1; // forgefmt: disable-line
+        y = 2;
+    } else if (a) {
+        x  =  2; // forgefmt: disable-line
+    } else {
+        x  =  3; // forgefmt: disable-line
+    }
+    if (a)
+        x  =  1; // forgefmt: disable-line
+    if (a // forgefmt: disable-next-line
+) {
+        x = 1;
+    }
+    while (a // forgefmt: disable-start
+) {
+        x  =  1;
+        // forgefmt: disable-end
+    }
+}
+
 function mixedCommentOnDisabledLine() {
     uint256 a = 1; // note
     /* c */ uint256   x  =  1; // forgefmt: disable-line
