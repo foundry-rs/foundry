@@ -1,5 +1,6 @@
 use self::ContractArtifactField as Caf;
 use alloy_json_abi::{Event, EventParam, InternalType, JsonAbi, Param};
+use alloy_primitives::map::IndexMap;
 use clap::Parser;
 use comfy_table::{
     Cell, Table,
@@ -260,22 +261,33 @@ impl InspectArgs {
 }
 
 fn parse_errors(abi: &JsonAbi) -> Map<String, Value> {
-    let mut out = serde_json::Map::new();
-    for er in abi.errors.values().flatten() {
-        let types = get_ty_sig(&er.inputs);
-        let sig = format!("{:x}", er.selector());
-        let sig_trimmed = &sig[0..8];
-        out.insert(format!("{}({})", er.name, types), sig_trimmed.to_string().into());
-    }
-    out
+    collect_signatures(abi.errors().map(|error| {
+        let display = format!("{}({})", error.name, get_ty_sig(&error.inputs));
+        (display, error.signature(), format!("{:x}", error.selector()).into())
+    }))
 }
 
 fn parse_events(abi: &JsonAbi) -> Map<String, Value> {
-    let mut out = serde_json::Map::new();
-    for ev in abi.events.values().flatten() {
-        let types = parse_event_params(&ev.inputs);
-        let topic = event_topic(ev).map_or(Value::Null, Into::into);
-        out.insert(format!("{}({})", ev.name, types), topic);
+    collect_signatures(abi.events().map(|event| {
+        let display = format!("{}({})", event.name, parse_event_params(&event.inputs));
+        (display, event.signature(), event_topic(event).into())
+    }))
+}
+
+/// Uses canonical ABI signatures when a display name refers to distinct signatures.
+fn collect_signatures(items: impl Iterator<Item = (String, String, Value)>) -> Map<String, Value> {
+    let mut groups = IndexMap::<_, Map<_, _>>::default();
+    for (display, signature, value) in items {
+        groups.entry(display).or_default().insert(signature, value);
+    }
+
+    let mut out = Map::new();
+    for (display, signatures) in groups {
+        if signatures.len() > 1 {
+            out.extend(signatures);
+        } else if let Some(value) = signatures.into_values().next() {
+            out.insert(display, value);
+        }
     }
     out
 }
