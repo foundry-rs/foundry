@@ -8933,6 +8933,75 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_parse_soldeer_dependencies() {
+        use crate::soldeer::{MapDependency, SoldeerDependencyValue};
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = "1.9.7"
+                my-lib = { version = "1.0.0", git = "https://github.com/example/lib.git", tag = "v1.0.0" }
+            "#,
+            )?;
+
+            let deps = Config::load().unwrap().dependencies.unwrap().0;
+            assert_eq!(deps["forge-std"], SoldeerDependencyValue::Str("1.9.7".to_string()));
+            assert_eq!(
+                deps["my-lib"],
+                SoldeerDependencyValue::Map(MapDependency {
+                    version: "1.0.0".to_string(),
+                    url: None,
+                    git: Some("https://github.com/example/lib.git".to_string()),
+                    rev: None,
+                    branch: None,
+                    tag: Some("v1.0.0".to_string()),
+                    project_root: None,
+                })
+            );
+
+            Ok(())
+        });
+    }
+
+    // <https://github.com/foundry-rs/foundry/issues/18929>
+    #[test]
+    fn test_soldeer_dependency_error_names_the_problem() {
+        figment::Jail::expect_with(|jail| {
+            // A table without `version`, here because of a typo.
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = { verison = "1.9.7" }
+            "#,
+            )?;
+            let err = Config::load().unwrap_err().to_string();
+            assert!(err.contains("missing field `version`"), "{err}");
+            assert!(err.contains("dependencies.forge-std"), "{err}");
+            assert!(!err.contains("untagged enum"), "{err}");
+
+            // Neither a string nor a table.
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = 197
+            "#,
+            )?;
+            let err = Config::load().unwrap_err().to_string();
+            assert!(
+                err.contains("expected a version string or a table with a `version` key"),
+                "{err}"
+            );
+            assert!(!err.contains("untagged enum"), "{err}");
+
+            Ok(())
+        });
+    }
+
     // <https://github.com/foundry-rs/foundry/issues/10926>
     #[test]
     fn test_resolve_mesc_by_chain_id() {
