@@ -4007,6 +4007,37 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
+    // The storage read saw 0 where `who == 0xB0B` holds 42.
+    function checkStorageRead(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.store(who, 0, bytes32(uint256(42)));
+        uint256 seen = uint256(vm.load(address(0xB0B), 0));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 42);
+        }
+    }
+
+    // The nonce read saw 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceRead(address who) public {
+        vm.setNonce(who, 5);
+        uint256 seen = vm.getNonce(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The code hash read saw no account where `who == 0xB0B` exists with 5 wei.
+    function checkCodehashRead(address who) public {
+        vm.deal(who, 5);
+        bytes32 seen = address(0xB0B).codehash;
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != keccak256(""));
+        }
+    }
+
     // The code read saw no code where `who == 0xB0B` holds the etched code.
     function checkCodeReadAfterEtch(address who) public {
         vm.assume(uint160(who) > 0x200);
@@ -4023,16 +4054,19 @@ contract SymbolicSettleAfterRead is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 8 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
+Ran 11 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodehashRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedCreatePay(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedPay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
-Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
+Suite result: FAILED. 0 passed; 11 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
