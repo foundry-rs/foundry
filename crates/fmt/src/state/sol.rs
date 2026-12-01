@@ -2142,7 +2142,7 @@ impl<'ast> State<'_, 'ast> {
 
                 // Print while cond and its statement
                 self.print_if_cond("while", cond, body.span.lo());
-                self.nbsp();
+                self.print_sep(Separator::Nbsp);
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
                 // Clear cache if necessary
@@ -2661,6 +2661,14 @@ impl<'ast> State<'_, 'ast> {
             get_span!(),
             ListFormat::compact().break_cmnts().break_single(is_binary_expr(&cond.kind)),
         );
+        // The tuple leaves the cursor past `pos_hi`, the start of the body. Move it back to the end
+        // of what the tuple printed (the closing parenthesis or a comment after it) so the body's
+        // source, such as a disabled first line, is not skipped.
+        if self.cursor.enabled
+            && let Some(snip) = self.snippet(Span::new(cond.span.hi(), pos_hi))
+        {
+            self.cursor.pos = pos_hi - BytePos((snip.len() - snip.trim_end().len()) as u32);
+        }
     }
 
     fn print_emit_or_revert(

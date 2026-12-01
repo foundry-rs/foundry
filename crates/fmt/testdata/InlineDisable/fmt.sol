@@ -581,3 +581,18 @@ function mixedCommentContinuesExpression() {
     foo(a,/* c */ b); // forgefmt: disable-line
     uint256 x = a + /* c */ b; // forgefmt: disable-line
 }
+
+function disabledFirstLineInIfBody(bool a) {
+    if (a) {
+        x  =  1; // forgefmt: disable-line
+        y = 2;
+    } else if (a) {
+        x  =  2; // forgefmt: disable-line
+    } else {
+        x  =  3; // forgefmt: disable-line
+    }
+    if (a)
+        x  =  1; // forgefmt: disable-line
+    while (a)
+        x  =  1; // forgefmt: disable-line
+}
