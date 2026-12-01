@@ -4,7 +4,7 @@ use super::*;
 use alloy_primitives::{bytes, map::HashMap};
 use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
-use foundry_test_utils::TestCommand;
+use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_canned_method};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -284,9 +284,15 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
     )
     .unwrap();
 
-    for (address, init) in [(parent, parent_init), (child, child_init)] {
+    let endpoint = handle.http_endpoint();
+    let (pruned, _) =
+        spawn_rpc_proxy_canned_method(endpoint.clone(), "eth_getTransactionReceipt", json!(null))
+            .await;
+    let untraced =
+        spawn_rpc_proxy_method_not_found_before(pruned, "trace_transaction", usize::MAX).await;
+    for (address, init, rpc) in [(parent, parent_init, untraced), (child, child_init, endpoint)] {
         prj.cast_command()
-            .args(["creation-code", &address.to_string(), "--rpc-url", &handle.http_endpoint()])
+            .args(["creation-code", &address.to_string(), "--rpc-url", &rpc])
             .assert_success()
             .stdout_eq(format!("{init}\n"));
     }

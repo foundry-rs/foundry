@@ -2,6 +2,7 @@ use super::interface::load_abi_from_file;
 use alloy_consensus::Transaction;
 use alloy_dyn_abi::{DynSolType, Specifier};
 use alloy_json_abi::{Constructor, JsonAbi};
+use alloy_network::TransactionResponse;
 use alloy_primitives::{Address, Bytes};
 use alloy_provider::{Provider, ext::TraceApi};
 use alloy_rpc_types::trace::parity::{Action, CreateAction, CreateOutput, TraceOutput};
@@ -170,16 +171,20 @@ pub(crate) async fn fetch_creation_code(config: &mut Config, contract: Address) 
         .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?
         .into_client_with_no_proxy(config.eth_rpc_no_proxy)?;
     let creation_tx_hash = client.contract_creation_data(contract).await?.transaction_hash;
-    // The transaction input is the init code of the top-level contract only.
-    if let Some(receipt) = provider.get_transaction_receipt(creation_tx_hash).await?
-        && receipt.to.is_none()
-        && receipt.contract_address == Some(contract)
-    {
-        let tx = provider
-            .get_transaction_by_hash(creation_tx_hash)
-            .await?
-            .ok_or_eyre("Could not find creation tx data.")?;
-        return Ok(tx.input().clone());
+    if let Some(tx) = provider.get_transaction_by_hash(creation_tx_hash).await? {
+        // Ethereum CREATE addresses can be derived even after the receipt has been pruned.
+        let address = if let Some(envelope) = tx.as_envelope() {
+            envelope.is_create().then(|| tx.from().create(envelope.nonce()))
+        } else {
+            provider
+                .get_transaction_receipt(creation_tx_hash)
+                .await?
+                .filter(|receipt| receipt.to.is_none())
+                .and_then(|receipt| receipt.contract_address)
+        };
+        if address == Some(contract) {
+            return Ok(tx.input().clone());
+        }
     }
 
     // A constructor or factory can create other contracts in the same transaction.
