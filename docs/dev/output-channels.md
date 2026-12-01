@@ -126,6 +126,18 @@ Each row's status is one of:
 | `cast batch-mktx`      | Signed RLP (or unsigned RLP with `--raw-unsigned`)   | n/a                                                            | migrated |
 | `cast batch-send`      | Receipt (or tx hash with `--async`)                  | JSON receipt (or hex tx hash with `--async`)                   | migrated |
 
+When a `cast --json` command fails, it prints a failure envelope whose first
+error's `code` is:
+
+| Code            | Failure                                                         | `details`                                    |
+| --------------- | --------------------------------------------------------------- | -------------------------------------------- |
+| `cast.revert`   | an RPC endpoint reported that the call or gas estimation reverted | `data` (raw revert data) and `reason` (decoded), when known |
+| `rpc.error`     | an RPC endpoint answered with any other error, with a response that does not parse, or without a block that must exist | `code` (JSON-RPC code) and `status` (HTTP), when known |
+| `rpc.transport` | an RPC request got no answer: connection failure, timeout, or an HTTP error without a JSON-RPC error | `status` (HTTP), when known |
+| `cast.error`    | any other failure                                               | none                                         |
+
+The error's causes follow as `cast.error.context` entries.
+
 ### `forge`
 
 | Command                | Text mode stdout                                     | `--json` stdout                            | Status |

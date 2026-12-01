@@ -492,7 +492,7 @@ impl SymbolicExecutor {
                             &code,
                             &mut state,
                             &mut worklist,
-                            completed_paths,
+                            *completed_paths,
                             op,
                         )?
                     }

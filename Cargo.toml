@@ -475,7 +475,6 @@ dirs = "7"
 dunce = "1"
 ephyra = "0.0.1"
 evmole = "0.10"
-ephyra = "0.0.1"
 eyre = "0.6"
 figment = { package = "figment2", version = "0.11" }
 futures = { version = "0.3", default-features = false }
@@ -595,10 +594,10 @@ solar-lsp = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 
 ## foundry-core
-foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "4d183274aed94cccbac20d8871916d7abc1036e2" }
-foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "e0be70939316a8d4e3a7b8658d5249702eb45f01" }
-foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "e0be70939316a8d4e3a7b8658d5249702eb45f01" }
-foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "e0be70939316a8d4e3a7b8658d5249702eb45f01" }
+foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "f1e0b49d67037f72e79fb15d9c3e00e53e7d50e0" }
+foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "f1e0b49d67037f72e79fb15d9c3e00e53e7d50e0" }
+foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "f1e0b49d67037f72e79fb15d9c3e00e53e7d50e0" }
+foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "f1e0b49d67037f72e79fb15d9c3e00e53e7d50e0" }
 
 ## alloy-core
 alloy-dyn-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }

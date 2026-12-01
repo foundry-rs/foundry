@@ -6,7 +6,7 @@ use clap::{Args, Parser};
 use eyre::{Context, Result};
 use foundry_cli::{
     opts::{TEMPO_SESSION_ID_ENV, TransactionOpts},
-    utils::{LoadConfig, now, parse_fee_token_address},
+    utils::{LoadConfig, now, parse_fee_token_address, parse_uint},
 };
 use foundry_common::{
     provider::ProviderBuilder,
@@ -741,7 +741,7 @@ fn parse_spend_limit(s: &str) -> Result<SessionSpendLimit, String> {
 
     let token = parse_fee_token_address(token_str.trim()).map_err(|e| e.to_string())?;
     let amount: U256 =
-        amount_str.trim().parse().map_err(|e| format!("invalid amount '{amount_str}': {e}"))?;
+        parse_uint(amount_str.trim()).map_err(|e| format!("invalid amount '{amount_str}': {e}"))?;
     Ok(SessionSpendLimit { token, amount })
 }
 
