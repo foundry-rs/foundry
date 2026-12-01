@@ -944,17 +944,21 @@ fn scaled_quotient_at_most<'a>(
 /// contradict, as when Uniswap V2's `_addLiquidity` quotes the other token after the first quote
 /// exceeded its desired amount. With a nonzero `d`, the first gives
 /// `u * d < (u + 1) * d <= (x * y mod 2**256) <= x * y` over the integers, so `u * d` cannot wrap,
-/// and `x`, `y` and so `e` are nonzero. The second then gives `x * y < u * d`. Neither product
-/// needs to fit a word.
+/// and `x`, `y` and so `e` are nonzero. The second then gives `x * y < u * d`. `x * y` may wrap.
 fn crossed_quotients(facts: &OrderFacts<'_>, bounds: &ConstraintContext) -> bool {
     facts.less_than.iter().any(|(u, quotient)| {
-        let SymExprKind::BinOp(SymBinOp::UDiv, product, d) = quotient.kind() else { return false };
-        let Some((x, y)) = mul_operands(product) else { return false };
-        (facts.positive.contains(d) || bounds.word_range(d).is_some_and(|(min, _)| !min.is_zero()))
-            && facts.less_than.iter().any(|(v, other)| {
+        if let SymExprKind::BinOp(SymBinOp::UDiv, product, d) = quotient.kind()
+            && let Some((x, y)) = mul_operands(product)
+            && (facts.positive.contains(d)
+                || bounds.word_range(d).is_some_and(|(min, _)| !min.is_zero()))
+        {
+            facts.less_than.iter().any(|(v, other)| {
                 matches!(other.kind(), SymExprKind::BinOp(SymBinOp::UDiv, p, e)
                     if same_factors(v, e, x, y)
                         && mul_operands(p).is_some_and(|(a, b)| same_factors(a, b, u, d)))
             })
+        } else {
+            false
+        }
     })
 }

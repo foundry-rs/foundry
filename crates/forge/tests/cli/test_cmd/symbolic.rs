@@ -14663,7 +14663,7 @@ contract WholeQueryWitnesses {
 // that exceeds the desired B, quotes `amountAOptimal = b * rA / rB` and asserts it fits the desired
 // A. The two strict quotient facts contradict for nonzero reserves, even if the products wrap, so
 // the router's assert holds without the solver. Asserting the second quote without the first fails,
-// and so does quoting with a mismatched reserve.
+// and so do quoting with a mismatched reserve and bounding the quote by an unrelated value.
 #[forgetest_init]
 fn symbolic_proves_crossed_liquidity_quotes(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_crossed_liquidity_quotes");
@@ -14717,6 +14717,21 @@ contract SymbolicCrossedLiquidityQuotes {
             assert(aOptimal <= aDesired);
         }
     }
+
+    function checkUnrelatedBound(
+        uint112 aDesired,
+        uint112 bDesired,
+        uint112 rA,
+        uint112 rB,
+        uint112 limit
+    ) public pure {
+        require(rA != 0 && rB != 0);
+        uint256 bOptimal = uint256(aDesired) * rB / rA;
+        if (bOptimal > bDesired) {
+            uint256 aOptimal = uint256(bDesired) * rA / rB;
+            assert(aOptimal <= limit);
+        }
+    }
 }
 "#,
     );
@@ -14752,6 +14767,7 @@ contract SymbolicCrossedLiquidityQuotes {
         for signature in [
             "checkWithoutFirstQuote(uint112,uint112,uint112,uint112)",
             "checkMismatchedReserve(uint112,uint112,uint112,uint112,uint112)",
+            "checkUnrelatedBound(uint112,uint112,uint112,uint112,uint112)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
