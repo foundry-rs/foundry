@@ -1018,9 +1018,11 @@ where
             && let Ok(data) = serde_json::from_str::<Bytes>(data.get())
             && let Ok(Some(decoded_error)) = decode_custom_error(&data).await
         {
-            eyre::bail!("Failed to estimate gas: {err}: {decoded_error}");
+            let message = format!("Failed to estimate gas: {err}: {decoded_error}");
+            return Err(err).wrap_err(message);
         }
-        eyre::bail!("Failed to estimate gas: {err}");
+        let message = format!("Failed to estimate gas: {err}");
+        Err(err).wrap_err(message)
     }
 
     /// Returns the request to estimate gas with, which models a browser wallet's signature.
