@@ -1607,6 +1607,23 @@ fn parse_unit(unit: &str) -> Result<Unit> {
     Ok(unit.parse()?)
 }
 
+/// Parses a decimal amount in `unit`.
+///
+/// [`ParseUnits::parse_units`] reads input without digits, such as `""`, `.` or `-`, as zero, and
+/// drops fraction digits beyond `unit` before validating them, so `1.x` with 0 decimals reads as 1
+/// and `1.é` with 1 decimal panics.
+fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
+    let digits = value.strip_prefix('-').unwrap_or(value).replacen('.', "", 1);
+    if let Some(c) = digits.chars().find(|&c| !c.is_ascii_digit() && c != '_') {
+        eyre::bail!("invalid digit: {c}");
+    }
+    eyre::ensure!(
+        digits.bytes().any(|b| b.is_ascii_digit()),
+        "cannot parse integer from empty string"
+    );
+    Ok(ParseUnits::parse_units(value, unit)?)
+}
+
 fn trim_empty_fraction(mut formatted: String) -> String {
     if let Some(dot) = formatted.find('.')
         && formatted[dot + 1..].bytes().all(|digit| digit == b'0')
@@ -1614,17 +1631,6 @@ fn trim_empty_fraction(mut formatted: String) -> String {
         formatted.truncate(dot);
     }
     formatted
-}
-
-fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
-    let parsed = ParseUnits::parse_units(value, unit)?;
-    // `ParseUnits::parse_units` returns zero for input without digits, such as `.`, `_` or `-`,
-    // and drops fraction digits beyond `unit` before validating them.
-    eyre::ensure!(
-        value.bytes().any(|b| b.is_ascii_digit()),
-        "cannot parse integer from empty string"
-    );
-    Ok(parsed)
 }
 
 pub(super) fn format_units(value: &str, unit: u8) -> Result<String> {
@@ -2067,6 +2073,17 @@ mod tests {
         for s in ["", ".", "_", "-", "-_", ".x"] {
             assert!(parse_units(s, Unit::new(0).unwrap()).is_err(), "{s:?}");
         }
+        for (s, decimals, c) in
+            [("1.x", 0, 'x'), ("1.0000001x", 6, 'x'), ("1.2.3", 0, '.'), ("1.é", 1, 'é')]
+        {
+            assert_eq!(
+                parse_units(s, Unit::new(decimals).unwrap()).unwrap_err().to_string(),
+                format!("invalid digit: {c}"),
+                "{s:?}"
+            );
+        }
+        assert_eq!(parse_units("-1.5", Unit::new(1).unwrap()).unwrap().to_string(), "-15");
+        assert_eq!(parse_units("1.99", Unit::new(1).unwrap()).unwrap().to_string(), "19");
         assert_eq!(parse_units("abc", Unit::ETHER).unwrap_err().to_string(), "invalid digit: a");
         assert_eq!(parse_units(".5", Unit::new(1).unwrap()).unwrap().to_string(), "5");
         assert_eq!(parse_units("1_000", Unit::new(0).unwrap()).unwrap().to_string(), "1000");

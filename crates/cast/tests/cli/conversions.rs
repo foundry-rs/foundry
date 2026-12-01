@@ -803,4 +803,8 @@ Error: cannot parse integer from empty string
 
 "#]]);
     }
+    cmd.cast_fuse().args(["parse-units", "1.x", "0"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid digit: x
+
+"#]]);
 }
