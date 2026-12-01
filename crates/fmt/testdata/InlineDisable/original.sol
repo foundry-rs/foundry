@@ -553,6 +553,16 @@ function disabledFirstLineInIfBody(bool a) {
     }
     while (a) { x  =  1; // forgefmt: disable-line
     }
+    if (a) // forgefmt: disable-start
+    {
+        x  =  1;
+        // forgefmt: disable-end
+    }
+    while (a) // forgefmt: disable-start
+    {
+        x  =  1;
+        // forgefmt: disable-end
+    }
     if (a)
         x  =  1; // forgefmt: disable-line
     while (a)

@@ -2666,7 +2666,8 @@ impl<'ast> State<'_, 'ast> {
         // The tuple leaves the cursor past `pos_hi`, the start of the body. Move it back to the
         // closing parenthesis so the body's source, such as a disabled first line, is not skipped.
         // A comment between the parenthesis and the body was printed inside the parentheses, so
-        // the source up to the body no longer applies.
+        // the source up to the body no longer applies. Neither does it when a region disabled from
+        // inside the condition already covers the parenthesis; the body prints that region.
         if self.cursor.enabled
             && let Some(close) = self.find_uncommented_char(Span::new(cond.span.hi(), pos_hi), ')')
         {
@@ -2674,7 +2675,8 @@ impl<'ast> State<'_, 'ast> {
             let gap_is_blank = self
                 .snippet(Span::new(after_close, pos_hi))
                 .is_some_and(|gap| gap.trim().is_empty());
-            self.cursor.pos = if gap_is_blank { after_close } else { pos_hi };
+            let close_disabled = self.inline_config.is_disabled(Span::new(close, after_close));
+            self.cursor.pos = if gap_is_blank && !close_disabled { after_close } else { pos_hi };
         }
     }
 
