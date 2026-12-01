@@ -15306,8 +15306,8 @@ contract SymbolicFeeFromAccruedInterest {
 // SushiSwap's `MasterChef.getMultiplier`, forked by PancakeSwap and others, pays `bonus` units per
 // block before `bonusEndBlock` and one after, so with a constant bonus such as 10 it never pays
 // less than one unit per block, without the solver: a span split at the bonus end is the whole
-// span. A bonus below one fails, and so do parts that start, meet, or end elsewhere and a split sum
-// that wraps.
+// span, also without a bonus. A bonus below one fails, and so do parts that start, meet, or end
+// elsewhere and a split sum that wraps.
 #[forgetest_init]
 fn symbolic_proves_split_span(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_split_span");
@@ -15328,6 +15328,11 @@ contract SymbolicSplitSpan {
     function checkMultiplier(uint64 from, uint64 to, uint64 bonusEnd) public pure {
         require(from <= to);
         assert(getMultiplier(from, to, bonusEnd, 10) >= uint256(to) - from);
+    }
+
+    function checkWholeSpan(uint64 from, uint64 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) + (uint256(to) - bonusEnd) >= uint256(to) - from);
     }
 
     function checkSymbolicBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
@@ -15375,12 +15380,19 @@ contract SymbolicSplitSpan {
             .get_output()
             .stdout
             .clone();
-        let result = json_test_result(&output, "checkMultiplier(uint64,uint64,uint64)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}: {result}"
-        );
+        for signature in
+            ["checkMultiplier(uint64,uint64,uint64)", "checkWholeSpan(uint64,uint64,uint64)"]
+        {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
         for signature in [
             "checkSymbolicBonus(uint64,uint64,uint64,uint8)",
             "checkSplitBonus(uint64,uint64,uint64,uint8)",
