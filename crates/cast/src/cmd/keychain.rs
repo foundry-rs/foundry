@@ -3044,13 +3044,17 @@ async fn run_policy_add_call(
         };
     }
 
-    send_keychain_call(
-        &IAccountKeychain::setAllowedCallsCall { keyId: key_address, scopes: vec![scope] },
+    // The merged scope was read from `root_account`, so only that root may install it.
+    send_keychain_tx(
+        IAccountKeychain::setAllowedCallsCall { keyId: key_address, scopes: vec![scope] }
+            .abi_encode(),
         tx_opts,
         &send_tx,
+        Some(root_account),
         force,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3088,11 +3092,15 @@ pub(crate) async fn resolve_keychain_root_signer(
     print_sponsor_hash: bool,
 ) -> Result<KeychainRootSigner> {
     const WHAT: &str = "AccountKeychain transaction";
-    let expected_from = expected_from.or(send_tx.eth.wallet.from);
+    // The signer must match both the caller's expected root and any requested `--from`.
+    let ensure_sender = |actual| {
+        ensure_root_sender(actual, expected_from, WHAT)?;
+        ensure_root_sender(actual, send_tx.eth.wallet.from, WHAT)
+    };
     let (signer, tempo_access_key) =
         foundry_common::tempo::maybe_signer(&send_tx.eth.wallet, None).await?;
     if let Some(browser) = send_tx.browser.run::<TempoNetwork>().await? {
-        ensure_root_sender(browser.address(), expected_from, WHAT)?;
+        ensure_sender(browser.address())?;
         return Ok(KeychainRootSigner::Browser(browser));
     }
 
@@ -3119,7 +3127,7 @@ pub(crate) async fn resolve_keychain_root_signer(
         ),
         None => send_tx.eth.wallet.signer().await?,
     };
-    ensure_root_sender(signer.address(), expected_from, WHAT)?;
+    ensure_sender(signer.address())?;
     Ok(KeychainRootSigner::Wallet(Box::new(signer)))
 }
 

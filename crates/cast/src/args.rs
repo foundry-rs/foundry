@@ -1679,14 +1679,14 @@ fn get_selector(signature: &str, optimize: usize) -> Result<(String, String)> {
     if optimize > 4 {
         eyre::bail!("number of leading zeroes must not be greater than 4");
     }
+    let func = get_func(signature)?;
     if optimize == 0 {
-        let selector = get_func(signature)?.selector();
+        let selector = func.selector();
         return Ok((selector.to_string(), String::from(signature)));
     }
-    let Some((name, params)) = signature.split_once('(') else {
-        eyre::bail!("invalid function signature");
-    };
 
+    let signature = func.signature();
+    let (name, params) = signature.split_at(func.name.len());
     find_optimized_selector(name, params, optimize, 0)
 }
 
@@ -1707,7 +1707,7 @@ fn find_optimized_selector(
         .find_map_any(|offset| {
             let mut nonce = first_nonce.checked_add(offset)?;
             while nonce < u32::MAX && !found.load(Ordering::Relaxed) {
-                let input = format!("{name}{nonce}({params}");
+                let input = format!("{name}{nonce}{params}");
                 let selector = &keccak256(input.as_bytes())[..4];
                 if selector.iter().take_while(|&&byte| byte == 0).count() == optimize {
                     found.store(true, Ordering::Relaxed);
@@ -1813,9 +1813,19 @@ mod tests {
         // report that instead of wrapping the nonce around and starting over.
         // Use two threads so one lane overflows instead of reaching u32::MAX exactly.
         let err = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
-            find_optimized_selector("transfer", "address,uint256)", 4, u32::MAX - 1000).unwrap_err()
+            find_optimized_selector("transfer", "(address,uint256)", 4, u32::MAX - 1000)
+                .unwrap_err()
         });
         assert_eq!(err.to_string(), "No selector found");
+    }
+
+    #[test]
+    fn optimized_selector_round_trips() {
+        for signature in ["quote(uint)", "quote(uint256 amount)"] {
+            let (selector, optimized) = get_selector(signature, 1).unwrap();
+            assert_eq!(get_selector(&optimized, 0).unwrap().0, selector, "{optimized}");
+            assert!(selector.starts_with("0x00"));
+        }
     }
 
     /// Compares [`super::encode_event_topic`] against alloy's static [`EventTopic`]
