@@ -575,3 +575,34 @@ function multipleStatementsOnDisabledLine() {
     a = 1; b  =  2; // forgefmt: disable-line
     uint256   z  =  2;
 }
+
+function mixedCommentAfterStatement() {
+    uint256 a = 1;
+    /* c */ uint256   x  =  1; // forgefmt: disable-line
+    uint256 b = 1; /* n */
+    /* c */ uint256   y  =  1; // forgefmt: disable-line
+    {
+        uint256 c = 1;
+        /* c */ uint256   z  =  1; // forgefmt: disable-line
+    }
+}
+
+function mixedCommentFirstInBody() {
+    /* c */ uint256   x  =  1; // forgefmt: disable-line
+    for (;;) {
+        /* c */ uint256   y  =  1; // forgefmt: disable-line
+    }
+}
+
+function mixedCommentAfterDisableComment() {
+    uint256 a = 1; // forgefmt: disable-next-line
+    /* c */ uint256   x  =  1;
+    uint256 b = 2;
+}
+
+function mixedCommentInOpenDisabledRegion(I c) {
+    try c.g() { // forgefmt: disable-start
+        /* c */ uint x  =  1;
+        // forgefmt: disable-end
+    } catch {}
+}
