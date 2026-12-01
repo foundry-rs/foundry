@@ -431,8 +431,8 @@ fn expr_less_or_equal_uncached<'a>(
         (SymExprKind::Not(x), SymExprKind::Not(y)) => expr_less_or_equal(y, x, facts, bounds),
         // `x - e <= right` when `e <= x`, so the difference does not wrap, and either `x <= right`,
         // as for an accrued index delta, or another constraint asserts `x <= right + e`, as for the
-        // time left in a reward period that ends at most its duration after now. A wrapped `right + e` would be below
-        // `e <= x`, so those facts cannot both hold.
+        // time left in a reward period that ends at most its duration after now. A wrapped
+        // `right + e` would be below `e`, contradicting `e <= x <= right + e`.
         (SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend), _)
             if expr_less_or_equal(subtrahend, minuend, facts, bounds)
                 && (expr_less_or_equal(minuend, right, facts, bounds)
