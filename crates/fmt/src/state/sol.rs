@@ -2141,8 +2141,10 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                self.print_if_cond("while", cond, body.span.lo());
-                self.print_sep(Separator::Nbsp);
+                if !self.handle_span(span.until(body.span), true) {
+                    self.print_if_cond("while", cond, body.span.lo());
+                    self.print_sep_until(Separator::Nbsp, body.span.lo());
+                }
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
                 // Clear cache if necessary
@@ -2630,7 +2632,7 @@ impl<'ast> State<'_, 'ast> {
                 && self.peek_comment_before(then.span.hi()).is_none()
             {
                 self.neverbreak();
-                self.print_sep(Separator::Nbsp);
+                self.print_sep_until(Separator::Nbsp, then.span.lo());
             } else if inline
                 && is_call(&cond.kind)
                 && matches!(
@@ -2640,9 +2642,9 @@ impl<'ast> State<'_, 'ast> {
             {
                 // Keep the body beside a wrapped call condition so Preserve sees the same
                 // layout on the next pass.
-                self.print_sep(Separator::Nbsp);
+                self.print_sep_until(Separator::Nbsp, then.span.lo());
             } else {
-                self.print_sep(Separator::Space);
+                self.print_sep_until(Separator::Space, then.span.lo());
             }
         }
         self.end();
@@ -2661,13 +2663,18 @@ impl<'ast> State<'_, 'ast> {
             get_span!(),
             ListFormat::compact().break_cmnts().break_single(is_binary_expr(&cond.kind)),
         );
-        // The tuple leaves the cursor past `pos_hi`, the start of the body. Move it back to the end
-        // of what the tuple printed (the closing parenthesis or a comment after it) so the body's
-        // source, such as a disabled first line, is not skipped.
+        // The tuple leaves the cursor past `pos_hi`, the start of the body. Move it back to the
+        // closing parenthesis so the body's source, such as a disabled first line, is not skipped.
+        // A comment between the parenthesis and the body was printed inside the parentheses, so
+        // the source up to the body no longer applies.
         if self.cursor.enabled
-            && let Some(snip) = self.snippet(Span::new(cond.span.hi(), pos_hi))
+            && let Some(close) = self.find_uncommented_char(Span::new(cond.span.hi(), pos_hi), ')')
         {
-            self.cursor.pos = pos_hi - BytePos((snip.len() - snip.trim_end().len()) as u32);
+            let after_close = close + BytePos(1);
+            let gap_is_blank = self
+                .snippet(Span::new(after_close, pos_hi))
+                .is_some_and(|gap| gap.trim().is_empty());
+            self.cursor.pos = if gap_is_blank { after_close } else { pos_hi };
         }
     }
 
