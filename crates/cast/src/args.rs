@@ -15,21 +15,26 @@ use alloy_consensus::{
 use alloy_dyn_abi::{DynSolType, DynSolValue, ErrorExt, EventExt, Specifier};
 use alloy_eips::{Encodable2718, eip7702::SignedAuthorization};
 use alloy_ens::{NameOrAddress, ProviderEnsExt, namehash};
+use alloy_json_rpc::Response;
 use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
     eip191_hash_message, hex, keccak256,
     utils::{ParseUnits, Unit, UnitsError},
 };
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::BlockId;
+use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use foundry_block_explorers::Client;
 use foundry_cli::{
-    json::{print_json_object, print_json_value_or_scalar, print_list, print_scalar, print_tokens},
+    json::{
+        JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
+        print_scalar, print_tokens,
+    },
     opts::RpcOpts,
     utils::{self, LoadConfig},
 };
@@ -44,7 +49,7 @@ use foundry_common::{
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
-    provider::{ProviderBuilder, RetryProvider},
+    provider::{ProviderBuilder, RetryProvider, rpc_failure},
     selectors::{
         ParsedSignatures, SelectorImportData, SelectorKind, decode_calldata, decode_event_topic,
         decode_function_selector, decode_selectors, import_selectors, parse_signatures,
@@ -54,6 +59,7 @@ use foundry_common::{
     tempo::{NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, classify_payment_lane},
 };
 use foundry_config::Chain;
+use foundry_evm::backend::rpc_failure_in;
 use foundry_evm_networks::NetworkVariant;
 use foundry_primitives::{FoundryNetwork, FoundryTxEnvelope};
 use rayon::prelude::*;
@@ -120,7 +126,14 @@ pub fn run() -> Result<()> {
     for warning in warnings {
         let _ = foundry_common::sh_warn!("{warning}");
     }
-    args.global.tokio_runtime().block_on(run_command(args))
+    args.global.tokio_runtime().block_on(async {
+        match run_command(args).await {
+            Err(err) if shell::is_json() && err.downcast_ref::<JsonError>().is_none() => {
+                Err(json_failure(err).await.into())
+            }
+            result => result,
+        }
+    })
 }
 
 /// Setup the global logger and other utilities.
@@ -1802,10 +1815,108 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
     }
 }
 
+/// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a
+/// revert, `rpc.error` or `rpc.transport` when another RPC request failed, and `cast.error`
+/// otherwise, followed by its causes as `cast.error.context`.
+async fn json_failure(err: eyre::Report) -> JsonError {
+    let mut errors = err
+        .chain()
+        .map(|e| JsonMessage::error("cast.error.context", e.to_string()))
+        .collect::<Vec<_>>();
+    let transport = transport_error(&err);
+    let (code, details) = match transport.and_then(rpc_revert_data) {
+        Some(data) => {
+            let mut details = serde_json::json!({});
+            if let Some(data) = data {
+                details["data"] = serde_json::json!(data);
+                // Offline, this finds the custom errors that `cast` decoded for this command.
+                if let Some(reason) = crate::tx::decode_revert(&data, true).await {
+                    details["reason"] = reason.into();
+                }
+            }
+            ("cast.revert", Some(details))
+        }
+        None => match rpc_failure_in(err.as_ref()).or_else(|| rpc_failure(transport?)) {
+            Some(rpc) => (rpc.kind(), Some(serde_json::json!(rpc))),
+            None => ("cast.error", None),
+        },
+    };
+    errors[0].code = code.to_string();
+    errors[0].details = details;
+    JsonError { data: serde_json::Value::Null, errors }
+}
+
+/// Returns the innermost transport error in `err`'s chain, which is the cause, as in `rpc_failure`.
+fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
+    err.chain()
+        .filter_map(|e| match (e.downcast_ref(), e.downcast_ref()) {
+            // These wrappers are transparent, so the source chain skips the transport error.
+            (Some(alloy_contract::Error::TransportError(error)), _)
+            | (_, Some(PendingTransactionError::TransportError(error))) => Some(error),
+            _ => e.downcast_ref::<TransportError>(),
+        })
+        .last()
+}
+
+/// Returns whether a node reported a revert in answer to an RPC request, with its revert data
+/// when known.
+fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
+    // An HTTP error response can still carry the JSON-RPC error.
+    let response;
+    let payload = match error.as_error_resp() {
+        Some(payload) => payload,
+        None => {
+            let body = &error.as_transport_err()?.as_http_error()?.body;
+            response =
+                serde_json::Deserializer::from_str(body).into_iter::<Response>().next()?.ok()?;
+            response.payload.as_error()?
+        }
+    };
+    // A request error means the call never ran, even when it echoes a method like `evm_revert`.
+    if matches!(payload.code, -32700 | -32600 | -32601 | -32602)
+        || (payload.code != 3 && !payload.message.to_lowercase().contains("revert"))
+    {
+        return None;
+    }
+    // `as_revert_data` needs "revert" in the message, which a code 3 error may not have.
+    let data = payload
+        .as_revert_data()
+        .or_else(|| serde_json::from_str(payload.data.as_ref()?.get()).ok());
+    // Ganache reports a sent transaction's hash where the revert data would be.
+    let hash = payload
+        .try_data_as::<serde_json::Value>()
+        .and_then(Result::ok)
+        .and_then(|data| data.get("hash")?.as_str()?.parse::<Bytes>().ok());
+    Some(data.filter(|data| Some(data) != hash.as_ref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_json_rpc::ErrorPayload;
     use alloy_sol_types::{EventTopic, sol_data};
+    use alloy_transport::TransportErrorKind;
+
+    #[test]
+    fn rpc_revert_data_skips_request_errors_and_reads_http_bodies() {
+        // Geth echoes an unsupported method's name, which can mention a revert.
+        let not_found = serde_json::from_str::<ErrorPayload>(
+            r#"{"code":-32601,"message":"the method evm_revert does not exist/is not available"}"#,
+        )
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(not_found)), None);
+
+        let hash = format!("0x{}", "ab".repeat(32));
+        let ganache = serde_json::from_str::<ErrorPayload>(&format!(
+            r#"{{"code":-32000,"message":"VM Exception while processing transaction: revert nope","data":{{"hash":"{hash}","result":"{hash}","reason":"nope"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(ganache)), Some(None));
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x1234"}}"#;
+        let http = TransportErrorKind::http_error(500, body.to_string());
+        assert_eq!(rpc_revert_data(&http), Some(Some(Bytes::from_static(&[0x12, 0x34]))));
+    }
 
     #[test]
     fn parse_unit_rejects_empty_digits() {

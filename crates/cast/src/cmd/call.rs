@@ -45,12 +45,9 @@ use foundry_config::{
     },
 };
 use foundry_evm::{
-    core::{
-        decode::RevertDecoder,
-        evm::{
-            BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, FoundryEvmFactory,
-            FoundryEvmNetwork, FoundryTxConversion, TempoEvmNetwork, TxFor, TypesFor,
-        },
+    core::evm::{
+        BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, FoundryEvmFactory,
+        FoundryEvmNetwork, FoundryTxConversion, TempoEvmNetwork, TxFor, TypesFor,
     },
     executors::{Executor, ExecutorBuilder, TracingExecutor},
     opts::EvmOpts,
@@ -792,14 +789,10 @@ impl CallArgs {
             Ok(res) => res,
             Err(err) => {
                 let data = err.as_error_resp().and_then(|payload| payload.as_revert_data());
-                if let Some(data) = data {
-                    let decoded = match RevertDecoder::new().maybe_decode_known(&data) {
-                        Some(decoded) => Some(decoded),
-                        None => crate::tx::decode_custom_error(&data).await.ok().flatten(),
-                    };
-                    if let Some(decoded) = decoded {
-                        return Err(err).wrap_err(format!("execution reverted: {decoded}"));
-                    }
+                if let Some(data) = data
+                    && let Some(decoded) = crate::tx::decode_revert(&data, false).await
+                {
+                    return Err(err).wrap_err(format!("execution reverted: {decoded}"));
                 }
                 return Err(err.into());
             }
