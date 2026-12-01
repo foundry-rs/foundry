@@ -160,7 +160,9 @@ impl StorageArgs {
                 foundry_block_explorers::Client::new(chain, api_key)?
             }
         };
-        let source = find_source(client, source_address).await?;
+        // Etherscan may report `source_address` as a proxy itself, in which case the sources come
+        // from its current implementation.
+        let (source_address, source) = find_source(client, source_address).await?;
         let metadata = source.items.first().unwrap();
         if metadata.is_vyper() {
             eyre::bail!("Contract at provided address is not a valid Solidity contract");
@@ -176,7 +178,8 @@ impl StorageArgs {
     }
 }
 
-/// Compiles the verified sources of `source_address` and returns the artifact of the contract.
+/// Compiles the verified sources fetched from `source_address` and returns the contract's
+/// artifact.
 ///
 /// The sources are cached under `chain_cache_dir`, or in a temporary directory without one.
 fn compile_etherscan_storage_layout(
@@ -186,9 +189,9 @@ fn compile_etherscan_storage_layout(
     solc_version: Option<Version>,
 ) -> Result<ConfigurableContractArtifact> {
     // Create or reuse a persistent cache for Etherscan sources; fall back to a temp dir.
-    // Key it by the address the sources were fetched from, so that `--proxy` runs with different
-    // implementations never write their trees into the same directory. Older versions keyed
-    // `sources/` by the proxy address, so those entries can hold another contract's files.
+    // Key it by the address the sources were fetched from, so that proxies with different or
+    // upgraded implementations never write their trees into the same directory. Older versions
+    // keyed `sources/` by the proxy address, so those entries can hold another contract's files.
     let mut root_path = chain_cache_dir
         .map(|cache_dir| cache_dir.join("storage_sources").join(source_address.to_string()));
     if let Some(path) = &root_path
