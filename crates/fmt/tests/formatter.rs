@@ -460,6 +460,9 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
         if (a > 2) /** threshold */ { a++; }
         a += /** amount */ // explanation
             a;
+        this.f{value: 1}(
+            /** doc */   
+            a, b);
     }
 }
 "#;
@@ -477,6 +480,9 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
         }
         a /** amount */ // explanation
             += a;
+        this.f{value: 1}( /** doc */
+            a, b
+        );
     }
 }
 "#;

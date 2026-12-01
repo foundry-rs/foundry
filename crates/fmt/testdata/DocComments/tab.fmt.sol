@@ -98,6 +98,14 @@ contract HelloWorld {
 	 */
 	function malformedIndentOverflow() external {}
 
+	function inlineDocCommentInSignature(uint256 a)
+		external
+		/**
+		 *	vis
+		 */
+		returns (uint256)
+	{}
+
 	function inlineDocComments(uint256 a)
 		external
 		returns (
@@ -146,6 +154,21 @@ contract HelloWorld {
 
 			a++;
 		}
+		unchecked {/**
+				    *	u
+				    */ /* note */
+			a++;
+		}
+		/**
+		 */
+		a = 2;
+		uint256
+			/**
+			 *	local note
+			 *	second line
+			 */
+			// name follows
+			d = a;
 		g( // args
 			/**
 			 *	first

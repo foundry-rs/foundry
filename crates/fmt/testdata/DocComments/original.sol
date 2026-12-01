@@ -92,6 +92,8 @@ function withALongNameThatWillCauseCommentWrap() public {
     */
     function malformedIndentOverflow() external {}
 
+    function inlineDocCommentInSignature(uint256 a) external /** vis */ returns (uint256) {}
+
     function inlineDocComments(uint256 a) external returns (uint256 /** r */) {
         /** @dev starts the line */ a = 1;
         a += /** short */ a;
@@ -102,6 +104,14 @@ function withALongNameThatWillCauseCommentWrap() public {
         c = 1; /** trailing */
         for (uint256 i; i < a; i++) /** loop */ a--;
         unchecked { /** u */ a++; }
+        unchecked { /** u */ /* note */ a++; }
+        /** */ a = 2;
+        uint256
+            /**
+             * local note
+             * second line
+             */ // name follows
+            d = a;
         g( // args
             /** first */ a, a);
         return /** ret */ a;

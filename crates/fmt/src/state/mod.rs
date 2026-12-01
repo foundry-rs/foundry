@@ -341,6 +341,21 @@ impl<'sess> State<'sess, '_> {
         self.file.src.get(offset..)?.chars().next()
     }
 
+    /// Returns whether only whitespace precedes the span on its first line, and only whitespace
+    /// or a line comment follows it on its last line.
+    fn has_no_code_on_its_lines(&self, span: Span) -> bool {
+        let (Some(lo), Some(hi)) = (
+            span.lo().0.checked_sub(self.file.start_pos.0),
+            span.hi().0.checked_sub(self.file.start_pos.0),
+        ) else {
+            return false;
+        };
+        let (before, after) = (&self.file.src[..lo as usize], &self.file.src[hi as usize..]);
+        let before = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+        let after = after[..after.find('\n').unwrap_or(after.len())].trim();
+        before.trim().is_empty() && (after.is_empty() || after.starts_with("//"))
+    }
+
     /// Returns the position of the first `{` within the span, ignoring the ones inside comments.
     fn find_opening_brace(&self, span: Span) -> Option<BytePos> {
         self.find_uncommented_char(span, '{')
@@ -782,12 +797,16 @@ impl<'sess> State<'sess, '_> {
             if cmnt.style.is_trailing() && self.is_bol_or_only_ind() {
                 cmnt.style = CommentStyle::Isolated;
             }
-            // Likewise for a block doc comment starting a line that is printed as `///`.
+            // Likewise for a block doc comment printed as `///` that starts a line, or that has no
+            // code beside it in the source and so gets a line of its own. An empty one prints
+            // nothing, so it stays mixed.
             if cmnt.style.is_mixed()
                 && cmnt.is_doc
+                && cmnt.lines.len() > 2
                 && self.config.docs_style == DocCommentStyle::Line
                 && !self.preserve_doc_comment(&cmnt)
-                && self.is_bol_or_only_ind()
+                && (self.is_bol_or_only_ind()
+                    || (!config.iso_no_break && self.has_no_code_on_its_lines(cmnt.span)))
             {
                 cmnt.style = CommentStyle::Isolated;
             }
@@ -1051,7 +1070,12 @@ impl<'sess> State<'sess, '_> {
                     config.hardbreak(&mut self.s);
                     self.cursor.advance(1);
                 } else if glue && (config.mixed_post_nbsp || !config.mixed_no_break_post) {
-                    self.nbsp();
+                    // A space that never breaks, but is dropped when a later break ends the line.
+                    self.s.scan_break(BreakToken {
+                        blank_space: 1,
+                        never_break: true,
+                        ..Default::default()
+                    });
                     self.cursor.advance(1);
                 } else if config.mixed_post_nbsp {
                     if config.mixed_post_glued {
