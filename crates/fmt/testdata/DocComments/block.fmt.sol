@@ -195,6 +195,11 @@ contract HelloWorld {
              */ /* b */ /* c */
             a
         );
+        do 
+        /* d */
+        {
+            a--;
+        } while (a > 0);
         return /**
                 * ret
                 */ a;

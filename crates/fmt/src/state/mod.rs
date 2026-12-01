@@ -1072,6 +1072,7 @@ impl<'sess> State<'sess, '_> {
                 if cmnt.kind == ast::CommentKind::Line && !self.is_bol_or_only_ind() {
                     // A block doc comment converted to `///` after code starts its own line, or it
                     // would be trailing and move on the next run.
+                    self.s.trim_trailing_space();
                     config.hardbreak(&mut self.s);
                 } else if !self.is_bol_or_only_ind() {
                     match (
@@ -1139,6 +1140,10 @@ impl<'sess> State<'sess, '_> {
             CommentStyle::Isolated => {
                 let Some(mut prefix) = cmnt.prefix() else { return };
                 if !config.iso_no_break {
+                    // A line comment starts its own line on every run, so drop the space before it.
+                    if cmnt.kind == ast::CommentKind::Line && !self.is_bol_or_only_ind() {
+                        self.s.trim_trailing_space();
+                    }
                     config.hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);
                 }
 

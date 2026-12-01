@@ -504,7 +504,7 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
             /* b */
             a++;
         }
-        a += 
+        a +=
             /// one
             /// two
             // c
