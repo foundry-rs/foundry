@@ -581,3 +581,11 @@ function mixedCommentContinuesExpression() {
     foo(a,/* c */ b); // forgefmt: disable-line
     uint256 x = a + /* c */ b; // forgefmt: disable-line
 }
+
+function mixedCommentBeforeDirectiveInBlock(uint256 x) {
+    while (
+        x > 0
+    ) {/* before */ /* forgefmt: disable-next-line */
+        x  =  x-1;
+    }
+}
