@@ -3209,10 +3209,12 @@ impl<N: Network> Backend<N> {
         &self,
         db: &mut CacheDB<DB>,
         evm_env: &EvmEnv,
+        precompile_overrides: &PrecompileOverrides,
         parent_hash: B256,
         transitions: EthereumBlockTransitions,
     ) -> Result<BalContext, BlockchainError> {
-        let opts = self.evm_options(evm_env);
+        let mut opts = self.evm_options(evm_env);
+        opts.precompile_overrides = precompile_overrides.clone();
         let (state, bal) = {
             let mut executor = self.block_executor::<EthEvmNetwork>(
                 &*db as &dyn DatabaseRef,
@@ -3236,11 +3238,13 @@ impl<N: Network> Backend<N> {
         &self,
         db: &mut CacheDB<DB>,
         evm_env: &EvmEnv,
+        precompile_overrides: &PrecompileOverrides,
         transitions: EthereumBlockTransitions,
         receipts: &[FoundryReceiptEnvelope],
         bal: BalContext,
     ) -> Result<(alloy_eips::eip7685::Requests, Option<BlockAccessList>), BlockchainError> {
-        let opts = self.evm_options(evm_env);
+        let mut opts = self.evm_options(evm_env);
+        opts.precompile_overrides = precompile_overrides.clone();
         let (result, state, bal) = {
             let mut executor = self.block_executor::<EthEvmNetwork>(
                 &*db as &dyn DatabaseRef,
@@ -9951,6 +9955,7 @@ impl Backend<FoundryNetwork> {
                     self.apply_simulation_pre_execution_changes(
                         &mut cache_db,
                         &simulation_evm_env,
+                        &precompile_overrides,
                         parent_hash,
                         transitions,
                     )?
@@ -10350,6 +10355,7 @@ impl Backend<FoundryNetwork> {
                     self.apply_simulation_post_execution_changes(
                         &mut cache_db,
                         &simulation_evm_env,
+                        &precompile_overrides,
                         transitions,
                         &receipts,
                         block_access_list,
