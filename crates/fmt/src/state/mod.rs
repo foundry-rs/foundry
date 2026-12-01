@@ -972,7 +972,14 @@ impl<'sess> State<'sess, '_> {
 
         let preserve = self.preserve_doc_comment(&cmnt);
         let wrap_comments = self.config.wrap_comments && !preserve;
-        if cmnt.is_doc && !preserve {
+        // A block doc comment after code stays a block: as `///` it would swallow the code that
+        // follows a mixed comment, and a mixed comment followed by a break is trailing on the next
+        // run, so trailing ones must match. A mixed one at the start of a line is converted and
+        // then ends its line.
+        let after_code = cmnt.kind == ast::CommentKind::Block
+            && !cmnt.style.is_isolated()
+            && !self.is_bol_or_only_ind();
+        if cmnt.is_doc && !preserve && !after_code {
             cmnt = style_doc_comment(self.config.docs_style, cmnt);
         }
 
@@ -1017,7 +1024,11 @@ impl<'sess> State<'sess, '_> {
                     }
                     self.end();
                 }
-                if config.mixed_post_nbsp {
+                if cmnt.kind == ast::CommentKind::Line {
+                    // A block doc comment converted to `///` must end its line.
+                    config.hardbreak(&mut self.s);
+                    self.cursor.advance(1);
+                } else if config.mixed_post_nbsp {
                     if config.mixed_post_glued {
                         self.nbsp();
                     } else {
