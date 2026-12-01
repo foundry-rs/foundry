@@ -90,7 +90,6 @@ serde.workspace = true
 foundry-cli.workspace = true
 
 clap = { version = "4", features = ["derive", "env", "unicode", "wrap_help"] }
-clap_complete.workspace = true
 comfy-table.workspace = true
 itertools.workspace = true
 regex = { workspace = true, default-features = false }
