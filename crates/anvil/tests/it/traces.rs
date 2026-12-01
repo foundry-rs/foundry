@@ -3924,6 +3924,49 @@ async fn test_debug_trace_init_genesis_with_genesis_number() {
     assert!(matches!(traces[0], TraceResult::Success { .. }));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_loaded_state_with_genesis_number() {
+    let (source_api, source_handle) = spawn(NodeConfig::test()).await;
+    let source_provider = source_handle.http_provider();
+    let accounts = source_handle.dev_wallets().collect::<Vec<_>>();
+    let tx = TransactionRequest::default()
+        .to(accounts[1].address())
+        .value(U256::from(1000))
+        .from(accounts[0].address());
+    let receipt = source_provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert_eq!(receipt.block_number, Some(1));
+    let state = source_api.anvil_dump_state(None).await.unwrap();
+
+    let (api, handle) = spawn(NodeConfig::test().with_genesis_block_number(Some(1u64))).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    let provider = handle.http_provider();
+
+    let block_hash = receipt.block_hash.unwrap();
+    for traces in [
+        provider.debug_trace_block_by_number(BlockNumberOrTag::Number(1), Default::default()).await,
+        provider.debug_trace_block_by_hash(block_hash, Default::default()).await,
+    ] {
+        let traces = traces.unwrap();
+        assert_eq!(traces.len(), 1);
+        assert!(matches!(traces[0], TraceResult::Success { .. }));
+    }
+
+    let genesis_hash = source_api.backend.get_block(BlockId::number(0)).unwrap().header.hash_slow();
+    let error = provider
+        .raw_request::<_, Value>("debug_traceBlockByHash".into(), (genesis_hash,))
+        .await
+        .unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "genesis is not traceable");
+}
+
 // `pending` builds on top of the head, so it stays traceable on a fresh node whose head is the
 // genesis block.
 #[tokio::test(flavor = "multi_thread")]
