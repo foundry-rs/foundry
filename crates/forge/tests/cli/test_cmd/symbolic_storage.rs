@@ -2454,3 +2454,80 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Storage made arbitrary without `overwrite` keeps its `setUp` values, and replay only draws a
+// modeled value where it would draw a random one, so a counterexample that depends on a slot keyed
+// by calldata replays there too, and so does its artifact.
+#[forgetest_init]
+fn symbolic_replays_calldata_keys_of_kept_arbitrary_storage(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_replays_calldata_keys_of_kept_arbitrary_storage");
+
+    prj.add_test(
+        "SymbolicKeptStorageReplay.t.sol",
+        r#"
+interface Vm {
+    function setArbitraryStorage(address target) external;
+}
+
+contract Ledger {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+}
+
+contract SymbolicKeptStorageReplay {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Ledger immutable ledger = new Ledger();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(ledger));
+    }
+
+    function checkBalance(address account) public view {
+        assert(ledger.balanceOf(account) != 42);
+    }
+
+    function checkAllowance(address owner, address spender) public view {
+        assert(ledger.allowance(owner, spender) != 42);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicKeptStorageReplay",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicKeptStorageReplay.t.sol:SymbolicKeptStorageReplay
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalance(address) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    let artifact_dir = prj
+        .root()
+        .join("cache/symbolic/test_SymbolicKeptStorageReplay_t_sol_SymbolicKeptStorageReplay");
+    let artifacts = std::fs::read_dir(artifact_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert!(!artifacts.is_empty());
+    for artifact in artifacts {
+        assert_symbolic_witness(cmd.forge_fuse().args([
+            "test",
+            "--replay-symbolic-artifact",
+            artifact.to_str().unwrap(),
+        ]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] check[..] ([GAS])
+...
+"#]]);
+    }
+}

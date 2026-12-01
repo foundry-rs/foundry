@@ -3095,8 +3095,7 @@ impl SymbolicWorld {
         key: &SymExpr,
         concrete_key: Option<U256>,
     ) -> Option<SymExpr> {
-        let overwrite_arbitrary_storage = self.arbitrary_storage_accounts.get(&address).copied();
-        let has_arbitrary_storage = overwrite_arbitrary_storage.is_some();
+        let has_arbitrary_storage = self.arbitrary_storage_accounts.contains_key(&address);
         let copied_source = (!has_arbitrary_storage)
             .then(|| self.arbitrary_storage_copies.get(&address).copied())
             .flatten();
@@ -3114,10 +3113,9 @@ impl SymbolicWorld {
                 self.record_replay_storage_slot(symbol, source, slot);
                 self.record_replay_storage_slot(symbol, address, slot);
             }
-        } else if copied_source.is_none()
-            && (self.arbitrary_storage_all || overwrite_arbitrary_storage == Some(true))
-        {
-            // Storage that ignores setUp values replays reads at symbolic keys too.
+        } else if copied_source.is_none() && (self.arbitrary_storage_all || has_arbitrary_storage) {
+            // Replay only draws a modeled value where arbitrary storage would draw a random one,
+            // so storage that keeps its setUp values replays reads at symbolic keys too.
             self.record_replay_symbolic_storage_key(symbol, address, key);
         }
         let value = SymExpr::get_var(cx, symbol);
