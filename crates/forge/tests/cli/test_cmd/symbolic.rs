@@ -14942,6 +14942,119 @@ contract SymbolicLaterVestingClaim {
     }
 }
 
+// Synthetix's `StakingRewards.notifyRewardAmount` carries `(periodFinish - now) * rewardRate` into
+// the next period. A period that ends at most `duration` after now leaves at most
+// `duration * rewardRate`, without timing out. A period one second longer, a period measured from
+// another start, a bound on another finish, and a wrapped remaining time all fail, with or without
+// the rate.
+#[forgetest_init]
+fn symbolic_proves_reward_period_leftover(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_reward_period_leftover");
+    prj.add_test(
+        "SymbolicRewardPeriodLeftover.t.sol",
+        r#"
+contract SymbolicRewardPeriodLeftover {
+    function checkLeftover(uint64 periodFinish, uint64 time, uint128 rate, uint64 duration)
+        public
+        pure
+    {
+        require(time < periodFinish && uint256(periodFinish) <= uint256(time) + duration);
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkLongerPeriod(uint64 periodFinish, uint64 time, uint128 rate, uint64 duration)
+        public
+        pure
+    {
+        require(
+            time < periodFinish
+                && uint256(periodFinish) <= uint256(time) + (uint256(duration) + 1)
+        );
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkOtherStart(
+        uint64 periodFinish,
+        uint64 time,
+        uint64 start,
+        uint128 rate,
+        uint64 duration
+    ) public pure {
+        require(time < periodFinish && uint256(periodFinish) <= uint256(start) + duration);
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkOtherFinish(
+        uint64 periodFinish,
+        uint64 time,
+        uint64 other,
+        uint128 rate,
+        uint64 duration
+    ) public pure {
+        require(time < periodFinish && uint256(other) <= uint256(time) + duration);
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkWrappedTime(uint64 periodFinish, uint64 time, uint64 duration) public pure {
+        require(uint256(periodFinish) <= uint256(time) + duration);
+        uint256 remaining;
+        unchecked {
+            remaining = uint256(periodFinish) - time;
+        }
+        assert(remaining <= duration);
+    }
+
+    function checkWrappedRemaining(uint64 periodFinish, uint64 time, uint128 rate, uint64 duration)
+        public
+        pure
+    {
+        require(uint256(periodFinish) <= uint256(time) + duration);
+        uint256 remaining;
+        unchecked {
+            remaining = uint256(periodFinish) - time;
+        }
+        assert(remaining * rate <= uint256(duration) * rate);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicRewardPeriodLeftover",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkLeftover(uint64,uint64,uint128,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        for signature in [
+            "checkLongerPeriod(uint64,uint64,uint128,uint64)",
+            "checkOtherStart(uint64,uint64,uint64,uint128,uint64)",
+            "checkOtherFinish(uint64,uint64,uint64,uint128,uint64)",
+            "checkWrappedRemaining(uint64,uint64,uint128,uint64)",
+            "checkWrappedTime(uint64,uint64,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // Uniswap V2's `UniswapV2Router02._addLiquidity` quotes `amountBOptimal = a * rB / rA` and, when
 // that exceeds the desired B, quotes `amountAOptimal = b * rA / rB` and asserts it fits the desired
 // A. The two strict quotient facts contradict for nonzero reserves, even if the products wrap, so
