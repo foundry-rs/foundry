@@ -15177,3 +15177,128 @@ contract SymbolicCrossedLiquidityQuotes {
         }
     }
 }
+
+// Morpho Blue's `_accrueInterest` adds the interest to the total supply and then converts the fee
+// `interest * fee / WAD` against `totalSupplyAssets - feeAmount`. With `fee <= MAX_FEE` the fee is
+// at most the interest, so that base is at least the old total without the solver. A fee above
+// `WAD` fails, and so do a fee taken from other interest than was added, a wrapped total, a strict
+// bound that zero interest breaks, and the same bound against the interest instead of the old
+// total. A comparison of an addend with such a difference must not supply the bound that decides
+// it.
+#[forgetest_init]
+fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_fee_from_accrued_interest");
+    prj.add_test(
+        "SymbolicFeeFromAccruedInterest.t.sol",
+        r#"
+contract SymbolicFeeFromAccruedInterest {
+    function checkFeeBase(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkFeeAboveWad(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 1e18 + 1);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkSelfBoundedAddend(uint256 c, uint256 y, uint256 p) public pure {
+        require(c <= 100 && p <= c);
+        uint256 d;
+        unchecked {
+            d = (c + y) - p;
+        }
+        require(d <= 100);
+        require(y <= d);
+        assert(y <= 100);
+    }
+
+    function checkWrappedTotal(uint256 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total;
+        unchecked {
+            total = totalSupplyAssets + interest;
+        }
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        require(feeAmount <= total);
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkFeeFromOtherInterest(
+        uint128 totalSupplyAssets,
+        uint128 interest,
+        uint128 other,
+        uint64 fee
+    ) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(other) * fee / 1e18;
+        require(feeAmount <= total);
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkFeeBaseStrict(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount > totalSupplyAssets);
+    }
+
+    function checkFeeBaseAgainstInterest(uint128 totalSupplyAssets, uint128 interest, uint64 fee)
+        public
+        pure
+    {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= interest);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicFeeFromAccruedInterest",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkFeeBase(uint128,uint128,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        let result = json_test_result(&output, "checkSelfBoundedAddend(uint256,uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        for signature in [
+            "checkFeeAboveWad(uint128,uint128,uint64)",
+            "checkFeeBaseAgainstInterest(uint128,uint128,uint64)",
+            "checkFeeBaseStrict(uint128,uint128,uint64)",
+            "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
+            "checkWrappedTotal(uint256,uint128,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
