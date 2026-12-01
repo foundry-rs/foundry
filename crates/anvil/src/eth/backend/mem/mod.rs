@@ -8622,7 +8622,7 @@ where
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         if let Some(block) = self.blockchain.get_block_by_hash(&block_hash) {
-            return Ok(self.debug_trace_mined_block(&block, opts).await);
+            return self.debug_trace_mined_block(&block, opts).await;
         }
 
         if let Some(fork) = self.get_fork() {
@@ -8638,10 +8638,18 @@ where
         block_number: BlockNumber,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
+        // `pending` resolves to the head, which on a fresh node is the untraceable genesis block.
+        // The pending block builds on top of it, so keep returning the empty genesis traces.
+        if block_number.is_pending()
+            && let Some(head) = self.get_block_by_hash(self.best_hash())
+            && self.is_local_genesis(&head)
+        {
+            return Ok(Vec::new());
+        }
         let number = self.convert_block_number(Some(block_number));
 
         if let Some(block) = self.get_block(BlockId::number(number)) {
-            return Ok(self.debug_trace_mined_block(&block, opts).await);
+            return self.debug_trace_mined_block(&block, opts).await;
         }
 
         if let Some(fork) = self.get_fork() {
@@ -8655,9 +8663,17 @@ where
         &self,
         block: &Block,
         opts: GethDebugTracingOptions,
-    ) -> Vec<TraceResult> {
+    ) -> Result<Vec<TraceResult>, BlockchainError> {
+        // Like geth, the genesis block cannot be traced, as it has no parent state to replay from.
+        if self.is_local_genesis(block) {
+            return Err(BlockchainError::RpcError(RpcError {
+                code: ErrorCode::ServerError(-32000),
+                message: "genesis is not traceable".into(),
+                data: None,
+            }));
+        }
         if block.body.transactions.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         // A single transaction has no prefix replay to share.
@@ -8687,7 +8703,7 @@ where
                 _ => None,
             };
             if let Some(Ok(traces)) = traces {
-                return traces;
+                return Ok(traces);
             }
         }
 
@@ -8702,7 +8718,17 @@ where
                 }
             });
         }
-        traces
+        Ok(traces)
+    }
+
+    /// Returns whether `block` is the earliest block of a local chain, whose parent is not stored.
+    ///
+    /// Checks the parent instead of the configured genesis number or hash, which can point at a
+    /// block with a known parent after `--init` or `anvil_loadState`. Forked chains are excluded,
+    /// as their local blocks build on fork blocks that are not stored locally.
+    fn is_local_genesis(&self, block: &Block) -> bool {
+        !self.is_fork()
+            && !self.blockchain.storage.read().blocks.contains_key(&block.header.parent_hash)
     }
 
     /// Replays a local block once, keeping each transaction's committed state for the next call.
