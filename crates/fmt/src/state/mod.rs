@@ -670,8 +670,11 @@ impl<'sess> State<'sess, '_> {
             if self.inline_config.is_disabled(cmnt.span) {
                 // The comment is copied verbatim below, which appends it to whatever was printed
                 // last. An isolated comment had a line of its own in the source, so give it that
-                // line back rather than gluing it to the previous statement.
-                if cmnt.style.is_isolated() {
+                // line back rather than gluing it to the previous statement. Anything printed after
+                // a `//` comment also needs a new line, or it becomes part of that comment.
+                let after_line_comment = matches!(self.last_token(), Some(Token::String(s))
+                    if s.lines().last().is_some_and(|l| l.trim_start().starts_with("//")));
+                if cmnt.style.is_isolated() || after_line_comment {
                     self.hardbreak_if_not_bol();
                 } else if cmnt.style.is_trailing() && !self.last_token_is_space() {
                     self.nbsp();
