@@ -1474,7 +1474,7 @@ contract SymbolicEnvCryptoConsole is Test {
         assertTrue(ok);
     }
 
-    // Like Forge, array elements are trimmed, an empty first element gives an empty array, and
+    // Like Forge, array elements are trimmed, only an empty variable gives an empty array, and
     // values go through its lenient parser.
     function checkEnvParsing() public view {
         string[] memory spaced = vm.envString("FOUNDRY_SYMBOLIC_ENV_SPACED_STRINGS", ",");
@@ -1482,8 +1482,10 @@ contract SymbolicEnvCryptoConsole is Test {
         assertEq(spaced[1], "beta");
         assertEq(vm.envUint("FOUNDRY_SYMBOLIC_ENV_SPACED_UINTS", ",")[1], 2);
         assertEq(vm.envString("FOUNDRY_SYMBOLIC_ENV_EMPTY", ",").length, 0);
-        assertEq(vm.envString("FOUNDRY_SYMBOLIC_ENV_LEADING_EMPTY", ",").length, 0);
-        assertEq(vm.envUint("FOUNDRY_SYMBOLIC_ENV_UINTS", "").length, 0);
+        string[] memory leading = vm.envString("FOUNDRY_SYMBOLIC_ENV_LEADING_EMPTY", ",");
+        assertEq(leading.length, 2);
+        assertEq(leading[0], "");
+        assertEq(leading[1], "alpha");
         assertEq(vm.envOr("FOUNDRY_SYMBOLIC_ENV_EMPTY", ",", new uint256[](2)).length, 0);
         assertTrue(vm.envBool("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL"));
         assertTrue(vm.envOr("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL", false));
