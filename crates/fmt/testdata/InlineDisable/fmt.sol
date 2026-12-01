@@ -611,3 +611,16 @@ function mixedCommentContinuesExpression() {
     foo(a,/* c */ b); // forgefmt: disable-line
     uint256 x = a + /* c */ b; // forgefmt: disable-line
 }
+
+contract MultipleItemsOnDisabledLine {
+    uint256 b = 1; uint256   y  =  1; // forgefmt: disable-line
+    uint256 c = 1; /* d */ uint256   x  =  1; // forgefmt: disable-line
+    uint256 d = 1; function f() public {} // forgefmt: disable-line
+    uint256 z = 2;
+}
+
+function multipleStatementsOnDisabledLine() {
+    uint256 b = 1; uint256   y  =  1; // forgefmt: disable-line
+    a = 1; b  =  2; // forgefmt: disable-line
+    uint256 z = 2;
+}

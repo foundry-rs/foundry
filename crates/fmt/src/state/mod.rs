@@ -114,6 +114,8 @@ pub(super) struct State<'sess, 'ast> {
     cursor: SourcePos,
     /// Contiguous line doc groups whose directives require preserving their style and line breaks.
     directive_doc_groups: Vec<Span>,
+    /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
+    copied: Option<Span>,
 
     // FORMATTING CONTEXT:
     // Whether the source file uses CRLF (`\r\n`) line endings.
@@ -230,6 +232,7 @@ impl<'sess> State<'sess, '_> {
             inline_config,
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
+            copied: None,
             has_crlf: false,
             contract: None,
             single_line_stmt: None,
@@ -375,6 +378,10 @@ impl<'sess> State<'sess, '_> {
             }),
             None => panic!("failed to print {span:?}: invalid source span"),
         }
+        self.copied = Some(match self.copied {
+            Some(copied) if (copied.lo()..=copied.hi()).contains(&span.lo()) => copied.to(span),
+            _ => span,
+        });
         // Drop comments that are included in the span.
         while let Some(cmnt) = self.peek_comment() {
             if cmnt.pos() >= span.hi() {
@@ -399,6 +406,12 @@ impl<'sess> State<'sess, '_> {
     #[inline]
     #[must_use]
     fn print_span_if_disabled(&mut self, span: Span) -> bool {
+        // A previous verbatim copy may already include this span, such as a `disable-line`
+        // comment copied from right after the first item on its line. The cursor alone cannot
+        // tell, because it also skips source that was never printed.
+        if self.inline_config.is_disabled(span) && self.copied.is_some_and(|c| c.contains(span)) {
+            return true;
+        }
         let cursor_span = self.cursor.span(span.hi());
         if self.inline_config.is_disabled(cursor_span) {
             self.print_span_cold(cursor_span);
