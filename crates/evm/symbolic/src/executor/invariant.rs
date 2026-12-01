@@ -330,8 +330,7 @@ impl SymbolicExecutor {
             &call.code,
             &mut call.worklist,
             &mut call.deferred_worklist,
-            completed_paths,
-            CallPathKind::Sequence,
+            CallPathBudget::Sequence(completed_paths),
         )?;
         debug_assert!(outcomes.len() <= 1);
         Ok(outcomes.pop())

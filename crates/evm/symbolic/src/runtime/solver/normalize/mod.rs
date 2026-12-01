@@ -371,9 +371,10 @@ fn bitwise_bool_word_fact(cx: &mut SymCx, constraint: &SymBoolExpr) -> Option<Sy
 }
 
 /// Drops a conjunct `!b` from a disjunct when `b` is another disjunct: `b || (!b && d)` is
-/// `b || d`. Unoptimized checked `x * c` reverts unless `bool(x != 0 && x <= MAX / c) |
-/// bool(x == 0)` is nonzero, which is then `x == 0 || x <= MAX / c`. Only disjuncts that stay
-/// unchanged absorb, so every step is an equivalence of the whole disjunction.
+/// `b || d`. Only disjuncts that stay unchanged absorb, so every step is an equivalence of the
+/// whole disjunction. Then drops a disjunct `x == 0` when another disjunct is `x <= c`, since zero
+/// is at most every `c`. Unoptimized checked `x * c` reverts unless `bool(x != 0 && x <= MAX / c)
+/// | bool(x == 0)` is nonzero, which is then `x == 0 || x <= MAX / c` and finally `x <= MAX / c`.
 fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<SymBoolExpr> {
     let SymBoolExprKind::Not(inner) = condition.kind() else { return None };
     let SymBoolExprKind::And(negated) = inner.kind() else { return None };
@@ -397,6 +398,19 @@ fn absorb_negated_disjuncts(cx: &mut SymCx, condition: &SymBoolExpr) -> Option<S
         changed |= kept.len() < terms.len();
         absorbed.push(SymBoolExpr::and(cx, kept));
     }
+    // `x == 0 || x <= c` is `x <= c`, since zero is at most every `c`.
+    let bounded = absorbed
+        .iter()
+        .filter_map(|disjunct| match disjunct.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ule, value, _) => Some(value.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let len = absorbed.len();
+    absorbed.retain(|disjunct| {
+        disjunct.zero_check_operand().is_none_or(|value| !bounded.contains(value))
+    });
+    changed |= absorbed.len() < len;
     changed.then(|| SymBoolExpr::or(cx, absorbed))
 }
 
@@ -1060,6 +1074,11 @@ impl ConstraintContext {
         {
             return true;
         }
+        if let SymExprKind::BinOp(SymBinOp::MulHigh, left, right) = expr.kind()
+            && self.has_non_wrapping_product(left, right)
+        {
+            return true;
+        }
         match expr.kind() {
             SymExprKind::Ite(_, _, _) => true,
             SymExprKind::BinOp(SymBinOp::And, _, mask) => {
@@ -1073,7 +1092,7 @@ impl ConstraintContext {
             SymExprKind::BinOp(SymBinOp::UDiv, numerator, denominator) => {
                 Self::rounded_product_operands(numerator).is_some()
                     || (denominator.as_const().is_some_and(|value| !value.is_zero())
-                        && Self::constant_mul_operands(numerator).is_some())
+                        && Self::scaled_offset_operands(numerator).is_some())
             }
             _ => false,
         }
@@ -1102,6 +1121,13 @@ impl ConstraintContext {
         }
         if let Some(quotient) = self.full_mul_div(cx, &expr) {
             return quotient;
+        }
+        // A product the context guards against wrapping has no high word.
+        if let SymExprKind::BinOp(SymBinOp::MulHigh, left, right) = expr.kind()
+            && self.has_non_wrapping_product(left, right)
+            && !self.facts.contains(&SymBoolExpr::eq_word_const(cx, &expr, U256::ZERO))
+        {
+            return SymExpr::zero(cx);
         }
         if let SymExprKind::BinOp(SymBinOp::And, value, mask) = expr.kind()
             && let Some(bits) = mask.as_const().and_then(mask_low_bits)
@@ -1242,18 +1268,36 @@ impl ConstraintContext {
             SymCmpOp::Sgt => (right, left),
             _ => return None,
         };
+        // `base <s base + inc` is `0 <s inc` when the sum cannot overflow.
+        if let Some((_, increment)) = base.add_with_operand(sum)
+            && self.signed_sum_fits(sum, increment)
+        {
+            let zero = SymExpr::zero(cx);
+            return Some(self.signed_comparison(cx, zero, increment.clone()));
+        }
         if let Some((_, increment)) = sum.add_with_operand(base) {
-            let base_range = self.interval(base)?;
-            let increment_range = self.interval(increment)?;
-            // Opposite-sign addition cannot overflow: adding a nonnegative value cannot make
-            // a negative summand smaller, and adding a negative value makes a nonnegative one
-            // smaller.
-            if base_range.min > SIGNED_MAX && increment_range.max <= SIGNED_MAX {
-                return Some(SymBoolExpr::constant(cx, false));
+            let base_range = self.interval(base);
+            let increment_range = self.interval(increment);
+            if let Some((base_range, increment_range)) = base_range.zip(increment_range) {
+                // Opposite-sign addition cannot overflow: adding a nonnegative value cannot make
+                // a negative summand smaller, and adding a negative value makes a nonnegative one
+                // smaller.
+                if base_range.min > SIGNED_MAX && increment_range.max <= SIGNED_MAX {
+                    return Some(SymBoolExpr::constant(cx, false));
+                }
+                if base_range.max <= SIGNED_MAX && increment_range.min > SIGNED_MAX {
+                    return Some(SymBoolExpr::constant(cx, true));
+                }
             }
-            if base_range.max <= SIGNED_MAX && increment_range.min > SIGNED_MAX {
-                return Some(SymBoolExpr::constant(cx, true));
+            // `base + inc <s base` is `inc <s 0` when the sum cannot overflow, as for a margin
+            // plus a position's profit and loss.
+            if self.signed_sum_fits(base, increment) {
+                let zero = SymExpr::zero(cx);
+                return Some(self.signed_comparison(cx, increment.clone(), zero));
             }
+            // Without unsigned ranges nothing below applies either.
+            base_range?;
+            increment_range?;
         } else if base.as_const() != Some(U256::ZERO) {
             return None;
         }
@@ -1291,6 +1335,22 @@ impl ConstraintContext {
         Some(SymBoolExpr::cmp(cx, SymCmpOp::Ult, remaining, increment.clone()))
     }
 
+    /// Returns whether the signed sum `a + b` cannot overflow.
+    fn signed_sum_fits(&self, a: &SymExpr, b: &SymExpr) -> bool {
+        self.signed_interval(a).zip(self.signed_interval(b)).is_some_and(|(a, b)| {
+            a.min.checked_add(b.min).is_some() && a.max.checked_add(b.max).is_some()
+        })
+    }
+
+    /// Builds `left <s right`, decided when the signed ranges already order it.
+    fn signed_comparison(&self, cx: &mut SymCx, left: SymExpr, right: SymExpr) -> SymBoolExpr {
+        let comparison = SymBoolExpr::cmp(cx, SymCmpOp::Slt, left, right);
+        match self.bounded_bool_value(&comparison) {
+            Some(value) => SymBoolExpr::constant(cx, value),
+            None => comparison,
+        }
+    }
+
     fn exact_ceil_div_factor<'a>(&self, expr: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
         let (product, denominator) = Self::ceil_div_product(expr)?;
         let (value, multiplier) = Self::constant_mul_operands(product)?;
@@ -1315,16 +1375,29 @@ impl ConstraintContext {
         }
     }
 
+    /// Rewrites `(x * m + c) / d` to `x * (m / d)` when `d` divides `m`, `c < d`, and the sum
+    /// cannot wrap: `x * m + c` is then `d * (x * m / d) + c` over the integers. The offset is zero
+    /// for `x * m / d`, and below one unit for half-up rounding such as Aave's `rayMul(a, RAY)`.
     fn exact_scaled_div_factor<'a>(&self, expr: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
         let (numerator, denominator) = expr.udiv_operands()?;
         let denominator = denominator.as_const().filter(|value| !value.is_zero())?;
-        let (value, multiplier) = Self::constant_mul_operands(numerator)?;
+        let ((value, multiplier), offset) = Self::scaled_offset_operands(numerator)?;
         if !(multiplier % denominator).is_zero()
-            || self.max_scaled_product(value, multiplier).is_none()
+            || offset >= denominator
+            || self.max_scaled_product(value, multiplier)?.checked_add(offset).is_none()
         {
             return None;
         }
         Some((value, multiplier / denominator))
+    }
+
+    /// Returns the factors of `x * m` and the constant `c` of `x * m + c`, or zero for `x * m`.
+    fn scaled_offset_operands(expr: &SymExpr) -> Option<((&SymExpr, U256), U256)> {
+        if let SymExprKind::BinOp(SymBinOp::Add, left, right) = expr.kind() {
+            let (product, offset) = const_side_bound(left, right)?;
+            return Some((Self::constant_mul_operands(product)?, offset));
+        }
+        Some((Self::constant_mul_operands(expr)?, U256::ZERO))
     }
 
     fn max_scaled_product(&self, value: &SymExpr, multiplier: U256) -> Option<U256> {
@@ -1941,6 +2014,14 @@ impl ConstraintContext {
             }
             // `a % d <= a`, and `a % d < d` for a positive `d`.
             SymExprKind::BinOp(SymBinOp::URem, dividend, divisor) => {
+                // `(x * d) % d == 0` when the product cannot wrap, as in Aave's `wadToRay` then
+                // `rayToWad`; a zero `d` makes the product zero.
+                if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind()
+                    && (left == divisor || right == divisor)
+                    && self.mul_cannot_overflow_256_cached(left, right, intervals, remaining)
+                {
+                    return Some(WordInterval::exact(U256::ZERO));
+                }
                 let dividend = self.interval_cached(dividend, intervals, remaining);
                 let divisor = self
                     .interval_cached(divisor, intervals, remaining)
@@ -2470,6 +2551,15 @@ impl SymExpr {
     /// Solady's `mul(guard, d) == 0` with the overflow guard `x == 0 || x * y / x == y`:
     /// `a * guard(x, y) == 0 => mul_high(x, y) != 0 || a == 0`.
     fn normalize_bool_selected_eq_zero(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {
+        // A power-of-two `d` turns `guard * d` into `guard << n`, which is zero exactly when the
+        // guard is, for `n < 256`.
+        if let SymExprKind::BinOp(SymBinOp::Shl, guard, shift) = self.kind()
+            && shift.as_const().is_some_and(|shift| shift < U256::from(256))
+            && let Some((factor, other)) = checked_product_guard_operands(guard)
+        {
+            let high = Self::binop(cx, SymBinOp::MulHigh, factor.clone(), other.clone());
+            return Some(SymBoolExpr::eq_word_const(cx, &high, U256::ZERO).not(cx));
+        }
         let SymExprKind::BinOp(SymBinOp::Mul, left, right) = self.kind() else { return None };
         let (value, (factor, other)) = [(left, right), (right, left)]
             .into_iter()

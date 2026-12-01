@@ -293,10 +293,9 @@ impl SendTxArgs {
         // An unsponsored sender's fee token is resolved while building the transaction, alongside
         // its nonce and fees, unless the request is only rendered as `curl`. A browser wallet send
         // attaches its fee payment after building, which leaves legacy requests without one.
-        let build_resolves_fee_token = !config.eth_rpc_curl
-            && !tx.tempo.is_sponsored()
-            && !send_tx.browser.browser
-            && pre_resolved_browser.is_none();
+        let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
+        let build_resolves_fee_token =
+            !config.eth_rpc_curl && !tx.tempo.is_sponsored() && !browser_wallet;
 
         let resolved_lane = resolve_lane(&mut tx.tempo, &config.root)?;
         let lane = resolved_lane.as_ref();
@@ -310,18 +309,20 @@ impl SendTxArgs {
                     .1;
         }
 
-        // Inject access key ID into TempoOpts so it's set before gas estimation.
+        // An access-key send keeps the account's first unscoped key, which an externally signed
+        // send requires. Without one, wallet preparation selects a key from the encoded call.
+        let externally_signed = unlocked || browser_wallet;
         if let Some(ak) = &access_key {
-            tx.tempo.key_id = Some(ak.key_id()?);
+            if externally_signed {
+                tx.tempo.key_id = Some(ak.key_id()?);
+            } else if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = ak.key_id().ok();
+            }
         }
 
         // A configurable account sender signs with its owners, which the RPC, a browser wallet or
         // an access key cannot do.
-        let (configurable_account, chain) = if access_key.is_some()
-            || unlocked
-            || send_tx.browser.browser
-            || pre_resolved_browser.is_some()
-        {
+        let (configurable_account, chain) = if access_key.is_some() || externally_signed {
             eyre::ensure!(
                 !tx.tempo.has_configurable_account_options(),
                 "Tempo configurable accounts cannot be combined with --unlocked, --browser or an \

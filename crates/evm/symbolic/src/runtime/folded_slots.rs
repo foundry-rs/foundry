@@ -12,12 +12,14 @@
 //! that the contract's code pushes, or compares a mapping entry rooted at one, as
 //! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
 //! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
-//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. Each contract
-//! skips its own ERC-7201 namespace members. An explicit Solidity layout base can be chosen to
-//! coincide with a folded mapping entry and must still be searched.
+//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
+//! proxy slots are never searched, and each contract skips its own ERC-7201 namespace members. An
+//! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
+//! still be searched.
 
 use super::*;
 use foundry_common::{
+    constants::{EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT},
     namespaced_storage::unscoped_type_id,
     slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING},
 };
@@ -155,6 +157,7 @@ impl FoldedSlots {
         let high = slot >> 128usize;
         if high.is_zero()
             || high == U256::MAX >> 128
+            || is_eip1967_slot(slot)
             || self.searched.contains(&slot)
             || (mapping_root && self.searched_roots.contains(&slot))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
@@ -205,6 +208,18 @@ impl FoldedSlots {
         if mapping_root { &mut self.searched_roots } else { &mut self.searched }.insert(slot);
         true
     }
+}
+
+/// Returns whether `slot` is an EIP-1967 proxy slot, `keccak256(label) - 1`. No storage layout
+/// declares it, since proxies access it through a constant. A folded nested mapping entry equal to
+/// it would need a near-preimage of the label's hash, which the preimage-resistance assumption
+/// already excludes. Every call through a proxy reads the implementation slot and UUPS
+/// implementations push it, so searching it would spend the nested budget on the contracts with the
+/// most constants.
+fn is_eip1967_slot(slot: U256) -> bool {
+    [EIP1967_IMPLEMENTATION_SLOT, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT]
+        .iter()
+        .any(|known| U256::from_be_bytes(known.0) == slot)
 }
 
 /// Returns the slots occupied by ERC-7201 namespace members: every slot of an in-place variable, up

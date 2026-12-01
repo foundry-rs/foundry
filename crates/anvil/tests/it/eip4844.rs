@@ -1206,3 +1206,44 @@ async fn blob_fees_use_active_blob_params() {
     loaded.anvil_load_state(api.anvil_dump_state(None).await.unwrap()).await.unwrap();
     assert_eq!(loaded.blob_base_fee().unwrap(), api.blob_base_fee().unwrap());
 }
+
+// Like geth, a blob fee cap without blob hashes is rejected, as no transaction can carry it. Gas
+// estimation takes the hashes of a sidecar-only request from its sidecar.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_blob_fee_cap_without_blob_hashes() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let accounts = provider.get_accounts().await.unwrap();
+    let request = TransactionRequest {
+        from: Some(accounts[0]),
+        to: Some(accounts[1].into()),
+        max_fee_per_blob_gas: Some(1),
+        ..Default::default()
+    };
+    let sidecar: BlobTransactionSidecar =
+        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let empty_sidecar = BlobTransactionSidecar::new(vec![], vec![], vec![]);
+    let all = ["eth_call", "eth_estimateGas", "eth_createAccessList"].as_slice();
+
+    for (request, methods) in [
+        (request.clone(), all),
+        (TransactionRequest { blob_versioned_hashes: Some(vec![]), ..request.clone() }, all),
+        (
+            TransactionRequest { sidecar: Some(sidecar.into()), ..request.clone() },
+            ["eth_call", "eth_createAccessList"].as_slice(),
+        ),
+        (TransactionRequest { sidecar: Some(empty_sidecar.into()), ..request }, all),
+    ] {
+        for method in methods {
+            let response: Result<Value, _> =
+                provider.client().request(*method, (&request, "latest")).await;
+            let error = response.unwrap_err();
+            let error = error.as_error_resp().unwrap();
+            assert_eq!(error.code, -32602, "{method}");
+            assert_eq!(
+                error.message, "maxFeePerBlobGas specified without blobVersionedHashes",
+                "{method}"
+            );
+        }
+    }
+}

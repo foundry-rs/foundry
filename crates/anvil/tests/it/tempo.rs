@@ -29,7 +29,9 @@ use alloy_rpc_types::{
     anvil::Forking,
     simulate::SimulatedBlock,
     trace::{
-        geth::{CallConfig, GethDebugTracingOptions, GethTrace, TraceResult},
+        geth::{
+            CallConfig, CallFrame, CallLogFrame, GethDebugTracingOptions, GethTrace, TraceResult,
+        },
         parity::Action,
     },
 };
@@ -9374,7 +9376,8 @@ async fn tempo_consensus_fork_state_root_survives_late_reads_and_writes() {
 
     // The sealed partial trie excludes upstream accounts that were not cached at mining time.
     let absent = provider.get_proof(remote, vec![B256::ZERO]).number(2).await.unwrap();
-    assert!(absent.is_empty());
+    assert!(absent.balance.is_zero() && absent.nonce == 0);
+    assert_eq!((absent.code_hash, absent.storage_hash), (B256::ZERO, B256::ZERO));
     assert_eq!(absent.storage_proof[0].value, U256::ZERO);
     verify_proof(root, Nibbles::unpack(keccak256(remote)), None, &absent.account_proof).unwrap();
     let snapshot: U256 = provider.client().request("evm_snapshot", ()).await.unwrap();
@@ -9736,6 +9739,46 @@ async fn test_tempo_call_tracer_with_logs() {
         let Some(GethTrace::CallTracer(frame)) = trace else { panic!("expected call trace") };
         assert_eq!(frame.logs.len(), 1);
         assert_eq!(frame.logs[0].address, Some(PATH_USD));
+    }
+}
+
+/// A call trace gives a log the index that it has in the receipt, also when Tempo emits a log
+/// before the calls. The registration of a configurable account is such a log.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
+    fn logs(frame: &CallFrame) -> Vec<&CallLogFrame> {
+        frame.logs.iter().chain(frame.calls.iter().flat_map(logs)).collect()
+    }
+
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let provider = handle.http_provider();
+    let account = TestConfigurableAccount::fixture();
+    deal(&provider, account.address).await;
+
+    let transfer = IERC20::transferCall { to: Address::random(), amount: U256::from(1) };
+    let call = Call {
+        to: TxKind::Call(ALPHA_USD),
+        value: U256::ZERO,
+        input: transfer.abi_encode().into(),
+    };
+    let tx = configurable_account_tx(&provider, 0, vec![call]).await;
+    let signature = account.sign(&tx).await;
+    let receipt = send_signed_tempo_tx(&provider, tx, signature).await.unwrap();
+    assert!(receipt.status(), "registration should succeed: {receipt:?}");
+    let receipt_logs = receipt.inner.logs();
+    assert_eq!(receipt_logs[0].address(), CONFIGURABLE_ACCOUNT_ADDRESS);
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace = provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+    let traced = logs(&frame);
+    assert!(!traced.is_empty());
+    for log in traced {
+        let logged = &receipt_logs[log.index.unwrap() as usize];
+        assert_eq!(log.address, Some(logged.address()));
+        assert_eq!(log.topics.as_deref(), Some(logged.topics()));
+        assert_eq!(log.data.as_ref(), Some(&logged.data().data));
     }
 }
 

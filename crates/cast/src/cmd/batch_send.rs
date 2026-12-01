@@ -60,6 +60,11 @@ pub struct BatchSendArgs {
 impl BatchSendArgs {
     pub async fn run(self) -> Result<()> {
         let Self { calls, send_tx, mut tx, force, unlocked } = self;
+        eyre::ensure!(
+            !tx.tempo.is_sponsored(),
+            "sponsored batch transactions are not supported by cast batch-send; remove the Tempo \
+             sponsor options"
+        );
         // Tempo sessions must sign with the session key; these modes route signing through a
         // node-managed account or browser wallet instead.
         if tx.tempo.session_id()?.is_some() && unlocked {

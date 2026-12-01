@@ -7,6 +7,7 @@ use alloy_primitives::{
 use clap::{Parser, ValueHint};
 use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
+use foundry_cli::utils::parse_uint;
 use foundry_common::{sh_println, shell};
 use foundry_config::{Config, SymbolicStorageLayout};
 use foundry_evm::{
@@ -63,7 +64,7 @@ pub struct EquivalenceArgs {
     pub empty_storage: bool,
 
     /// Fix the call value, in wei, instead of leaving it symbolic.
-    #[arg(long, value_name = "WEI")]
+    #[arg(long, value_name = "WEI", value_parser = parse_uint::<U256>)]
     pub value: Option<U256>,
 
     /// Assume calls into unknown code never call back into the contracts, so state-changing

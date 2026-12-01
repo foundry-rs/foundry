@@ -1000,6 +1000,110 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Every call through an EIP-1967 proxy reads the implementation slot, and a UUPS implementation
+// pushes it, so the slot is a large constant of a contract with a nested mapping. It is
+// `keccak256(label) - 1`, never a folded nested mapping entry, so it skips the search. With many
+// source literals, the search would exhaust its budget and leave every run incomplete.
+#[forgetest_init]
+fn symbolic_eip1967_slot_skips_folded_mapping_search(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_eip1967_slot_skips_folded_mapping_search");
+
+    let literals = (1..=600u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "Literals.sol",
+        &r#"
+contract Literals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_test(
+        "SymbolicProxiedToken.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+// bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)
+bytes32 constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
+contract UupsToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function proxiableUUID() external pure returns (bytes32) {
+        return IMPLEMENTATION_SLOT;
+    }
+
+    function transfer(address to, uint256 value) external {
+        uint256 fromBalance = balanceOf[msg.sender];
+        require(fromBalance >= value);
+        unchecked {
+            balanceOf[msg.sender] = fromBalance - value;
+            balanceOf[to] += value;
+        }
+    }
+}
+
+contract Proxy {
+    constructor(address implementation) {
+        assembly {
+            sstore(IMPLEMENTATION_SLOT, implementation)
+        }
+    }
+
+    fallback() external {
+        assembly {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), sload(IMPLEMENTATION_SLOT), 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(ok) { revert(0, returndatasize()) }
+            return(0, returndatasize())
+        }
+    }
+}
+
+contract SymbolicProxiedToken is Test {
+    UupsToken token;
+
+    function setUp() public {
+        address proxy = address(new Proxy(address(new UupsToken())));
+        bytes32 implementation = vm.load(proxy, IMPLEMENTATION_SLOT);
+        vm.setArbitraryStorage(proxy);
+        vm.store(proxy, IMPLEMENTATION_SLOT, implementation);
+        token = UupsToken(proxy);
+    }
+
+    function checkTransferKeepsOthers(address from, address to, address other, uint256 value) public {
+        require(from != to && other != from && other != to);
+        uint256 fromBalance = token.balanceOf(from);
+        uint256 toBalance = token.balanceOf(to);
+        uint256 otherBalance = token.balanceOf(other);
+        require(value <= fromBalance && toBalance <= type(uint256).max - value);
+        vm.prank(from);
+        token.transfer(to, value);
+        assertEq(token.balanceOf(from), fromBalance - value);
+        assertEq(token.balanceOf(to), toBalance + value);
+        assertEq(token.balanceOf(other), otherBalance);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicProxiedToken"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicProxiedToken.t.sol:SymbolicProxiedToken
+[PASS] checkTransferKeepsOthers(address,address,address,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Each solver model takes the `assert(false)` branch with a nonzero unwritten balance, but the
 // concrete replay reads zero and runs out of gas in a loop, at the SSTORE sentry, or while
 // expanding memory. The engine does not model gas, so those halts do not confirm the model and

@@ -185,7 +185,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         hook: SymbolicStorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
@@ -205,7 +205,7 @@ impl SymbolicExecutor {
             calldata,
         );
         let child = state.storage_hook_child(frame);
-        let outcomes = self.execute_external_call(executor, child, &code, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &code, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -496,7 +496,7 @@ impl SymbolicExecutor {
         code: &SymCode,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         op: u8,
     ) -> Result<StepOutcome, SymbolicError> {
         // A path that kept running without a feasibility check, such as a caught `vm.assume`
@@ -532,6 +532,24 @@ impl SymbolicExecutor {
         if !fits {
             state.return_data = SymReturnData::empty(&mut self.cx);
             return Ok(StepOutcome::ExceptionalHalt);
+        }
+        // An account the path fixed a free address to must hold the state written through the
+        // address before an opcode reads or writes it.
+        if matches!(
+            op,
+            opcode::BALANCE
+                | opcode::EXTCODESIZE
+                | opcode::EXTCODECOPY
+                | opcode::EXTCODEHASH
+                | opcode::CALL
+                | opcode::CALLCODE
+                | opcode::DELEGATECALL
+                | opcode::STATICCALL
+                | opcode::CREATE
+                | opcode::CREATE2
+                | opcode::SELFDESTRUCT
+        ) {
+            state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
 
         match op {
@@ -1030,12 +1048,7 @@ impl SymbolicExecutor {
                     let calldata =
                         self.storage_hook_calldata(hook.callback_selector, [account, key, value]);
                     return self.invoke_storage_hook(
-                        executor,
-                        state,
-                        worklist,
-                        completed_paths,
-                        hook,
-                        calldata,
+                        executor, state, worklist, used_paths, hook, calldata,
                     );
                 }
             }
@@ -1110,12 +1123,7 @@ impl SymbolicExecutor {
                         ],
                     );
                     return self.invoke_storage_hook(
-                        executor,
-                        state,
-                        worklist,
-                        completed_paths,
-                        hook,
-                        calldata,
+                        executor, state, worklist, used_paths, hook, calldata,
                     );
                 } else if let Some((hook, provenance)) = mapping {
                     let account =
@@ -1133,12 +1141,7 @@ impl SymbolicExecutor {
                         provenance.keys,
                     );
                     return self.invoke_storage_hook(
-                        executor,
-                        state,
-                        worklist,
-                        completed_paths,
-                        hook,
-                        calldata,
+                        executor, state, worklist, used_paths, hook, calldata,
                     );
                 }
             }
@@ -1339,34 +1342,22 @@ impl SymbolicExecutor {
             }
             opcode::INVALID => return Ok(StepOutcome::ExceptionalHalt),
             opcode::CALL => {
-                return self.call(executor, state, worklist, completed_paths, CallKind::Call);
+                return self.call(executor, state, worklist, used_paths, CallKind::Call);
             }
             opcode::CALLCODE => {
-                return self.call(executor, state, worklist, completed_paths, CallKind::CallCode);
+                return self.call(executor, state, worklist, used_paths, CallKind::CallCode);
             }
             opcode::DELEGATECALL => {
-                return self.call(
-                    executor,
-                    state,
-                    worklist,
-                    completed_paths,
-                    CallKind::DelegateCall,
-                );
+                return self.call(executor, state, worklist, used_paths, CallKind::DelegateCall);
             }
             opcode::STATICCALL => {
-                return self.call(executor, state, worklist, completed_paths, CallKind::StaticCall);
+                return self.call(executor, state, worklist, used_paths, CallKind::StaticCall);
             }
             opcode::CREATE => {
-                return self.create(executor, state, worklist, completed_paths, CreateKind::Create);
+                return self.create(executor, state, worklist, used_paths, CreateKind::Create);
             }
             opcode::CREATE2 => {
-                return self.create(
-                    executor,
-                    state,
-                    worklist,
-                    completed_paths,
-                    CreateKind::Create2,
-                );
+                return self.create(executor, state, worklist, used_paths, CreateKind::Create2);
             }
             opcode::SELFDESTRUCT => {
                 if state.is_static {

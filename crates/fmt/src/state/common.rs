@@ -667,12 +667,28 @@ impl<'ast> State<'_, 'ast> {
             _ => {
                 self.print_word("{");
                 self.s.cbox(self.ind);
-                if !self.handle_span(self.cursor.span(block_lo), false)
-                    && self
+                if !self.handle_span(self.cursor.span(block_lo), false) {
+                    // A mixed comment shares its line with the first statement. When the statement
+                    // is disabled and copied verbatim, start that line before the comment instead
+                    // of breaking between them.
+                    let mixed_before_disabled =
+                        self.inline_config.is_disabled(get_block_span(&block[0]))
+                            && self
+                                .comments
+                                .iter()
+                                .take_while(|c| c.pos() < block_lo)
+                                .filter(|c| !c.style.is_blank())
+                                .last()
+                                .is_some_and(|c| c.style.is_mixed());
+                    if mixed_before_disabled {
+                        self.hardbreak_if_nonempty();
+                    }
+                    if self
                         .print_comments(block_lo, CommentConfig::default())
-                        .is_none_or(|cmnt| cmnt.is_mixed())
-                {
-                    self.hardbreak_if_nonempty();
+                        .is_none_or(|cmnt| cmnt.is_mixed() && !mixed_before_disabled)
+                    {
+                        self.hardbreak_if_nonempty();
+                    }
                 }
             }
         }

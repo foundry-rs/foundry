@@ -1,7 +1,17 @@
 //! tests for `eth_getProof`
 
-use alloy_primitives::{Address, B256, Bytes, U256, address, fixed_bytes};
+use alloy_consensus::{EMPTY_ROOT_HASH, constants::KECCAK_EMPTY};
+use alloy_network::ReceiptResponse;
+use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, fixed_bytes, keccak256};
+use alloy_provider::Provider;
+use alloy_rpc_types::{
+    EIP1186AccountProofResponse, EIP1186StorageProof, TransactionRequest,
+    serde_helpers::JsonStorageKey,
+};
+use alloy_serde::WithOtherFields;
+use alloy_trie::{Nibbles, proof::verify_proof};
 use anvil::{NodeConfig, eth::EthApi, spawn};
+use foundry_evm_hardforks::EthereumHardfork;
 use foundry_primitives::FoundryNetwork;
 use std::{collections::BTreeMap, str::FromStr};
 
@@ -136,4 +146,56 @@ async fn can_get_random_account_proofs() {
             .await
             .unwrap_or_else(|_| panic!("Failed to get proof for {acc:?}"));
     }
+}
+
+// An account that is not in the state has zero hashes and empty storage proofs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_account_proof() {
+    // Shanghai still deletes accounts on `SELFDESTRUCT`.
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()))).await;
+    let provider = handle.http_provider();
+
+    // `SELFDESTRUCT(CALLER)` deletes the account and its storage.
+    let deleted = Address::random();
+    api.anvil_set_code(deleted, bytes!("33ff")).await.unwrap();
+    api.anvil_set_storage_at(deleted, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
+    let tx = TransactionRequest::default().from(handle.dev_accounts().next().unwrap()).to(deleted);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+    let state_root = provider.get_block(receipt.block_number.unwrap().into()).await.unwrap();
+    let state_root = state_root.unwrap().header.state_root;
+
+    for address in [deleted, Address::random()] {
+        let proof = api.get_proof(address, vec![B256::ZERO], None).await.unwrap();
+        verify_proof(state_root, Nibbles::unpack(keccak256(address)), None, &proof.account_proof)
+            .unwrap();
+        assert_eq!(
+            proof,
+            EIP1186AccountProofResponse {
+                address,
+                account_proof: proof.account_proof.clone(),
+                storage_proof: vec![EIP1186StorageProof {
+                    key: JsonStorageKey::Hash(B256::ZERO),
+                    value: U256::ZERO,
+                    proof: vec![],
+                }],
+                ..Default::default()
+            }
+        );
+    }
+
+    // An existing account with no code, balance or storage keeps its own hashes.
+    let empty = Address::random();
+    api.anvil_set_nonce(empty, U256::ONE).await.unwrap();
+    let proof = api.get_proof(empty, vec![B256::ZERO], None).await.unwrap();
+    assert_eq!(proof.nonce, 1);
+    assert_eq!(proof.code_hash, KECCAK_EMPTY);
+    assert_eq!(proof.storage_hash, EMPTY_ROOT_HASH);
 }

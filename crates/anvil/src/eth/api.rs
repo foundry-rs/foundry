@@ -2,6 +2,7 @@ use super::{
     backend::{
         db::{CacheDB, DatabaseRef, apply_block_overrides, apply_state_overrides},
         env::{BlobExcessGasAndPrice, BlockEnv},
+        evm::PrecompileOverrides,
         mem::{
             BlockRequest, CallOutcome, ConsoleLogs, GasEstimateCallOptions, MonadReplayContext,
             halt_reason, sanitize_simulation_blocks,
@@ -2025,6 +2026,7 @@ impl EthApi<FoundryNetwork> {
         state: &dyn DatabaseRef,
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
+        precompile_overrides: PrecompileOverrides,
     ) -> Result<u128> {
         let mut fee_payer_access = 0;
         if let FoundryTransactionRequest::Tempo(request) = &mut request
@@ -2040,8 +2042,13 @@ impl EthApi<FoundryNetwork> {
             let bound = request.inner.gas.unwrap_or(block_env.gas_limit);
             request.inner.gas = Some(bound.saturating_sub(fee_payer_access));
         }
-        let estimate =
-            self.estimate_unsponsored_gas_with_state(request, state, block_env, monad_context)?;
+        let estimate = self.estimate_unsponsored_gas_with_state(
+            request,
+            state,
+            block_env,
+            monad_context,
+            precompile_overrides,
+        )?;
         Ok(estimate.saturating_add(u128::from(fee_payer_access)))
     }
 
@@ -2054,6 +2061,7 @@ impl EthApi<FoundryNetwork> {
         state: &dyn DatabaseRef,
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
+        precompile_overrides: PrecompileOverrides,
     ) -> Result<u128> {
         // A blob request may carry only its sidecar. Take its versioned hashes first, so that the
         // funds check and every execution below price the blob fee.
@@ -2085,6 +2093,7 @@ impl EthApi<FoundryNetwork> {
                         false,
                         monad_context,
                         ConsoleLogs::OnFailure,
+                        precompile_overrides,
                     ),
                 )
                 .try_into()?;
@@ -2204,6 +2213,7 @@ impl EthApi<FoundryNetwork> {
                         disable_fee_charge,
                         monad_context.clone(),
                         ConsoleLogs::Never,
+                        precompile_overrides.clone(),
                     ),
                 );
                 if let Ok(GasEstimationCallResult::Success(gas)) = probe.try_into() {
@@ -2225,6 +2235,7 @@ impl EthApi<FoundryNetwork> {
                 disable_fee_charge,
                 monad_context.clone(),
                 ConsoleLogs::OnFailure,
+                precompile_overrides.clone(),
             ),
         );
 
@@ -2268,6 +2279,7 @@ impl EthApi<FoundryNetwork> {
                     disable_fee_charge,
                     monad_context.clone(),
                     ConsoleLogs::Never,
+                    precompile_overrides.clone(),
                 ),
             );
 
@@ -3621,6 +3633,7 @@ impl EthApi<FoundryNetwork> {
         overrides: EvmOverrides,
     ) -> Result<Bytes> {
         node_info!("eth_call");
+        ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
         if let BlockRequest::Number(number) = block_request
@@ -3886,6 +3899,7 @@ impl EthApi<FoundryNetwork> {
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult> {
         node_info!("eth_createAccessList");
+        ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
         if let BlockRequest::Number(number) = block_request
@@ -3965,6 +3979,7 @@ impl EthApi<FoundryNetwork> {
         overrides: EvmOverrides,
     ) -> Result<U256> {
         node_info!("eth_estimateGas");
+        ensure_blob_fee_has_hashes(&request, true)?;
         self.do_estimate_gas(request, block_number.or_else(|| Some(BlockId::pending())), overrides)
             .await
             .map(U256::from)
@@ -5223,13 +5238,22 @@ impl EthApi<FoundryNetwork> {
                     Some(block_request),
                     |state, mut block, monad_context| {
                         let mut cache_db = CacheDB::new(&*state);
-                        if let Some(state_overrides) = overrides.state {
-                            apply_state_overrides(state_overrides, &mut cache_db)?;
-                        }
                         if let Some(block_overrides) = overrides.block {
                             apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
                         }
-                        this.do_estimate_gas_with_state(request, &cache_db, block, monad_context)
+                        let precompile_overrides = this
+                            .backend
+                            .call_precompile_overrides(overrides.state.as_ref(), &block)?;
+                        if let Some(state_overrides) = overrides.state {
+                            apply_state_overrides(state_overrides, &mut cache_db)?;
+                        }
+                        this.do_estimate_gas_with_state(
+                            request,
+                            &cache_db,
+                            block,
+                            monad_context,
+                            precompile_overrides,
+                        )
                     },
                 )
                 .await
@@ -5247,7 +5271,13 @@ impl EthApi<FoundryNetwork> {
         self.on_blocking_task(|this| async move {
             this.backend
                 .with_database_at_and_context(Some(block_request), |state, block, monad_context| {
-                    this.do_estimate_gas_with_state(request, &state, block, monad_context)
+                    this.do_estimate_gas_with_state(
+                        request,
+                        &state,
+                        block,
+                        monad_context,
+                        PrecompileOverrides::default(),
+                    )
                 })
                 .await
         })
@@ -6129,6 +6159,31 @@ fn txpool_transaction_key(pending_transaction: &PendingTransaction<FoundryTxEnve
     }
 }
 
+/// Rejects a blob fee cap without blob hashes, which no transaction can carry, as geth does for
+/// `eth_call`, `eth_estimateGas` and `eth_createAccessList`.
+///
+/// Gas estimation takes the hashes of a request without them from its sidecar, so with
+/// `sidecar_hashes` those hashes count.
+fn ensure_blob_fee_has_hashes(request: &TransactionRequest, sidecar_hashes: bool) -> Result<()> {
+    let has_hashes = match &request.blob_versioned_hashes {
+        Some(hashes) => !hashes.is_empty(),
+        None => {
+            sidecar_hashes
+                && request
+                    .sidecar
+                    .as_ref()
+                    .is_some_and(|sidecar| sidecar.versioned_hashes().next().is_some())
+        }
+    };
+    if request.max_fee_per_blob_gas.is_some() && !has_hashes {
+        return Err(RpcError::invalid_params(
+            "maxFeePerBlobGas specified without blobVersionedHashes",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Returns an error if the `exit` code is _not_ ok
 fn ensure_return_ok(exit: InstrStop, out: Bytes) -> Result<Bytes> {
     if exit.is_success() {
@@ -6384,7 +6439,13 @@ mod tests {
             let result = api
                 .backend
                 .with_database_at_and_context(None, |state, block, monad_context| {
-                    api.do_estimate_gas_with_state(request, &state, block, monad_context)
+                    api.do_estimate_gas_with_state(
+                        request,
+                        &state,
+                        block,
+                        monad_context,
+                        PrecompileOverrides::default(),
+                    )
                 })
                 .await;
             assert_eq!(result.is_ok(), to == succeeds);

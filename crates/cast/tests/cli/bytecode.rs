@@ -62,7 +62,7 @@ async fn codehash_empty(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     cmd.args([
         "codehash",
-        "0x0000000000000000000000000000000000000000",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
         "--rpc-url",
         &handle.http_endpoint(),
     ])
