@@ -27,6 +27,7 @@ use foundry_compilers::{
     },
     solc::{SolcCompiler, SolcLanguage},
 };
+use itertools::Itertools;
 use path_slash::PathExt;
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -263,30 +264,45 @@ impl InspectArgs {
 fn parse_errors(abi: &JsonAbi) -> Map<String, Value> {
     collect_signatures(abi.errors().map(|error| {
         let display = format!("{}({})", error.name, get_ty_sig(&error.inputs));
-        (display, error.signature(), format!("{:x}", error.selector()).into())
+        (display, error.signature(), Some(format!("{:x}", error.selector())))
     }))
 }
 
 fn parse_events(abi: &JsonAbi) -> Map<String, Value> {
     collect_signatures(abi.events().map(|event| {
         let display = format!("{}({})", event.name, parse_event_params(&event.inputs));
-        (display, event.signature(), event_topic(event).into())
+        (display, event.signature(), event_topic(event))
     }))
 }
 
 /// Uses canonical ABI signatures when a display name refers to distinct signatures.
-fn collect_signatures(items: impl Iterator<Item = (String, String, Value)>) -> Map<String, Value> {
-    let mut groups = IndexMap::<_, Map<_, _>>::default();
-    for (display, signature, value) in items {
-        groups.entry(display).or_default().insert(signature, value);
+fn collect_signatures(
+    items: impl Iterator<Item = (String, String, Option<String>)>,
+) -> Map<String, Value> {
+    let mut groups = IndexMap::<_, Vec<_>>::default();
+    for (display, signature, selector) in items {
+        groups.entry(display).or_default().push((signature, selector));
     }
 
     let mut out = Map::new();
+    let mut anonymous = Vec::new();
     for (display, signatures) in groups {
-        if signatures.len() > 1 {
-            out.extend(signatures);
-        } else if let Some(value) = signatures.into_values().next() {
-            out.insert(display, value);
+        let use_display = signatures.iter().map(|(signature, _)| signature).all_equal();
+        for (signature, selector) in signatures {
+            let label = if use_display { display.clone() } else { signature };
+            if let Some(selector) = selector {
+                out.insert(label, Value::String(selector));
+            } else {
+                anonymous.push(label.clone());
+                out.entry(label).or_insert(Value::Null);
+            }
+        }
+    }
+
+    // An ordinary event can claim the same label, even from a different display group.
+    for label in anonymous {
+        if !out[&label].is_null() {
+            out.insert(format!("{label} anonymous"), Value::Null);
         }
     }
     out

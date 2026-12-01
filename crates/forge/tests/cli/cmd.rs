@@ -4638,6 +4638,37 @@ contract Log {
 }
 
 #[forgetest]
+fn inspect_anonymous_event_colliding_with_canonical_signature(prj: _, cmd: _) {
+    prj.add_source("Left.sol", "type Item is address; event Changed(Item value);");
+    prj.add_source("Right.sol", "type Item is uint256; event Changed(Item value);");
+    prj.add_source(
+        "Log.sol",
+        r#"
+import * as Left from "./Left.sol";
+import * as Right from "./Right.sol";
+
+contract Log {
+    event Changed(uint256 value) anonymous;
+
+    function record(address a, uint256 n) external {
+        emit Left.Changed(Left.Item.wrap(a));
+        emit Right.Changed(Right.Item.wrap(n));
+        emit Changed(n);
+    }
+}
+"#,
+    );
+
+    cmd.args(["inspect", "Log", "events", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Changed(address)": "0xeb63daa74e21898ac31061df2ff66f5092827dd7c80827d30613275236af58de",
+  "Changed(uint256)": "0x938d2ee5be9cfb0f7270ee2eff90507e94b37625d9d2b3a61c97d30a4560b829",
+  "Changed(uint256) anonymous": null
+}
+"#]]);
+}
+
+#[forgetest]
 fn inspect_path_only_identifier(prj: _, cmd: _) {
     prj.add_source("Counter.sol", CUSTOM_COUNTER);
 

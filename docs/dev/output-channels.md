@@ -176,7 +176,10 @@ The error's causes follow as `cast.error.context` entries.
 `forge inspect` uses Solidity type names in the `events` and `errors` fields.
 When that gives different ABI signatures the same label, both the table and
 JSON output use canonical ABI signatures for those entries, for example
-`Changed((uint256))` and `Changed((address))`.
+`Changed((uint256))` and `Changed((address))`. If an anonymous event shares
+its final label with a non-anonymous event, `forge inspect` appends
+`anonymous` to the anonymous event's label (e.g. `Changed(uint256) anonymous`).
+Its topic is empty in the table and `null` in JSON.
 
 ### `anvil`, `chisel`, `script`
 
