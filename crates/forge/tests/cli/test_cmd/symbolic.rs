@@ -10906,7 +10906,12 @@ contract SymbolicAccruedDelta {
 // assets once `balance <= totalSupply`, and may also check the result against its idle liquidity.
 // That check implies the total's type bound, which is then dropped, so the bound must not rely on
 // it, nor on the product fitting: a wrapped product only shrinks the quotient. A balance above
-// the supply can exceed the total, and so can rounding up by a full divisor.
+// the supply can exceed the total, and so can rounding up by a full divisor. A virtual-share
+// conversion `balance * (totalAssets + 1) / (totalSupply + virtualShares)`, as in Morpho Blue's
+// `toAssetsDown`, is also at most the total, even unchecked, but not strictly below it. A balance
+// above the supply, a wrapped offset divisor, a larger virtual asset count, a zero symbolic
+// virtual share count, and an unrelated bound all exceed it. The zero virtual share control lists
+// that count first, which orders it as the divisor's addend opposite the supply.
 #[forgetest_init]
 fn symbolic_proves_converted_shares_below_total(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_converted_shares_below_total");
@@ -10949,6 +10954,100 @@ contract SymbolicConvertedShares {
             assert((x * y + d) / d <= x);
         }
     }
+
+    function checkVirtualShares(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesOffset(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1e6)
+                <= totalAssets
+        );
+    }
+
+    function checkWrappingVirtualShares(uint256 x, uint256 a, uint256 b) public pure {
+        require(x <= b && b < type(uint256).max);
+        unchecked {
+            assert(x * (a + 1) / (b + 1) <= a);
+        }
+    }
+
+    function checkWrappingVirtualOffset(uint256 x, uint256 a, uint256 b) public pure {
+        require(x <= b);
+        unchecked {
+            assert(x * (a + 1) / (b + 3) <= a);
+        }
+    }
+
+    function checkVirtualSharesStrict(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                < totalAssets
+        );
+    }
+
+    function checkTwoVirtualAssets(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 2) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesAboveSupply(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= uint256(totalSupply) + 1);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkZeroVirtualShares(
+        uint128 virtualShares,
+        uint128 balance,
+        uint128 totalAssets,
+        uint128 totalSupply
+    ) public pure {
+        require(totalSupply != 0 && balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1)
+                / (uint256(totalSupply) + virtualShares) <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesOtherBound(
+        uint128 balance,
+        uint128 totalAssets,
+        uint128 totalSupply,
+        uint128 bound
+    ) public pure {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1) <= bound
+        );
+    }
 }
 "#,
     );
@@ -10964,6 +11063,9 @@ contract SymbolicConvertedShares {
         for signature in [
             "checkWithinIdle(uint128,uint128,uint128,uint128)",
             "checkWrappingRoundUp(uint256,uint256,uint256)",
+            "checkVirtualShares(uint128,uint128,uint128)",
+            "checkVirtualSharesOffset(uint128,uint128,uint128)",
+            "checkWrappingVirtualShares(uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -10971,6 +11073,12 @@ contract SymbolicConvertedShares {
         for signature in [
             "checkBalanceAboveSupply(uint128,uint128,uint128,uint128)",
             "checkRoundUpPastDivisor(uint256,uint256,uint256)",
+            "checkVirtualSharesAboveSupply(uint128,uint128,uint128)",
+            "checkWrappingVirtualOffset(uint256,uint256,uint256)",
+            "checkVirtualSharesStrict(uint128,uint128,uint128)",
+            "checkTwoVirtualAssets(uint128,uint128,uint128)",
+            "checkZeroVirtualShares(uint128,uint128,uint128,uint128)",
+            "checkVirtualSharesOtherBound(uint128,uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -14657,6 +14765,111 @@ contract WholeQueryWitnesses {
     let hash = json_test_result(&output, "checkHash(uint256,uint256)");
     assert_eq!(hash["symbolic"]["status"], "fail_counterexample");
     assert_eq!(hash["symbolic"]["replay"]["status"], "confirmed");
+}
+
+// An asserted `start < end` bounds the span `end - start` of two full-width words to at least one,
+// so dividing by it neither reverts nor rounds the wrong way. Uniswap's TreasuryVester first claim
+// stays within the vesting amount, a cumulative-price TWAP stays above its floor, and a per-second
+// rate stays under its cap. A non-strict order, an order on another minuend or subtrahend, and one
+// span of slack in the floor all fail.
+#[forgetest_init]
+fn symbolic_proves_ordered_word_span(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_ordered_word_span");
+    prj.add_test(
+        "SymbolicOrderedSpan.t.sol",
+        r#"
+contract SymbolicOrderedSpan {
+    function checkVestedBelowTotal(uint256 total, uint256 start, uint256 end, uint256 t)
+        public
+        pure
+    {
+        require(start < end && start <= t && t < end);
+        uint256 vested = total * (t - start) / (end - start);
+        assert(vested <= total);
+    }
+
+    function checkTwapFloor(uint256 t1, uint256 t2, uint256 c1, uint256 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) <= c2 - c1);
+        assert((c2 - c1) / (t2 - t1) >= m);
+    }
+
+    function checkRateCap(uint256 amount, uint256 cap, uint256 start, uint256 end) public pure {
+        require(start < end);
+        require(amount <= cap * (end - start));
+        assert(amount / (end - start) <= cap);
+    }
+
+    function checkNonStrictSpan(uint256 start, uint256 end) public pure {
+        require(start <= end);
+        assert(end - start >= 1);
+    }
+
+    function checkOtherMinuend(uint256 start, uint256 end, uint256 other) public pure {
+        require(start < end);
+        assert(other - start >= 1);
+    }
+
+    function checkOtherSubtrahend(uint256 start, uint256 end, uint256 other) public pure {
+        require(start < end);
+        assert(end - other >= 1);
+    }
+
+    function checkTwapFloorSlack(uint256 t1, uint256 t2, uint256 c1, uint256 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) <= c2 - c1 + (t2 - t1));
+        assert((c2 - c1) / (t2 - t1) >= m);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicOrderedSpan"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkVestedBelowTotal(uint256,uint256,uint256,uint256)",
+            "checkTwapFloor(uint256,uint256,uint256,uint256,uint256)",
+            "checkRateCap(uint256,uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkNonStrictSpan(uint256,uint256)",
+            "checkOtherMinuend(uint256,uint256,uint256)",
+            "checkOtherSubtrahend(uint256,uint256,uint256)",
+            "checkTwapFloorSlack(uint256,uint256,uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
 }
 
 // Uniswap V2's `UniswapV2Router02._addLiquidity` quotes `amountBOptimal = a * rB / rA` and, when
