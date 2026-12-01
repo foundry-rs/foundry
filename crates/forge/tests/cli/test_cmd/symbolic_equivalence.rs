@@ -375,6 +375,68 @@ contract GatedOther {
     assert!(out.contains("Not equivalent"), "{out}");
 }
 
+// A replayed counterexample keeps the sender's modeled balance when the caller is settled, and
+// paths that both revert compare only their revert data.
+#[forgetest]
+fn equivalence_fixed_caller_replays_balance_and_reverts(prj: _, cmd: _) {
+    skip_unless_z3!("equivalence_fixed_caller_replays_balance_and_reverts");
+    prj.add_source(
+        "Fallbacks.sol",
+        r#"
+contract BalanceGated {
+    fallback() external payable {
+        if (tx.origin == msg.sender && msg.sender.balance > 10 && msg.sender == address(0xB0B)) {
+            assembly {
+                mstore(0, 1)
+                return(0, 32)
+            }
+        }
+    }
+}
+
+contract Silent {
+    fallback() external payable {}
+}
+"#,
+    );
+    let gated = deployed_bytecode(&mut cmd, "BalanceGated");
+    let silent = deployed_bytecode(&mut cmd, "Silent");
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &gated,
+            "--code-b",
+            &silent,
+            "--value",
+            "1",
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+
+    // Reads 0xB0B's balance, branches on `caller() == 0xB0B`, and reverts empty either way.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b315033610b0b146010575f5ffd5b5f5ffd",
+            "--code-b",
+            "0x5f5ffd",
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+}
+
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,
 // then revert with the call's return data.
 fn static_call_then_revert(size: &str) -> String {

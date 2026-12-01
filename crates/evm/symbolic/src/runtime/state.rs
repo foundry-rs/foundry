@@ -2785,7 +2785,7 @@ impl SymbolicWorld {
             || self.arbitrary_storage_accounts.contains_key(&representative)
     }
 
-    fn record_state_read(&mut self, address: Address) {
+    pub(crate) fn record_state_read(&mut self, address: Address) {
         if !self.state_reads.contains(&address) {
             Arc::make_mut(&mut self.state).state_reads.insert(address);
         }

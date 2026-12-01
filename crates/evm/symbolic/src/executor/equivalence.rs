@@ -227,13 +227,18 @@ impl SymbolicExecutor {
                     let mut state_b = outcome_b.state;
                     // A side settles the caller alias only once it reaches a CALL-family opcode
                     // after fixing the caller, so both settle here under B's constraints, which
-                    // extend A's, to compare the same accounts.
-                    state_b.settle_fixed_addresses(&mut self.cx, &input.executor)?;
+                    // extend A's, to compare the same accounts. Only successful paths compare
+                    // accounts.
                     let mut state_a = state_a.clone();
-                    let constraints_a =
-                        std::mem::replace(&mut state_a.constraints, state_b.constraints.clone());
-                    state_a.settle_fixed_addresses(&mut self.cx, &input.executor)?;
-                    state_a.constraints = constraints_a;
+                    if end_a.success && end_b.success {
+                        state_b.settle_fixed_addresses(&mut self.cx, &input.executor)?;
+                        let constraints_a = std::mem::replace(
+                            &mut state_a.constraints,
+                            state_b.constraints.clone(),
+                        );
+                        state_a.settle_fixed_addresses(&mut self.cx, &input.executor)?;
+                        state_a.constraints = constraints_a;
+                    }
                     let mismatch = self.equivalence_mismatch(
                         &input.executor,
                         &mut state_a,
@@ -659,17 +664,23 @@ impl SymbolicExecutor {
         };
         let address =
             |expr: &SymExpr| -> Result<Address, SymbolicError> { Ok(word_to_address(word(expr)?)) };
+        let caller = address(&env.caller)?;
         let mut balances = Vec::new();
         for account in union(
             vec![input.sender, input.address],
             union(state_a.world.balance_addresses(), state_b.world.balance_addresses()),
         ) {
+            // Replay runs the sender at the caller, so a settled caller account holds the
+            // sender's modeled balance, not its own.
+            if account == caller && account != input.sender {
+                continue;
+            }
             let balance = SymExpr::var(&mut self.cx, &format!("balance_{account:?}"));
             balances.push((account, word(&balance)?));
         }
         let env = SymbolicEquivalenceEnv {
             address: address(&env.address)?,
-            caller: address(&env.caller)?,
+            caller,
             origin: address(&env.origin)?,
             value: word(&env.value)?,
             timestamp: word(&env.timestamp)?,
