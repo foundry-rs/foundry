@@ -1701,6 +1701,12 @@ impl<'ast> State<'_, 'ast> {
             self.peek_comment_before(rhs.span.lo()).is_some_and(|cmnt| cmnt.style.is_mixed());
         if rhs_has_mixed_comment {
             self.ibox(0);
+            // Glue the comments to the RHS: a break after them would leave them at the end of the
+            // operator's line, which turns them into trailing comments on the next run.
+            self.print_comments(
+                rhs.span.lo(),
+                CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+            );
             self.print_expr(rhs);
             self.end();
         } else {
