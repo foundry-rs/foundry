@@ -457,13 +457,6 @@ impl<'sess> State<'sess, '_> {
         self.cursor_next_line();
     }
 
-    /// Prints `sep` for the source up to `pos`, or that source as-is when it is disabled.
-    fn print_sep_until(&mut self, sep: Separator, pos: BytePos) {
-        if self.cursor.pos >= pos || !self.handle_span(self.cursor.span(pos), true) {
-            sep.print(&mut self.s);
-        }
-    }
-
     fn print_ident(&mut self, ident: &ast::Ident) {
         if self.handle_span(ident.span, true) {
             return;

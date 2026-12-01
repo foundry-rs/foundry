@@ -2141,10 +2141,8 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                if !self.handle_span(span.until(body.span), true) {
-                    self.print_if_cond("while", cond, body.span.lo());
-                    self.print_sep_until(Separator::Nbsp, body.span.lo());
-                }
+                self.print_if_cond("while", cond, body.span.lo());
+                self.nbsp();
                 self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
 
                 // Clear cache if necessary
@@ -2626,13 +2624,29 @@ impl<'ast> State<'_, 'ast> {
     ) {
         if !self.handle_span(cond.span.until(then.span), true) {
             self.print_if_cond("if", cond, then.span.lo());
+            // The condition leaves the cursor past the start of the body. When only whitespace
+            // follows `)`, move the cursor back after it so the separator below checks that
+            // whitespace, not the first byte of a disabled line inside the body. Skip it when `)`
+            // is disabled, or when the body starts a disabled line it does not end with.
+            let body_lo = then.span.lo();
+            if self.cursor.enabled
+                && let Some(gap) = self.snippet(Span::new(cond.span.hi(), body_lo))
+                && gap.trim() == ")"
+                && let Some(close) = gap.find(')')
+                && let close = cond.span.hi() + BytePos(close as u32)
+                && !self.inline_config.is_disabled(Span::new(close, close + BytePos(1)))
+                && (!self.inline_config.is_disabled(Span::new(body_lo, body_lo + BytePos(1)))
+                    || self.inline_config.is_disabled(then.span))
+            {
+                self.cursor.pos = close + BytePos(1);
+            }
             // if empty block without comments, ensure braces are inlined
             if let ast::StmtKind::Block(block) = &then.kind
                 && block.is_empty()
                 && self.peek_comment_before(then.span.hi()).is_none()
             {
                 self.neverbreak();
-                self.print_sep_until(Separator::Nbsp, then.span.lo());
+                self.print_sep(Separator::Nbsp);
             } else if inline
                 && is_call(&cond.kind)
                 && matches!(
@@ -2642,9 +2656,9 @@ impl<'ast> State<'_, 'ast> {
             {
                 // Keep the body beside a wrapped call condition so Preserve sees the same
                 // layout on the next pass.
-                self.print_sep_until(Separator::Nbsp, then.span.lo());
+                self.print_sep(Separator::Nbsp);
             } else {
-                self.print_sep_until(Separator::Space, then.span.lo());
+                self.print_sep(Separator::Space);
             }
         }
         self.end();
@@ -2663,21 +2677,6 @@ impl<'ast> State<'_, 'ast> {
             get_span!(),
             ListFormat::compact().break_cmnts().break_single(is_binary_expr(&cond.kind)),
         );
-        // The tuple leaves the cursor past `pos_hi`, the start of the body. Move it back to the
-        // closing parenthesis so the body's source, such as a disabled first line, is not skipped.
-        // A comment between the parenthesis and the body was printed inside the parentheses, so
-        // the source up to the body no longer applies. Neither does it when a region disabled from
-        // inside the condition already covers the parenthesis; the body prints that region.
-        if self.cursor.enabled
-            && let Some(close) = self.find_uncommented_char(Span::new(cond.span.hi(), pos_hi), ')')
-        {
-            let after_close = close + BytePos(1);
-            let gap_is_blank = self
-                .snippet(Span::new(after_close, pos_hi))
-                .is_some_and(|gap| gap.trim().is_empty());
-            let close_disabled = self.inline_config.is_disabled(Span::new(close, after_close));
-            self.cursor.pos = if gap_is_blank && !close_disabled { after_close } else { pos_hi };
-        }
     }
 
     fn print_emit_or_revert(

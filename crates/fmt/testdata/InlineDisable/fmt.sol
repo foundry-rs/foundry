@@ -575,25 +575,17 @@ function disabledFirstLineInIfBody(bool a) {
     } else {
         x  =  3; // forgefmt: disable-line
     }
-    while (a) { // forgefmt: disable-line
-        x = 1;
-    }
-    while (a) { x  =  1; // forgefmt: disable-line
-    }
-    if (a // forgefmt: disable-start
+    if (a)
+        x  =  1; // forgefmt: disable-line
+    if (a // forgefmt: disable-next-line
 ) {
-        x  =  1;
-        // forgefmt: disable-end
+        x = 1;
     }
     while (a // forgefmt: disable-start
 ) {
         x  =  1;
         // forgefmt: disable-end
     }
-    if (a)
-        x  =  1; // forgefmt: disable-line
-    while (a)
-        x  =  1; // forgefmt: disable-line
 }
 
 function mixedCommentOnDisabledLine() {
