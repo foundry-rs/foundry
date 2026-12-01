@@ -463,6 +463,17 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
         this.f{value: 1}(
             /** doc */   
             a, b);
+        uint256 /**
+                 * local note
+                 * second line
+                 */ // name follows
+            y = a;
+        if (a > 2) { /** a */ /* b */ a++; }
+        a += /**
+ * one
+ * two
+ */ // c
+            a;
     }
 }
 "#;
@@ -483,6 +494,21 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
         this.f{value: 1}( /** doc */
             a, b
         );
+        uint256
+            /// local note
+            /// second line
+            // name follows
+            y = a;
+        if (a > 2) {
+            /// a
+            /* b */
+            a++;
+        }
+        a += 
+            /// one
+            /// two
+            // c
+            a;
     }
 }
 "#;
@@ -494,6 +520,21 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
         });
         assert_eq!(format(source, Path::new("test.sol"), config), expected);
     }
+
+    // Wrapping splits a run of plain comments, so this one is checked without it.
+    let source = "contract C { function f(uint256 a) external { if (a > 2) { /** a */ /* b */ /* c */ a++; } } }";
+    let expected = r#"contract C {
+    function f(uint256 a) external {
+        if (a > 2) {
+            /// a
+            /* b */ /* c */a++;
+        }
+    }
+}
+"#;
+    let config =
+        Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
 }
 
 #[test]

@@ -344,16 +344,18 @@ impl<'sess> State<'sess, '_> {
     /// Returns whether only whitespace precedes the span on its first line, and only whitespace
     /// or a line comment follows it on its last line.
     fn has_no_code_on_its_lines(&self, span: Span) -> bool {
-        let (Some(lo), Some(hi)) = (
-            span.lo().0.checked_sub(self.file.start_pos.0),
-            span.hi().0.checked_sub(self.file.start_pos.0),
-        ) else {
-            return false;
-        };
-        let (before, after) = (&self.file.src[..lo as usize], &self.file.src[hi as usize..]);
-        let before = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+        let Some(lo) = span.lo().0.checked_sub(self.file.start_pos.0) else { return false };
+        let before = &self.file.src[..lo as usize];
+        before[before.rfind('\n').map_or(0, |i| i + 1)..].trim().is_empty()
+            && !self.has_code_after_on_its_line(span)
+    }
+
+    /// Returns whether anything but whitespace or a line comment follows the span on its last line.
+    fn has_code_after_on_its_line(&self, span: Span) -> bool {
+        let Some(hi) = span.hi().0.checked_sub(self.file.start_pos.0) else { return true };
+        let after = &self.file.src[hi as usize..];
         let after = after[..after.find('\n').unwrap_or(after.len())].trim();
-        before.trim().is_empty() && (after.is_empty() || after.starts_with("//"))
+        !after.is_empty() && !after.starts_with("//")
     }
 
     /// Returns the position of the first `{` within the span, ignoring the ones inside comments.
@@ -719,6 +721,7 @@ impl<'sess> State<'sess, '_> {
         let config_cache = config;
         let mut buffered_blank = None;
         let mut previous_mixed_at_bol = false;
+        let mut previous_line_doc = false;
         while self.peek_comment().is_some_and(|c| c.pos() < pos) {
             let mut cmnt = self.next_comment().unwrap();
             let style_cache = cmnt.style;
@@ -800,14 +803,14 @@ impl<'sess> State<'sess, '_> {
             // Likewise for a block doc comment printed as `///` that starts a line, or that has no
             // code beside it in the source and so gets a line of its own. An empty one prints
             // nothing, so it stays mixed.
-            if cmnt.style.is_mixed()
+            let doc_to_line = cmnt.style.is_mixed()
                 && cmnt.is_doc
                 && cmnt.lines.len() > 2
                 && self.config.docs_style == DocCommentStyle::Line
                 && !self.preserve_doc_comment(&cmnt)
                 && (self.is_bol_or_only_ind()
-                    || (!config.iso_no_break && self.has_no_code_on_its_lines(cmnt.span)))
-            {
+                    || (!config.iso_no_break && self.has_no_code_on_its_lines(cmnt.span)));
+            if doc_to_line {
                 cmnt.style = CommentStyle::Isolated;
             }
 
@@ -831,6 +834,11 @@ impl<'sess> State<'sess, '_> {
                     config.mixed_no_break_post = true;
                     config.mixed_prev_space = false;
                 }
+                // With line doc style, a mixed comment that starts a line after a `///` comment
+                // gets the same offset as an isolated one, which it may be on the next run.
+                if config.offset != 0 && previous_line_doc && self.is_bol_or_only_ind() {
+                    self.offset(config.offset);
+                }
             } else if config.offset != 0
                 && cmnt.style.is_isolated()
                 && last_style.is_some_and(|s| s.is_isolated())
@@ -840,6 +848,11 @@ impl<'sess> State<'sess, '_> {
 
             last_style = Some(cmnt.style);
             previous_mixed_at_bol = cmnt.style.is_mixed() && self.is_bol_or_only_ind();
+            previous_line_doc = doc_to_line
+                || (self.config.docs_style == DocCommentStyle::Line
+                    && cmnt.is_doc
+                    && cmnt.kind == ast::CommentKind::Line
+                    && cmnt.style.is_isolated());
             self.print_comment(cmnt, config);
             config = config_cache;
         }
@@ -1000,15 +1013,21 @@ impl<'sess> State<'sess, '_> {
 
         let preserve = self.preserve_doc_comment(&cmnt);
         let mut wrap_comments = self.config.wrap_comments && !preserve;
-        // With `docs_style = "line"`, a block doc comment after code stays a block, since `///`
-        // would swallow the code after it. It is glued to the code on both sides and kept on one
-        // line, so that the next run classifies it the same way.
+        // With `docs_style = "line"`, a block doc comment between code stays a block, since `///`
+        // would swallow the code after it. A trailing one stays a block too, as that is what a
+        // kept mixed one becomes when a line break follows it, and so does a single-line one
+        // followed by a line comment, which can stay glued to the code before it. It is glued to
+        // the code on both sides and kept on one line, so that the next run classifies it the same
+        // way.
         let mut glue = false;
         if cmnt.is_doc && !preserve {
             if self.config.docs_style == DocCommentStyle::Line
                 && cmnt.kind == ast::CommentKind::Block
                 && !cmnt.style.is_isolated()
                 && !self.is_bol_or_only_ind()
+                && (cmnt.style.is_trailing()
+                    || cmnt.lines.len() == 3
+                    || self.has_code_after_on_its_line(cmnt.span))
             {
                 glue = true;
                 if let [_, line, _] = &cmnt.lines[..] {
@@ -1026,7 +1045,11 @@ impl<'sess> State<'sess, '_> {
                 let Some(prefix) = cmnt.prefix() else { return };
                 let never_break = self.last_token_is_neverbreak();
                 let starts_line = self.is_bol_or_only_ind() || self.last_token_is_break();
-                if !self.is_bol_or_only_ind() {
+                if cmnt.kind == ast::CommentKind::Line && !self.is_bol_or_only_ind() {
+                    // A block doc comment converted to `///` after code starts its own line, or it
+                    // would be trailing and move on the next run.
+                    config.hardbreak(&mut self.s);
+                } else if !self.is_bol_or_only_ind() {
                     match (
                         never_break || config.mixed_no_break_prev || glue,
                         config.mixed_prev_space,
