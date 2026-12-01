@@ -6,12 +6,30 @@ contract SimpleComments {
             || b;
     }
 
+    function operatorFirstKept(uint256 x, uint256 y)
+        external
+        pure
+        returns (uint256)
+    {
+        x = x
+            + /* m3 */ // m4
+            y;
+        return xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+            + /* forgefmt: disable-next-line */
+            y;
+    }
+
     function ternary(bool a, uint256 x, uint256 y)
         external
         pure
         returns (uint256)
     {
         x = a /* m1 */ ? x /* m2 */ : y;
+        x = a
+            /* m5
+               continued */
+            ? x
+            : y;
         return a /* m3 */
             ? x + y // m4
             : y;
