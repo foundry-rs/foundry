@@ -599,3 +599,10 @@ function mixedCommentAfterDisableComment() {
     /* c */ uint256   x  =  1;
     uint256 b = 2;
 }
+
+function mixedCommentInOpenDisabledRegion(I c) {
+    try c.g() { // forgefmt: disable-start
+        /* c */ uint x  =  1;
+        // forgefmt: disable-end
+    } catch {}
+}

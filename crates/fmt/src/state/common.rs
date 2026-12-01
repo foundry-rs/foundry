@@ -650,7 +650,8 @@ impl<'ast> State<'_, 'ast> {
                             || (style.is_mixed()
                                 && (!self.has_comment_before_with(block_lo, |c| {
                                     self.inline_config.is_disabled(c.span)
-                                }) || !self.same_source_line(span.lo(), self.cursor.pos)))
+                                }) || (self.cursor.enabled
+                                    && !self.same_source_line(span.lo(), self.cursor.pos))))
                         {
                             // Enabled mixed comments share their line with the disabled first
                             // statement, so that line starts after the brace, as it does for an
