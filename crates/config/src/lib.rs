@@ -8970,12 +8970,12 @@ mod tests {
     #[test]
     fn test_soldeer_dependency_error_names_the_problem() {
         figment::Jail::expect_with(|jail| {
-            // A table without `version`, here because of a typo.
+            // A table without `version`.
             jail.create_file(
                 "foundry.toml",
                 r#"
                 [dependencies]
-                forge-std = { verison = "1.9.7" }
+                forge-std = { git = "https://github.com/foundry-rs/forge-std.git", tag = "v1.9.7" }
             "#,
             )?;
             let err = Config::load().unwrap_err().to_string();
