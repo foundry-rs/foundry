@@ -37,7 +37,7 @@ use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
 use foundry_evm::decode::RevertDecoder;
 use foundry_wallets::{BrowserWalletOpts, WalletOpts, WalletSigner};
 use itertools::Itertools;
-use std::{fmt::Write, marker::PhantomData, str::FromStr, time::Duration};
+use std::{fmt::Write, marker::PhantomData, str::FromStr, sync::Mutex, time::Duration};
 use tempo_alloy::{accounts::TempoAccountsWallet, chainspec::hardfork::TempoHardfork};
 use tempo_contracts::precompiles::{INonce, NONCE_PRECOMPILE_ADDRESS};
 use tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY;
@@ -1084,10 +1084,19 @@ where
     Ok(())
 }
 
+/// Custom errors decoded by this process, by revert data, so a later decoding finds them even when
+/// the signature cache could not be written.
+static DECODED_ERRORS: Mutex<Vec<(Vec<u8>, String)>> = Mutex::new(Vec::new());
+
 /// Tries to decode a custom error name and inputs from revert data.
 ///
-/// When `offline`, only the local signature cache is searched.
+/// When `offline`, only the local signature cache and errors decoded earlier are searched.
 pub(crate) async fn decode_custom_error(data: &[u8], offline: bool) -> Result<Option<String>> {
+    let decoded =
+        DECODED_ERRORS.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, e)| e.clone());
+    if decoded.is_some() {
+        return Ok(decoded);
+    }
     let Some(selector) = data.get(..4) else { return Ok(None) };
     let Some(known_error) =
         SignaturesIdentifier::new(offline)?.identify_error(selector.try_into().unwrap()).await
@@ -1100,6 +1109,7 @@ pub(crate) async fn decode_custom_error(data: &[u8], offline: bool) -> Result<Op
     {
         write!(decoded_error, "({})", format_tokens(&error.body).format(", "))?;
     }
+    DECODED_ERRORS.lock().unwrap().push((data.to_vec(), decoded_error.clone()));
     Ok(Some(decoded_error))
 }
 
@@ -1124,7 +1134,7 @@ mod tests {
     use clap::Parser;
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        sync::Arc,
         task::{Context, Poll},
     };
     use tempo_alloy::TempoNetwork;

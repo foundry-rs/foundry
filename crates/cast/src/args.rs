@@ -1815,7 +1815,7 @@ async fn json_failure(err: eyre::Report) -> JsonError {
     let (code, details) = match transport.and_then(rpc_revert_data) {
         Some(data) => {
             let mut details = serde_json::json!({ "data": data });
-            // Signatures that `cast` looked up for this command are cached by now.
+            // Offline, this finds the custom errors that `cast` already decoded for this command.
             if let Some(reason) = crate::tx::decode_revert(&data, true).await {
                 details["reason"] = reason.into();
             }
