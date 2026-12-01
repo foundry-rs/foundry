@@ -11762,17 +11762,17 @@ contract SymbolicSignedPnl {
         }
     }
 
-    function checkMixedSignShiftAtMostZero(int128 a, int128 b) public pure {
-        require(uint256(int256(a)) <= uint256(int256(b)));
+    function checkMixedSignShiftAtMostZero(uint128 a, int128 b) public pure {
+        require(uint256(a) <= uint256(int256(b)));
         unchecked {
-            assert(int256(a) - int256(b) <= 0);
+            assert(int256(uint256(a)) - int256(b) <= 0);
         }
     }
 
-    function checkMixedSignShiftAtLeastZero(int128 a, int128 b) public pure {
-        require(uint256(int256(b)) <= uint256(int256(a)));
+    function checkMixedSignShiftAtLeastZero(int128 a, uint128 b) public pure {
+        require(uint256(b) <= uint256(int256(a)));
         unchecked {
-            assert(int256(a) - int256(b) >= 0);
+            assert(int256(a) - int256(uint256(b)) >= 0);
         }
     }
 }
@@ -11809,8 +11809,8 @@ contract SymbolicSignedPnl {
             "checkShortGainsOnRise(int128,uint128,uint128)",
             "checkUncheckedFullSize(int256,uint128,uint128)",
             "checkCheckedWideSizeOverflows(int136,int128)",
-            "checkMixedSignShiftAtMostZero(int128,int128)",
-            "checkMixedSignShiftAtLeastZero(int128,int128)",
+            "checkMixedSignShiftAtMostZero(uint128,int128)",
+            "checkMixedSignShiftAtLeastZero(int128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
