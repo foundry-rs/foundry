@@ -3633,6 +3633,7 @@ impl EthApi<FoundryNetwork> {
         overrides: EvmOverrides,
     ) -> Result<Bytes> {
         node_info!("eth_call");
+        ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
         if let BlockRequest::Number(number) = block_request
@@ -3898,6 +3899,7 @@ impl EthApi<FoundryNetwork> {
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult> {
         node_info!("eth_createAccessList");
+        ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
         if let BlockRequest::Number(number) = block_request
@@ -3977,6 +3979,7 @@ impl EthApi<FoundryNetwork> {
         overrides: EvmOverrides,
     ) -> Result<U256> {
         node_info!("eth_estimateGas");
+        ensure_blob_fee_has_hashes(&request, true)?;
         self.do_estimate_gas(request, block_number.or_else(|| Some(BlockId::pending())), overrides)
             .await
             .map(U256::from)
@@ -6154,6 +6157,31 @@ fn txpool_transaction_key(pending_transaction: &PendingTransaction<FoundryTxEnve
         }
         _ => pending_transaction.nonce().to_string(),
     }
+}
+
+/// Rejects a blob fee cap without blob hashes, which no transaction can carry, as geth does for
+/// `eth_call`, `eth_estimateGas` and `eth_createAccessList`.
+///
+/// Gas estimation takes the hashes of a request without them from its sidecar, so with
+/// `sidecar_hashes` those hashes count.
+fn ensure_blob_fee_has_hashes(request: &TransactionRequest, sidecar_hashes: bool) -> Result<()> {
+    let has_hashes = match &request.blob_versioned_hashes {
+        Some(hashes) => !hashes.is_empty(),
+        None => {
+            sidecar_hashes
+                && request
+                    .sidecar
+                    .as_ref()
+                    .is_some_and(|sidecar| sidecar.versioned_hashes().next().is_some())
+        }
+    };
+    if request.max_fee_per_blob_gas.is_some() && !has_hashes {
+        return Err(RpcError::invalid_params(
+            "maxFeePerBlobGas specified without blobVersionedHashes",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Returns an error if the `exit` code is _not_ ok
