@@ -353,6 +353,18 @@ impl<'sess> State<'sess, '_> {
             && !self.has_code_after_on_its_line(span)
     }
 
+    /// Returns whether a mixed comment is a multi-line block doc comment that is printed as
+    /// `///` with `docs_style = "line"`, and so ends its line.
+    fn converts_to_line_doc(&self, cmnt: &Comment) -> bool {
+        self.config.docs_style == DocCommentStyle::Line
+            && cmnt.style.is_mixed()
+            && cmnt.is_doc
+            && cmnt.kind == ast::CommentKind::Block
+            && cmnt.lines.len() > 3
+            && !self.preserve_doc_comment(cmnt)
+            && !self.has_code_after_on_its_line(cmnt.span)
+    }
+
     /// Returns whether anything but whitespace or a line comment follows the span on its last line.
     fn has_code_after_on_its_line(&self, span: Span) -> bool {
         let Some(hi) = span.hi().0.checked_sub(self.file.start_pos.0) else { return true };
@@ -837,6 +849,21 @@ impl<'sess> State<'sess, '_> {
                 cmnt.style = CommentStyle::Isolated;
             }
 
+            // A mixed comment after code, followed by a doc comment that is printed as `///` and
+            // ends the line, is trailing on the next run, so print it that way now.
+            let ends_line_at = |this: &Self, n: usize| {
+                this.comments
+                    .iter()
+                    .take_while(|c| c.pos() < pos)
+                    .filter(|c| !c.style.is_blank())
+                    .nth(n)
+                    .is_some_and(|c| this.converts_to_line_doc(c))
+            };
+            if cmnt.style.is_mixed() && !self.is_bol_or_only_ind() && ends_line_at(self, 0) {
+                cmnt.style = CommentStyle::Trailing;
+            }
+            let next_trails = ends_line_at(self, 1);
+
             // Handle mixed with follow-up comment
             if cmnt.style.is_mixed() {
                 if let Some(cmnt) = self.peek_comment_before(pos) {
@@ -846,7 +873,7 @@ impl<'sess> State<'sess, '_> {
                     // The separator within a run of mixed comments must never break, even with
                     // `wrap_comments`: a breakable space inside a broken consistent box always
                     // breaks, which splits the run and reclassifies its comments on the next run.
-                    if cmnt.style.is_mixed() {
+                    if cmnt.style.is_mixed() && !next_trails {
                         config = config.mixed_post_glued();
                     }
                 }
@@ -1049,6 +1076,7 @@ impl<'sess> State<'sess, '_> {
                 && cmnt.kind == ast::CommentKind::Block
                 && !cmnt.style.is_isolated()
                 && !self.is_bol_or_only_ind()
+                && cmnt.lines.len() > 2
                 && (cmnt.style.is_trailing()
                     || cmnt.lines.len() == 3
                     || self.has_code_after_on_its_line(cmnt.span))

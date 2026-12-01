@@ -474,6 +474,19 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
  * two
  */ // c
             a;
+        assembly { /** */ let y := a }
+        unchecked { /* p */ /**
+     * doc
+     * two
+     */ // q
+            a++;
+        }
+        unchecked { /* p */ /* r */ /**
+     * doc
+     * two
+     */ // q
+            a++;
+        }
     }
 }
 "#;
@@ -509,6 +522,19 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
             /// two
             // c
             a;
+        assembly { let y := a }
+        unchecked { /* p */
+            /// doc
+            /// two
+            // q
+            a++;
+        }
+        unchecked {/* p */ /* r */
+            /// doc
+            /// two
+            // q
+            a++;
+        }
     }
 }
 "#;
