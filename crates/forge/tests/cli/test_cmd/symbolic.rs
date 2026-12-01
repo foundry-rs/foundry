@@ -15306,7 +15306,7 @@ contract SymbolicFeeFromAccruedInterest {
 // Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
 // multiplier capped at `MAX_LOCK_MULTIPLIER`, so the weight is at most `liquidity * 3`, also with
 // the multiplier from its linear lock-time formula, without the solver. A multiplier above the cap
-// fails, and so do a strict bound, which zero liquidity breaks, and a cap `x * 3` that wraps.
+// fails, and so do a strict bound, which zero liquidity breaks, and a cap `x * c` that wraps.
 #[forgetest_init]
 fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_capped_multiple");
@@ -15342,10 +15342,10 @@ contract SymbolicCappedMultiple {
         uint256 cap;
         uint256 weight;
         unchecked {
-            cap = x * 3;
+            cap = x * (2**195 + 1);
             weight = x * lockMultiplier;
         }
-        require(cap <= 10);
+        require(cap <= 2**62);
         assert(weight / 1e18 <= cap);
     }
 }
