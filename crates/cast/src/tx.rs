@@ -1017,7 +1017,7 @@ where
             && payload.code == 3
             && let Some(data) = &payload.data
             && let Ok(data) = serde_json::from_str::<Bytes>(data.get())
-            && let Ok(Some(decoded_error)) = decode_custom_error(&data).await
+            && let Ok(Some(decoded_error)) = decode_custom_error(&data, false).await
         {
             let message = format!("Failed to estimate gas: {err}: {decoded_error}");
             return Err(err).wrap_err(message);
@@ -1085,10 +1085,12 @@ where
 }
 
 /// Tries to decode a custom error name and inputs from revert data.
-pub(crate) async fn decode_custom_error(data: &[u8]) -> Result<Option<String>> {
+///
+/// When `offline`, only the local signature cache is searched.
+pub(crate) async fn decode_custom_error(data: &[u8], offline: bool) -> Result<Option<String>> {
     let Some(selector) = data.get(..4) else { return Ok(None) };
     let Some(known_error) =
-        SignaturesIdentifier::new(false)?.identify_error(selector.try_into().unwrap()).await
+        SignaturesIdentifier::new(offline)?.identify_error(selector.try_into().unwrap()).await
     else {
         return Ok(None);
     };
@@ -1102,10 +1104,10 @@ pub(crate) async fn decode_custom_error(data: &[u8]) -> Result<Option<String>> {
 }
 
 /// Decodes revert data as a known error, else as a custom error found by signature lookup.
-pub(crate) async fn decode_revert(data: &[u8]) -> Option<String> {
+pub(crate) async fn decode_revert(data: &[u8], offline: bool) -> Option<String> {
     match RevertDecoder::new().maybe_decode_known(data) {
         Some(decoded) => Some(decoded),
-        None => decode_custom_error(data).await.ok().flatten(),
+        None => decode_custom_error(data, offline).await.ok().flatten(),
     }
 }
 

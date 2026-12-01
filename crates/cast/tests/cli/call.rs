@@ -928,6 +928,15 @@ async fn cast_json_failure_codes(cmd: _) {
             ]}).to_string(),
         );
 
+    // Typed contract calls wrap the transport error in a contract error.
+    cmd.cast_fuse().args(["erc20", "name", target, "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "server returned an error response: [..]", "details": revert},
+            ]}).to_string(),
+        );
+
     cmd.cast_fuse().args(["rpc", "eth_doesNotExist", "--rpc-url", &endpoint, "--json"])
         .assert_json_stdout_with_status(
             false,

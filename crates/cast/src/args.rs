@@ -49,7 +49,7 @@ use foundry_common::{
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
-    provider::{ProviderBuilder, RetryProvider},
+    provider::{ProviderBuilder, RetryProvider, rpc_failure},
     selectors::{
         ParsedSignatures, SelectorImportData, SelectorKind, decode_calldata, decode_event_topic,
         decode_function_selector, decode_selectors, import_selectors, parse_signatures,
@@ -1811,15 +1811,17 @@ async fn json_failure(err: eyre::Report) -> JsonError {
         .chain()
         .map(|e| JsonMessage::error("cast.error.context", e.to_string()))
         .collect::<Vec<_>>();
-    let (code, details) = match rpc_revert_data(&err) {
+    let transport = transport_error(&err);
+    let (code, details) = match transport.and_then(rpc_revert_data) {
         Some(data) => {
             let mut details = serde_json::json!({ "data": data });
-            if let Some(reason) = crate::tx::decode_revert(&data).await {
+            // Signatures that `cast` looked up for this command are cached by now.
+            if let Some(reason) = crate::tx::decode_revert(&data, true).await {
                 details["reason"] = reason.into();
             }
             ("cast.revert", Some(details))
         }
-        None => match rpc_failure_in(err.as_ref()) {
+        None => match rpc_failure_in(err.as_ref()).or_else(|| rpc_failure(transport?)) {
             Some(rpc) => (rpc.kind(), Some(serde_json::json!(rpc))),
             None => ("cast.error", None),
         },
@@ -1829,10 +1831,19 @@ async fn json_failure(err: eyre::Report) -> JsonError {
     JsonError { data: serde_json::Value::Null, errors }
 }
 
-/// Returns the revert data of a revert that a node reported for an RPC request in `err`'s chain.
-fn rpc_revert_data(err: &eyre::Report) -> Option<Bytes> {
-    // The innermost transport error is the cause, as in `rpc_failure`.
-    let error = err.chain().filter_map(|e| e.downcast_ref::<TransportError>()).last()?;
+/// Returns the innermost transport error in `err`'s chain, which is the cause, as in `rpc_failure`.
+fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
+    err.chain()
+        .filter_map(|e| match e.downcast_ref() {
+            // This wrapper is transparent, so the source chain skips the transport error.
+            Some(alloy_contract::Error::TransportError(error)) => Some(error),
+            _ => e.downcast_ref::<TransportError>(),
+        })
+        .last()
+}
+
+/// Returns the revert data of a revert that a node reported in answer to an RPC request.
+fn rpc_revert_data(error: &TransportError) -> Option<Bytes> {
     // An HTTP error response can still carry the JSON-RPC error.
     let response;
     let payload = match error.as_error_resp() {
@@ -1866,17 +1877,16 @@ mod tests {
 
     #[test]
     fn rpc_revert_data_skips_request_errors_and_reads_http_bodies() {
-        let report = |error: TransportError| eyre::Report::from(error).wrap_err("context");
         // Geth echoes an unsupported method's name, which can mention a revert.
         let not_found = serde_json::from_str::<ErrorPayload>(
             r#"{"code":-32601,"message":"the method evm_revert does not exist/is not available"}"#,
         )
         .unwrap();
-        assert_eq!(rpc_revert_data(&report(TransportError::err_resp(not_found))), None);
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(not_found)), None);
 
         let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x1234"}}"#;
         let http = TransportErrorKind::http_error(500, body.to_string());
-        assert_eq!(rpc_revert_data(&report(http)), Some(Bytes::from_static(&[0x12, 0x34])));
+        assert_eq!(rpc_revert_data(&http), Some(Bytes::from_static(&[0x12, 0x34])));
     }
 
     #[test]

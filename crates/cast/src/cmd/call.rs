@@ -790,7 +790,7 @@ impl CallArgs {
             Err(err) => {
                 let data = err.as_error_resp().and_then(|payload| payload.as_revert_data());
                 if let Some(data) = data
-                    && let Some(decoded) = crate::tx::decode_revert(&data).await
+                    && let Some(decoded) = crate::tx::decode_revert(&data, false).await
                 {
                     return Err(err).wrap_err(format!("execution reverted: {decoded}"));
                 }
