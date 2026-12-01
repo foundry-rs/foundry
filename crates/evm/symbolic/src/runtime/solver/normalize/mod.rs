@@ -1092,7 +1092,7 @@ impl ConstraintContext {
             SymExprKind::BinOp(SymBinOp::UDiv, numerator, denominator) => {
                 Self::rounded_product_operands(numerator).is_some()
                     || (denominator.as_const().is_some_and(|value| !value.is_zero())
-                        && Self::constant_mul_operands(numerator).is_some())
+                        && Self::scaled_offset_operands(numerator).is_some())
             }
             _ => false,
         }
@@ -1341,16 +1341,29 @@ impl ConstraintContext {
         }
     }
 
+    /// Rewrites `(x * m + c) / d` to `x * (m / d)` when `d` divides `m`, `c < d`, and the sum
+    /// cannot wrap: `x * m + c` is then `d * (x * m / d) + c` over the integers. The offset is zero
+    /// for `x * m / d`, and below one unit for half-up rounding such as Aave's `rayMul(a, RAY)`.
     fn exact_scaled_div_factor<'a>(&self, expr: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
         let (numerator, denominator) = expr.udiv_operands()?;
         let denominator = denominator.as_const().filter(|value| !value.is_zero())?;
-        let (value, multiplier) = Self::constant_mul_operands(numerator)?;
+        let ((value, multiplier), offset) = Self::scaled_offset_operands(numerator)?;
         if !(multiplier % denominator).is_zero()
-            || self.max_scaled_product(value, multiplier).is_none()
+            || offset >= denominator
+            || self.max_scaled_product(value, multiplier)?.checked_add(offset).is_none()
         {
             return None;
         }
         Some((value, multiplier / denominator))
+    }
+
+    /// Returns the factors of `x * m` and the constant `c` of `x * m + c`, or zero for `x * m`.
+    fn scaled_offset_operands(expr: &SymExpr) -> Option<((&SymExpr, U256), U256)> {
+        if let SymExprKind::BinOp(SymBinOp::Add, left, right) = expr.kind() {
+            let (product, offset) = const_side_bound(left, right)?;
+            return Some((Self::constant_mul_operands(product)?, offset));
+        }
+        Some((Self::constant_mul_operands(expr)?, U256::ZERO))
     }
 
     fn max_scaled_product(&self, value: &SymExpr, multiplier: U256) -> Option<U256> {
