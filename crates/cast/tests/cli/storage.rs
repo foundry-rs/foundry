@@ -694,7 +694,7 @@ async fn storage_root_empty(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     cmd.args([
         "storage-root",
-        "0x0000000000000000000000000000000000000000",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
         "--rpc-url",
         &handle.http_endpoint(),
     ])

@@ -9376,7 +9376,8 @@ async fn tempo_consensus_fork_state_root_survives_late_reads_and_writes() {
 
     // The sealed partial trie excludes upstream accounts that were not cached at mining time.
     let absent = provider.get_proof(remote, vec![B256::ZERO]).number(2).await.unwrap();
-    assert!(absent.is_empty());
+    assert!(absent.balance.is_zero() && absent.nonce == 0);
+    assert_eq!((absent.code_hash, absent.storage_hash), (B256::ZERO, B256::ZERO));
     assert_eq!(absent.storage_proof[0].value, U256::ZERO);
     verify_proof(root, Nibbles::unpack(keccak256(remote)), None, &absent.account_proof).unwrap();
     let snapshot: U256 = provider.client().request("evm_snapshot", ()).await.unwrap();
