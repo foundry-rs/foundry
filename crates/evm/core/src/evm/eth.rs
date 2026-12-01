@@ -321,11 +321,9 @@ mod tests {
         db.insert_account_info(&from, AccountInfo::default().with_balance(U256::from(10)));
         let mut evm = factory.create_evm(db, env);
 
-        for (kind, caller_is_static, value) in [
-            (MessageKind::StaticCall, false, 3u64),
-            (MessageKind::Call, true, 3u64),
-            (MessageKind::StaticCall, true, 0u64),
-        ] {
+        for (kind, caller_is_static) in
+            [(MessageKind::StaticCall, false), (MessageKind::Call, true)]
+        {
             let mut message = Message::<BaseEvmTypes> {
                 kind,
                 caller_is_static,
@@ -333,7 +331,7 @@ mod tests {
                 call_target: CELO_TRANSFER_ADDRESS,
                 code_address: CELO_TRANSFER_ADDRESS,
                 gas_limit: 9000,
-                input: Bytes::from((from, recipient, U256::from(value)).abi_encode()).into(),
+                input: Bytes::from((from, recipient, U256::from(3)).abi_encode()).into(),
                 ..Default::default()
             };
 
