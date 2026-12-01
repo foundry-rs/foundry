@@ -1,6 +1,9 @@
 //! CLI tests for storage commands.
 
 use super::*;
+use alloy_primitives::map::HashMap;
+use axum::{Json, Router, extract::Query, routing::get};
+use foundry_test_utils::util::SOLC_VERSION;
 
 // test that `cast impl` works correctly for both the implementation slot and the beacon slot
 #[casttest]
@@ -741,4 +744,96 @@ fn index_mapping(cmd: _) {
         .args(["index", "address", "0xD0074F4E6490ae3f888d1d4f7E3E43326bD3f0f5", "2"])
         .assert_success()
         .stdout_eq("0x9525a448a9000053a4d151336329d6563b7e80b24f8e628e95527f218e8ab5fb\n");
+}
+
+// Implementations with the same contract name looked up through `--proxy` for one address must not
+// share cached sources, or the second lookup compiles in the first one's files.
+#[casttest]
+async fn storage_layout_etherscan_proxy_sources(prj: _, cmd: _) {
+    // Random addresses keep the shared Etherscan source cache from leaking between runs.
+    let address = Address::random();
+    let old_implementation = Address::random();
+    let new_implementation = Address::random();
+    let metadata = |path: &str, field: &str| {
+        let sources = json!({
+            path: { "content": format!("pragma solidity ={SOLC_VERSION}; contract Token {{ uint256 {field}; }}") }
+        });
+        json!({
+            "status": "1", "message": "OK", "result": [{
+                "SourceCode": sources.to_string(), "ABI": "[]", "ContractName": "Token",
+                "CompilerVersion": format!("v{SOLC_VERSION}"), "OptimizationUsed": "0",
+                "Runs": "200", "EVMVersion": "Default", "Proxy": "0"
+            }]
+        })
+    };
+    // The old implementation's path sorts first, so a shared directory yields its artifact.
+    let responses = HashMap::from([
+        (old_implementation, metadata("a/Token.sol", "oldValue")),
+        (new_implementation, metadata("b/Token.sol", "currentValue")),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api",
+        get(move |Query(query): Query<HashMap<String, String>>| {
+            let response = responses[&query["address"].parse::<Address>().unwrap()].clone();
+            async move { Json(response) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        prj.root().join("foundry.toml"),
+        format!(
+            r#"[profile.default]
+etherscan_api_key = "local"
+eth_rpc_no_proxy = true
+
+[etherscan]
+local = {{ key = "test", url = "{url}/api" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    for target in [address, old_implementation, new_implementation] {
+        api.anvil_set_code(target, Bytes::from_static(&[0x00])).await.unwrap();
+    }
+    api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(42)).await.unwrap();
+
+    let mut storage = |implementation: Address| {
+        cmd.cast_fuse()
+            .current_dir(prj.root())
+            .args([
+                "storage",
+                &address.to_string(),
+                "--proxy",
+                &implementation.to_string(),
+                "--rpc-url",
+                &rpc,
+            ])
+            .assert_success()
+    };
+    storage(old_implementation).stdout_eq(str![[r#"
+
+╭----------+---------+------+--------+-------+-------+--------------------------------------------------------------------+-------------------╮
+| Name     | Type    | Slot | Offset | Bytes | Value | Hex Value                                                          | Contract          |
++=============================================================================================================================================+
+| oldValue | uint256 | 0    | 0      | 32    | 42    | 0x000000000000000000000000000000000000000000000000000000000000002a | a/Token.sol:Token |
+╰----------+---------+------+--------+-------+-------+--------------------------------------------------------------------+-------------------╯
+
+
+"#]]);
+    storage(new_implementation).stdout_eq(str![[r#"
+
+╭--------------+---------+------+--------+-------+-------+--------------------------------------------------------------------+-------------------╮
+| Name         | Type    | Slot | Offset | Bytes | Value | Hex Value                                                          | Contract          |
++=================================================================================================================================================+
+| currentValue | uint256 | 0    | 0      | 32    | 42    | 0x000000000000000000000000000000000000000000000000000000000000002a | b/Token.sol:Token |
+╰--------------+---------+------+--------+-------+-------+--------------------------------------------------------------------+-------------------╯
+
+
+"#]]);
+    server.abort();
 }

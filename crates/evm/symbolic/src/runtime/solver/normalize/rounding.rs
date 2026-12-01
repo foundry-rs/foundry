@@ -163,7 +163,9 @@ impl ConstraintContext {
     /// `a + (c - a) * t / d` is at most `c`, and a decay `c - (c - a) * t / d` is at least `a`,
     /// once `a <= c` and the quotient is at most `c - a`.
     /// A weighted average `(p * u + q * v) / k` with `u + v <= k` is at most a bound on `p` and
-    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`.
+    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`. A virtual-share
+    /// conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant `k` is at
+    /// least 1, and `b + k` cannot wrap.
     /// The next multiple of a nonzero `d` after `n` is above `n` once `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
     /// `a <= c`.
@@ -262,6 +264,24 @@ impl ConstraintContext {
         }
         if let Some((dividend, divisor)) = small.udiv_operands()
             && self.weighted_within(dividend, divisor, large, intervals, remaining)
+        {
+            return Some(false);
+        }
+        // `x * (a + 1) / (b + k) <= a` once `x <= b`, the constant `k` is at least 1, and `b + k`
+        // cannot wrap, as in Morpho Blue's `toAssetsDown` virtual-share conversion, or an ERC4626
+        // `mulDiv` whose product fits in a word: over the integers
+        // `x * (a + 1) <= b * (a + 1) < (b + k) * (a + 1)`. A wrapped product only shrinks the
+        // dividend, and a wrapped `a + 1` needs `a == MAX`, which bounds every word.
+        if let Some((dividend, divisor)) = small.udiv_operands()
+            && let SymExprKind::BinOp(SymBinOp::Mul, p, q) = dividend.kind()
+            && let SymExprKind::BinOp(SymBinOp::Add, b, k) = divisor.kind()
+            && k.as_const().is_some_and(|k| !k.is_zero())
+            && [(p, q), (q, p)].into_iter().any(|(x, scale)| {
+                matches!(scale.kind(), SymExprKind::BinOp(SymBinOp::Add, a, one)
+                    if a == large && one.as_const() == Some(U256::ONE))
+                    && self.factor_within_divisor(x, b, intervals, remaining)
+            })
+            && self.sum_cannot_wrap(b, k, intervals, remaining)
         {
             return Some(false);
         }
