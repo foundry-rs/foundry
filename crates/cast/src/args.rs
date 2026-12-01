@@ -29,7 +29,7 @@ use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::Client;
+use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
     json::{
         JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
@@ -1371,6 +1371,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Source {
             address,
             directory,
+            overwrite,
             explorer_api_url,
             explorer_url,
             etherscan,
@@ -1383,7 +1384,18 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let metadata = client.contract_source_code(address.parse()?).await?;
             match (directory, flatten) {
                 (Some(dir), false) => {
-                    metadata.source_tree()?.write_to(&dir)?;
+                    let sources = metadata.source_tree()?;
+                    if overwrite {
+                        sources.export_in_place(&dir)?;
+                    } else {
+                        sources.export_missing(&dir).map_err(|err| match err {
+                            ExportError::AlreadyExists(path) => eyre::eyre!(
+                                "{} differs from the verified source; pass --overwrite to replace it",
+                                path.display()
+                            ),
+                            err => err.into(),
+                        })?;
+                    }
                 }
                 (None, false) => sh_println!("{}", metadata.source_code())?,
                 (dir, true) => {
