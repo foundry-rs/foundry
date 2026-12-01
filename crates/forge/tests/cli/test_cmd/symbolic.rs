@@ -9136,14 +9136,65 @@ ROUNDED_UP_UPDATES        assert(x < 2 ** 128);
 }
 
 // A fee rounded up adds less than one divisor, so it stays at most the amount once the rate is at
-// most the divisor: `(x * y + d - 1) / d <= x`.
+// most the divisor: `(x * y + d - 1) / d <= x`. Balancer's `mulUp` rounds up as
+// `(x * y - 1) / d + 1` for a nonzero product, branching on zero or selecting it away, and stays at
+// most the amount for a fee of at most 100%; a larger fee, another bound, and a zero product
+// without the branch fail.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_fee_bound(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_rounded_up_fee_bound");
     prj.add_test(
         "SymbolicRoundedUpFee.t.sol",
         r#"
+library FixedPoint {
+    uint256 internal constant ONE = 1e18;
+
+    function mulUp(uint256 a, uint256 b) internal pure returns (uint256) {
+        uint256 product = a * b;
+        if (product == 0) return 0;
+        return ((product - 1) / ONE) + 1;
+    }
+
+    function mulUpBranchless(uint256 a, uint256 b) internal pure returns (uint256 result) {
+        uint256 product;
+        unchecked {
+            product = a * b;
+        }
+        require(a == 0 || product / a == b);
+        assembly {
+            result := mul(iszero(iszero(product)), add(div(sub(product, 1), ONE), 1))
+        }
+    }
+}
+
 contract SymbolicRoundedUpFee {
+    function checkMulUpBelowAmount(uint256 amount, uint256 fee) public pure {
+        require(fee <= 1e18);
+        assert(FixedPoint.mulUp(amount, fee) <= amount);
+    }
+
+    function checkBranchlessMulUpBelowAmount(uint256 amount, uint256 fee) public pure {
+        require(fee <= 1e18);
+        assert(FixedPoint.mulUpBranchless(amount, fee) <= amount);
+    }
+
+    function checkMulUpFeeTooLarge(uint256 amount, uint256 fee) public pure {
+        require(fee <= 1e18 + 1);
+        assert(FixedPoint.mulUpBranchless(amount, fee) <= amount);
+    }
+
+    function checkMulUpOtherBound(uint256 amount, uint256 fee, uint256 other) public pure {
+        require(fee <= 1e18);
+        assert(FixedPoint.mulUp(amount, fee) <= other);
+    }
+
+    function checkMulUpZeroProduct(uint128 amount, uint256 fee) public pure {
+        require(fee <= 1e18);
+        unchecked {
+            assert((uint256(amount) * fee - 1) / 1e18 + 1 <= amount);
+        }
+    }
+
     function checkFeeBelowAmount(uint128 amount, uint16 bps) public pure {
         require(bps <= 10_000);
         assert((uint256(amount) * bps + 9_999) / 10_000 <= amount);
@@ -9202,6 +9253,8 @@ contract SymbolicRoundedUpFee {
             "checkFeeBelowAmount(uint128,uint16)",
             "checkMulDivUpBelowAmount(uint128,uint128,uint128)",
             "checkParenthesizedAddend(uint128,uint128,uint128)",
+            "checkMulUpBelowAmount(uint256,uint256)",
+            "checkBranchlessMulUpBelowAmount(uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -9213,6 +9266,9 @@ contract SymbolicRoundedUpFee {
             "checkRateTooLarge(uint128,uint16)",
             "checkOtherAddend(uint128,uint128,uint128,uint128)",
             "checkUnderflowingSubtrahend(uint128,uint128,uint128,uint256)",
+            "checkMulUpFeeTooLarge(uint256,uint256)",
+            "checkMulUpOtherBound(uint256,uint256,uint256)",
+            "checkMulUpZeroProduct(uint128,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
