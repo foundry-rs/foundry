@@ -646,7 +646,12 @@ impl<'ast> State<'_, 'ast> {
                             {
                                 self.s.offset(offset);
                             }
-                        } else if style.is_isolated() {
+                        } else if style.is_isolated()
+                            || (style.is_mixed() && !self.inline_config.is_disabled(span))
+                        {
+                            // An enabled mixed comment shares its line with the disabled first
+                            // statement, so that line starts after the brace, as it does for an
+                            // isolated one.
                             self.print_sep_unhandled(Separator::Hardbreak);
                             self.s.offset(offset);
                         }

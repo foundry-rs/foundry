@@ -1,4 +1,25 @@
 contract SimpleComments {
+    function operatorFirst(bool a, bool b) external pure returns (bool r) {
+        r = a
+            && // m1
+            b;
+        r = a
+            || /* m2 */
+            b;
+    }
+
+    function ternary(bool a, uint256 x, uint256 y) external pure returns (uint256) {
+        x = a ? /* m1 */ x : /* m2 */ y;
+        return a ? /* m3 */ x + y : // m4
+            y;
+    }
+
+    function disabledFirstStatement(uint256 x) external pure returns (uint256) {
+        /* forgefmt: disable-next-item */ x  =  x+1;
+        if (x > 1) { /* forgefmt: disable-next-item */ x  =  x+2; }
+        return x;
+    }
+
     uint40 constant PERIOD = uint40(12345); // ~578 days
     // Represents the depletion timestamp
     uint40 constant WARP_PERIOD = FEB_1_2025 + PERIOD;

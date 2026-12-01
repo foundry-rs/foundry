@@ -1666,7 +1666,10 @@ impl<'ast> State<'_, 'ast> {
         self.print_expr(lhs);
 
         // Handle assignment (`+=`, etc.) vs binary ops (`+`, `*`, etc.).
-        let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()));
+        // A trailing comment after the operator is printed before it too, as it is when the
+        // operator ends the line, so its position does not depend on the operator's line.
+        let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()))
+            && !self.print_trailing_comment(bin_op.span.hi(), Some(rhs.span.lo()));
         if is_assign {
             if no_trailing_comment {
                 self.nbsp();
@@ -1822,10 +1825,12 @@ impl<'ast> State<'_, 'ast> {
         let print_sub_expr = |this: &mut Self, span_lo, prefix, expr: &'ast ast::Expr<'ast>| {
             match prefix {
                 Some(prefix) => {
-                    if this.peek_comment_before(span_lo).is_some() {
-                        this.space();
-                    }
-                    this.print_comments(span_lo, CommentConfig::skip_ws());
+                    // Each comment style places its own separator before the comment, and the
+                    // space below follows it, so adding either here would double the space.
+                    this.print_comments(
+                        span_lo,
+                        CommentConfig::skip_ws().mixed_prev_space().mixed_no_break_post(),
+                    );
                     this.end();
                     if !this.is_bol_or_only_ind() {
                         this.space();
