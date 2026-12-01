@@ -10,7 +10,7 @@ use foundry_common::{
 use foundry_evm::hardfork::TempoHardfork;
 use std::{num::NonZeroU64, path::PathBuf, str::FromStr, sync::Arc};
 
-use crate::utils::{now, parse_fee_token_address};
+use crate::utils::{now, parse_fee_token_address, parse_uint};
 
 mod configurable_account;
 mod session;
@@ -59,7 +59,12 @@ pub struct TempoOpts {
     /// to be executed in parallel. If not set, the protocol nonce key (0) will be used.
     ///
     /// For more information see <https://docs.tempo.xyz/protocol/transactions/spec-tempo-transaction#parallelizable-nonces>.
-    #[arg(long = "tempo.nonce-key", value_name = "NONCE_KEY", conflicts_with = "lane")]
+    #[arg(
+        long = "tempo.nonce-key",
+        value_name = "NONCE_KEY",
+        conflicts_with = "lane",
+        value_parser = parse_uint::<U256>
+    )]
     pub nonce_key: Option<U256>,
 
     /// Named nonce lane for Tempo parallelizable nonces.

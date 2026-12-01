@@ -64,6 +64,11 @@ pub struct BatchMakeTxArgs {
 impl BatchMakeTxArgs {
     pub async fn run(self) -> Result<()> {
         let Self { calls, mut tx, force, eth, raw_unsigned, ethsign } = self;
+        eyre::ensure!(
+            !tx.tempo.is_sponsored(),
+            "sponsored batch transactions are not supported by cast batch-mktx; remove the Tempo \
+             sponsor options"
+        );
         let has_nonce = tx.nonce.is_some();
         let has_session = tx.tempo.session_id()?.is_some();
         let expires_at = tx.tempo.resolve_expires();

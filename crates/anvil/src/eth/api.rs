@@ -2,6 +2,7 @@ use super::{
     backend::{
         db::{CacheDB, DatabaseRef, apply_block_overrides, apply_state_overrides},
         env::{BlobExcessGasAndPrice, BlockEnv},
+        evm::PrecompileOverrides,
         mem::{
             BlockRequest, CallOutcome, ConsoleLogs, GasEstimateCallOptions, MonadReplayContext,
             halt_reason, sanitize_simulation_blocks,
@@ -2025,6 +2026,7 @@ impl EthApi<FoundryNetwork> {
         state: &dyn DatabaseRef,
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
+        precompile_overrides: PrecompileOverrides,
     ) -> Result<u128> {
         let mut fee_payer_access = 0;
         if let FoundryTransactionRequest::Tempo(request) = &mut request
@@ -2040,8 +2042,13 @@ impl EthApi<FoundryNetwork> {
             let bound = request.inner.gas.unwrap_or(block_env.gas_limit);
             request.inner.gas = Some(bound.saturating_sub(fee_payer_access));
         }
-        let estimate =
-            self.estimate_unsponsored_gas_with_state(request, state, block_env, monad_context)?;
+        let estimate = self.estimate_unsponsored_gas_with_state(
+            request,
+            state,
+            block_env,
+            monad_context,
+            precompile_overrides,
+        )?;
         Ok(estimate.saturating_add(u128::from(fee_payer_access)))
     }
 
@@ -2054,6 +2061,7 @@ impl EthApi<FoundryNetwork> {
         state: &dyn DatabaseRef,
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
+        precompile_overrides: PrecompileOverrides,
     ) -> Result<u128> {
         // A blob request may carry only its sidecar. Take its versioned hashes first, so that the
         // funds check and every execution below price the blob fee.
@@ -2085,6 +2093,7 @@ impl EthApi<FoundryNetwork> {
                         false,
                         monad_context,
                         ConsoleLogs::OnFailure,
+                        precompile_overrides,
                     ),
                 )
                 .try_into()?;
@@ -2204,6 +2213,7 @@ impl EthApi<FoundryNetwork> {
                         disable_fee_charge,
                         monad_context.clone(),
                         ConsoleLogs::Never,
+                        precompile_overrides.clone(),
                     ),
                 );
                 if let Ok(GasEstimationCallResult::Success(gas)) = probe.try_into() {
@@ -2225,6 +2235,7 @@ impl EthApi<FoundryNetwork> {
                 disable_fee_charge,
                 monad_context.clone(),
                 ConsoleLogs::OnFailure,
+                precompile_overrides.clone(),
             ),
         );
 
@@ -2268,6 +2279,7 @@ impl EthApi<FoundryNetwork> {
                     disable_fee_charge,
                     monad_context.clone(),
                     ConsoleLogs::Never,
+                    precompile_overrides.clone(),
                 ),
             );
 
@@ -5223,13 +5235,22 @@ impl EthApi<FoundryNetwork> {
                     Some(block_request),
                     |state, mut block, monad_context| {
                         let mut cache_db = CacheDB::new(&*state);
-                        if let Some(state_overrides) = overrides.state {
-                            apply_state_overrides(state_overrides, &mut cache_db)?;
-                        }
                         if let Some(block_overrides) = overrides.block {
                             apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
                         }
-                        this.do_estimate_gas_with_state(request, &cache_db, block, monad_context)
+                        let precompile_overrides = this
+                            .backend
+                            .call_precompile_overrides(overrides.state.as_ref(), &block)?;
+                        if let Some(state_overrides) = overrides.state {
+                            apply_state_overrides(state_overrides, &mut cache_db)?;
+                        }
+                        this.do_estimate_gas_with_state(
+                            request,
+                            &cache_db,
+                            block,
+                            monad_context,
+                            precompile_overrides,
+                        )
                     },
                 )
                 .await
@@ -5247,7 +5268,13 @@ impl EthApi<FoundryNetwork> {
         self.on_blocking_task(|this| async move {
             this.backend
                 .with_database_at_and_context(Some(block_request), |state, block, monad_context| {
-                    this.do_estimate_gas_with_state(request, &state, block, monad_context)
+                    this.do_estimate_gas_with_state(
+                        request,
+                        &state,
+                        block,
+                        monad_context,
+                        PrecompileOverrides::default(),
+                    )
                 })
                 .await
         })
@@ -6384,7 +6411,13 @@ mod tests {
             let result = api
                 .backend
                 .with_database_at_and_context(None, |state, block, monad_context| {
-                    api.do_estimate_gas_with_state(request, &state, block, monad_context)
+                    api.do_estimate_gas_with_state(
+                        request,
+                        &state,
+                        block,
+                        monad_context,
+                        PrecompileOverrides::default(),
+                    )
                 })
                 .await;
             assert_eq!(result.is_ok(), to == succeeds);

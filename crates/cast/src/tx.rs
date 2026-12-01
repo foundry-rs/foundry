@@ -16,7 +16,7 @@ use foundry_cli::{
     opts::{CliAuthorizationList, EthereumOpts, TempoOpts, TransactionOpts},
     utils::{
         self, apply_gas_estimate_multiplier, gas_cap_hardfork, parse_ether_value,
-        parse_function_args,
+        parse_function_args, parse_uint,
     },
 };
 use foundry_common::{
@@ -34,9 +34,10 @@ use foundry_common::{
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
+use foundry_evm::decode::RevertDecoder;
 use foundry_wallets::{BrowserWalletOpts, WalletOpts, WalletSigner};
 use itertools::Itertools;
-use std::{fmt::Write, marker::PhantomData, str::FromStr, time::Duration};
+use std::{fmt::Write, marker::PhantomData, str::FromStr, sync::Mutex, time::Duration};
 use tempo_alloy::{accounts::TempoAccountsWallet, chainspec::hardfork::TempoHardfork};
 use tempo_contracts::precompiles::{INonce, NONCE_PRECOMPILE_ADDRESS};
 use tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY;
@@ -92,7 +93,7 @@ pub(crate) fn apply_poll_interval<N: Network>(
 #[command(next_help_heading = "Transaction options")]
 pub struct TxParams {
     /// Gas limit for the transaction.
-    #[arg(long, env = "ETH_GAS_LIMIT")]
+    #[arg(long, env = "ETH_GAS_LIMIT", value_parser = parse_uint::<U256>)]
     pub gas_limit: Option<U256>,
 
     /// Gas price for legacy transactions, or max fee per gas for EIP1559 transactions, either
@@ -117,7 +118,7 @@ pub struct TxParams {
     pub priority_gas_price: Option<U256>,
 
     /// Nonce for the transaction.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U64>)]
     pub nonce: Option<U64>,
 
     #[command(flatten)]
@@ -1016,11 +1017,13 @@ where
             && payload.code == 3
             && let Some(data) = &payload.data
             && let Ok(data) = serde_json::from_str::<Bytes>(data.get())
-            && let Ok(Some(decoded_error)) = decode_custom_error(&data).await
+            && let Ok(Some(decoded_error)) = decode_custom_error(&data, false).await
         {
-            eyre::bail!("Failed to estimate gas: {err}: {decoded_error}");
+            let message = format!("Failed to estimate gas: {err}: {decoded_error}");
+            return Err(err).wrap_err(message);
         }
-        eyre::bail!("Failed to estimate gas: {err}");
+        let message = format!("Failed to estimate gas: {err}");
+        Err(err).wrap_err(message)
     }
 
     /// Returns the request to estimate gas with, which models a browser wallet's signature.
@@ -1081,11 +1084,22 @@ where
     Ok(())
 }
 
+/// Custom errors decoded by this process, by revert data, so a later decoding finds them even when
+/// the signature cache could not be written.
+static DECODED_ERRORS: Mutex<Vec<(Vec<u8>, String)>> = Mutex::new(Vec::new());
+
 /// Tries to decode a custom error name and inputs from revert data.
-pub(crate) async fn decode_custom_error(data: &[u8]) -> Result<Option<String>> {
+///
+/// When `offline`, only the local signature cache and errors decoded earlier are searched.
+pub(crate) async fn decode_custom_error(data: &[u8], offline: bool) -> Result<Option<String>> {
+    let decoded =
+        DECODED_ERRORS.lock().unwrap().iter().find(|(d, _)| d == data).map(|(_, e)| e.clone());
+    if decoded.is_some() {
+        return Ok(decoded);
+    }
     let Some(selector) = data.get(..4) else { return Ok(None) };
     let Some(known_error) =
-        SignaturesIdentifier::new(false)?.identify_error(selector.try_into().unwrap()).await
+        SignaturesIdentifier::new(offline)?.identify_error(selector.try_into().unwrap()).await
     else {
         return Ok(None);
     };
@@ -1095,7 +1109,16 @@ pub(crate) async fn decode_custom_error(data: &[u8]) -> Result<Option<String>> {
     {
         write!(decoded_error, "({})", format_tokens(&error.body).format(", "))?;
     }
+    DECODED_ERRORS.lock().unwrap().push((data.to_vec(), decoded_error.clone()));
     Ok(Some(decoded_error))
+}
+
+/// Decodes revert data as a known error, else as a custom error found by signature lookup.
+pub(crate) async fn decode_revert(data: &[u8], offline: bool) -> Option<String> {
+    match RevertDecoder::new().maybe_decode_known(data) {
+        Some(decoded) => Some(decoded),
+        None => decode_custom_error(data, offline).await.ok().flatten(),
+    }
 }
 
 #[cfg(test)]
@@ -1111,7 +1134,7 @@ mod tests {
     use clap::Parser;
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        sync::Arc,
         task::{Context, Poll},
     };
     use tempo_alloy::TempoNetwork;

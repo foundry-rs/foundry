@@ -204,6 +204,18 @@ fn is_product_of(expr: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
     )
 }
 
+/// Returns `(x, n)` for `x << n`, the low word of the product `x * 2**n` for every `n`.
+pub(in super::super) fn shifted_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
+    let SymExprKind::BinOp(SymBinOp::Shl, value, shift) = expr.kind() else { return None };
+    Some((value, shift))
+}
+
+/// Returns `1 << n`, the constant `2**n` for a constant `n`.
+pub(in super::super) fn shift_power(cx: &mut SymCx, shift: &SymExpr) -> SymExpr {
+    let one = SymExpr::one(cx);
+    SymExpr::binop(cx, SymBinOp::Shl, one, shift.clone())
+}
+
 fn is_less_than_word(word: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
     matches!(
         word.kind(),

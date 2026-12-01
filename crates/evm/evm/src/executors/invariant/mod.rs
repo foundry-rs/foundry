@@ -492,6 +492,8 @@ struct InvariantTestData {
     // Only used when invariant function returns int256.
     optimization_best_value: Option<I256>,
     optimization_best_sequence: Vec<BasicTxDetails>,
+    // Optimization mode: initial-state failures, reported only if the campaign finds no value.
+    optimization_preflight_errors: Map<String, InvariantFuzzError>,
 }
 
 /// Contains invariant test data.
@@ -524,6 +526,7 @@ impl InvariantTest {
             branch_runner,
             optimization_best_value: None,
             optimization_best_sequence: vec![],
+            optimization_preflight_errors: Map::new(),
         };
         Self { fuzz_state, targeted_contracts, test_data }
     }
@@ -1701,7 +1704,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             invariant_test;
         let reverts = result.failures.reverts;
         let (errors, handler_errors) = result.failures.partition();
-        let worker_result = InvariantFuzzTestResult::new(
+        let mut worker_result = InvariantFuzzTestResult::new(
             errors,
             handler_errors,
             result.runs,
@@ -1716,6 +1719,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             result.optimization_best_value,
             result.optimization_best_sequence,
         );
+        worker_result.optimization_preflight_errors = result.optimization_preflight_errors;
         drop(corpus_manager);
         let reported_plan = if campaign_state.is_timed_campaign() {
             InvariantWorkerPlan { runs, ..plan }
@@ -1826,18 +1830,25 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // We'll assert the invariant in its initial state, and if it fails, we'll
         // already know if we can early exit the invariant run.
         // This does not count as a fuzz run. It will just register the revert.
+        // An optimization invariant may revert before the campaign reaches a scorable state, so
+        // its preflight failure is kept aside and only reported if the campaign finds no score.
         let mut failures = InvariantFailures::new();
         // Seed disk-recovered handler bugs so live counters reflect them from tick 0.
         for (&(addr, sel), err) in &campaign_seed.initial_handler_failures {
             failures.seed_handler_failure(addr, sel, err.clone());
         }
+        let mut optimization_preflight_failures = InvariantFailures::new();
         invariant_preflight_check(
             invariant_contract,
             config,
             &targeted_contracts,
             executor,
             &[],
-            &mut failures,
+            if invariant_contract.is_optimization() {
+                &mut optimization_preflight_failures
+            } else {
+                &mut failures
+            },
         )?;
         executor.inspector_mut().set_execution_cancellation(cancellation);
         if let Some(fuzzer) = executor.inspector_mut().fuzzer.as_mut() {
@@ -1907,6 +1918,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 
         let mut invariant_test =
             InvariantTest::new(fuzz_state, targeted_contracts, failures, runner.clone());
+        invariant_test.test_data.optimization_preflight_errors =
+            optimization_preflight_failures.partition().0;
 
         // Seed invariant test with previously persisted optimization state,
         // but only if the current invariant is in optimization mode. Persisted optimization state
