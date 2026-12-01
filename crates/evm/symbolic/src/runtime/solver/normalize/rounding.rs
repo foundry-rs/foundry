@@ -268,7 +268,8 @@ impl ConstraintContext {
             return Some(false);
         }
         // `x * (a + 1) / (b + k) <= a` once `x <= b`, the constant `k` is at least 1, and `b + k`
-        // cannot wrap, as in the virtual-share formula of OpenZeppelin's ERC4626: over the integers
+        // cannot wrap, as in Morpho Blue's `toAssetsDown` virtual-share conversion, or an ERC4626
+        // `mulDiv` whose product fits in a word: over the integers
         // `x * (a + 1) <= b * (a + 1) < (b + k) * (a + 1)`. A wrapped product only shrinks the
         // dividend, and a wrapped `a + 1` needs `a == MAX`, which bounds every word.
         if let Some((dividend, divisor)) = small.udiv_operands()

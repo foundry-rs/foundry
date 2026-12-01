@@ -10906,11 +10906,12 @@ contract SymbolicAccruedDelta {
 // assets once `balance <= totalSupply`, and may also check the result against its idle liquidity.
 // That check implies the total's type bound, which is then dropped, so the bound must not rely on
 // it, nor on the product fitting: a wrapped product only shrinks the quotient. A balance above
-// the supply can exceed the total, and so can rounding up by a full divisor. The virtual-share
-// formula of OpenZeppelin's ERC4626, `balance * (totalAssets + 1) / (totalSupply + 10**offset)`,
-// written with plain arithmetic, is also at most the total, even unchecked, but not strictly
-// below it. A balance above the supply, a wrapped offset divisor, and a larger virtual asset
-// count all exceed it.
+// the supply can exceed the total, and so can rounding up by a full divisor. A virtual-share
+// conversion `balance * (totalAssets + 1) / (totalSupply + virtualShares)`, as in Morpho Blue's
+// `toAssetsDown`, is also at most the total, even unchecked, but not strictly below it. A balance
+// above the supply, a wrapped offset divisor, a larger virtual asset count, a zero symbolic
+// virtual share count, and an unrelated bound all exceed it. The zero virtual share control lists
+// that count first, which orders it as the divisor's addend opposite the supply.
 #[forgetest_init]
 fn symbolic_proves_converted_shares_below_total(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_converted_shares_below_total");
@@ -10971,7 +10972,7 @@ contract SymbolicConvertedShares {
     {
         require(balance <= totalSupply);
         assert(
-            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1e3)
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1e6)
                 <= totalAssets
         );
     }
@@ -11022,6 +11023,31 @@ contract SymbolicConvertedShares {
                 <= totalAssets
         );
     }
+
+    function checkZeroVirtualShares(
+        uint128 virtualShares,
+        uint128 balance,
+        uint128 totalAssets,
+        uint128 totalSupply
+    ) public pure {
+        require(totalSupply != 0 && balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1)
+                / (uint256(totalSupply) + virtualShares) <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesOtherBound(
+        uint128 balance,
+        uint128 totalAssets,
+        uint128 totalSupply,
+        uint128 bound
+    ) public pure {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1) <= bound
+        );
+    }
 }
 "#,
     );
@@ -11051,6 +11077,8 @@ contract SymbolicConvertedShares {
             "checkWrappingVirtualOffset(uint256,uint256,uint256)",
             "checkVirtualSharesStrict(uint128,uint128,uint128)",
             "checkTwoVirtualAssets(uint128,uint128,uint128)",
+            "checkZeroVirtualShares(uint128,uint128,uint128,uint128)",
+            "checkVirtualSharesOtherBound(uint128,uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
