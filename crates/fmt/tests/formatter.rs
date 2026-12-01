@@ -430,6 +430,29 @@ fn wrapped_mixed_comment_at_line_start_is_idempotent() {
 }
 
 #[test]
+fn wrapped_mixed_comment_stays_glued_to_binary_rhs() {
+    let source = r#"contract C {
+    function f(uint256 x, uint256 y) external {
+        x += /* m1 */ h(x, // m2
+            y);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 x, uint256 y) external {
+        x += /* m1 */ h(
+            x, // m2
+            y
+        );
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { wrap_comments: true, ..Default::default() });
+
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
 fn trailing_line_comment_separates_following_comment() {
     let source = r#"contract C {
     function f() external {
