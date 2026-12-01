@@ -820,7 +820,8 @@ impl ConstraintContext {
     /// Returns whether other conjuncts assert `small <= large`, including strict `<`. Once
     /// `s <= t`, a difference `t - s` cannot wrap, so it is at most `t`, and at most `d` once
     /// `t <= d + s`. A wrapped `d + s` would be below `s <= t`, so the two facts cannot both hold.
-    /// It is also at most `u - s` once `t <= u`, as `u - s` cannot wrap either.
+    /// It is also at most `u - r` once `t <= u` is asserted and `r` is `s` or asserted at most
+    /// `s`, as `u - r` cannot wrap either and `t - s <= u - s <= u - r`.
     pub(super) fn asserts_less_or_equal(&self, small: &SymExpr, large: &SymExpr) -> bool {
         if self.asserted_upper_bounds(small).contains(large) {
             return true;
@@ -833,7 +834,8 @@ impl ConstraintContext {
                         if (a == large && b == start) || (a == start && b == large))
                 })
                 || matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Sub, end2, start2)
-                    if start2 == start && self.asserted_upper_bounds(end).contains(end2)))
+                    if (start2 == start || self.asserted_upper_bounds(start2).contains(start))
+                        && self.asserted_upper_bounds(end).contains(end2)))
     }
 
     /// Returns whether `factor <= divisor`, by equality, another conjunct, a divisor that is a sum

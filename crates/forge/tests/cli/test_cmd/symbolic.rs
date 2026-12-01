@@ -14871,3 +14871,73 @@ contract SymbolicOrderedSpan {
         }
     }
 }
+
+// Uniswap's `TreasuryVester` pays later claims as `amount * (t - last) / (end - begin)` with
+// `begin <= last <= t < end`. The elapsed time since the last claim fits in the vesting span, so
+// the claim is at most `amount` without the solver. Dropping `begin <= last` or `t < end` yields a
+// counterexample.
+#[forgetest_init]
+fn symbolic_proves_later_vesting_claim(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_later_vesting_claim");
+    prj.add_test(
+        "SymbolicLaterVestingClaim.t.sol",
+        r#"
+contract SymbolicLaterVestingClaim {
+    function checkLaterClaim(uint128 amount, uint64 begin, uint64 end, uint64 last, uint64 t)
+        public
+        pure
+    {
+        require(begin < end && begin <= last && last <= t && t < end);
+        assert(uint256(amount) * (t - last) / (end - begin) <= amount);
+    }
+
+    function checkClaimBeforeBegin(uint128 amount, uint64 begin, uint64 end, uint64 last, uint64 t)
+        public
+        pure
+    {
+        require(begin < end && last <= t && t < end);
+        assert(uint256(amount) * (t - last) / (end - begin) <= amount);
+    }
+
+    function checkClaimAfterEnd(uint128 amount, uint64 begin, uint64 end, uint64 last, uint64 t)
+        public
+        pure
+    {
+        require(begin < end && begin <= last && last <= t);
+        assert(uint256(amount) * (t - last) / (end - begin) <= amount);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicLaterVestingClaim"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result =
+            json_test_result(&output, "checkLaterClaim(uint128,uint64,uint64,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkClaimBeforeBegin(uint128,uint64,uint64,uint64,uint64)",
+            "checkClaimAfterEnd(uint128,uint64,uint64,uint64,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
