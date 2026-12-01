@@ -14658,3 +14658,108 @@ contract WholeQueryWitnesses {
     assert_eq!(hash["symbolic"]["status"], "fail_counterexample");
     assert_eq!(hash["symbolic"]["replay"]["status"], "confirmed");
 }
+
+// An asserted `start < end` bounds the span `end - start` of two full-width words to at least one,
+// so dividing by it neither reverts nor rounds the wrong way. Uniswap's TreasuryVester first claim
+// stays within the vesting amount, a cumulative-price TWAP stays above its floor, and a per-second
+// rate stays under its cap. A non-strict order, an order on another minuend or subtrahend, and one
+// span of slack in the floor all fail.
+#[forgetest_init]
+fn symbolic_proves_ordered_word_span(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_ordered_word_span");
+    prj.add_test(
+        "SymbolicOrderedSpan.t.sol",
+        r#"
+contract SymbolicOrderedSpan {
+    function checkVestedBelowTotal(uint256 total, uint256 start, uint256 end, uint256 t)
+        public
+        pure
+    {
+        require(start < end && start <= t && t < end);
+        uint256 vested = total * (t - start) / (end - start);
+        assert(vested <= total);
+    }
+
+    function checkTwapFloor(uint256 t1, uint256 t2, uint256 c1, uint256 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) <= c2 - c1);
+        assert((c2 - c1) / (t2 - t1) >= m);
+    }
+
+    function checkRateCap(uint256 amount, uint256 cap, uint256 start, uint256 end) public pure {
+        require(start < end);
+        require(amount <= cap * (end - start));
+        assert(amount / (end - start) <= cap);
+    }
+
+    function checkNonStrictSpan(uint256 start, uint256 end) public pure {
+        require(start <= end);
+        assert(end - start >= 1);
+    }
+
+    function checkOtherMinuend(uint256 start, uint256 end, uint256 other) public pure {
+        require(start < end);
+        assert(other - start >= 1);
+    }
+
+    function checkOtherSubtrahend(uint256 start, uint256 end, uint256 other) public pure {
+        require(start < end);
+        assert(end - other >= 1);
+    }
+
+    function checkTwapFloorSlack(uint256 t1, uint256 t2, uint256 c1, uint256 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) <= c2 - c1 + (t2 - t1));
+        assert((c2 - c1) / (t2 - t1) >= m);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicOrderedSpan"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkVestedBelowTotal(uint256,uint256,uint256,uint256)",
+            "checkTwapFloor(uint256,uint256,uint256,uint256,uint256)",
+            "checkRateCap(uint256,uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkNonStrictSpan(uint256,uint256)",
+            "checkOtherMinuend(uint256,uint256,uint256)",
+            "checkOtherSubtrahend(uint256,uint256,uint256)",
+            "checkTwapFloorSlack(uint256,uint256,uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
