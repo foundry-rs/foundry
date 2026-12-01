@@ -148,7 +148,7 @@ impl<'ast> State<'_, 'ast> {
         );
 
         if self.print_span_if_disabled(span) {
-            if !self.print_trailing_comment(span.hi(), None) {
+            if !self.print_trailing_comment(span.hi(), None) && !self.is_bol_or_only_ind() {
                 self.print_sep(Separator::Hardbreak);
             }
             return;
@@ -1668,7 +1668,7 @@ impl<'ast> State<'_, 'ast> {
         // Handle assignment (`+=`, etc.) vs binary ops (`+`, `*`, etc.).
         let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()));
         if is_assign {
-            if no_trailing_comment {
+            if no_trailing_comment && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo()) {
                 self.nbsp();
             }
             self.word(bin_op.kind.to_str());
@@ -1681,6 +1681,7 @@ impl<'ast> State<'_, 'ast> {
                         CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
                     )
                     .is_none_or(|cmnt| cmnt.is_mixed())
+                && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo())
             {
                 if !self.config.pow_no_space || !matches!(bin_op.kind, ast::BinOpKind::Pow) {
                     self.space_if_not_bol();
@@ -1720,6 +1721,16 @@ impl<'ast> State<'_, 'ast> {
             self.binary_expr = prev_chain;
             self.end();
         }
+    }
+
+    /// Prints a trailing comment that directly follows an operator before the operator, as it is
+    /// printed when the operator ends the line. Otherwise the comment ends up after the operator
+    /// on the operand's line, and the next run moves it. A disabled comment stays in place, as it
+    /// is copied verbatim with the code it disables.
+    fn print_op_trailing_comment(&mut self, op: Span, rhs_lo: BytePos) -> bool {
+        self.peek_comment_between(op.hi(), rhs_lo).is_some_and(|cmnt| {
+            cmnt.style.is_trailing() && !self.inline_config.is_disabled(cmnt.span)
+        }) && self.print_trailing_comment(op.hi(), Some(rhs_lo))
     }
 
     /// Prints an indexing expression.
@@ -1830,10 +1841,12 @@ impl<'ast> State<'_, 'ast> {
         let print_sub_expr = |this: &mut Self, span_lo, prefix, expr: &'ast ast::Expr<'ast>| {
             match prefix {
                 Some(prefix) => {
-                    if this.peek_comment_before(span_lo).is_some() {
+                    // A trailing comment places its own space before it, and the space below
+                    // follows the comments, so neither may be doubled here.
+                    if this.peek_comment_before(span_lo).is_some_and(|c| !c.style.is_trailing()) {
                         this.space();
                     }
-                    this.print_comments(span_lo, CommentConfig::skip_ws());
+                    this.print_comments(span_lo, CommentConfig::skip_ws().mixed_no_break_post());
                     this.end();
                     if !this.is_bol_or_only_ind() {
                         this.space();
