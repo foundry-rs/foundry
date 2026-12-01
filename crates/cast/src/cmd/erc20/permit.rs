@@ -17,7 +17,7 @@ use clap::Args;
 use eyre::{Result, WrapErr, ensure};
 use foundry_cli::{
     json::{print_json_success, print_scalar},
-    utils::{LoadConfig, get_provider},
+    utils::{LoadConfig, get_provider, parse_uint},
 };
 use foundry_common::{
     FoundryTransactionBuilder,
@@ -67,9 +67,10 @@ pub struct PermitArgs {
     #[arg(value_parser = NameOrAddress::from_str)]
     spender: NameOrAddress,
     /// The allowance to set, in raw token units.
+    #[arg(value_parser = parse_uint::<U256>)]
     amount: U256,
     /// Absolute Unix timestamp in seconds after which the permit cannot be submitted.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     deadline: U256,
     /// Override the EIP-712 domain name.
     #[arg(long)]

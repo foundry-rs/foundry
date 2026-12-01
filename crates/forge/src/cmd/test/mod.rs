@@ -37,7 +37,7 @@ use evm2::interpreter::opcode::OpCode;
 use eyre::{Context, OptionExt, Result, bail};
 use foundry_cli::{
     opts::{BuildOpts, EvmArgs, GlobalArgs, TracingArgs},
-    utils::{self, FoundryPathExt, LoadConfig},
+    utils::{self, FoundryPathExt, LoadConfig, parse_uint},
 };
 use foundry_common::{
     ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionExt, TestFunctionKind,
@@ -383,7 +383,7 @@ pub struct CampaignArgs {
     pub timeout: Option<u32>,
 
     /// Set seed used to generate randomness during fuzz runs.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     pub seed: Option<U256>,
 
     /// Number of calls executed to try to break invariants in one run.
@@ -619,7 +619,7 @@ pub struct TestArgs {
     list: bool,
 
     /// Set seed used to generate randomness during your fuzz runs.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     pub fuzz_seed: Option<U256>,
 
     #[arg(long, env = "FOUNDRY_FUZZ_RUNS", value_name = "RUNS")]
