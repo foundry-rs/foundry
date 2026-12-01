@@ -114,6 +114,7 @@ function withALongNameThatWillCauseCommentWrap() public {
             d = a;
         g( // args
             /** first */ a, a);
+        g(a, /** a */ /* b */ /* c */ a);
         return /** ret */ a;
     }
 }

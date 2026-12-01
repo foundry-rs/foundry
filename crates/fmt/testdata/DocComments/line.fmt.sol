@@ -129,6 +129,12 @@ contract HelloWorld {
             a,
             a
         );
+        g(
+            a,
+            /// a
+            /* b */ /* c */
+            a
+        );
         return /** ret */ a;
     }
 }

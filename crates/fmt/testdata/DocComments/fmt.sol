@@ -165,13 +165,19 @@ contract HelloWorld {
             /**
              * local note
              * second line
-             */
-            // name follows
+             */ // name follows
             d = a;
         g( // args
             /**
              * first
              */ a,
+            a
+        );
+        g(
+            a,
+            /**
+             * a
+             */ /* b */ /* c */
             a
         );
         return /**

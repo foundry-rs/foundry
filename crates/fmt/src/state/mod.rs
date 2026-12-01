@@ -735,6 +735,7 @@ impl<'sess> State<'sess, '_> {
         let mut buffered_blank = None;
         let mut previous_mixed_at_bol = false;
         let mut previous_line_doc = false;
+        let mut previous_hi = None;
         while self.peek_comment().is_some_and(|c| c.pos() < pos) {
             let mut cmnt = self.next_comment().unwrap();
             let style_cache = cmnt.style;
@@ -808,6 +809,15 @@ impl<'sess> State<'sess, '_> {
                 self.hardbreak_if_not_bol();
             }
 
+            // A comment that follows another one on its source line is not on a line of its own,
+            // even without code before it, so it trails the previous comment.
+            if cmnt.style.is_isolated()
+                && !self.is_bol_or_only_ind()
+                && previous_hi
+                    .is_some_and(|hi| self.source_line(hi) == self.source_line(cmnt.span.lo()))
+            {
+                cmnt.style = CommentStyle::Trailing;
+            }
             // A trailing comment moved onto its own line is isolated on the next run.
             // Use that style now so following comments receive the same indentation.
             if cmnt.style.is_trailing() && self.is_bol_or_only_ind() {
@@ -861,6 +871,7 @@ impl<'sess> State<'sess, '_> {
 
             last_style = Some(cmnt.style);
             previous_mixed_at_bol = cmnt.style.is_mixed() && self.is_bol_or_only_ind();
+            previous_hi = Some(cmnt.span.hi());
             previous_line_doc = doc_to_line
                 || (self.config.docs_style == DocCommentStyle::Line
                     && cmnt.is_doc
