@@ -92,10 +92,9 @@ contract HelloWorld {
     {
         /// @dev starts the line
         a = 1;
-        a += 
-            /**
-             * short
-             */ a;
+        a += /**
+              * short
+              */ a;
         uint256
             /**
              * decl

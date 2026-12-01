@@ -1703,17 +1703,12 @@ impl<'ast> State<'_, 'ast> {
             self.ibox(0);
             // Glue the comments to the RHS: a break after them would leave them at the end of the
             // operator's line, which turns them into trailing comments on the next run. The
-            // never-break stops `wrap_comments` from splitting them. Doc comments printed as `///`
-            // must still end their line.
-            if !(self.config.docs_style == config::DocCommentStyle::Line
-                && self.has_comment_before_with(rhs.span.lo(), |cmnt| cmnt.is_doc))
-            {
-                self.print_comments(
-                    rhs.span.lo(),
-                    CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
-                );
-                self.neverbreak();
-            }
+            // never-break stops `wrap_comments` from splitting them.
+            self.print_comments(
+                rhs.span.lo(),
+                CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+            );
+            self.neverbreak();
             self.print_expr(rhs);
             self.end();
         } else {
