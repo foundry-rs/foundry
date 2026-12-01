@@ -85,37 +85,30 @@ contract HelloWorld {
     function inlineDocComments(uint256 a)
         external
         returns (
-            uint256 /**
-                     * r
-                     */
+            uint256 /** r */
         )
     {
         /// @dev starts the line
         a = 1;
-        a += /**
-              * short
-              */ a;
-        uint256
-            /**
-             * decl
-             */ b = /**
-                     * init
-                     */ a;
-        g( /**
-            * first
-            */
+        a += /** short */ a;
+        uint256 /** decl */ b = /** init */ a;
+        g( /** first */
             a,
             b
         );
         uint256 c = // c
         /// after break
         a;
-        c = 1; /**
-                * trailing
-                */
-        return /**
-                * ret
-                */ a;
+        c = 1; /** trailing */
+        for (uint256 i; i < a; i++) /** loop */ {
+            a--;
+        }
+        g( // args
+            /// first
+            a,
+            a
+        );
+        return /** ret */ a;
     }
 }
 

@@ -132,6 +132,19 @@ contract HelloWorld {
 		c = 1; /**
 			    *	trailing
 			    */
+		for (uint256 i; i < a; i++) 
+		/**
+		 *	loop
+		 */
+		{
+			a--;
+		}
+		g( // args
+			/**
+			 *	first
+			 */ a,
+			a
+		);
 		return /**
 			    *	ret
 			    */ a;

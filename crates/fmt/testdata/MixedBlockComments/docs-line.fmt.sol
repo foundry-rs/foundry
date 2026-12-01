@@ -46,9 +46,7 @@ contract MixedBlockComments {
                 x, // m2
                 y
             );
-        s += /**
-              * A long doc comment with many words that cannot fit on a narrow line
-              */ y;
+        s += /** A long doc comment with many words that cannot fit on a narrow line */ y;
         return r;
     }
 }

@@ -782,6 +782,15 @@ impl<'sess> State<'sess, '_> {
             if cmnt.style.is_trailing() && self.is_bol_or_only_ind() {
                 cmnt.style = CommentStyle::Isolated;
             }
+            // Likewise for a block doc comment starting a line that is printed as `///`.
+            if cmnt.style.is_mixed()
+                && cmnt.is_doc
+                && self.config.docs_style == DocCommentStyle::Line
+                && !self.preserve_doc_comment(&cmnt)
+                && self.is_bol_or_only_ind()
+            {
+                cmnt.style = CommentStyle::Isolated;
+            }
 
             // Handle mixed with follow-up comment
             if cmnt.style.is_mixed() {
@@ -971,16 +980,26 @@ impl<'sess> State<'sess, '_> {
         self.cursor.advance_to(cmnt.span.hi(), true);
 
         let preserve = self.preserve_doc_comment(&cmnt);
-        let wrap_comments = self.config.wrap_comments && !preserve;
-        // A block doc comment after code stays a block: as `///` it would swallow the code that
-        // follows a mixed comment, and a mixed comment followed by a break is trailing on the next
-        // run, so trailing ones must match. A mixed one at the start of a line is converted and
-        // then ends its line.
-        let after_code = cmnt.kind == ast::CommentKind::Block
-            && !cmnt.style.is_isolated()
-            && !self.is_bol_or_only_ind();
-        if cmnt.is_doc && !preserve && !after_code {
-            cmnt = style_doc_comment(self.config.docs_style, cmnt);
+        let mut wrap_comments = self.config.wrap_comments && !preserve;
+        // With `docs_style = "line"`, a block doc comment after code stays a block, since `///`
+        // would swallow the code after it. It is glued to the code on both sides and kept on one
+        // line, so that the next run classifies it the same way.
+        let mut glue = false;
+        if cmnt.is_doc && !preserve {
+            if self.config.docs_style == DocCommentStyle::Line
+                && cmnt.kind == ast::CommentKind::Block
+                && !cmnt.style.is_isolated()
+                && !self.is_bol_or_only_ind()
+            {
+                glue = true;
+                if let [_, line, _] = &cmnt.lines[..] {
+                    let content = line.trim_start().strip_prefix('*').unwrap_or(line).trim();
+                    cmnt.lines = vec![format!("/** {content} */")];
+                    wrap_comments = false;
+                }
+            } else {
+                cmnt = style_doc_comment(self.config.docs_style, cmnt);
+            }
         }
 
         match cmnt.style {
@@ -989,7 +1008,10 @@ impl<'sess> State<'sess, '_> {
                 let never_break = self.last_token_is_neverbreak();
                 let starts_line = self.is_bol_or_only_ind() || self.last_token_is_break();
                 if !self.is_bol_or_only_ind() {
-                    match (never_break || config.mixed_no_break_prev, config.mixed_prev_space) {
+                    match (
+                        never_break || config.mixed_no_break_prev || glue,
+                        config.mixed_prev_space,
+                    ) {
                         (false, true) => config.space(&mut self.s),
                         (false, false) => config.zerobreak(&mut self.s),
                         (true, true) => self.nbsp(),
@@ -1027,6 +1049,9 @@ impl<'sess> State<'sess, '_> {
                 if cmnt.kind == ast::CommentKind::Line {
                     // A block doc comment converted to `///` must end its line.
                     config.hardbreak(&mut self.s);
+                    self.cursor.advance(1);
+                } else if glue && (config.mixed_post_nbsp || !config.mixed_no_break_post) {
+                    self.nbsp();
                     self.cursor.advance(1);
                 } else if config.mixed_post_nbsp {
                     if config.mixed_post_glued {

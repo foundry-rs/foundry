@@ -453,6 +453,44 @@ fn wrapped_mixed_comment_stays_glued_to_binary_rhs() {
 }
 
 #[test]
+fn docs_line_keeps_inline_doc_comments_beside_code() {
+    let source = r#"contract C {
+    function f(uint256 a) external {
+        while (a > 0) /** loop */ a--;
+        if (a > 2) /** threshold */ { a++; }
+        a += /** amount */ // explanation
+            a;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 a) external {
+        while (
+            a > 0 /** loop */
+        ) {
+            a--;
+        }
+        if (
+            a > 2 /** threshold */
+        ) {
+            a++;
+        }
+        a /** amount */ // explanation
+            += a;
+    }
+}
+"#;
+    for wrap_comments in [false, true] {
+        let config = Arc::new(FormatterConfig {
+            docs_style: DocCommentStyle::Line,
+            wrap_comments,
+            ..Default::default()
+        });
+        assert_eq!(format(source, Path::new("test.sol"), config), expected);
+    }
+}
+
+#[test]
 fn trailing_line_comment_separates_following_comment() {
     let source = r#"contract C {
     function f() external {
