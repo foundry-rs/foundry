@@ -22,7 +22,7 @@ use alloy_primitives::{
     eip191_hash_message, hex, keccak256,
     utils::{ParseUnits, Unit},
 };
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::BlockId;
 use alloy_transport::TransportError;
@@ -1814,10 +1814,13 @@ async fn json_failure(err: eyre::Report) -> JsonError {
     let transport = transport_error(&err);
     let (code, details) = match transport.and_then(rpc_revert_data) {
         Some(data) => {
-            let mut details = serde_json::json!({ "data": data });
-            // Offline, this finds the custom errors that `cast` already decoded for this command.
-            if let Some(reason) = crate::tx::decode_revert(&data, true).await {
-                details["reason"] = reason.into();
+            let mut details = serde_json::json!({});
+            if let Some(data) = data {
+                details["data"] = serde_json::json!(data);
+                // Offline, this finds the custom errors that `cast` decoded for this command.
+                if let Some(reason) = crate::tx::decode_revert(&data, true).await {
+                    details["reason"] = reason.into();
+                }
             }
             ("cast.revert", Some(details))
         }
@@ -1834,16 +1837,18 @@ async fn json_failure(err: eyre::Report) -> JsonError {
 /// Returns the innermost transport error in `err`'s chain, which is the cause, as in `rpc_failure`.
 fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
     err.chain()
-        .filter_map(|e| match e.downcast_ref() {
-            // This wrapper is transparent, so the source chain skips the transport error.
-            Some(alloy_contract::Error::TransportError(error)) => Some(error),
+        .filter_map(|e| match (e.downcast_ref(), e.downcast_ref()) {
+            // These wrappers are transparent, so the source chain skips the transport error.
+            (Some(alloy_contract::Error::TransportError(error)), _)
+            | (_, Some(PendingTransactionError::TransportError(error))) => Some(error),
             _ => e.downcast_ref::<TransportError>(),
         })
         .last()
 }
 
-/// Returns the revert data of a revert that a node reported in answer to an RPC request.
-fn rpc_revert_data(error: &TransportError) -> Option<Bytes> {
+/// Returns whether a node reported a revert in answer to an RPC request, with its revert data
+/// when known.
+fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
     // An HTTP error response can still carry the JSON-RPC error.
     let response;
     let payload = match error.as_error_resp() {
@@ -1865,7 +1870,12 @@ fn rpc_revert_data(error: &TransportError) -> Option<Bytes> {
     let data = payload
         .as_revert_data()
         .or_else(|| serde_json::from_str(payload.data.as_ref()?.get()).ok());
-    Some(data.unwrap_or_default())
+    // Ganache reports a sent transaction's hash where the revert data would be.
+    let hash = payload
+        .try_data_as::<serde_json::Value>()
+        .and_then(Result::ok)
+        .and_then(|data| data.get("hash")?.as_str()?.parse::<Bytes>().ok());
+    Some(data.filter(|data| Some(data) != hash.as_ref()))
 }
 
 #[cfg(test)]
@@ -1884,9 +1894,16 @@ mod tests {
         .unwrap();
         assert_eq!(rpc_revert_data(&TransportError::err_resp(not_found)), None);
 
+        let hash = format!("0x{}", "ab".repeat(32));
+        let ganache = serde_json::from_str::<ErrorPayload>(&format!(
+            r#"{{"code":-32000,"message":"VM Exception while processing transaction: revert nope","data":{{"hash":"{hash}","result":"{hash}","reason":"nope"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(ganache)), Some(None));
+
         let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x1234"}}"#;
         let http = TransportErrorKind::http_error(500, body.to_string());
-        assert_eq!(rpc_revert_data(&http), Some(Bytes::from_static(&[0x12, 0x34])));
+        assert_eq!(rpc_revert_data(&http), Some(Some(Bytes::from_static(&[0x12, 0x34]))));
     }
 
     #[test]
