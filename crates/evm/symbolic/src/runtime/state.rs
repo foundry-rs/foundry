@@ -2386,6 +2386,10 @@ pub(crate) struct SymbolicWorldState {
     guarded_symbolic_addresses: HashMap<SymExpr, BTreeMap<Address, bool>>,
     replay_storage_slots: HashMap<Symbol, Vec<SymbolicReplayStorageSlot>>,
     replay_symbolic_storage_keys: HashMap<Symbol, Vec<(Address, SymExpr)>>,
+    /// The symbol of the first read of each arbitrary slot at a concrete key. A symbolic key that
+    /// the path constraints fix reads at a concrete key too, so key terms that differ but name
+    /// the same slot, such as an address word with and without its cleanup mask, read one value.
+    concrete_slot_symbols: HashMap<(Address, U256), Symbol>,
 }
 
 #[derive(Clone, Debug)]
@@ -2876,6 +2880,18 @@ impl SymbolicWorld {
                 (true, None) => None,
             })
             .collect();
+        let moved_slots = state
+            .concrete_slot_symbols
+            .keys()
+            .filter(|(address, _)| *address == representative)
+            .copied()
+            .collect::<Vec<_>>();
+        for (address, slot) in moved_slots {
+            let symbol = state.concrete_slot_symbols.remove(&(address, slot));
+            if let (Some(to), Some(symbol)) = (to, symbol) {
+                state.concrete_slot_symbols.entry((to, slot)).or_insert(symbol);
+            }
+        }
         if let Some(to) = to {
             for slot in state.replay_storage_slots.values_mut().flatten() {
                 if slot.address == representative {
@@ -2983,8 +2999,10 @@ impl SymbolicWorld {
     /// Restores the world state of snapshot `id` and returns its block environment and gas price.
     pub(crate) fn restore_snapshot(&mut self, id: U256) -> Option<(SymbolicBlock, SymExpr)> {
         let snapshot = self.snapshots.get(&id)?;
-        self.state = Arc::clone(&snapshot.state);
-        Some((snapshot.block.clone(), snapshot.gas_price.clone()))
+        let current = std::mem::replace(&mut self.state, Arc::clone(&snapshot.state));
+        let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
+        self.keep_concrete_slot_symbols_from(&current);
+        Some(restored)
     }
 
     pub(crate) fn delete_snapshot(&mut self, id: U256) -> bool {
@@ -3105,8 +3123,9 @@ impl SymbolicWorld {
         } else {
             copied_source?
         };
-        let symbol = symbolic_storage_symbol(cx, symbol_address, key);
+        let mut symbol = symbolic_storage_symbol(cx, symbol_address, key);
         if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
+            symbol = self.concrete_slot_symbol(symbol_address, slot, symbol);
             if self.arbitrary_storage_all || has_arbitrary_storage {
                 self.record_replay_storage_slot(symbol, address, slot);
             }
@@ -3125,6 +3144,28 @@ impl SymbolicWorld {
             self.sstore(source, key.clone(), value.clone());
         }
         Some(value)
+    }
+
+    /// Returns the symbol of the first read of `slot` of `address` at a concrete key, and records
+    /// `symbol` as that symbol if this is the first read.
+    fn concrete_slot_symbol(&mut self, address: Address, slot: U256, symbol: Symbol) -> Symbol {
+        if let Some(first) = self.concrete_slot_symbols.get(&(address, slot)) {
+            return *first;
+        }
+        Arc::make_mut(&mut self.state).concrete_slot_symbols.insert((address, slot), symbol);
+        symbol
+    }
+
+    /// Adds the first concrete slot reads of `other` that this state lacks. A revert does not
+    /// change the storage they read, so a slot read again after it keeps its symbol.
+    fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
+        if other.concrete_slot_symbols.len() == self.concrete_slot_symbols.len() {
+            return;
+        }
+        let state = Arc::make_mut(&mut self.state);
+        for (slot, symbol) in &other.concrete_slot_symbols {
+            state.concrete_slot_symbols.entry(*slot).or_insert(*symbol);
+        }
     }
 
     fn record_replay_storage_slot(&mut self, symbol: Symbol, address: Address, slot: U256) {
@@ -3169,6 +3210,7 @@ impl SymbolicWorld {
                 self.record_replay_symbolic_storage_key(*symbol, *address, key);
             }
         }
+        self.keep_concrete_slot_symbols_from(&other.state);
         let state = Arc::make_mut(&mut self.state);
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);

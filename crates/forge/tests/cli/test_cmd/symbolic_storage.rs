@@ -2454,3 +2454,117 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Once the path fixes a symbolic key, its read uses the concrete slot, and two key terms can
+// fix to one slot: the address word a getter hashes as is and the masked word of a pranked
+// `msg.sender`. Both must read the same arbitrary value, also after a reverted call or
+// `vm.revertToState`, while a wrong balance claim still replays as a counterexample.
+#[forgetest_init]
+fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_arbitrary_storage_fixed_keys_read_one_slot");
+
+    prj.add_test(
+        "SymbolicFixedKeys.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function prank(address sender) external;
+    function setArbitraryStorage(address target) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 id) external returns (bool);
+}
+
+contract Balances {
+    mapping(address => uint256) balances;
+
+    function sub(uint256 value) external {
+        balances[msg.sender] -= value;
+    }
+
+    function balanceOf(address account) external view returns (uint256) {
+        return balances[account];
+    }
+
+    function balanceOfWord(uint256 account) external view returns (uint256 value) {
+        assembly {
+            mstore(0, account)
+            mstore(0x20, 0)
+            value := sload(keccak256(0, 0x40))
+        }
+    }
+
+    function revertWithBalance(address account) external view {
+        uint256 value = balances[account];
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract SymbolicFixedKeys {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Balances immutable balances = new Balances();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(balances));
+    }
+
+    // Fixes `account` to one of two accounts without making the word itself constant.
+    function fixAccount(uint256 account) internal view {
+        vm.assume(account == uint160(address(this)) || account == uint160(address(balances)));
+        if (account != uint160(address(this)) && account != uint160(address(balances))) return;
+    }
+
+    function subtract(uint256 account, uint256 value) internal returns (uint256, uint256) {
+        fixAccount(account);
+        uint256 balance = balances.balanceOfWord(account);
+        vm.assume(value != 0 && value <= balance);
+        vm.prank(address(uint160(account)));
+        balances.sub(value);
+        return (balance, balances.balanceOfWord(account));
+    }
+
+    function checkFixedSenderKey(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(account, value);
+        assert(afterSub == before - value);
+    }
+
+    function checkFixedSenderKeyWrong(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(account, value);
+        assert(afterSub == before);
+    }
+
+    function checkFixedKeyAfterRevertedCall(uint256 account) public {
+        fixAccount(account);
+        uint256 seen;
+        try balances.revertWithBalance(address(uint160(account))) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        assert(balances.balanceOfWord(account) == seen);
+    }
+
+    function checkFixedKeyAfterRevertToState(uint256 account) public {
+        fixAccount(account);
+        uint256 id = vm.snapshotState();
+        uint256 seen = balances.balanceOf(address(uint160(account)));
+        vm.revertToState(id);
+        assert(balances.balanceOfWord(account) == seen);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFixedKeys"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
+[PASS] checkFixedKeyAfterRevertToState(uint256) ([METRICS])
+[PASS] checkFixedKeyAfterRevertedCall(uint256) ([METRICS])
+[PASS] checkFixedSenderKey(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedSenderKeyWrong(uint256,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
