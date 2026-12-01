@@ -879,7 +879,7 @@ Context:
         ])
         .assert_failure()
         .stdout_eq(str![[r#"
-{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"cast.revert","message":"execution reverted: RequestLimitExceeded(5, 3)","details":{"data":"0x[..]","reason":"custom error 0x[..]"}},{"level":"error","code":"cast.error.context","message":"server returned an error response:[..]"}],"warnings":[]}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"cast.revert","message":"execution reverted: RequestLimitExceeded(5, 3)","details":{"data":"0x[..]","reason":"RequestLimitExceeded(5, 3)"}},{"level":"error","code":"cast.error.context","message":"server returned an error response:[..]"}],"warnings":[]}
 
 "#]])
         .stderr_eq(str![""]);

@@ -34,6 +34,7 @@ use foundry_common::{
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
+use foundry_evm::decode::RevertDecoder;
 use foundry_wallets::{BrowserWalletOpts, WalletOpts, WalletSigner};
 use itertools::Itertools;
 use std::{fmt::Write, marker::PhantomData, str::FromStr, time::Duration};
@@ -1098,6 +1099,14 @@ pub(crate) async fn decode_custom_error(data: &[u8]) -> Result<Option<String>> {
         write!(decoded_error, "({})", format_tokens(&error.body).format(", "))?;
     }
     Ok(Some(decoded_error))
+}
+
+/// Decodes revert data as a known error, else as a custom error found by signature lookup.
+pub(crate) async fn decode_revert(data: &[u8]) -> Option<String> {
+    match RevertDecoder::new().maybe_decode_known(data) {
+        Some(decoded) => Some(decoded),
+        None => decode_custom_error(data).await.ok().flatten(),
+    }
 }
 
 #[cfg(test)]

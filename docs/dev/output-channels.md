@@ -131,7 +131,7 @@ error's `code` is:
 
 | Code            | Failure                                                         | `details`                                    |
 | --------------- | --------------------------------------------------------------- | -------------------------------------------- |
-| `cast.revert`   | an RPC endpoint reported that the call or gas estimation reverted | `data` (raw revert data), `reason` (decoded) |
+| `cast.revert`   | an RPC endpoint reported that the call or gas estimation reverted | `data` (raw revert data), `reason` (decoded, when known) |
 | `rpc.error`     | an RPC endpoint answered with any other error, with a response that does not parse, or without a block that must exist | `code` (JSON-RPC code) and `status` (HTTP), when known |
 | `rpc.transport` | an RPC request got no answer: connection failure, timeout, or an HTTP error without a JSON-RPC error | `status` (HTTP), when known |
 | `cast.error`    | any other failure                                               | none                                         |
