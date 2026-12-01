@@ -6,7 +6,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CreateKind,
     ) -> Result<StepOutcome, SymbolicError> {
         if state.is_static {
@@ -17,7 +17,7 @@ impl SymbolicExecutor {
         // A free pranked creator and origin first fork over the accounts the run knows now.
         let pranked_words = self.pranked_words(executor, state, Vec::new());
         if !pranked_words.is_empty() {
-            self.guard_free_address_words(state, &pranked_words)?;
+            self.guard_free_address_words(state, &pranked_words);
             let pre_create_state = state.clone();
             let create_pc = state.pc.saturating_sub(1);
             for (word, candidates) in &pranked_words {
@@ -33,6 +33,8 @@ impl SymbolicExecutor {
                     return Ok(StepOutcome::Forked);
                 }
             }
+            // The fork may have fixed a word.
+            state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
 
         let offset = state.stack.peek(1)?.clone();
@@ -204,7 +206,7 @@ impl SymbolicExecutor {
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 
-        let outcomes = self.execute_external_call(executor, child, &initcode, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -299,7 +301,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         initial: PathState,
         code: &SymCode,
-        completed_paths: &mut usize,
+        used_paths: usize,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
         // Each nested frame recurses on the native stack, so grow it on demand.
         stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
@@ -310,8 +312,7 @@ impl SymbolicExecutor {
                 code,
                 &mut worklist,
                 &mut deferred_worklist,
-                completed_paths,
-                CallPathKind::External,
+                CallPathBudget::External(used_paths),
             )
         })
     }

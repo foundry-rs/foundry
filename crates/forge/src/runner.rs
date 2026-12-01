@@ -1000,6 +1000,8 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
                 self.failed_suite(start, warnings, &selected_functions, results)
             };
         }
+        // A failed setup returns one result that owns the logs, so share them only now.
+        setup.logs.share_setup();
 
         // Filter out functions sequentially since it's very fast and there is no need to do it
         // in parallel.
@@ -1699,7 +1701,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             target_invariant,
             &self.cr.mcr.known_contracts,
             identified_contracts.clone(),
-            &mut self.result.logs,
+            &mut self.result.logs.execution,
             &mut self.result.traces,
             &mut self.result.debug_bytecodes,
             &mut self.result.line_coverage,
@@ -5139,7 +5141,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 self.clone_invariant_executor(),
                 &self.cr.mcr.known_contracts,
                 identified_contracts.clone(),
-                &mut self.result.logs,
+                &mut self.result.logs.execution,
                 &mut self.result.traces,
                 &mut self.result.debug_bytecodes,
                 &mut self.result.line_coverage,
