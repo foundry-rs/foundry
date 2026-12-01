@@ -10906,7 +10906,11 @@ contract SymbolicAccruedDelta {
 // assets once `balance <= totalSupply`, and may also check the result against its idle liquidity.
 // That check implies the total's type bound, which is then dropped, so the bound must not rely on
 // it, nor on the product fitting: a wrapped product only shrinks the quotient. A balance above
-// the supply can exceed the total, and so can rounding up by a full divisor.
+// the supply can exceed the total, and so can rounding up by a full divisor. The virtual-share
+// formula of OpenZeppelin's ERC4626, `balance * (totalAssets + 1) / (totalSupply + 10**offset)`,
+// written with plain arithmetic, is also at most the total, even unchecked, but not strictly
+// below it. A balance above the supply, a wrapped offset divisor, and a larger virtual asset
+// count all exceed it.
 #[forgetest_init]
 fn symbolic_proves_converted_shares_below_total(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_converted_shares_below_total");
@@ -10949,6 +10953,75 @@ contract SymbolicConvertedShares {
             assert((x * y + d) / d <= x);
         }
     }
+
+    function checkVirtualShares(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesOffset(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1e3)
+                <= totalAssets
+        );
+    }
+
+    function checkWrappingVirtualShares(uint256 x, uint256 a, uint256 b) public pure {
+        require(x <= b && b < type(uint256).max);
+        unchecked {
+            assert(x * (a + 1) / (b + 1) <= a);
+        }
+    }
+
+    function checkWrappingVirtualOffset(uint256 x, uint256 a, uint256 b) public pure {
+        require(x <= b);
+        unchecked {
+            assert(x * (a + 1) / (b + 3) <= a);
+        }
+    }
+
+    function checkVirtualSharesStrict(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                < totalAssets
+        );
+    }
+
+    function checkTwoVirtualAssets(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 2) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesAboveSupply(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= uint256(totalSupply) + 1);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
 }
 "#,
     );
@@ -10964,6 +11037,9 @@ contract SymbolicConvertedShares {
         for signature in [
             "checkWithinIdle(uint128,uint128,uint128,uint128)",
             "checkWrappingRoundUp(uint256,uint256,uint256)",
+            "checkVirtualShares(uint128,uint128,uint128)",
+            "checkVirtualSharesOffset(uint128,uint128,uint128)",
+            "checkWrappingVirtualShares(uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -10971,6 +11047,10 @@ contract SymbolicConvertedShares {
         for signature in [
             "checkBalanceAboveSupply(uint128,uint128,uint128,uint128)",
             "checkRoundUpPastDivisor(uint256,uint256,uint256)",
+            "checkVirtualSharesAboveSupply(uint128,uint128,uint128)",
+            "checkWrappingVirtualOffset(uint256,uint256,uint256)",
+            "checkVirtualSharesStrict(uint128,uint128,uint128)",
+            "checkTwoVirtualAssets(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
