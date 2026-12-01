@@ -3895,11 +3895,13 @@ fn symbolic_storage_symbol(
     key: &SymExpr,
     stored: bool,
 ) -> Symbol {
-    stable_symbol(
+    let symbol = stable_symbol(
         cx,
         if stored { "stored storage" } else { "storage" },
         format!("{address:?}:{:?}", ExpressionDigests::identity([key])).as_bytes(),
-    )
+    );
+    cx.record_storage_read(symbol, address, key.clone());
+    symbol
 }
 
 /// Moves the entry of `from` in `map` to `to`, or drops it without `to`.

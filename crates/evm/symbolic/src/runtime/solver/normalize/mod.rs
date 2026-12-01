@@ -729,6 +729,56 @@ impl ConstraintContext {
         Self::from_constraints(constraints.iter(), constraints.len())
     }
 
+    /// Decides whether `predicate` is implied true or false by the facts in this context.
+    pub(super) fn decide_predicate(&self, cx: &mut SymCx, predicate: &SymBoolExpr) -> Option<bool> {
+        if let Some(value) = predicate.as_const() {
+            return Some(value);
+        }
+        if self.facts.contains(predicate) {
+            return Some(true);
+        }
+        if self.facts.contains(&predicate.clone().not(cx)) {
+            return Some(false);
+        }
+        match predicate.kind() {
+            SymBoolExprKind::Const(value) => Some(*value),
+            SymBoolExprKind::Not(inner) => self.decide_predicate(cx, inner).map(|value| !value),
+            SymBoolExprKind::And(terms) => {
+                let mut all_true = true;
+                for term in terms.iter() {
+                    match self.decide_predicate(cx, term) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            }
+            SymBoolExprKind::Cmp(op, left, right) => {
+                if *op == SymCmpOp::Eq
+                    && (self.strict_order_facts.contains(&(left.clone(), right.clone()))
+                        || self.strict_order_facts.contains(&(right.clone(), left.clone())))
+                {
+                    return Some(false);
+                }
+                if let Some(value) = self.bounded_bool_value(predicate) {
+                    return Some(value);
+                }
+                let normalized = self.normalize_bool(cx, predicate.clone(), true);
+                if let Some(value) = normalized.as_const() {
+                    return Some(value);
+                }
+                if self.facts.contains(&normalized) {
+                    return Some(true);
+                }
+                if self.facts.contains(&normalized.clone().not(cx)) {
+                    return Some(false);
+                }
+                self.bounded_bool_value(&normalized)
+            }
+        }
+    }
+
     fn from_constraints<'a>(
         constraints: impl Clone + Iterator<Item = &'a SymBoolExpr>,
         constraint_count: usize,

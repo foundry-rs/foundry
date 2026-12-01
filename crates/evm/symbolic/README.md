@@ -634,10 +634,10 @@ arbitrary-storage accounts, a value is used only where concrete arbitrary storag
 would draw a random one, so slots fixed in `setUp` by `vm.store` or a read keep
 their values. Slots keyed by symbolic calldata are replayed the same way, with or
 without `overwrite`, so a slot that `setUp` fixed keeps its value there too. A
-counterexample whose model needs a
-different value than concrete execution provides, such as different values for
-two keys that resolve to the same slot, replay-filters to `Incomplete` or
-`mismatch` instead of a confirmed counterexample.
+counterexample whose model needs a different value than concrete execution
+provides replay-filters to `Incomplete` or `mismatch` instead of a confirmed
+counterexample. Symbolic storage reads whose keys resolve to the same slot read
+the same value.
 
 ## Equivalence Checking
 
