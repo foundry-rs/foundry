@@ -37,6 +37,9 @@ pub(crate) fn product_monotonic_unsat_normalized(
     let mut facts = order_facts(constraints.iter());
     facts.powers = Some(&powers);
     let bounds = ConstraintContext::new(constraints);
+    if crossed_quotients(&facts, &bounds) {
+        return true;
+    }
 
     constraints.iter().any(|constraint| {
         reversed_strict_comparison(constraint)
@@ -429,11 +432,19 @@ fn expr_less_or_equal_uncached<'a>(
         }
         // `~x <= ~y` for `y <= x`, as `~x` is `MAX - x`.
         (SymExprKind::Not(x), SymExprKind::Not(y)) => expr_less_or_equal(y, x, facts, bounds),
-        // `x - e <= x <= right` when `e <= x`, so the difference does not wrap, as for an accrued
-        // index delta.
+        // `x - e <= right` when `e <= x`, so the difference does not wrap, and either `x <= right`,
+        // as for an accrued index delta, or another constraint asserts `x <= right + e`, as for the
+        // time left in a reward period that ends at most its duration after now. A wrapped
+        // `right + e` would be below `e`, contradicting `e <= x <= right + e`.
         (SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend), _)
             if expr_less_or_equal(subtrahend, minuend, facts, bounds)
-                && expr_less_or_equal(minuend, right, facts, bounds) =>
+                && (expr_less_or_equal(minuend, right, facts, bounds)
+                    || facts.less_or_equal.iter().any(|(small, large)| {
+                        *small == minuend
+                            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                                if (a == subtrahend && b == right)
+                                    || (a == right && b == subtrahend))
+                    })) =>
         {
             true
         }
@@ -935,4 +946,27 @@ fn scaled_quotient_at_most<'a>(
     addend.is_none_or(|addend| bounds.word_range(addend).is_some_and(|(_, max)| max < divisor_min))
         && (expr_less_or_equal(scale, divisor, facts, bounds)
             || bounds.word_range(scale).is_some_and(|(_, max)| max <= divisor_min))
+}
+
+/// Returns whether two facts `u < x * y / d` and `v < u * d / e`, with `{v, e} = {x, y}`,
+/// contradict, as when Uniswap V2's `_addLiquidity` quotes the other token after the first quote
+/// exceeded its desired amount. With a nonzero `d`, the first gives
+/// `u * d < (u + 1) * d <= (x * y mod 2**256) <= x * y` over the integers, so `u * d` cannot wrap,
+/// and `x`, `y` and so `e` are nonzero. The second then gives `x * y < u * d`. `x * y` may wrap.
+fn crossed_quotients(facts: &OrderFacts<'_>, bounds: &ConstraintContext) -> bool {
+    facts.less_than.iter().any(|(u, quotient)| {
+        if let SymExprKind::BinOp(SymBinOp::UDiv, product, d) = quotient.kind()
+            && let Some((x, y)) = mul_operands(product)
+            && (facts.positive.contains(d)
+                || bounds.word_range(d).is_some_and(|(min, _)| !min.is_zero()))
+        {
+            facts.less_than.iter().any(|(v, other)| {
+                matches!(other.kind(), SymExprKind::BinOp(SymBinOp::UDiv, p, e)
+                    if same_factors(v, e, x, y)
+                        && mul_operands(p).is_some_and(|(a, b)| same_factors(a, b, u, d)))
+            })
+        } else {
+            false
+        }
+    })
 }
