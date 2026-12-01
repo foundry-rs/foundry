@@ -953,10 +953,7 @@ fn execute_extra<T: evm2::EvmTypes>(
                 evm2::precompiles::secp256r1::run(evm.message_input(message), gas)
             }
         }
-        ExtraPrecompile::CeloTransfer => {
-            let input = Bytes::copy_from_slice(evm.message_input(message));
-            celo_transfer(evm, &input, gas)
-        }
+        ExtraPrecompile::CeloTransfer => celo_transfer(evm, message, gas),
     }
 }
 
