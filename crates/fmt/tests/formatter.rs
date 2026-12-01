@@ -453,6 +453,133 @@ fn wrapped_mixed_comment_stays_glued_to_binary_rhs() {
 }
 
 #[test]
+fn docs_line_keeps_inline_doc_comments_beside_code() {
+    let source = r#"contract C {
+    function f(uint256 a) external {
+        while (a > 0) /** loop */ a--;
+        if (a > 2) /** threshold */ { a++; }
+        a += /** amount */ // explanation
+            a;
+        this.f{value: 1}(
+            /** doc */   
+            a, b);
+        uint256 /**
+                 * local note
+                 * second line
+                 */ // name follows
+            y = a;
+        if (a > 2) { /** a */ /* b */ a++; }
+        if (a > 2) {
+            /** */
+            /* b */ a++;
+        }
+        a += /**
+ * one
+ * two
+ */ // c
+            a;
+        g(a, /** a */ /* b */ /* c */ a);
+        assembly { /** */ let y := a }
+        unchecked { /* p */ /**
+     * doc
+     * two
+     */ // q
+            a++;
+        }
+        unchecked { /* p */ /* r */ /**
+     * doc
+     * two
+     */ // q
+            a++;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 a) external {
+        while (
+            a > 0 /** loop */
+        ) {
+            a--;
+        }
+        if (
+            a > 2 /** threshold */
+        ) {
+            a++;
+        }
+        a /** amount */ // explanation
+            += a;
+        this.f{value: 1}( /** doc */
+            a, b
+        );
+        uint256
+            /// local note
+            /// second line
+            // name follows
+            y = a;
+        if (a > 2) {
+            /// a
+            /* b */
+            a++;
+        }
+        if (a > 2) {
+            /* b */
+            a++;
+        }
+        a +=
+            /// one
+            /// two
+            // c
+            a;
+        g(
+            a,
+            /// a
+            /* b */ /* c */
+            a
+        );
+        assembly { let y := a }
+        unchecked { /* p */
+            /// doc
+            /// two
+            // q
+            a++;
+        }
+        unchecked {/* p */ /* r */
+            /// doc
+            /// two
+            // q
+            a++;
+        }
+    }
+}
+"#;
+    for wrap_comments in [false, true] {
+        let config = Arc::new(FormatterConfig {
+            docs_style: DocCommentStyle::Line,
+            wrap_comments,
+            ..Default::default()
+        });
+        assert_eq!(format(source, Path::new("test.sol"), config.clone()), expected);
+        assert_eq!(format(expected, Path::new("test.sol"), config), expected);
+    }
+
+    // Wrapping splits a run of plain comments, so this one is checked without it.
+    let source = "contract C { function f(uint256 a) external { if (a > 2) { /** a */ /* b */ /* c */ a++; } } }";
+    let expected = r#"contract C {
+    function f(uint256 a) external {
+        if (a > 2) {
+            /// a
+            /* b */ /* c */a++;
+        }
+    }
+}
+"#;
+    let config =
+        Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
 fn trailing_line_comment_separates_following_comment() {
     let source = r#"contract C {
     function f() external {

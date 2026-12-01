@@ -690,7 +690,14 @@ impl<'ast> State<'_, 'ast> {
                                 .filter(|c| !c.style.is_blank())
                                 .last()
                                 .is_some_and(|c| c.style.is_mixed());
-                    if mixed_before_disabled {
+                    // A doc comment printed as `///` starts its own line, so that it is not
+                    // glued to the brace.
+                    if mixed_before_disabled
+                        || self.config.docs_style == config::DocCommentStyle::Line
+                            && self
+                                .peek_comment_before(block_lo)
+                                .is_some_and(|c| c.style.is_mixed() && c.is_doc)
+                    {
                         self.hardbreak_if_nonempty();
                     }
                     if self
