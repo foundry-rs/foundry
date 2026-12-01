@@ -1941,8 +1941,20 @@ impl ConstraintContext {
                             .map_or(U256::ZERO, |addend| addend.min)
                     })
                     .max();
-                let Some((left, right)) = left.zip(right) else {
-                    return WordInterval::new(addend_min?, left.map_or(U256::MAX, |left| left.max));
+                // An asserted order bounds a difference of unbounded words too, such as the span
+                // `end - start` of two `uint256` timestamps.
+                let ordered = self.asserted_upper_bounds(subtrahend).contains(minuend);
+                let (left, right) = if ordered {
+                    let full = WordInterval { min: U256::ZERO, max: U256::MAX };
+                    (left.unwrap_or(full), right.unwrap_or(full))
+                } else {
+                    let Some((left, right)) = left.zip(right) else {
+                        return WordInterval::new(
+                            addend_min?,
+                            left.map_or(U256::MAX, |left| left.max),
+                        );
+                    };
+                    (left, right)
                 };
                 if left.max < right.min {
                     // Every subtraction wraps exactly once, so the unsigned image is contiguous.
@@ -1954,7 +1966,6 @@ impl ConstraintContext {
                 let interval = if left.min < right.max {
                     // An asserted `subtrahend <= minuend` rules out wrapping, and a strict
                     // `subtrahend < minuend` also rules out a zero difference.
-                    let ordered = self.asserted_upper_bounds(subtrahend).contains(minuend);
                     if !ordered && addend_min.is_none() {
                         return None;
                     }
