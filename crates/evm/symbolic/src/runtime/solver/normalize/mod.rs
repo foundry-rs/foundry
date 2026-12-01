@@ -1074,6 +1074,11 @@ impl ConstraintContext {
         {
             return true;
         }
+        if let SymExprKind::BinOp(SymBinOp::MulHigh, left, right) = expr.kind()
+            && self.has_non_wrapping_product(left, right)
+        {
+            return true;
+        }
         match expr.kind() {
             SymExprKind::Ite(_, _, _) => true,
             SymExprKind::BinOp(SymBinOp::And, _, mask) => {
@@ -1116,6 +1121,13 @@ impl ConstraintContext {
         }
         if let Some(quotient) = self.full_mul_div(cx, &expr) {
             return quotient;
+        }
+        // A product the context guards against wrapping has no high word.
+        if let SymExprKind::BinOp(SymBinOp::MulHigh, left, right) = expr.kind()
+            && self.has_non_wrapping_product(left, right)
+            && !self.facts.contains(&SymBoolExpr::eq_word_const(cx, &expr, U256::ZERO))
+        {
+            return SymExpr::zero(cx);
         }
         if let SymExprKind::BinOp(SymBinOp::And, value, mask) = expr.kind()
             && let Some(bits) = mask.as_const().and_then(mask_low_bits)
@@ -2481,6 +2493,15 @@ impl SymExpr {
     /// Solady's `mul(guard, d) == 0` with the overflow guard `x == 0 || x * y / x == y`:
     /// `a * guard(x, y) == 0 => mul_high(x, y) != 0 || a == 0`.
     fn normalize_bool_selected_eq_zero(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {
+        // A power-of-two `d` turns `guard * d` into `guard << n`, which is zero exactly when the
+        // guard is, for `n < 256`.
+        if let SymExprKind::BinOp(SymBinOp::Shl, guard, shift) = self.kind()
+            && shift.as_const().is_some_and(|shift| shift < U256::from(256))
+            && let Some((factor, other)) = checked_product_guard_operands(guard)
+        {
+            let high = Self::binop(cx, SymBinOp::MulHigh, factor.clone(), other.clone());
+            return Some(SymBoolExpr::eq_word_const(cx, &high, U256::ZERO).not(cx));
+        }
         let SymExprKind::BinOp(SymBinOp::Mul, left, right) = self.kind() else { return None };
         let (value, (factor, other)) = [(left, right), (right, left)]
             .into_iter()

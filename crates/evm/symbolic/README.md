@@ -360,14 +360,17 @@ The rounding-up variants, such as `mulDivRoundingUp` and `fullMulDivUp`, add one
 on a nonzero `mulmod(a, b, d)`, which construction folds to zero when `d` is
 `a` or `b`. Two guards around these libraries are also rewritten exactly:
 solady's fast-path check `iszero(mul(or(iszero(x), eq(div(x * y, x), y)), d))`
-becomes `high(x * y) != 0 || d == 0`, and an overflow check that a quotient plus
-a constant is zero becomes a comparison of the quotient itself, where
-`n / d == MAX` holds only for `d == 1` and `n == MAX`. The replacement terms are emitted
-to SMT as 512-bit bit-vector arithmetic. Local order rules prove that the
-quotient is monotone in its factors when the larger quotient fits a word, that
-`floor(a * b / d) * d <= a * b`, and that full products ordered this way order
-their high words, and their low words when the high words are equal or the
-products are equal. They also use the Euclidean relation
+becomes `high(x * y) != 0 || d == 0`, or `high(x * y) != 0` for a power-of-two
+`d`, which construction writes as a shift, and an overflow check that a quotient
+plus a constant is zero becomes a comparison of the quotient itself, where
+`n / d == MAX` holds only for `d == 1` and `n == MAX`. The high word of a
+product that another constraint keeps from wrapping, such as solc's checked
+multiplication or Solmate's `y == 0 || x <= MAX / y`, is zero. The replacement
+terms are emitted to SMT as 512-bit bit-vector arithmetic. Local order rules
+prove that the quotient is monotone in its factors when the larger quotient fits
+a word, that `floor(a * b / d) * d <= a * b`, and that full products ordered
+this way order their high words, and their low words when the high words are
+equal or the products are equal. They also use the Euclidean relation
 `a * b == q * d + mulmod(a, b, d)` with `mulmod(a, b, d) < d`. When the path
 asserts a zero remainder, a quotient `q` that fits a word is also the ceiling;
 when it asserts a nonzero one, `q + 1` is at most the ceiling. A `q + 1` that
