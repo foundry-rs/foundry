@@ -27,6 +27,7 @@ more text. */ > 0) { return 1; }
             y);
         uint256 s = x + /* m1 */ h(x, // m2
             y);
+        s += /** A long doc comment with many words that cannot fit on a narrow line */ y;
         return r;
     }
 }
