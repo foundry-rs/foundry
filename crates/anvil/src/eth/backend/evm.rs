@@ -479,12 +479,21 @@ pub struct EvmOptions {
     pub arbitrum_block_number: Option<u64>,
     /// BSC's `P256VERIFY` on BSC chains: whether it is active, and its Osaka variant.
     pub bsc_p256: Option<Option<bool>>,
-    /// Precompile moves requested by `eth_simulateV1` state overrides.
-    pub precompile_moves: Vec<(Address, Address)>,
+    /// Precompile changes requested by state overrides.
+    pub precompile_overrides: PrecompileOverrides,
     /// Source chain ID of the active fork.
     pub fork_source_chain_id: Option<u64>,
     /// Base activation registry admin.
     pub base_activation_admin: Option<Address>,
+}
+
+/// Precompile changes requested by state overrides.
+#[derive(Clone, Debug, Default)]
+pub struct PrecompileOverrides {
+    /// Precompiles moved from their source to their destination address.
+    pub moves: Vec<(Address, Address)>,
+    /// Addresses with a code override, which replaces a precompile at the address.
+    pub code: Vec<Address>,
 }
 
 impl Default for EvmOptions {
@@ -496,7 +505,7 @@ impl Default for EvmOptions {
             cheats: None,
             arbitrum_block_number: None,
             bsc_p256: None,
-            precompile_moves: Vec::new(),
+            precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: None,
             base_activation_admin: None,
         }
@@ -509,7 +518,7 @@ impl fmt::Debug for EvmOptions {
             .field("hardfork", &self.hardfork)
             .field("celo_transfer", &self.celo_transfer)
             .field("arbitrum_block_number", &self.arbitrum_block_number)
-            .field("precompile_moves", &self.precompile_moves)
+            .field("precompile_overrides", &self.precompile_overrides)
             .finish_non_exhaustive()
     }
 }
@@ -586,13 +595,15 @@ pub fn build_evm<'a, N: AnvilEvmNetwork>(
     let mut evm = factory.new_evm(db, net_env);
     let inner = factory.precompiles(&net_env, evm.ext());
     let mut precompiles = AnvilPrecompiles::new(inner, opts);
-    if !opts.precompile_moves.is_empty() {
-        precompiles.move_precompiles(&opts.precompile_moves).map_err(
+    let PrecompileOverrides { moves, code } = &opts.precompile_overrides;
+    if !moves.is_empty() {
+        precompiles.move_precompiles(moves).map_err(
             |MovePrecompileError::NotAPrecompile(address)| {
                 BlockchainError::Message(format!("account {address} is not a precompile"))
             },
         )?;
     }
+    precompiles.moved_from.extend(code.iter().copied());
     evm.set_precompiles(precompiles);
     Ok(evm)
 }
@@ -728,14 +739,15 @@ enum ExtraPrecompile {
     CeloTransfer,
 }
 
-/// Wraps a network's precompiles with Anvil's extras, cheat ecrecover and simulation moves.
+/// Wraps a network's precompiles with Anvil's extras, cheat ecrecover and state override changes.
 struct AnvilPrecompiles<'a, T: evm2::EvmTypes> {
     inner: Box<dyn PrecompileProvider<T> + 'a>,
     extra: AddressMap<ExtraPrecompile>,
     cheats: Option<CheatsManager>,
     /// Destination to source of moved precompiles.
     moved_to: AddressMap<Address>,
-    /// Sources of moved precompiles, no longer served at their protocol address.
+    /// Precompiles no longer served at their protocol address: the sources of moves and the
+    /// precompiles replaced by code overrides.
     moved_from: AddressSet,
     /// Network precompiles the chain has not activated, such as BSC's `P256VERIFY` before Haber.
     removed: AddressSet,
@@ -786,7 +798,7 @@ impl<'a, T: evm2::EvmTypes> AnvilPrecompiles<'a, T> {
 impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
     /// Returns the protocol precompile addresses.
     ///
-    /// EIP-2929 warms the protocol addresses, so a precompile moved by `eth_simulateV1` stays warm
+    /// EIP-2929 warms the protocol addresses, so a precompile moved by a state override stays warm
     /// at its source and its destination is not warmed.
     fn addresses(&self) -> Vec<Address> {
         let mut addresses = self
