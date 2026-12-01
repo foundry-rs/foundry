@@ -14161,6 +14161,53 @@ contract SymbolicIndependentGroups is Test {
 }
 
 #[forgetest_init]
+fn symbolic_charges_each_split_group_query(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_charges_each_split_group_query");
+
+    prj.add_test(
+        "SymbolicSplitGroupBudget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSplitGroupBudget is Test {
+    /// forge-config: default.symbolic.max_solver_queries = 1
+    function checkMixedWordsDiffer(uint256[8] calldata inputs) external pure {
+        uint256[] memory mixed = new uint256[](8);
+        uint256[] memory targets = new uint256[](8);
+        for (uint256 i; i < 8; ++i) {
+            unchecked {
+                mixed[i] = (inputs[i] ^ (inputs[i] >> 17)) * 37;
+            }
+            targets[i] = 123456789 + i * 104729;
+        }
+        // A failing assertion needs eight equalities that share no input.
+        vm.assertNotEq(mixed, targets);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSplitGroupBudget"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkMixedWordsDiffer(uint256[8])");
+    assert_eq!(result["symbolic"]["status"], "incomplete");
+    assert!(
+        result["symbolic"]["incomplete"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("solver query limit exceeded (1)"),
+        "{result}"
+    );
+    let stats = &result["symbolic"]["solver"]["stats"];
+    assert_eq!(stats["solver_queries"], 1);
+    assert!(stats["smt_queries"].as_u64().unwrap() <= 1, "{stats}");
+}
+
+#[forgetest_init]
 fn symbolic_preserves_whole_query_witnesses(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_preserves_whole_query_witnesses");
 

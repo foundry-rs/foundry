@@ -516,8 +516,6 @@ impl SmtLibSubprocessSolver {
         if try_groups && !zero_witness && smt_constraints.len() > 1 {
             let groups = independent_constraint_groups(smt_constraints);
             if groups.len() > 1 {
-                self.reserve_query()?;
-                self.queries += 1;
                 let mut feasibility = Ok(BranchFeasibility::Sat);
                 for group in &groups {
                     match self.is_sat_normalized(
@@ -549,14 +547,13 @@ impl SmtLibSubprocessSolver {
             }
         }
 
+        // Each uncached group of a split conjunction is charged on its own, and so is a repeated
+        // deferral, which only skips the witness search.
+        self.reserve_query()?;
+        self.queries += 1;
         if defer_hard_arith_without_witness && self.deferred_groups.contains(&cache_key) {
             trace!("is_sat: deferring a conjunction deferred before");
             return Ok(BranchFeasibility::NeedsSolver);
-        }
-        // A split conjunction reserves one query for all of its groups.
-        if try_groups {
-            self.reserve_query()?;
-            self.queries += 1;
         }
         let _span = trace_span!(
             "solver_query",
