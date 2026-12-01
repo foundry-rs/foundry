@@ -29,7 +29,7 @@ use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::Client;
+use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
     json::{
         JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
@@ -1371,6 +1371,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Source {
             address,
             directory,
+            overwrite,
             explorer_api_url,
             explorer_url,
             etherscan,
@@ -1383,7 +1384,18 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let metadata = client.contract_source_code(address.parse()?).await?;
             match (directory, flatten) {
                 (Some(dir), false) => {
-                    metadata.source_tree()?.write_to(&dir)?;
+                    let sources = metadata.source_tree()?;
+                    if overwrite {
+                        sources.export_in_place(&dir)?;
+                    } else {
+                        sources.export_missing(&dir).map_err(|err| match err {
+                            ExportError::AlreadyExists(path) => eyre::eyre!(
+                                "{} differs from the verified source; pass --overwrite to replace it",
+                                path.display()
+                            ),
+                            err => err.into(),
+                        })?;
+                    }
                 }
                 (None, false) => sh_println!("{}", metadata.source_code())?,
                 (dir, true) => {
@@ -1481,7 +1493,7 @@ async fn resolve_or(
 /// Validates that `encoded` is a supported EIP-2718 transaction and renders its Tempo T5 payment
 /// lane classification.
 fn format_lane_classification(encoded: &[u8], decode_context: &'static str) -> Result<String> {
-    FoundryTxEnvelope::decode_2718(&mut &encoded[..]).wrap_err(decode_context)?;
+    FoundryTxEnvelope::decode_2718_exact(encoded).wrap_err(decode_context)?;
     let classification = classify_payment_lane(encoded);
     if shell::is_json() {
         Ok(serde_json::to_string_pretty(&classification)?)
@@ -1678,7 +1690,7 @@ fn decode_raw_transaction<N: Network<TxEnvelope: SignerRecoverable + Serialize>>
     tx: &str,
 ) -> Result<serde_json::Value> {
     let tx_hex = hex::decode(tx)?;
-    let tx: N::TxEnvelope = Decodable2718::decode_2718(&mut tx_hex.as_slice())?;
+    let tx: N::TxEnvelope = Decodable2718::decode_2718_exact(&tx_hex)?;
     let mut decoded = if let Ok(signer) = tx.recover_signer() {
         serde_json::to_value(Recovered::new_unchecked(tx, signer))?
     } else {
@@ -2062,5 +2074,27 @@ mod tests {
         let formatted = format_units(&amount, decimals).unwrap();
         let parsed = ParseUnits::parse_units(&formatted, Unit::new(decimals).unwrap()).unwrap();
         assert_eq!(parsed.to_string(), amount, "{formatted} at {decimals} decimals");
+    }
+
+    #[test]
+    fn raw_transaction_decoders_reject_trailing_bytes() {
+        let ethereum_tx = "0x02f8b1018223e48374667184147d0df48301388094dac17f958d2ee523a2206206994597c13d831ec780b844a9059cbb000000000000000000000000594bd0e0c83d619e375459f0f9b85a17cb8391b400000000000000000000000000000000000000000000000000000000295d9980c080a0704a930876b48fc99cbee17597dc6660c82cd4de5d6f4ace58fe0fcf3bbcb942a07c94560ed0850c9b8e9ab5f3c50902113decea95db3a6bac7c76edd11b7138aa";
+        let tempo_tx = "0x76f8cf82a5bf1485059682f018830494e5f85ef85c9420c0000000000000000000007d9cc57068833ea780b84440c10f190000000000000000000000008a871f4189067637cfc4cc1500abd6244bf1df740000000000000000000000000000000000000000000000000000000005f5e100c08082057e80809420c000000000000000000000000000000000000080c0b841eb100c4cbd96903bf9e97968c0982670bb90fc191ee4544c7ff32d44e901dbea3f6fbdd58255051135c2fe1aa81583a270d96009cbe375f4605ef15971273a4f1b";
+
+        assert!(decode_raw_transaction::<FoundryNetwork>(ethereum_tx).is_ok());
+        assert!(decode_raw_transaction::<Ethereum>(ethereum_tx).is_ok());
+        assert!(decode_raw_transaction::<TempoNetwork>(tempo_tx).is_ok());
+
+        let ethereum_trailing = format!("{ethereum_tx}ff");
+        let tempo_trailing = format!("{tempo_tx}ff");
+        assert!(decode_raw_transaction::<FoundryNetwork>(&ethereum_trailing).is_err());
+        assert!(decode_raw_transaction::<Ethereum>(&ethereum_trailing).is_err());
+        assert!(decode_raw_transaction::<FoundryNetwork>(&tempo_trailing).is_err());
+        assert!(decode_raw_transaction::<TempoNetwork>(&tempo_trailing).is_err());
+
+        let mut encoded = hex::decode(ethereum_tx).unwrap();
+        assert!(format_lane_classification(&encoded, "failed to decode raw transaction").is_ok());
+        encoded.push(0xff);
+        assert!(format_lane_classification(&encoded, "failed to decode raw transaction").is_err());
     }
 }

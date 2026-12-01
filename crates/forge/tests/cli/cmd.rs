@@ -4591,6 +4591,84 @@ contract Counter {
 }
 
 #[forgetest]
+fn inspect_colliding_event_and_error_signatures(prj: _, cmd: _) {
+    prj.add_source(
+        "Left.sol",
+        "struct Item { uint256 value; } error Rejected(Item item); error Kept(Item item);",
+    );
+    prj.add_source("Right.sol", "struct Item { address value; } error Rejected(Item item);");
+    prj.add_source(
+        "Log.sol",
+        r#"
+import {Item as Left, Rejected as LeftRejected, Kept as LeftKept} from "./Left.sol";
+import {Item as Right, Rejected as RightRejected} from "./Right.sol";
+
+contract Log {
+    event Changed(Left item);
+    event Changed(Right item);
+    event Changed(Left item, bool flag) anonymous;
+
+    // Both declarations of Kept have the same ABI signature.
+    error Kept(Left item);
+    function keep(Left calldata item, bool flag) external pure {
+        if (flag) revert LeftKept(item);
+        revert Kept(item);
+    }
+
+    function failLeft(Left calldata item) external pure { revert LeftRejected(item); }
+    function failRight(Right calldata item) external pure { revert RightRejected(item); }
+}
+"#,
+    );
+
+    cmd.args(["inspect", "Log", "events", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Changed((uint256))": "0x908a38df9654719ff89ceb0c6269d61e3160e7c35f9c9d3ad039983b5a89093a",
+  "Changed((address))": "0xf3981ea7edd832af4a49ee8157b73c908d0206525a16a84fdd875af448026e8d",
+  "Changed(Item,bool)": null
+}
+"#]]);
+    cmd.forge_fuse().args(["inspect", "Log", "errors", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Rejected((uint256))": "bc178a94",
+  "Rejected((address))": "0ec492f3",
+  "Kept(Item)": "9f6021a0"
+}
+"#]]);
+}
+
+#[forgetest]
+fn inspect_anonymous_event_colliding_with_canonical_signature(prj: _, cmd: _) {
+    prj.add_source("Left.sol", "type Item is address; event Changed(Item value);");
+    prj.add_source("Right.sol", "type Item is uint256; event Changed(Item value);");
+    prj.add_source(
+        "Log.sol",
+        r#"
+import * as Left from "./Left.sol";
+import * as Right from "./Right.sol";
+
+contract Log {
+    event Changed(uint256 value) anonymous;
+
+    function record(address a, uint256 n) external {
+        emit Left.Changed(Left.Item.wrap(a));
+        emit Right.Changed(Right.Item.wrap(n));
+        emit Changed(n);
+    }
+}
+"#,
+    );
+
+    cmd.args(["inspect", "Log", "events", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Changed(address)": "0xeb63daa74e21898ac31061df2ff66f5092827dd7c80827d30613275236af58de",
+  "Changed(uint256)": "0x938d2ee5be9cfb0f7270ee2eff90507e94b37625d9d2b3a61c97d30a4560b829",
+  "Changed(uint256) anonymous": null
+}
+"#]]);
+}
+
+#[forgetest]
 fn inspect_path_only_identifier(prj: _, cmd: _) {
     prj.add_source("Counter.sol", CUSTOM_COUNTER);
 

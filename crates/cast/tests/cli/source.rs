@@ -6,6 +6,9 @@ use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
 use foundry_test_utils::TestCommand;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 // tests that `cast interface` excludes the constructor
 // <https://github.com/alloy-rs/core/issues/555>
 #[casttest]
@@ -382,18 +385,40 @@ async fn source_plain_and_directory(prj: _, cmd: _) {
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let args = [
+    cmd.args([
         "source",
         "0x0000000000000000000000000000000000000001",
         "--explorer-api-url",
         &format!("{url}/api"),
         "--explorer-url",
         &url,
-    ];
-    cmd.args(args).assert_success().stdout_eq(format!("{source}\n"));
+    ])
+    .assert_success()
+    .stdout_eq(format!("{source}\n"));
+
     let directory = prj.root().join("sources");
-    cmd.cast_fuse().args(args).arg("-d").arg(&directory).assert_empty_stdout();
-    assert_eq!(fs::read_to_string(directory.join("Example/Contract.sol")).unwrap(), source);
+    cmd.arg("-d").arg(&directory).assert_empty_stdout();
+    let parent = directory.join("Example");
+    let file = parent.join("Contract.sol");
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    #[cfg(unix)]
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    cmd.assert_success().stdout_eq("").stderr_eq("");
+
+    let edited = "// local edits\n";
+    fs::write(&file, edited).unwrap();
+    cmd.assert_failure().stdout_eq("").stderr_eq(
+        format!(
+            "Error: {} differs from the verified source; pass --overwrite to replace it\n",
+            file.display()
+        )
+        .raw(),
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    cmd.arg("--overwrite").assert_empty_stdout();
+    #[cfg(unix)]
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
     server.abort();
 }
 

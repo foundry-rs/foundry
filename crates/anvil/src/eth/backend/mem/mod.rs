@@ -56,7 +56,7 @@ use crate::{
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
     mem::{
-        inspector::{AnvilInspector, FrameGuard, InspectorTxConfig},
+        inspector::{AnvilInspector, InspectorTxConfig},
         storage::{BlockchainStorage, InMemoryBlockStates, MinedBlockOutcome},
     },
 };
@@ -4565,7 +4565,7 @@ impl<N: Network> Backend<N> {
             let executed = self.replay_envelope_with_inspector_ref_and_context(
                 &cache_db,
                 &evm_env,
-                &mut FrameGuard::new(&mut inspector),
+                &mut inspector,
                 &target_tx,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
@@ -8777,7 +8777,7 @@ where
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
                     &evm_env,
-                    &mut FrameGuard::new(&mut inspector),
+                    &mut inspector,
                     &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
@@ -8870,13 +8870,18 @@ where
                             Err(e) => Err(RpcError::invalid_params(e.to_string()).into()),
                         };
                     }
-                    GethDebugBuiltInTracerType::NoopTracer
-                    | GethDebugBuiltInTracerType::MuxTracer
+                    GethDebugBuiltInTracerType::NoopTracer => {}
+                    GethDebugBuiltInTracerType::MuxTracer
                     | GethDebugBuiltInTracerType::Erc7562Tracer
                     | GethDebugBuiltInTracerType::FlatCallTracer
-                    | GethDebugBuiltInTracerType::StateGasTracer => {}
+                    | GethDebugBuiltInTracerType::StateGasTracer => {
+                        return Err(RpcError::invalid_params("unsupported tracer type").into());
+                    }
                 },
-                GethDebugTracerType::JsTracer(_code) => {}
+                #[cfg(not(feature = "js-tracer"))]
+                GethDebugTracerType::JsTracer(_) => return Err(js_tracer_unsupported()),
+                #[cfg(feature = "js-tracer")]
+                GethDebugTracerType::JsTracer(_) => {}
             }
 
             return Ok(NoopFrame::default().into());
@@ -11613,9 +11618,6 @@ pub fn prove_storage(
 
 /// Builds an account and storage proof from one fixed local account set.
 fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) -> AccountProof {
-    let default = DbAccount::default();
-    let account = db.get(&address).unwrap_or(&default);
-
     let mut builder = HashBuilder::default()
         .with_proof_retainer(ProofRetainer::new(vec![Nibbles::unpack(keccak256(address))]));
 
@@ -11627,6 +11629,23 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
 
     let proof =
         builder.take_proof_nodes().into_nodes_sorted().into_iter().map(|(_, v)| v).collect();
+
+    // An account that is not in the state trie has zero code and storage hashes, and its storage
+    // entries have empty proofs.
+    let Some(account) =
+        db.get(&address).filter(|account| account.account_state != AccountState::NotExisting)
+    else {
+        return AccountProof {
+            address,
+            account_proof: proof,
+            storage_proof: keys
+                .iter()
+                .map(|&key| StorageProof { key: JsonStorageKey::Hash(key), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+    };
+
     let (storage_hash, storage_proofs) = prove_storage(&account.storage, keys);
 
     AccountProof {
@@ -11930,11 +11949,11 @@ mod tests {
     use crate::{
         NodeConfig,
         config::ForkTransactionReplay,
-        eth::backend::db::{BlockchainDb, BlockchainDbMeta, DatabaseError},
+        eth::backend::db::{BlockchainDb, BlockchainDbMeta, DatabaseError, DbAccount},
         spawn,
     };
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
-    use alloy_primitives::{Address, B256, Bytes, U256};
+    use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
     use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
     use alloy_serde::WithOtherFields;
@@ -12753,5 +12772,25 @@ mod tests {
             panic!("expected the original AnyRequest error");
         };
         assert!(Arc::ptr_eq(&source, &error));
+    }
+
+    // A cached account that is known not to exist is absent from the trie, so it gets the same
+    // exclusion proof as an uncached one and zero hashes.
+    #[test]
+    fn prove_account_treats_not_existing_as_absent() {
+        let address = Address::random();
+        let mut db = AddressMap::default();
+        db.insert(Address::random(), DbAccount::default());
+        let uncached = super::prove_account(&db, address, &[B256::ZERO]);
+
+        let mut not_existing = DbAccount::new_not_existing();
+        not_existing.storage.insert(U256::ZERO, U256::ONE);
+        db.insert(address, not_existing);
+        let proof = super::prove_account(&db, address, &[B256::ZERO]);
+
+        assert_eq!(proof, uncached);
+        assert_eq!((proof.code_hash, proof.storage_hash), (B256::ZERO, B256::ZERO));
+        assert_eq!(proof.storage_proof[0].value, U256::ZERO);
+        assert!(proof.storage_proof[0].proof.is_empty());
     }
 }
