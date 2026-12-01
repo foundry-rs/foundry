@@ -14658,3 +14658,110 @@ contract WholeQueryWitnesses {
     assert_eq!(hash["symbolic"]["status"], "fail_counterexample");
     assert_eq!(hash["symbolic"]["replay"]["status"], "confirmed");
 }
+
+// Uniswap V2's `UniswapV2Router02._addLiquidity` quotes `amountBOptimal = a * rB / rA` and, when
+// that exceeds the desired B, quotes `amountAOptimal = b * rA / rB` and asserts it fits the desired
+// A. The two strict quotient facts contradict for nonzero reserves, even if the products wrap, so
+// the router's assert holds without the solver. Asserting the second quote without the first fails,
+// and so does quoting with a mismatched reserve.
+#[forgetest_init]
+fn symbolic_proves_crossed_liquidity_quotes(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_crossed_liquidity_quotes");
+    prj.add_test(
+        "SymbolicCrossedLiquidityQuotes.t.sol",
+        r#"
+contract SymbolicCrossedLiquidityQuotes {
+    function checkAddLiquidity(uint112 aDesired, uint112 bDesired, uint112 rA, uint112 rB)
+        public
+        pure
+    {
+        require(rA != 0 && rB != 0);
+        uint256 bOptimal = uint256(aDesired) * rB / rA;
+        if (bOptimal > bDesired) {
+            uint256 aOptimal = uint256(bDesired) * rA / rB;
+            assert(aOptimal <= aDesired);
+        }
+    }
+
+    function checkWrappingQuotes(uint256 aDesired, uint256 bDesired, uint256 rA, uint256 rB)
+        public
+        pure
+    {
+        require(rA != 0 && rB != 0);
+        unchecked {
+            if (aDesired * rB / rA > bDesired) {
+                assert(bDesired * rA / rB <= aDesired);
+            }
+        }
+    }
+
+    function checkWithoutFirstQuote(uint112 aDesired, uint112 bDesired, uint112 rA, uint112 rB)
+        public
+        pure
+    {
+        require(rA != 0 && rB != 0);
+        assert(uint256(bDesired) * rA / rB <= aDesired);
+    }
+
+    function checkMismatchedReserve(
+        uint112 aDesired,
+        uint112 bDesired,
+        uint112 rA,
+        uint112 rB,
+        uint112 rC
+    ) public pure {
+        require(rA != 0 && rB != 0 && rC != 0);
+        uint256 bOptimal = uint256(aDesired) * rB / rA;
+        if (bOptimal > bDesired) {
+            uint256 aOptimal = uint256(bDesired) * rC / rB;
+            assert(aOptimal <= aDesired);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicCrossedLiquidityQuotes",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkAddLiquidity(uint112,uint112,uint112,uint112)",
+            "checkWrappingQuotes(uint256,uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkWithoutFirstQuote(uint112,uint112,uint112,uint112)",
+            "checkMismatchedReserve(uint112,uint112,uint112,uint112,uint112)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
