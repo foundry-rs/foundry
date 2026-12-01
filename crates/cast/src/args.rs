@@ -1611,17 +1611,16 @@ fn parse_unit(unit: &str) -> Result<Unit> {
 ///
 /// [`ParseUnits::parse_units`] reads input without digits, such as `""`, `.` or `-`, as zero, and
 /// drops fraction digits beyond `unit` before validating them, so `1.x` with 0 decimals reads as 1
-/// and `1.é` with 1 decimal panics.
+/// and `1.é` with 1 decimal panics. It also counts `_` as a fraction digit, so `1.5_` with 2
+/// decimals reads as 15 instead of 150. Underscores are therefore removed first.
 fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
-    let digits = value.strip_prefix('-').unwrap_or(value).replacen('.', "", 1);
-    if let Some(c) = digits.chars().find(|&c| !c.is_ascii_digit() && c != '_') {
+    let value = value.replace('_', "");
+    let digits = value.strip_prefix('-').unwrap_or(&value).replacen('.', "", 1);
+    if let Some(c) = digits.chars().find(|c| !c.is_ascii_digit()) {
         eyre::bail!("invalid digit: {c}");
     }
-    eyre::ensure!(
-        digits.bytes().any(|b| b.is_ascii_digit()),
-        "cannot parse integer from empty string"
-    );
-    Ok(ParseUnits::parse_units(value, unit)?)
+    eyre::ensure!(!digits.is_empty(), "cannot parse integer from empty string");
+    Ok(ParseUnits::parse_units(&value, unit)?)
 }
 
 fn trim_empty_fraction(mut formatted: String) -> String {
@@ -2087,6 +2086,8 @@ mod tests {
         assert_eq!(parse_units("abc", Unit::ETHER).unwrap_err().to_string(), "invalid digit: a");
         assert_eq!(parse_units(".5", Unit::new(1).unwrap()).unwrap().to_string(), "5");
         assert_eq!(parse_units("1_000", Unit::new(0).unwrap()).unwrap().to_string(), "1000");
+        assert_eq!(parse_units("1.5_", Unit::new(2).unwrap()).unwrap().to_string(), "150");
+        assert_eq!(parse_units("1._5", Unit::new(1).unwrap()).unwrap().to_string(), "15");
     }
 
     #[ephyra::test(tests = 256)]
