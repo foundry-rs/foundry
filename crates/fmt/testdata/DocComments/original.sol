@@ -101,6 +101,7 @@ function withALongNameThatWillCauseCommentWrap() public {
             /** after break */ a;
         c = 1; /** trailing */
         for (uint256 i; i < a; i++) /** loop */ a--;
+        unchecked { /** u */ a++; }
         g( // args
             /** first */ a, a);
         return /** ret */ a;

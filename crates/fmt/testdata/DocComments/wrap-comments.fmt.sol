@@ -158,6 +158,13 @@ contract HelloWorld {
         {
             a--;
         }
+        unchecked {
+            /**
+             * u
+             */
+
+            a++;
+        }
         g( // args
             /**
              * first

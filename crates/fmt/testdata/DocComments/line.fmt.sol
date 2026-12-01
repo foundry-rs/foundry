@@ -103,6 +103,10 @@ contract HelloWorld {
         for (uint256 i; i < a; i++) /** loop */ {
             a--;
         }
+        unchecked {
+            /// u
+            a++;
+        }
         g( // args
             /// first
             a,
