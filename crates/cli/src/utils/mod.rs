@@ -225,16 +225,6 @@ pub fn parse_ether_value(value: &str) -> Result<U256> {
     })
 }
 
-/// Returns whether `s` is a number without digits, such as `""`, `0x` or `_`, which `ruint`'s
-/// `FromStr` reads as zero (<https://github.com/alloy-rs/ruint/issues/348>).
-pub fn is_empty_number(s: &str) -> bool {
-    let digits = ["0x", "0X", "0o", "0O", "0b", "0B"]
-        .iter()
-        .find_map(|prefix| s.strip_prefix(prefix))
-        .unwrap_or(s);
-    digits.bytes().all(|b| b == b'_')
-}
-
 /// Parses a `ruint` integer such as [`U256`], rejecting input without digits instead of reading it
 /// as zero.
 pub fn parse_uint<T>(s: &str) -> Result<T>

@@ -1127,6 +1127,7 @@ pub struct Config {
     /// deployer accounts to it. Write it as a decimal or hexadecimal string, such as
     /// `"0xffffffffffffffffffffffff"`; TOML integers are rejected. The `--initial-balance` flag
     /// overrides it.
+    #[serde(deserialize_with = "crate::deserialize_u256")]
     pub initial_balance: U256,
     /// The `block.number` value during local EVM execution.
     ///
@@ -7003,6 +7004,74 @@ mod tests {
             assert_eq!(config.symbolic.storage_layout, SymbolicStorageLayout::Generic);
             assert!(config.symbolic.dump_smt);
 
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rejects_numbers_without_digits() {
+        let keys = [
+            "initial_balance",
+            "block_number",
+            "block_timestamp",
+            "fuzz.seed",
+            "fuzz.dictionary_weight",
+        ];
+        let expected = "cannot parse integer from empty string";
+        for key in keys {
+            // An empty env var is ignored, so only the other values reach the deserializer there.
+            for value in ["", "0x", "0X", "0b", "0x_", "_"] {
+                figment::Jail::expect_with(|jail| {
+                    jail.create_file(
+                        "foundry.toml",
+                        &format!("[profile.default]\n{key} = {value:?}"),
+                    )?;
+                    let err = Config::load().unwrap_err().to_string();
+                    assert!(err.contains(expected), "{key} = {value:?}: {err}");
+                    if !value.is_empty() {
+                        jail.create_file("foundry.toml", "")?;
+                        jail.set_env(
+                            format!("FOUNDRY_{}", key.replace('.', "_").to_uppercase()),
+                            value,
+                        );
+                        let err = Config::load().unwrap_err().to_string();
+                        assert!(err.contains(expected), "env {key} = {value:?}: {err}");
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                initial_balance = "1_000"
+                block_number = 16
+                block_timestamp = "0x10"
+
+                [profile.default.fuzz]
+                seed = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                dictionary_weight = 10
+            "#,
+            )?;
+            let config = Config::load().unwrap();
+            assert_eq!(config.initial_balance, U256::from(1000));
+            assert_eq!(config.block_number, U256::from(16));
+            assert_eq!(config.block_timestamp, U256::from(16));
+            assert_eq!(config.fuzz.seed, Some(U256::MAX));
+            assert_eq!(config.fuzz.dictionary.dictionary_weight, 10);
+
+            jail.set_env("FOUNDRY_INITIAL_BALANCE", "0x10");
+            jail.set_env("FOUNDRY_BLOCK_NUMBER", "1_0");
+            jail.set_env("FOUNDRY_FUZZ_SEED", "0");
+            jail.set_env("FOUNDRY_FUZZ_DICTIONARY_WEIGHT", "0x20");
+            let config = Config::load().unwrap();
+            assert_eq!(config.initial_balance, U256::from(16));
+            assert_eq!(config.block_number, U256::from(10));
+            assert_eq!(config.fuzz.seed, Some(U256::ZERO));
+            assert_eq!(config.fuzz.dictionary.dictionary_weight, 32);
             Ok(())
         });
     }
