@@ -179,7 +179,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
-            print_scalar(ParseUnits::parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
+            print_scalar(parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
@@ -258,7 +258,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let value = stdin::unwrap_line(value)?;
             let unit = Unit::new(unit).ok_or_else(|| eyre::eyre!("invalid unit"))?;
 
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FormatUnits { value, unit }) => {
             print_scalar(format_units(&stdin::unwrap_line(value)?, unit)?)?;
@@ -270,7 +270,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Conversion(ConversionSubcommand::ToWei { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
             let unit = parse_unit(&unit).wrap_err("could not parse units")?;
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromRlp { value, as_int }) => {
             let bytes = hex::decode(stdin::unwrap_line(value)?).wrap_err("Could not decode hex")?;
@@ -1619,6 +1619,22 @@ fn parse_unit(unit: &str) -> Result<Unit> {
     Ok(unit.parse()?)
 }
 
+/// Parses a decimal amount in `unit`.
+///
+/// [`ParseUnits::parse_units`] reads input without digits, such as `""`, `.` or `-`, as zero, and
+/// drops fraction digits beyond `unit` before validating them, so `1.x` with 0 decimals reads as 1
+/// and `1.é` with 1 decimal panics. It also counts `_` as a fraction digit, so `1.5_` with 2
+/// decimals reads as 15 instead of 150. Underscores are therefore removed first.
+fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
+    let value = value.replace('_', "");
+    let digits = value.strip_prefix('-').unwrap_or(&value).replacen('.', "", 1);
+    if let Some(c) = digits.chars().find(|c| !c.is_ascii_digit()) {
+        eyre::bail!("invalid digit: {c}");
+    }
+    eyre::ensure!(!digits.is_empty(), "cannot parse integer from empty string");
+    Ok(ParseUnits::parse_units(&value, unit)?)
+}
+
 fn trim_empty_fraction(mut formatted: String) -> String {
     if let Some(dot) = formatted.find('.')
         && formatted[dot + 1..].bytes().all(|digit| digit == b'0')
@@ -2061,6 +2077,29 @@ mod tests {
         // Too few arguments never mention flags, even when one starts with `--`.
         assert_eq!(hint(2, &["--packed"]), "encode length mismatch");
         assert_eq!(hint(1, &[]), "encode length mismatch");
+    }
+
+    #[test]
+    fn parse_units_rejects_empty_digits() {
+        for s in ["", ".", "_", "-", "-_", ".x"] {
+            assert!(parse_units(s, Unit::new(0).unwrap()).is_err(), "{s:?}");
+        }
+        for (s, decimals, c) in
+            [("1.x", 0, 'x'), ("1.0000001x", 6, 'x'), ("1.2.3", 0, '.'), ("1.é", 1, 'é')]
+        {
+            assert_eq!(
+                parse_units(s, Unit::new(decimals).unwrap()).unwrap_err().to_string(),
+                format!("invalid digit: {c}"),
+                "{s:?}"
+            );
+        }
+        assert_eq!(parse_units("-1.5", Unit::new(1).unwrap()).unwrap().to_string(), "-15");
+        assert_eq!(parse_units("1.99", Unit::new(1).unwrap()).unwrap().to_string(), "19");
+        assert_eq!(parse_units("abc", Unit::ETHER).unwrap_err().to_string(), "invalid digit: a");
+        assert_eq!(parse_units(".5", Unit::new(1).unwrap()).unwrap().to_string(), "5");
+        assert_eq!(parse_units("1_000", Unit::new(0).unwrap()).unwrap().to_string(), "1000");
+        assert_eq!(parse_units("1.5_", Unit::new(2).unwrap()).unwrap().to_string(), "150");
+        assert_eq!(parse_units("1._5", Unit::new(1).unwrap()).unwrap().to_string(), "15");
     }
 
     #[ephyra::test(tests = 256)]
