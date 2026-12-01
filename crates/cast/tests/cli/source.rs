@@ -272,13 +272,23 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
     // The explorer returns the same deployment transaction for both addresses.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let indexed =
+        HashMap::<_, _>::from_iter([(parent, parent_init.clone()), (child, child_init.clone())]);
     let app = Router::new().route(
         "/api",
-        get(move |Query(query): Query<HashMap<String, String>>| async move {
-            Json(json!({ "status": "1", "message": "OK", "result": [{
-                "contractAddress": query["contractaddresses"], "contractCreator": sender,
-                "txHash": tx_hash,
-            }] }))
+        get(move |Query(query): Query<HashMap<String, String>>| {
+            assert_eq!(query["action"], "getcontractcreation");
+            assert_eq!(query["module"], "contract");
+            let address = query["contractaddresses"].parse::<Address>().unwrap();
+            let mut record = json!({
+                "contractAddress": address, "contractCreator": sender, "txHash": tx_hash,
+            });
+            if query.contains_key("indexed") {
+                record["creationBytecode"] = json!(indexed[&address]);
+            } else if address == child {
+                record["creationBytecode"] = json!("0x");
+            }
+            async move { Json(json!({ "status": "1", "message": "OK", "result": [record] })) }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -298,7 +308,7 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
         "receipt unavailable",
     )
     .await;
-    let deposit = json!({
+    let mut deposit = json!({
         "type": "0x7e", "sourceHash": B256::ZERO, "hash": tx_hash, "from": sender,
         "to": null, "nonce": "0x1", "input": parent_init,
     });
@@ -320,7 +330,15 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
             .await;
     let untraced =
         spawn_rpc_proxy_method_not_found_before(pruned, "trace_transaction", usize::MAX).await;
-    let (direct_deposit, _) =
+    let (direct_deposit, _) = spawn_rpc_proxy_canned_method(
+        untraced.clone(),
+        "eth_getTransactionByHash",
+        deposit.clone(),
+    )
+    .await;
+    // Without the stored receipt op-geth reports zero and omits depositReceiptVersion.
+    deposit["nonce"] = json!("0x0");
+    let (pruned_deposit, _) =
         spawn_rpc_proxy_canned_method(untraced.clone(), "eth_getTransactionByHash", deposit).await;
     for (address, init, rpc) in [
         (parent, &parent_init, direct_deposit),
@@ -329,6 +347,28 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
     ] {
         prj.cast_command()
             .args(["creation-code", &address.to_string(), "--rpc-url", &rpc])
+            .assert_success()
+            .stdout_eq(format!("{init}\n"));
+    }
+    // With no address-specific bytecode or trace, the parent input cannot identify the child.
+    prj.cast_command()
+        .args(["creation-code", &child.to_string(), "--rpc-url", &pruned_deposit])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(format!(
+            "Error: Could not fetch traces for transaction {tx_hash}: server returned an error response: error code -32601: method not found\n"
+        ));
+
+    fs::write(
+        prj.config(),
+        format!(
+            "[etherscan]\nlocal = {{ key = 'test', chain = 31337, url = '{url}?indexed=1' }}\n"
+        ),
+    )
+    .unwrap();
+    for (address, init) in [(parent, parent_init), (child, child_init)] {
+        prj.cast_command()
+            .args(["creation-code", &address.to_string(), "--rpc-url", &pruned_deposit])
             .assert_success()
             .stdout_eq(format!("{init}\n"));
     }

@@ -8,12 +8,16 @@ use alloy_provider::{Provider, ext::TraceApi};
 use alloy_rpc_types::trace::parity::{Action, CreateAction, CreateOutput, TraceOutput};
 use clap::Parser;
 use eyre::{OptionExt, Result, eyre};
+use foundry_block_explorers::{
+    ResponseData, contract::ContractCreationData, errors::EtherscanError,
+};
 use foundry_cli::{
     opts::{EtherscanOpts, RpcOpts},
     utils::{self, LoadConfig, fetch_abi_from_etherscan},
 };
 use foundry_common::SYSTEM_TRANSACTION_TYPE;
-use foundry_config::Config;
+use foundry_config::{Config, ResolvedEtherscanConfig};
+use serde::Deserialize;
 
 foundry_config::impl_figment_convert!(CreationCodeArgs, etherscan, rpc);
 
@@ -160,18 +164,24 @@ pub(crate) fn constructor_args_offset(constructor: &Constructor, bytecode: &[u8]
     Ok(offset)
 }
 
-/// Connects to the configured RPC, pins `config.chain` to it, and fetches the creation code of
-/// `contract` using its Etherscan creation transaction.
+/// Fetches the init code indexed for `contract`, or resolves it from its creation transaction.
 pub(crate) async fn fetch_creation_code(config: &mut Config, contract: Address) -> Result<Bytes> {
     let provider = utils::get_provider(config)?;
     let chain = provider.get_chain_id().await?.into();
     config.chain = Some(chain);
 
-    let client = config
+    let explorer = config
         .get_etherscan_config_with_chain(Some(chain))?
-        .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?
-        .into_client_with_no_proxy(config.eth_rpc_no_proxy)?;
-    let creation_tx_hash = client.contract_creation_data(contract).await?.transaction_hash;
+        .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?;
+    let creation = fetch_explorer_creation(explorer, config.eth_rpc_no_proxy, contract).await?;
+    if let Some(code) =
+        creation.creation_bytecode.as_str().and_then(|hex| hex.parse::<Bytes>().ok())
+        && !code.is_empty()
+    {
+        return Ok(code);
+    }
+
+    let creation_tx_hash = creation.data.transaction_hash;
     if let Some(tx) = provider.get_transaction_by_hash(creation_tx_hash).await?
         && tx.is_create()
     {
@@ -225,6 +235,58 @@ fn op_deposit_create_address(tx: &AnyRpcTransaction) -> Option<Address> {
         return None;
     }
     Some(tx.from().create(nonce.to()))
+}
+
+/// The address-specific init code is optional on Etherscan-compatible explorers.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExplorerCreation {
+    #[serde(flatten)]
+    data: ContractCreationData,
+    #[serde(default)]
+    creation_bytecode: serde_json::Value,
+}
+
+/// Reads the bytecode and transaction hash from the same getcontractcreation response.
+async fn fetch_explorer_creation(
+    explorer: ResolvedEtherscanConfig,
+    no_proxy: bool,
+    contract: Address,
+) -> Result<ExplorerCreation, EtherscanError> {
+    let mut client = reqwest::Client::builder();
+    if no_proxy {
+        client = client.no_proxy();
+    }
+    let mut request = client
+        .build()?
+        .get(explorer.api_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .query(&[("module", "contract"), ("action", "getcontractcreation")])
+        .query(&[("contractaddresses", contract)]);
+    if !explorer.key.is_empty() {
+        request = request.query(&[("apikey", explorer.key)]);
+    }
+    let response = request
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<ResponseData<Vec<ExplorerCreation>>>()
+        .await?;
+    match response {
+        ResponseData::Success(response) if response.status == "1" => response
+            .result
+            .into_iter()
+            .find(|record| record.data.contract_address == contract)
+            .ok_or(EtherscanError::ContractNotFound(contract)),
+        ResponseData::Success(response) => Err(EtherscanError::ErrorResponse {
+            status: response.status,
+            message: response.message,
+            result: None,
+        }),
+        ResponseData::Error { status, message, result } => {
+            Err(EtherscanError::ErrorResponse { status, message, result })
+        }
+    }
 }
 
 #[cfg(test)]
