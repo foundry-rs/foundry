@@ -15,21 +15,26 @@ use alloy_consensus::{
 use alloy_dyn_abi::{DynSolType, DynSolValue, ErrorExt, EventExt, Specifier};
 use alloy_eips::{Encodable2718, eip7702::SignedAuthorization};
 use alloy_ens::{NameOrAddress, ProviderEnsExt, namehash};
+use alloy_json_rpc::Response;
 use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
     eip191_hash_message, hex, keccak256,
-    utils::{ParseUnits, Unit},
+    utils::{ParseUnits, Unit, UnitsError},
 };
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::BlockId;
+use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use foundry_block_explorers::Client;
 use foundry_cli::{
-    json::{print_json_object, print_json_value_or_scalar, print_list, print_scalar, print_tokens},
+    json::{
+        JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
+        print_scalar, print_tokens,
+    },
     opts::RpcOpts,
     utils::{self, LoadConfig},
 };
@@ -44,7 +49,7 @@ use foundry_common::{
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
-    provider::{ProviderBuilder, RetryProvider},
+    provider::{ProviderBuilder, RetryProvider, rpc_failure},
     selectors::{
         ParsedSignatures, SelectorImportData, SelectorKind, decode_calldata, decode_event_topic,
         decode_function_selector, decode_selectors, import_selectors, parse_signatures,
@@ -54,6 +59,7 @@ use foundry_common::{
     tempo::{NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, classify_payment_lane},
 };
 use foundry_config::Chain;
+use foundry_evm::backend::rpc_failure_in;
 use foundry_evm_networks::NetworkVariant;
 use foundry_primitives::{FoundryNetwork, FoundryTxEnvelope};
 use rayon::prelude::*;
@@ -120,7 +126,14 @@ pub fn run() -> Result<()> {
     for warning in warnings {
         let _ = foundry_common::sh_warn!("{warning}");
     }
-    args.global.tokio_runtime().block_on(run_command(args))
+    args.global.tokio_runtime().block_on(async {
+        match run_command(args).await {
+            Err(err) if shell::is_json() && err.downcast_ref::<JsonError>().is_none() => {
+                Err(json_failure(err).await.into())
+            }
+            result => result,
+        }
+    })
 }
 
 /// Setup the global logger and other utilities.
@@ -166,7 +179,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
-            print_scalar(parse_units(&value, Unit::from_str(&decimals)?)?.to_string())?;
+            print_scalar(parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
@@ -198,6 +211,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 itertools::Either::Right(data.iter().map(String::as_str))
             };
             let out = values.map(strip_0x).collect::<String>();
+            eyre::ensure!(hex::check_raw(&out), "invalid hex data: {out}");
             print_scalar(format!("0x{out}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromBin) => {
@@ -210,6 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
                 s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
             };
+            eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
@@ -236,7 +251,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 .as_uint()
                 .wrap_err("Could not convert to uint")?
                 .0;
-            let unit = unit.parse().wrap_err("could not parse units")?;
+            let unit = parse_unit(&unit).wrap_err("could not parse units")?;
             print_scalar(trim_empty_fraction(ParseUnits::U256(value).format_units(unit)))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ParseUnits { value, unit }) => {
@@ -250,11 +265,11 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromWei { value, unit }) => {
             let value = NumberWithBase::parse_int(&stdin::unwrap_line(value)?, None)?;
-            print_scalar(format_signed_units(value, unit.parse()?))?;
+            print_scalar(format_signed_units(value, parse_unit(&unit)?))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToWei { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
-            let unit = unit.parse().wrap_err("could not parse units")?;
+            let unit = parse_unit(&unit).wrap_err("could not parse units")?;
             print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromRlp { value, as_int }) => {
@@ -1582,6 +1597,16 @@ fn format_signed_units(value: NumberWithBase, unit: Unit) -> String {
     format!("-{}", ParseUnits::U256(magnitude).format_units(unit))
 }
 
+/// Parses a unit name or a number of decimals.
+///
+/// [`Unit`]'s `FromStr` reads a number without digits, such as `""`, `0x` or `_`, as 0 decimals.
+fn parse_unit(unit: &str) -> Result<Unit> {
+    if utils::is_empty_number(unit) {
+        return Err(UnitsError::InvalidUnit(unit.to_string()).into());
+    }
+    Ok(unit.parse()?)
+}
+
 fn trim_empty_fraction(mut formatted: String) -> String {
     if let Some(dot) = formatted.find('.')
         && formatted[dot + 1..].bytes().all(|digit| digit == b'0')
@@ -1678,14 +1703,14 @@ fn get_selector(signature: &str, optimize: usize) -> Result<(String, String)> {
     if optimize > 4 {
         eyre::bail!("number of leading zeroes must not be greater than 4");
     }
+    let func = get_func(signature)?;
     if optimize == 0 {
-        let selector = get_func(signature)?.selector();
+        let selector = func.selector();
         return Ok((selector.to_string(), String::from(signature)));
     }
-    let Some((name, params)) = signature.split_once('(') else {
-        eyre::bail!("invalid function signature");
-    };
 
+    let signature = func.signature();
+    let (name, params) = signature.split_at(func.name.len());
     find_optimized_selector(name, params, optimize, 0)
 }
 
@@ -1706,7 +1731,7 @@ fn find_optimized_selector(
         .find_map_any(|offset| {
             let mut nonce = first_nonce.checked_add(offset)?;
             while nonce < u32::MAX && !found.load(Ordering::Relaxed) {
-                let input = format!("{name}{nonce}({params}");
+                let input = format!("{name}{nonce}{params}");
                 let selector = &keccak256(input.as_bytes())[..4];
                 if selector.iter().take_while(|&&byte| byte == 0).count() == optimize {
                     found.store(true, Ordering::Relaxed);
@@ -1801,10 +1826,123 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
     }
 }
 
+/// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a
+/// revert, `rpc.error` or `rpc.transport` when another RPC request failed, and `cast.error`
+/// otherwise, followed by its causes as `cast.error.context`.
+async fn json_failure(err: eyre::Report) -> JsonError {
+    let mut errors = err
+        .chain()
+        .map(|e| JsonMessage::error("cast.error.context", e.to_string()))
+        .collect::<Vec<_>>();
+    let transport = transport_error(&err);
+    let (code, details) = match transport.and_then(rpc_revert_data) {
+        Some(data) => {
+            let mut details = serde_json::json!({});
+            if let Some(data) = data {
+                details["data"] = serde_json::json!(data);
+                // Offline, this finds the custom errors that `cast` decoded for this command.
+                if let Some(reason) = crate::tx::decode_revert(&data, true).await {
+                    details["reason"] = reason.into();
+                }
+            }
+            ("cast.revert", Some(details))
+        }
+        None => match rpc_failure_in(err.as_ref()).or_else(|| rpc_failure(transport?)) {
+            Some(rpc) => (rpc.kind(), Some(serde_json::json!(rpc))),
+            None => ("cast.error", None),
+        },
+    };
+    errors[0].code = code.to_string();
+    errors[0].details = details;
+    JsonError { data: serde_json::Value::Null, errors }
+}
+
+/// Returns the innermost transport error in `err`'s chain, which is the cause, as in `rpc_failure`.
+fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
+    err.chain()
+        .filter_map(|e| match (e.downcast_ref(), e.downcast_ref()) {
+            // These wrappers are transparent, so the source chain skips the transport error.
+            (Some(alloy_contract::Error::TransportError(error)), _)
+            | (_, Some(PendingTransactionError::TransportError(error))) => Some(error),
+            _ => e.downcast_ref::<TransportError>(),
+        })
+        .last()
+}
+
+/// Returns whether a node reported a revert in answer to an RPC request, with its revert data
+/// when known.
+fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
+    // An HTTP error response can still carry the JSON-RPC error.
+    let response;
+    let payload = match error.as_error_resp() {
+        Some(payload) => payload,
+        None => {
+            let body = &error.as_transport_err()?.as_http_error()?.body;
+            response =
+                serde_json::Deserializer::from_str(body).into_iter::<Response>().next()?.ok()?;
+            response.payload.as_error()?
+        }
+    };
+    // A request error means the call never ran, even when it echoes a method like `evm_revert`.
+    if matches!(payload.code, -32700 | -32600 | -32601 | -32602)
+        || (payload.code != 3 && !payload.message.to_lowercase().contains("revert"))
+    {
+        return None;
+    }
+    // `as_revert_data` needs "revert" in the message, which a code 3 error may not have.
+    let data = payload
+        .as_revert_data()
+        .or_else(|| serde_json::from_str(payload.data.as_ref()?.get()).ok());
+    // Ganache reports a sent transaction's hash where the revert data would be.
+    let hash = payload
+        .try_data_as::<serde_json::Value>()
+        .and_then(Result::ok)
+        .and_then(|data| data.get("hash")?.as_str()?.parse::<Bytes>().ok());
+    Some(data.filter(|data| Some(data) != hash.as_ref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_json_rpc::ErrorPayload;
     use alloy_sol_types::{EventTopic, sol_data};
+    use alloy_transport::TransportErrorKind;
+
+    #[test]
+    fn rpc_revert_data_skips_request_errors_and_reads_http_bodies() {
+        // Geth echoes an unsupported method's name, which can mention a revert.
+        let not_found = serde_json::from_str::<ErrorPayload>(
+            r#"{"code":-32601,"message":"the method evm_revert does not exist/is not available"}"#,
+        )
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(not_found)), None);
+
+        let hash = format!("0x{}", "ab".repeat(32));
+        let ganache = serde_json::from_str::<ErrorPayload>(&format!(
+            r#"{{"code":-32000,"message":"VM Exception while processing transaction: revert nope","data":{{"hash":"{hash}","result":"{hash}","reason":"nope"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(ganache)), Some(None));
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x1234"}}"#;
+        let http = TransportErrorKind::http_error(500, body.to_string());
+        assert_eq!(rpc_revert_data(&http), Some(Some(Bytes::from_static(&[0x12, 0x34]))));
+    }
+
+    #[test]
+    fn parse_unit_rejects_empty_digits() {
+        for s in ["", "0x", "_"] {
+            assert_eq!(
+                parse_unit(s).unwrap_err().to_string(),
+                format!("{s:?} is not a valid unit")
+            );
+        }
+        for (s, decimals) in
+            [("0", 0), ("18", 18), ("0x12", 18), ("1_8", 18), ("gwei", 9), ("ETH", 18)]
+        {
+            assert_eq!(parse_unit(s).unwrap().get(), decimals, "{s:?}");
+        }
+    }
 
     #[test]
     fn optimized_selector_search_terminates_without_a_match() {
@@ -1812,9 +1950,19 @@ mod tests {
         // report that instead of wrapping the nonce around and starting over.
         // Use two threads so one lane overflows instead of reaching u32::MAX exactly.
         let err = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
-            find_optimized_selector("transfer", "address,uint256)", 4, u32::MAX - 1000).unwrap_err()
+            find_optimized_selector("transfer", "(address,uint256)", 4, u32::MAX - 1000)
+                .unwrap_err()
         });
         assert_eq!(err.to_string(), "No selector found");
+    }
+
+    #[test]
+    fn optimized_selector_round_trips() {
+        for signature in ["quote(uint)", "quote(uint256 amount)"] {
+            let (selector, optimized) = get_selector(signature, 1).unwrap();
+            assert_eq!(get_selector(&optimized, 0).unwrap().0, selector, "{optimized}");
+            assert!(selector.starts_with("0x00"));
+        }
     }
 
     /// Compares [`super::encode_event_topic`] against alloy's static [`EventTopic`]
