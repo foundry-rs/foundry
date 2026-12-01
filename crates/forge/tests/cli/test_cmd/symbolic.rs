@@ -11586,7 +11586,8 @@ contract SymbolicPayoutShare {
 // as in Synthetix v3's `Position.getPnl`, stays non-negative for a long when the price rises and
 // non-positive when it falls: signed ranges show the checked multiplication cannot overflow and fix
 // the sign of the price move from the asserted order. A gain or a loss may round to zero, a long
-// loses on a fall and a short on a rise, and a wider size can overflow, checked or not.
+// loses on a fall and a short on a rise, and a wider size can overflow, checked or not. Unsigned
+// order fixes the sign of a difference only between non-negative words, not mixed-sign ones.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_signed_position_pnl");
@@ -11654,6 +11655,20 @@ contract SymbolicSignedPnl {
             assert(size * (int256(uint256(price)) - int256(uint256(lastPrice))) >= 0);
         }
     }
+
+    function checkMixedSignShiftAtMostZero(int128 a, int128 b) public pure {
+        require(uint256(int256(a)) <= uint256(int256(b)));
+        unchecked {
+            assert(int256(a) - int256(b) <= 0);
+        }
+    }
+
+    function checkMixedSignShiftAtLeastZero(int128 a, int128 b) public pure {
+        require(uint256(int256(b)) <= uint256(int256(a)));
+        unchecked {
+            assert(int256(a) - int256(b) >= 0);
+        }
+    }
 }
 "#,
     );
@@ -11683,6 +11698,8 @@ contract SymbolicSignedPnl {
             "checkShortGainsOnRise(int128,uint128,uint128)",
             "checkUncheckedFullSize(int256,uint128,uint128)",
             "checkCheckedWideSizeOverflows(int136,int128)",
+            "checkMixedSignShiftAtMostZero(int128,int128)",
+            "checkMixedSignShiftAtLeastZero(int128,int128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -13157,7 +13174,7 @@ contract SymbolicFeeOnRemainder {
 // written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
 // reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
 // The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
-// product fits.
+// product fits; Solmate's says nothing of another product sharing one factor.
 // Products by a power of two, built as shifts, order as products.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
@@ -13624,6 +13641,11 @@ contract FullPrecisionMulDivTest {
         assert(high(x, y) == 0 && x == 0);
     }
 
+    function proveSolmateGuardKeepsOtherHighWord(uint256 x, uint256 y, uint256 z) external pure {
+        if (y == 0 || x > type(uint256).max / y) return;
+        assert(high(x, z) == 0);
+    }
+
     function proveShiftedFactorQuotientMonotone(uint256 x1, uint256 x2, uint256 d) external pure {
         if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
         assert((x1 << 96) / d <= (x2 << 96) / d);
@@ -13745,6 +13767,7 @@ contract FullPrecisionMulDivTest {
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
             ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
+            ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
