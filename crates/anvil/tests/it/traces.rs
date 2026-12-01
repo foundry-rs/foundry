@@ -6,6 +6,7 @@ use crate::{
     utils::http_provider_with_signer,
 };
 use alloy_eips::BlockId;
+use alloy_genesis::Genesis;
 use alloy_network::{AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{
     Address, B256, Bytes, U256, address, bytes,
@@ -3865,6 +3866,84 @@ async fn test_debug_trace_genesis_block_errors() {
                 .is_empty()
         );
     }
+}
+
+// The genesis block is identified from the stored chain, even when the configured genesis number
+// differs from the height in the genesis file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_init_genesis_with_genesis_number() {
+    let genesis: Genesis = serde_json::from_value(json!({
+        "config": {
+            "chainId": 31337,
+            "homesteadBlock": 0,
+            "eip150Block": 0,
+            "eip155Block": 0,
+            "eip158Block": 0,
+            "byzantiumBlock": 0,
+            "constantinopleBlock": 0,
+            "petersburgBlock": 0,
+            "istanbulBlock": 0,
+            "berlinBlock": 0,
+            "londonBlock": 0,
+        },
+        "gasLimit": "0x1c9c380",
+        "difficulty": "0x0",
+        "alloc": {},
+        "number": "0x0",
+    }))
+    .unwrap();
+    let (api, handle) =
+        spawn(NodeConfig::test().with_genesis(Some(genesis)).with_genesis_block_number(Some(1u64)))
+            .await;
+    let provider = handle.http_provider();
+
+    let genesis = api.backend.get_block(BlockId::number(0)).unwrap();
+    let error = provider
+        .raw_request::<_, Value>("debug_traceBlockByHash".into(), (genesis.header.hash_slow(),))
+        .await
+        .unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "genesis is not traceable");
+
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let from = accounts[0].address();
+    let to = accounts[1].address();
+    let tx = TransactionRequest::default().to(to).value(U256::from(1000)).from(from);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let traces =
+        provider.debug_trace_block_by_hash(receipt.block_hash.unwrap(), Default::default()).await;
+    let traces = traces.unwrap();
+    assert_eq!(traces.len(), 1);
+    assert!(matches!(traces[0], TraceResult::Success { .. }));
+}
+
+// `pending` builds on top of the head, so it stays traceable on a fresh node whose head is the
+// genesis block.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_pending_block_at_startup() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let traces = provider
+        .raw_request::<_, Value>("debug_traceBlockByNumber".into(), ("pending",))
+        .await
+        .unwrap();
+    assert_eq!(traces, json!([]));
+
+    let error = provider
+        .raw_request::<_, Value>("debug_traceBlockByNumber".into(), ("latest",))
+        .await
+        .unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "genesis is not traceable");
 }
 
 #[tokio::test(flavor = "multi_thread")]

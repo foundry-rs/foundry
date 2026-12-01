@@ -8583,6 +8583,14 @@ where
         block_number: BlockNumber,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
+        // `pending` resolves to the head, which on a fresh node is the untraceable genesis block.
+        // The pending block builds on top of it, so keep returning the empty genesis traces.
+        if block_number.is_pending() {
+            let storage = self.blockchain.storage.read();
+            if storage.best_hash == storage.genesis_hash {
+                return Ok(Vec::new());
+            }
+        }
         let number = self.convert_block_number(Some(block_number));
 
         if let Some(block) = self.get_block(BlockId::number(number)) {
@@ -8602,7 +8610,8 @@ where
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         // Like geth, the genesis block cannot be traced, as it has no parent state to replay from.
-        if !self.is_fork() && block.header.number == self.genesis_number() {
+        // A forked chain stores no local genesis block, so this only matches a local genesis.
+        if block.header.hash_slow() == self.blockchain.storage.read().genesis_hash {
             return Err(BlockchainError::RpcError(RpcError {
                 code: ErrorCode::ServerError(-32000),
                 message: "genesis is not traceable".into(),
