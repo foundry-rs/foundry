@@ -171,14 +171,18 @@ pub(crate) async fn fetch_creation_code(config: &mut Config, contract: Address) 
         .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?
         .into_client_with_no_proxy(config.eth_rpc_no_proxy)?;
     let creation_tx_hash = client.contract_creation_data(contract).await?.transaction_hash;
-    if let Some(tx) = provider.get_transaction_by_hash(creation_tx_hash).await? {
+    if let Some(tx) = provider.get_transaction_by_hash(creation_tx_hash).await?
+        && tx.is_create()
+    {
         // Ethereum CREATE addresses can be derived even after the receipt has been pruned.
         let address = if let Some(envelope) = tx.as_envelope() {
-            envelope.is_create().then(|| tx.from().create(envelope.nonce()))
+            Some(tx.from().create(envelope.nonce()))
         } else {
             provider
                 .get_transaction_receipt(creation_tx_hash)
-                .await?
+                .await
+                .ok()
+                .flatten()
                 .filter(|receipt| receipt.to.is_none())
                 .and_then(|receipt| receipt.contract_address)
         };

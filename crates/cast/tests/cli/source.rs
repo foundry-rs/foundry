@@ -4,7 +4,10 @@ use super::*;
 use alloy_primitives::{bytes, map::HashMap};
 use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
-use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_canned_method};
+use foundry_test_utils::{
+    TestCommand,
+    rpc::{spawn_rpc_proxy_canned_method, spawn_rpc_proxy_method_error},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -285,6 +288,27 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
     .unwrap();
 
     let endpoint = handle.http_endpoint();
+    // A deposit to a factory skips the receipt. A creation deposit can fall back to its trace.
+    let receipt_method = "eth_getTransactionReceipt";
+    let no_receipt = spawn_rpc_proxy_method_error(
+        endpoint.clone(),
+        receipt_method,
+        -32000,
+        "receipt unavailable",
+    )
+    .await;
+    for (to, expected_receipts) in [(Some(parent), 0), (None, 1)] {
+        let tx = json!({ "type": "0x7e", "hash": tx_hash, "from": sender, "to": to });
+        let (rpc, _) =
+            spawn_rpc_proxy_canned_method(no_receipt.clone(), "eth_getTransactionByHash", tx).await;
+        let (rpc, receipts) = spawn_rpc_proxy_recording_method(rpc, receipt_method).await;
+        prj.cast_command()
+            .args(["creation-code", &child.to_string(), "--rpc-url", &rpc])
+            .assert_success()
+            .stdout_eq(format!("{child_init}\n"));
+        assert_eq!(receipts.lock().unwrap().len(), expected_receipts);
+    }
+
     let (pruned, _) =
         spawn_rpc_proxy_canned_method(endpoint.clone(), "eth_getTransactionReceipt", json!(null))
             .await;
