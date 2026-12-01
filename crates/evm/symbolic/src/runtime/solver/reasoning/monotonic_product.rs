@@ -6,20 +6,36 @@ type LessOrEqualFacts<'a> = HashSet<(&'a SymExpr, &'a SymExpr)>;
 type PositiveFacts<'a> = HashSet<&'a SymExpr>;
 type ZeroFacts<'a> = HashSet<&'a SymExpr>;
 
+/// The power of two `1 << n` for each shift amount `n` of a query, keyed by the amount.
+type ShiftPowers = HashMap<SymExpr, SymExpr>;
+
 #[derive(Default)]
 struct OrderFacts<'a> {
     less_than: LessThanFacts<'a>,
     less_or_equal: LessOrEqualFacts<'a>,
     positive: PositiveFacts<'a>,
     zero: ZeroFacts<'a>,
+    powers: Option<&'a ShiftPowers>,
     /// `expr_less_or_equal` results under these facts and the bounds of the same constraints.
     /// Shared subterms would otherwise make the search take exponential time.
     less_or_equal_results: RefCell<HashMap<(SymExpr, SymExpr), bool>>,
 }
 
+impl<'a> OrderFacts<'a> {
+    /// Returns `1 << n` for the shift amount `n`.
+    fn power(&self, shift: &SymExpr) -> Option<&'a SymExpr> {
+        self.powers?.get(shift)
+    }
+}
+
 /// Returns whether normalized monotonic product facts make constraints unsatisfiable.
-pub(crate) fn product_monotonic_unsat_normalized(constraints: &[SymBoolExpr]) -> bool {
-    let facts = order_facts(constraints.iter());
+pub(crate) fn product_monotonic_unsat_normalized(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+) -> bool {
+    let powers = shift_powers(cx, constraints);
+    let mut facts = order_facts(constraints.iter());
+    facts.powers = Some(&powers);
     let bounds = ConstraintContext::new(constraints);
 
     constraints.iter().any(|constraint| {
@@ -162,6 +178,26 @@ fn collect_order_facts<'a>(expr: &'a SymBoolExpr, facts: &mut OrderFacts<'a>) {
     }
 }
 
+/// Returns `1 << n` for each left shift amount `n` of the constraints.
+fn shift_powers(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> ShiftPowers {
+    let mut shifts = HashSet::<SymExpr>::default();
+    for constraint in constraints {
+        let _ = constraint.visit_exprs::<()>(&mut |expr| {
+            if let SymExprKind::BinOp(SymBinOp::Shl, _, shift) = expr.kind() {
+                shifts.insert(shift.clone());
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    shifts
+        .into_iter()
+        .map(|shift| {
+            let power = shift_power(cx, &shift);
+            (shift, power)
+        })
+        .collect()
+}
+
 /// Returns a strict comparison that contradicts `right <= left`.
 fn reversed_strict_comparison(expr: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr)> {
     match expr.kind() {
@@ -294,8 +330,45 @@ fn expr_less_or_equal<'a>(
     }
     // A pair still being searched counts as unproven, which only declines.
     facts.less_or_equal_results.borrow_mut().insert(key.clone(), false);
+    let result = expr_less_or_equal_uncached(left, right, facts, bounds);
+    facts.less_or_equal_results.borrow_mut().insert(key, result);
+    result
+}
 
-    let result = match (left.kind(), right.kind()) {
+fn expr_less_or_equal_uncached<'a>(
+    left: &'a SymExpr,
+    right: &'a SymExpr,
+    facts: &OrderFacts<'a>,
+    bounds: &ConstraintContext,
+) -> bool {
+    if let Some((left_a, left_b)) = product_operands(left, facts)
+        && let Some((right_a, right_b)) = product_operands(right, facts)
+    {
+        // A failed bounded proof falls through: later branches can still order non-wrapping
+        // products.
+        if bounds.mul_cannot_overflow_256(left_a, left_b)
+            && bounds.mul_cannot_overflow_256(right_a, right_b)
+            && product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds)
+        {
+            return true;
+        }
+        // Equal high words order the full products by their low words.
+        if facts.less_or_equal.iter().any(|(small, large)| {
+            is_mul_high_of(small, right_a, right_b) && is_mul_high_of(large, left_a, left_b)
+        }) {
+            return wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds);
+        }
+        // Equal full products have equal low words, such as `q * d` and `x * y` for the quotient
+        // `q` of `x * y / d` with no remainder.
+        if is_quotient_product(left_a, left_b, right_a, right_b, bounds)
+            || is_quotient_product(right_a, right_b, left_a, left_b, bounds)
+        {
+            return wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
+                && wide_product_less_or_equal(right_a, right_b, left_a, left_b, facts, bounds);
+        }
+    }
+
+    match (left.kind(), right.kind()) {
         (
             SymExprKind::BinOp(SymBinOp::UDiv, left_num, left_den),
             SymExprKind::BinOp(SymBinOp::UDiv, right_num, right_den),
@@ -364,36 +437,14 @@ fn expr_less_or_equal<'a>(
         {
             true
         }
-        // A failed bounded proof falls through: later arms can still order non-wrapping products.
-        (
-            SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
-            SymExprKind::BinOp(SymBinOp::Mul, right_a, right_b),
-        ) if bounds.mul_cannot_overflow_256(left_a, left_b)
-            && bounds.mul_cannot_overflow_256(right_a, right_b)
-            && product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds) =>
+        // `q * d <= n` once `q <= n / d`, as when Synthetix's `notifyRewardAmount` checks
+        // `rewardRate <= balance / duration`: `q * d <= (n / d) * d <= n`, so the product cannot
+        // wrap either, and a zero `d` makes it zero.
+        (SymExprKind::BinOp(SymBinOp::Mul, a, b), _)
+            if asserted_below_quotient(a, b, right, facts)
+                || asserted_below_quotient(b, a, right, facts) =>
         {
             true
-        }
-        // Equal high words order the full products by their low words.
-        (
-            SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
-            SymExprKind::BinOp(SymBinOp::Mul, right_a, right_b),
-        ) if facts.less_or_equal.iter().any(|(small, large)| {
-            is_mul_high_of(small, right_a, right_b) && is_mul_high_of(large, left_a, left_b)
-        }) =>
-        {
-            wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
-        }
-        // Equal full products have equal low words, such as `q * d` and `x * y` for the quotient
-        // `q` of `x * y / d` with no remainder.
-        (
-            SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
-            SymExprKind::BinOp(SymBinOp::Mul, right_a, right_b),
-        ) if is_quotient_product(left_a, left_b, right_a, right_b, bounds)
-            || is_quotient_product(right_a, right_b, left_a, left_b, bounds) =>
-        {
-            wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
-                && wide_product_less_or_equal(right_a, right_b, left_a, left_b, facts, bounds)
         }
         (
             SymExprKind::BinOp(SymBinOp::MulHigh, left_a, left_b),
@@ -436,9 +487,7 @@ fn expr_less_or_equal<'a>(
             rounded_quotients_ordered(upper, lower, facts, bounds)
         }
         _ => false,
-    };
-    facts.less_or_equal_results.borrow_mut().insert(key, result);
-    result
+    }
 }
 
 /// Rounding of `x * y / d` over the integers, where every rounding of `x * y / 0` is zero as in
@@ -644,6 +693,20 @@ fn product_quotient_fits(
     facts.less_than.iter().any(|(high, bound)| *bound == denominator && is_mul_high_of(high, x, y))
 }
 
+/// Returns whether the facts assert `x <= numerator / y`.
+fn asserted_below_quotient(
+    x: &SymExpr,
+    y: &SymExpr,
+    numerator: &SymExpr,
+    facts: &OrderFacts<'_>,
+) -> bool {
+    facts.less_or_equal.iter().any(|(small, large)| {
+        *small == x
+            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::UDiv, n, d)
+                if n == numerator && d == y)
+    })
+}
+
 /// Returns whether `a * b` is `q * d` for a quotient `q` of `x * y / d`, where `(x, y)` are the
 /// factors of the other product.
 fn is_quotient_product(
@@ -763,6 +826,20 @@ fn mul_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
     match expr.kind() {
         SymExprKind::BinOp(SymBinOp::Mul, left, right) => Some((left, right)),
         _ => None,
+    }
+}
+
+/// Returns the factors of a low word: of `a * b`, and of `x << n`, which is `x * 2**n`.
+fn product_operands<'a>(
+    expr: &'a SymExpr,
+    facts: &OrderFacts<'a>,
+) -> Option<(&'a SymExpr, &'a SymExpr)> {
+    match expr.kind() {
+        SymExprKind::BinOp(SymBinOp::Mul, left, right) => Some((left, right)),
+        _ => {
+            let (value, shift) = shifted_operands(expr)?;
+            Some((value, facts.power(shift)?))
+        }
     }
 }
 

@@ -77,13 +77,7 @@ pub(crate) fn hard_arith_fallback_model(
     }
     let mut constants = constants.into_iter().collect::<Vec<_>>();
     constants.sort_unstable();
-    let vars = hard_arith_search_vars(cx, &vars, constraints)?;
-
-    let candidates = vars
-        .iter()
-        .map(|var| fallback_candidates_for_var(var, constraints, &constants))
-        .collect::<Option<Vec<_>>>()?;
-    let searched_vars = vars.iter().copied().collect::<SymbolicVars>();
+    let selected = hard_arith_search_vars(cx, &vars, constraints)?;
     let constraint_vars = constraints
         .iter()
         .map(|constraint| {
@@ -92,17 +86,37 @@ pub(crate) fn hard_arith_fallback_model(
             vars
         })
         .collect::<Vec<_>>();
-    let mut model = SymbolicModel::default();
-    let mut assignments = 0usize;
-    let search = FallbackSearch {
-        constraints,
-        constraint_vars: &constraint_vars,
-        searched_vars: &searched_vars,
-        vars: &vars,
-        candidates: &candidates,
-        max_assignments: HARD_ARITH_FALLBACK_MAX_ASSIGNMENTS,
+    let search = |vars: &[Symbol], max_assignments: usize| {
+        let candidates = vars
+            .iter()
+            .map(|var| fallback_candidates_for_var(var, constraints, &constants))
+            .collect::<Option<Vec<_>>>()?;
+        let searched_vars = vars.iter().copied().collect::<SymbolicVars>();
+        let mut model = SymbolicModel::default();
+        let mut assignments = 0usize;
+        FallbackSearch {
+            constraints,
+            constraint_vars: &constraint_vars,
+            searched_vars: &searched_vars,
+            vars,
+            candidates: &candidates,
+            max_assignments,
+        }
+        .model(0, &mut model, &mut assignments)
+        .ok()
     };
-    search.model(0, &mut model, &mut assignments).ok()
+    if let Some(model) = search(&selected, HARD_ARITH_FALLBACK_MAX_ASSIGNMENTS) {
+        return Some(model);
+    }
+    // A narrow selection leaves its other variables to constructive completion, which can pin
+    // them to a single value: in a TWAP guard's revert branch `m * (t2 - t1) < c2 - c1`, searching
+    // `m`, `t1` and `t2` completes `c1 == c2`, so no candidate works. Retry the wide selection
+    // once, under a smaller budget, since a miss here usually means the branch is infeasible.
+    let wide = fallback_search_vars(cx, &vars, constraints, HARD_ARITH_FALLBACK_MAX_VARS);
+    if wide.len() <= HARD_ARITH_FALLBACK_MAX_VARS && wide != selected {
+        return search(&wide, HARD_ARITH_FALLBACK_RETRY_MAX_ASSIGNMENTS);
+    }
+    None
 }
 
 // Constructive checked-multiply modeling is optional. Bound repeated support scans to keep a miss
@@ -368,7 +382,8 @@ fn checked_mul_guard_operands(condition: &SymBoolExpr) -> Option<(SymExpr, SymEx
 ///
 /// A selection within `HARD_ARITH_DEFER_MAX_VARS` is preferred because it leaves variables bound by
 /// support constraints to constructive completion; the search widens to
-/// `HARD_ARITH_FALLBACK_MAX_VARS` only when no such selection fits.
+/// `HARD_ARITH_FALLBACK_MAX_VARS` when no such selection fits, and `hard_arith_fallback_model`
+/// retries the wide selection once after a miss.
 fn hard_arith_search_vars(
     cx: &SymCx,
     vars: &SymbolicVars,

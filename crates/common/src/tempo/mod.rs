@@ -212,8 +212,14 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
             if value.is_empty() {
                 eyre::bail!("env:// sponsor signer requires an environment variable name");
             }
-            let private_key = std::env::var(value)
-                .wrap_err_with(|| format!("{value} environment variable is required"))?;
+            let private_key = std::env::var(value).map_err(|err| match err {
+                std::env::VarError::NotPresent => {
+                    eyre::eyre!("environment variable named by env:// is not set")
+                }
+                std::env::VarError::NotUnicode(_) => {
+                    eyre::eyre!("environment variable named by env:// is not valid Unicode")
+                }
+            })?;
             foundry_wallets::utils::create_private_key_signer(&private_key)
         }
         "private-key" => {
@@ -261,8 +267,14 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
             );
         }
         _ => {
+            // Only name the scheme; the value itself may be a key.
+            let scheme = if spec.contains("://") {
+                format!("scheme `{scheme}://`")
+            } else {
+                "value without a scheme".to_string()
+            };
             eyre::bail!(
-                "unsupported Tempo sponsor signer `{spec}`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo sponsor signer {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
             );
         }
     }
