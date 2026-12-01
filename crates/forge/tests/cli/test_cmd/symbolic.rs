@@ -13923,6 +13923,99 @@ contract SymbolicRoundedUpTest {
     }
 }
 
+// A positive multiplier does not shrink an amount: `x <= x * y` for `y >= 1` once the factor
+// ranges rule out wrapping, as for Ampleforth's gons, Uniswap V2's `kLast` over `uint112` reserves,
+// and Compound III's principal times its index. A Q96 shift is the product with `2**96`. A
+// possibly zero multiplier and a full-width product or shift that wraps all fail.
+#[forgetest_init]
+fn symbolic_proves_product_at_least_factor(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_product_at_least_factor");
+    prj.add_test(
+        "SymbolicProductLowerBound.t.sol",
+        r#"
+contract SymbolicProductLowerBound {
+    function checkGons(uint128 value, uint128 gonsPerFragment) public pure {
+        require(gonsPerFragment > 0);
+        uint256 gonValue = uint256(value) * gonsPerFragment;
+        assert(gonValue >= value);
+    }
+
+    function checkKAboveReserve(uint112 reserve0, uint112 reserve1) public pure {
+        require(reserve1 > 0);
+        uint256 k = uint256(reserve0) * reserve1;
+        assert(k >= reserve0);
+    }
+
+    function checkPrincipalTimesIndex(uint104 principal, uint64 index) public pure {
+        require(index >= 1);
+        assert(uint256(principal) * index >= principal);
+    }
+
+    function checkQ96Shift(uint160 value) public pure {
+        assert(uint256(value) << 96 >= value);
+    }
+
+    function checkWrappingShift(uint256 value) public pure {
+        assert(value << 96 >= value);
+    }
+
+    function checkZeroMultiplier(uint112 reserve0, uint112 reserve1) public pure {
+        uint256 k = uint256(reserve0) * reserve1;
+        assert(k >= reserve0);
+    }
+
+    function checkWrappingProduct(uint256 value, uint256 multiplier) public pure {
+        require(multiplier > 0);
+        unchecked {
+            assert(value * multiplier >= value);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicProductLowerBound"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkGons(uint128,uint128)",
+            "checkKAboveReserve(uint112,uint112)",
+            "checkPrincipalTimesIndex(uint104,uint64)",
+            "checkQ96Shift(uint160)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkZeroMultiplier(uint112,uint112)",
+            "checkWrappingProduct(uint256,uint256)",
+            "checkWrappingShift(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 #[forgetest_init]
 fn symbolic_proves_checked_mul_of_symbolic_quotient(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_checked_mul_of_symbolic_quotient");
