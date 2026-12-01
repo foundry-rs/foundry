@@ -11585,8 +11585,10 @@ contract SymbolicPayoutShare {
 // A perpetuals position's profit and loss, `size * (price - lastPrice) / UNIT` in checked `int256`
 // as in Synthetix v3's `Position.getPnl`, stays non-negative for a long when the price rises and
 // non-positive when it falls: signed ranges show the checked multiplication cannot overflow and fix
-// the sign of the price move from the asserted order. A gain or a loss may round to zero, a long
-// loses on a fall and a short on a rise, and a wider size can overflow, checked or not.
+// the sign of the price move from the asserted order. Adding it to the margin, `margin + pnl`
+// compares with `margin` as `pnl` compares with zero once the signed sum cannot overflow. A gain or
+// a loss may round to zero, a long loses on a fall and a short on a rise, a non-negative margin
+// plus a non-negative gain can overflow unchecked, and a wider size can overflow, checked or not.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_signed_position_pnl");
@@ -11625,6 +11627,53 @@ contract SymbolicSignedPnl {
     {
         require(size > 0 && price >= lastPrice);
         assert(pnl(size, lastPrice, price) > 0);
+    }
+
+    function checkMarginGrowsOnRise(uint128 margin, int128 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(size > 0 && price >= lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(size, lastPrice, price);
+        assert(remaining >= int256(uint256(margin)));
+    }
+
+    function checkMarginShrinksOnFall(uint128 margin, uint64 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(price < lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(int128(uint128(size)), lastPrice, price);
+        assert(remaining <= int256(uint256(margin)));
+    }
+
+    function checkMarginStrictlyGrowsOnRise(
+        uint128 margin,
+        int128 size,
+        uint128 lastPrice,
+        uint128 price
+    ) public pure {
+        require(size > 0 && price >= lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(size, lastPrice, price);
+        assert(remaining > int256(uint256(margin)));
+    }
+
+    function checkMarginGrowsOnFall(uint128 margin, int128 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(size > 0 && price < lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(size, lastPrice, price);
+        assert(remaining >= int256(uint256(margin)));
+    }
+
+    function checkUncheckedMarginOverflows(int256 margin, int256 gain) public pure {
+        require(margin >= 0 && gain >= 0);
+        int256 remaining;
+        unchecked {
+            remaining = margin + gain;
+        }
+        assert(remaining >= margin);
     }
 
     function checkLongGainsOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
@@ -11669,6 +11718,8 @@ contract SymbolicSignedPnl {
         for signature in [
             "checkLongGainsOnRise(int128,uint128,uint128)",
             "checkLongLosesOnFall(int128,uint128,uint128)",
+            "checkMarginGrowsOnRise(uint128,int128,uint128,uint128)",
+            "checkMarginShrinksOnFall(uint128,uint64,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -11680,6 +11731,9 @@ contract SymbolicSignedPnl {
             "checkLongStrictlyGainsOnRise(int128,uint128,uint128)",
             "checkLongStrictlyLosesOnFall(int128,uint128,uint128)",
             "checkLongGainsOnFall(int128,uint128,uint128)",
+            "checkMarginStrictlyGrowsOnRise(uint128,int128,uint128,uint128)",
+            "checkMarginGrowsOnFall(uint128,int128,uint128,uint128)",
+            "checkUncheckedMarginOverflows(int256,int256)",
             "checkShortGainsOnRise(int128,uint128,uint128)",
             "checkUncheckedFullSize(int256,uint128,uint128)",
             "checkCheckedWideSizeOverflows(int136,int128)",
