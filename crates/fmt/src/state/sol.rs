@@ -148,7 +148,7 @@ impl<'ast> State<'_, 'ast> {
         );
 
         if self.print_span_if_disabled(span) {
-            if !self.print_trailing_comment(span.hi(), None) {
+            if !self.print_trailing_comment(span.hi(), None) && !self.is_bol_or_only_ind() {
                 self.print_sep(Separator::Hardbreak);
             }
             return;

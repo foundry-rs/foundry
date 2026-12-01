@@ -3151,7 +3151,12 @@ fn store_unscoped_and_transfer_keys(cmd: &mut TestCommand, tempo_home: &Path, rp
         .args(["--rpc-url", rpc])
         .assert_success();
     write_accounts_store(tempo_home, 31337);
+    store_transfer_key(cmd, tempo_home, rpc)
+}
 
+/// Imports a key for `ADDR1` limited to PathUSD transfers with a pending authorization. Returns
+/// the key's address.
+fn store_transfer_key(cmd: &mut TestCommand, tempo_home: &Path, rpc: &str) -> String {
     let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x34)).unwrap();
     let key_address = key.address().to_string();
     let scope = format!("{PATH_USD_ADDRESS}:transfer");
@@ -3277,4 +3282,53 @@ async fn unlocked_sponsor_hash_matches_unlocked_send_with_scoped_store_key(cmd: 
         Some(accounts::ADDR3.to_lowercase()),
         "unexpected receipt: {receipt}"
     );
+}
+
+/// A batch selects an account's only access key from its calls when that key is call-scoped.
+#[casttest]
+async fn batch_commands_select_scoped_store_key_by_calls(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let key = store_transfer_key(&mut cmd, tempo_home.path(), &rpc);
+    let transfer = batch_send_transfer_call(&path_usd);
+    let sender = ["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc];
+    let unsignable = format!(
+        "Tempo Accounts has no locally signable access key for account {} on chain 31337\n",
+        accounts::ADDR1
+    );
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["batch-mktx", "--call", &transfer]).args(sender).assert_success();
+
+    // The node signs an `--ethsign` transaction, so it cannot use a key selected by its calls.
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["batch-mktx", "--call", &transfer, "--ethsign"])
+        .args(sender)
+        .assert_failure()
+        .stderr_eq(format!("Error: {unsignable}"));
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let receipt = cmd
+        .args(["batch-send", "--call", &transfer])
+        .args(sender)
+        .arg("--json")
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(signing_key(&rpc, &receipt).await.to_string(), key);
+
+    let approve = format!("{path_usd}::approve(address,uint256):{},1", accounts::ADDR3);
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["batch-send", "--call", &transfer, "--call", &approve])
+        .args(sender)
+        .assert_failure()
+        .stderr_eq(format!(
+            "Building batch transaction with 2 call(s)...\nError: local usage error: {unsignable}"
+        ));
 }
