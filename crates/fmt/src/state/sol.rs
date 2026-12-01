@@ -2637,6 +2637,22 @@ impl<'ast> State<'_, 'ast> {
     ) {
         if !self.handle_span(cond.span.until(then.span), true) {
             self.print_if_cond("if", cond, then.span.lo());
+            // The condition leaves the cursor past the start of the body. When only whitespace
+            // follows `)`, move the cursor back after it so the separator below checks that
+            // whitespace, not the first byte of a disabled line inside the body. Skip it when `)`
+            // is disabled, or when the body starts a disabled line it does not end with.
+            let body_lo = then.span.lo();
+            if self.cursor.enabled
+                && let Some(gap) = self.snippet(Span::new(cond.span.hi(), body_lo))
+                && gap.trim() == ")"
+                && let Some(close) = gap.find(')')
+                && let close = cond.span.hi() + BytePos(close as u32)
+                && !self.inline_config.is_disabled(Span::new(close, close + BytePos(1)))
+                && (!self.inline_config.is_disabled(Span::new(body_lo, body_lo + BytePos(1)))
+                    || self.inline_config.is_disabled(then.span))
+            {
+                self.cursor.pos = close + BytePos(1);
+            }
             // if empty block without comments, ensure braces are inlined
             if let ast::StmtKind::Block(block) = &then.kind
                 && block.is_empty()
