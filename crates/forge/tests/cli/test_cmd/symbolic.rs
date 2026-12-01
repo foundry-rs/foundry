@@ -14662,8 +14662,10 @@ contract WholeQueryWitnesses {
 // Morpho Blue's `_accrueInterest` adds the interest to the total supply and then converts the fee
 // `interest * fee / WAD` against `totalSupplyAssets - feeAmount`. With `fee <= MAX_FEE` the fee is
 // at most the interest, so that base is at least the old total without the solver. A fee above
-// `WAD` fails, and so do a fee taken from other interest than was added and a wrapped total. A
-// comparison of an addend with such a difference must not supply the bound that decides it.
+// `WAD` fails, and so do a fee taken from other interest than was added, a wrapped total, a strict
+// bound that zero interest breaks, and the same bound against the interest instead of the old
+// total. A comparison of an addend with such a difference must not supply the bound that decides
+// it.
 #[forgetest_init]
 fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_fee_from_accrued_interest");
@@ -14719,6 +14721,23 @@ contract SymbolicFeeFromAccruedInterest {
         require(feeAmount <= total);
         assert(total - feeAmount >= totalSupplyAssets);
     }
+
+    function checkFeeBaseStrict(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount > totalSupplyAssets);
+    }
+
+    function checkFeeBaseAgainstInterest(uint128 totalSupplyAssets, uint128 interest, uint64 fee)
+        public
+        pure
+    {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= interest);
+    }
 }
 "#,
     );
@@ -14747,6 +14766,8 @@ contract SymbolicFeeFromAccruedInterest {
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
         for signature in [
             "checkFeeAboveWad(uint128,uint128,uint64)",
+            "checkFeeBaseAgainstInterest(uint128,uint128,uint64)",
+            "checkFeeBaseStrict(uint128,uint128,uint64)",
             "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
             "checkWrappedTotal(uint256,uint128,uint64)",
         ] {
