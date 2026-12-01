@@ -13269,6 +13269,8 @@ contract SymbolicFeeOnRemainder {
 // The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
 // product fits.
 // Products by a power of two, built as shifts, order as products.
+// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
+// still wraps.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -13466,6 +13468,27 @@ library FixedPointMathLib {
                 revert(0x1c, 0x04)
             }
             z := div(z, d)
+        }
+    }
+
+    function fullMulDivUnchecked(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            let mm := mulmod(x, y, not(0))
+            let p1 := sub(mm, add(z, lt(mm, z)))
+            let t := and(d, sub(0, d))
+            let r := mulmod(x, y, d)
+            d := div(d, t)
+            let inv := xor(2, mul(3, d))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            z := mul(
+                or(mul(sub(p1, gt(r, z)), add(div(sub(0, t), t), 1)), div(sub(z, r), t)),
+                mul(sub(2, mul(d, inv)), inv)
+            )
         }
     }
 }
@@ -13744,6 +13767,25 @@ contract FullPrecisionMulDivTest {
         assert((x1 << 96) / d >= (x2 << 96) / d);
     }
 
+    function proveOzConstantIdentityFloor(uint256 x) external pure {
+        assertFloor(Math.mulDiv(x, 1e18, 1e18), x, 1e18, 1e18);
+    }
+
+    function proveSoladyUncheckedBpsFloor(uint256 x, uint256 y) external pure {
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 10_000), x, y, 10_000);
+    }
+
+    function proveSoladyUncheckedOddFloor(uint256 x, uint256 y) external pure {
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 3), x, y, 3);
+    }
+
+    function proveSoladyUncheckedOddMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 3) <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 3)
+        );
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -13822,6 +13864,9 @@ contract FullPrecisionMulDivTest {
             ("proveSoladyMulDivPow2DenominatorFits", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZero", "uint256,uint256"),
             ("proveShiftedFactorQuotientMonotone", "uint256,uint256,uint256"),
+            ("proveOzConstantIdentityFloor", "uint256"),
+            ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -13856,6 +13901,7 @@ contract FullPrecisionMulDivTest {
             ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(

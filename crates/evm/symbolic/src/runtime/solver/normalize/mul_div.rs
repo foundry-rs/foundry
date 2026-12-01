@@ -33,13 +33,15 @@ pub(super) fn mul_high_operands<'a>(
 
 /// Returns `(a, b, d)` when `expr` is the 512-by-256-bit `mulDiv(a, b, d)` quotient.
 ///
-/// For any `d != 0` the algorithm computes `floor(a * b / d)` modulo `2**256`. The rewrite is
-/// still applied only under the library's own `mul_high(a, b) < d` check, where the quotient fits
-/// a word and the truncation never matters.
+/// For any `d != 0` the algorithm computes `floor(a * b / d)` modulo `2**256`, which is `mul_div`.
+/// The library's own `mul_high(a, b) < d` check only keeps the quotient from being truncated.
 pub(super) fn full_mul_div_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr, &SymExpr)> {
     let SymExprKind::BinOp(SymBinOp::Mul, left, right) = expr.kind() else {
         return None;
     };
+    if let Some(inverse) = right.as_const() {
+        return constant_shifted_product_operands(left, inverse);
+    }
     [(left, right), (right, left)].into_iter().find_map(|(shifted, inverse)| {
         let odd = newton_inverse_operand(inverse)?;
         let (denominator, twos) = word_division_operands(odd)?;
@@ -51,27 +53,17 @@ pub(super) fn full_mul_div_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExp
 }
 
 impl ConstraintContext {
-    /// Replaces a recognized `mulDiv` quotient by its exact value once the context proves
-    /// `mul_high(a, b) < d`.
+    /// Replaces a recognized `mulDiv` quotient by `mul_div(a, b, d)` once the context proves
+    /// `d != 0`, as `mul_high(a, b) < d` does.
     pub(super) fn full_mul_div(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<SymExpr> {
         let (left, right, denominator) = full_mul_div_operands(expr)?;
         let high = SymExpr::binop(cx, SymBinOp::MulHigh, left.clone(), right.clone());
         let below = SymBoolExpr::cmp(cx, SymCmpOp::Ult, high.clone(), denominator.clone());
         let not_above = SymBoolExpr::cmp(cx, SymCmpOp::Ule, denominator.clone(), high).not(cx);
-        // `mul_high(a, d) < d` holds exactly when `d != 0`.
-        let factor_below = (denominator == left || denominator == right)
-            && self.interval(denominator).is_some_and(|interval| !interval.min.is_zero());
-        (self.facts.contains(&below) || self.facts.contains(&not_above) || factor_below).then(
-            || {
-                SymExpr::ternop(
-                    cx,
-                    SymTernOp::MulDiv,
-                    left.clone(),
-                    right.clone(),
-                    denominator.clone(),
-                )
-            },
-        )
+        let nonzero = self.interval(denominator).is_some_and(|interval| !interval.min.is_zero());
+        (self.facts.contains(&below) || self.facts.contains(&not_above) || nonzero).then(|| {
+            SymExpr::ternop(cx, SymTernOp::MulDiv, left.clone(), right.clone(), denominator.clone())
+        })
     }
 
     /// Records `mul_high(a, b) == 0` as a non-wrapping product.
@@ -333,6 +325,60 @@ fn exact_shifted_product_operands<'a>(
             is_inverse_shift(flip, twos).then_some((a, b, denominator))
         })
     })
+}
+
+/// Returns `(a, b, d)` when `expr * inverse` is the quotient for a constant `d`, whose steps
+/// construction folds: `(a * b - r) >> k` joined with `(high - borrow) << (256 - k)`, or
+/// `a * b - r` alone for an odd `d`, where `r = mulmod(a, b, d)`, `k` counts the trailing zero
+/// bits of `d`, and `inverse` is the inverse of `d >> k` modulo `2**256`.
+fn constant_shifted_product_operands(
+    expr: &SymExpr,
+    inverse: U256,
+) -> Option<(&SymExpr, &SymExpr, &SymExpr)> {
+    let inverts = |value: U256, shift: usize| {
+        value.trailing_zeros() == shift && (value >> shift).wrapping_mul(inverse) == U256::ONE
+    };
+    let (low, high, shift) = match expr.kind() {
+        SymExprKind::BinOp(SymBinOp::Or, left, right) => {
+            [(left, right), (right, left)].into_iter().find_map(|(low, high)| {
+                let SymExprKind::BinOp(SymBinOp::Shr, low, low_shift) = low.kind() else {
+                    return None;
+                };
+                let SymExprKind::BinOp(SymBinOp::Shl, high, high_shift) = high.kind() else {
+                    return None;
+                };
+                let shift = low_shift.as_const().filter(|shift| *shift < U256::from(256))?;
+                (high_shift.as_const()? == U256::from(256) - shift).then_some((
+                    low,
+                    Some(high),
+                    shift.to::<usize>(),
+                ))
+            })?
+        }
+        _ => (expr, None, 0),
+    };
+    // Construction folds `r` to zero when `d` is a factor, as in `exact_product_parts`.
+    let denominator = match low.kind() {
+        SymExprKind::BinOp(SymBinOp::Sub, _, remainder) => match remainder.kind() {
+            SymExprKind::TernOp(SymTernOp::MulMod, _, _, modulus) => modulus,
+            _ => return None,
+        },
+        SymExprKind::BinOp(SymBinOp::Mul, _, factor) => factor,
+        _ => return None,
+    };
+    let value = denominator.as_const().filter(|value| !value.is_zero())?;
+    if !inverts(value, shift) {
+        return None;
+    }
+    let (a, b) = match (high, low.kind()) {
+        (Some(high), _) => exact_product_parts(low, high, denominator)?,
+        (None, SymExprKind::BinOp(SymBinOp::Sub, lo, remainder)) => match remainder.kind() {
+            SymExprKind::TernOp(SymTernOp::MulMod, a, b, _) if is_product_of(lo, a, b) => (a, b),
+            _ => return None,
+        },
+        (None, _) => return None,
+    };
+    Some((a, b, denominator))
 }
 
 /// Returns `(a, b)` when `low` is `a * b - r` and `high` is `mul_high(a, b) - lt(a * b, r)` for
