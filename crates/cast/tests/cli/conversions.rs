@@ -793,3 +793,18 @@ Error: cannot parse integer from empty string
 "#]]);
     }
 }
+
+// tests that unit conversions reject input without digits instead of converting it to zero.
+#[casttest]
+fn rejects_empty_amount(cmd: _) {
+    for args in [&["to-wei", ""][..], &["parse-units", ".", "6"], &["from-fixed-point", "2", "-"]] {
+        cmd.cast_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+Error: cannot parse integer from empty string
+
+"#]]);
+    }
+    cmd.cast_fuse().args(["parse-units", "1.x", "0"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid digit: x
+
+"#]]);
+}
