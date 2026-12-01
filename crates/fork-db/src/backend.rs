@@ -23,7 +23,7 @@ use alloy_rpc_types::{AccessListResult, BlockId, TransactionRequest, state::Stat
 use eyre::WrapErr;
 use futures::{
     FutureExt,
-    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    channel::mpsc::{TrySendError, UnboundedReceiver, UnboundedSender, unbounded},
     pin_mut,
     stream::Stream,
     task::{Context, Poll},
@@ -36,7 +36,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Sender as OneshotSender, channel as oneshot_channel},
     },
     time::Duration,
@@ -452,6 +452,8 @@ pub struct BackendHandler<N: Network = AnyNetwork, B = serde_json::Value> {
     prefetched_storage: HashMap<(Address, U256), U256>,
     /// Whether simulations are wanted, shared with the [`SharedBackend`]s.
     access_list_gate: Arc<AccessListGate>,
+    /// Cache writes sent by the [`SharedBackend`]s and not applied yet.
+    pending_writes: Arc<AtomicUsize>,
     /// Accounts of access lists waiting for a request, keyed by state generation.
     account_queue: VecDeque<(u64, Address)>,
     /// Slots of access lists waiting for a request, keyed by state generation.
@@ -468,6 +470,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
         block_id: Option<BlockId>,
         block_anchor: Option<ForkBlock>,
         access_list_gate: Arc<AccessListGate>,
+        pending_writes: Arc<AtomicUsize>,
     ) -> Self {
         let block_hash_via_evm = db.meta().read().chain.and_then(|chain| {
             if chain.is_arbitrum() {
@@ -499,6 +502,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             prefetched_accounts: Default::default(),
             prefetched_storage: Default::default(),
             access_list_gate,
+            pending_writes,
             account_queue: Default::default(),
             prefetch_queue: Default::default(),
             prefetch_batches: 0,
@@ -597,21 +601,25 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 } else {
                     self.db.accounts().write().remove(&address);
                 }
+                self.pending_writes.fetch_sub(1, Ordering::Release);
             }
             BackendRequest::UpdateAddress(address_data) => {
                 for (address, data) in address_data {
                     self.db.accounts().write().insert(address, data);
                 }
+                self.pending_writes.fetch_sub(1, Ordering::Release);
             }
             BackendRequest::UpdateStorage(storage_data) => {
                 for (address, data) in storage_data {
                     self.db.storage().write().insert(address, data);
                 }
+                self.pending_writes.fetch_sub(1, Ordering::Release);
             }
             BackendRequest::UpdateBlockHash(block_hash_data) => {
                 for (block, hash) in block_hash_data {
                     self.db.block_hashes().write().insert(block, hash);
                 }
+                self.pending_writes.fetch_sub(1, Ordering::Release);
             }
             BackendRequest::PrefetchAccessList(call) => {
                 let (tx, overrides, code_hash) = *call;
@@ -1626,6 +1634,9 @@ pub struct SharedBackend<N: Network = AnyNetwork, B: Serialize + Clone = serde_j
     exact: bool,
     /// Whether simulations are wanted, shared with the handler.
     access_list_gate: Arc<AccessListGate>,
+    /// Cache writes sent to the handler and not applied yet, shared with it. Reads serve cached
+    /// values directly only while it is zero, so a read never passes a write sent before it.
+    pending_writes: Arc<AtomicUsize>,
 }
 
 impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
@@ -1682,6 +1693,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         let (backend, backend_rx) = unbounded();
         let cache = Arc::new(FlushJsonBlockCacheDB(Arc::clone(db.cache())));
         let access_list_gate = Arc::new(AccessListGate::default());
+        let pending_writes = Arc::new(AtomicUsize::new(0));
         let handler = BackendHandler::new(
             provider.erased(),
             db,
@@ -1689,9 +1701,12 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             pin_block,
             None,
             Arc::clone(&access_list_gate),
+            Arc::clone(&pending_writes),
         );
         let blocking_mode = Default::default();
-        (Self { backend, cache, blocking_mode, exact: false, access_list_gate }, handler)
+        let shared =
+            Self { backend, cache, blocking_mode, exact: false, access_list_gate, pending_writes };
+        (shared, handler)
     }
 
     /// Returns a new [`SharedBackend`] and [`BackendHandler`] pinned to an exact block.
@@ -1735,6 +1750,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         let cache = Arc::new(FlushJsonBlockCacheDB(Arc::clone(db.cache())));
         db.block_hashes().write().insert(U256::from(anchor.number), anchor.hash);
         let access_list_gate = Arc::new(AccessListGate::default());
+        let pending_writes = Arc::new(AtomicUsize::new(0));
         let handler = BackendHandler::new(
             provider.erased(),
             db,
@@ -1742,9 +1758,12 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             Some(block_id),
             Some(anchor),
             Arc::clone(&access_list_gate),
+            Arc::clone(&pending_writes),
         );
         let blocking_mode = Default::default();
-        Ok((Self { backend, cache, blocking_mode, exact: true, access_list_gate }, handler))
+        let shared =
+            Self { backend, cache, blocking_mode, exact: true, access_list_gate, pending_writes };
+        Ok((shared, handler))
     }
 
     /// Returns a new `SharedBackend` and the `BackendHandler` with a specific blocking mode
@@ -1755,6 +1774,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             blocking_mode: mode,
             exact: self.exact,
             access_list_gate: Arc::clone(&self.access_list_gate),
+            pending_writes: Arc::clone(&self.pending_writes),
         }
     }
 
@@ -1765,7 +1785,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
     ///
     /// The handler applies it before any read sent after it.
     pub fn evict(&self, address: Address, slot: Option<U256>) {
-        let _ = self.backend.unbounded_send(BackendRequest::Evict(address, slot));
+        let _ = self.send_write(BackendRequest::Evict(address, slot));
     }
 
     /// Updates the pinned block to fetch data from
@@ -1849,6 +1869,9 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         address: Address,
         prefetch: bool,
     ) -> DatabaseResult<Option<AccountInfo>> {
+        if let Some(info) = self.cached(|db| db.accounts.read().get(&address).cloned()) {
+            return Ok(Some(info));
+        }
         self.blocking_mode.run(|| {
             let (sender, rx) = oneshot_channel();
             let req = BackendRequest::Basic(address, sender, prefetch);
@@ -1863,6 +1886,11 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         index: U256,
         prefetch: bool,
     ) -> DatabaseResult<U256> {
+        if let Some(value) = self.cached(|db| {
+            db.storage.read().get(&address).and_then(|slots| slots.get(&index)).copied()
+        }) {
+            return Ok(value);
+        }
         self.blocking_mode.run(|| {
             let (sender, rx) = oneshot_channel();
             let req = BackendRequest::Storage(address, index, sender, prefetch);
@@ -1880,10 +1908,34 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         })
     }
 
+    /// Returns a value the handler already cached without a round trip to it, as the handler
+    /// would answer it: it serves cached accounts and slots before anything else. Returns `None`
+    /// while a cache write sent to the handler is not applied, so the read queues behind it, and
+    /// once the handler is gone, so the read fails as a sent request does. A write sent after the
+    /// handler exits is lost, so its key must not be served from the cache.
+    fn cached<T>(&self, read: impl FnOnce(&MemDb) -> Option<T>) -> Option<T> {
+        if self.pending_writes.load(Ordering::Acquire) != 0 || self.backend.is_closed() {
+            return None;
+        }
+        let value = read(self.cache.0.db())?;
+        self.cache.0.record_cache_hit();
+        Some(value)
+    }
+
+    /// Sends a request that changes the cache, counting it until the handler applies it.
+    fn send_write(&self, req: BackendRequest<N>) -> Result<(), TrySendError<BackendRequest<N>>> {
+        self.pending_writes.fetch_add(1, Ordering::AcqRel);
+        let sent = self.backend.unbounded_send(req);
+        if sent.is_err() {
+            self.pending_writes.fetch_sub(1, Ordering::AcqRel);
+        }
+        sent
+    }
+
     /// Inserts or updates data for multiple addresses
     pub fn insert_or_update_address(&self, address_data: AddressData) {
         let req = BackendRequest::UpdateAddress(address_data);
-        let err = self.backend.unbounded_send(req);
+        let err = self.send_write(req);
         match err {
             Ok(_) => (),
             Err(e) => {
@@ -1895,7 +1947,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
     /// Inserts or updates data for multiple storage slots
     pub fn insert_or_update_storage(&self, storage_data: StorageData) {
         let req = BackendRequest::UpdateStorage(storage_data);
-        let err = self.backend.unbounded_send(req);
+        let err = self.send_write(req);
         match err {
             Ok(_) => (),
             Err(e) => {
@@ -1907,7 +1959,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
     /// Inserts or updates data for multiple block hashes
     pub fn insert_or_update_block_hashes(&self, block_hash_data: BlockHashData) {
         let req = BackendRequest::UpdateBlockHash(block_hash_data);
-        let err = self.backend.unbounded_send(req);
+        let err = self.send_write(req);
         match err {
             Ok(_) => (),
             Err(e) => {
@@ -3252,5 +3304,123 @@ mod tests {
 
         assert_eq!(old.recv().unwrap().unwrap(), U256::from(1));
         assert_eq!(*new_value.get().unwrap().as_ref().unwrap(), U256::from(2));
+    }
+
+    /// A cached account or slot is served without a round trip to the handler: this handler is
+    /// never polled, so a read that went to it would not return.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_reads_skip_the_handler() {
+        let target = Address::with_last_byte(1);
+        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let db = BlockchainDb::new(rpc.meta(), None);
+        let (backend, _handler) = Backend::new(rpc.provider(), db, Some(123.into()));
+        let account = AccountInfo { balance: U256::from(7), ..Default::default() };
+        backend.cache.0.db().accounts.write().insert(target, account.clone());
+        backend
+            .cache
+            .0
+            .db()
+            .storage
+            .write()
+            .entry(target)
+            .or_default()
+            .insert(U256::ZERO, U256::from(9));
+
+        let reader = backend.clone();
+        let (cached_account, cached_slot) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                (reader.account(target).unwrap(), reader.storage_at(target, U256::ZERO).unwrap())
+            }),
+        )
+        .await
+        .expect("cached reads waited for the handler")
+        .unwrap();
+
+        assert_eq!(cached_account, Some(account));
+        assert_eq!(cached_slot, U256::from(9));
+        assert_eq!((backend.cache_hits(), backend.cache_misses()), (2, 0));
+        assert!(rpc.calls().is_empty());
+    }
+
+    /// A read sent after a cache write waits until the handler applied the write, and reads skip
+    /// the handler again once it did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_after_a_cache_write_waits_for_the_handler() {
+        let target = Address::with_last_byte(1);
+        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let db = BlockchainDb::new(rpc.meta(), None);
+        let (backend, mut handler) = Backend::new(rpc.provider(), db, Some(123.into()));
+        backend
+            .cache
+            .0
+            .db()
+            .storage
+            .write()
+            .entry(target)
+            .or_default()
+            .insert(U256::ZERO, U256::from(1));
+
+        let mut slots = StorageInfo::default();
+        slots.insert(U256::ZERO, U256::from(2));
+        backend.insert_or_update_storage(AddressHashMap::from_iter([(target, slots)]));
+        let reader = backend.clone();
+        let read = tokio::task::spawn_blocking(move || reader.storage_at(target, U256::ZERO));
+        let started = std::time::Instant::now();
+        while !read.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(10), "read did not finish");
+            std::future::poll_fn(|cx| {
+                assert!(Pin::new(&mut handler).poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(read.await.unwrap().unwrap(), U256::from(2));
+        assert_eq!(backend.pending_writes.load(Ordering::Acquire), 0);
+        let reader = backend.clone();
+        let cached = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || reader.storage_at(target, U256::ZERO)),
+        )
+        .await
+        .expect("cached read waited for the handler")
+        .unwrap();
+        assert_eq!(cached.unwrap(), U256::from(2));
+    }
+
+    /// Once the handler is gone, reads fail as sent requests do instead of serving the cache, so
+    /// an eviction that could not be sent does not leave the old value readable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_fail_once_the_handler_is_gone() {
+        let target = Address::with_last_byte(1);
+        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let db = BlockchainDb::new(rpc.meta(), None);
+        let (backend, handler) = Backend::new(rpc.provider(), db, Some(123.into()));
+        backend.cache.0.db().accounts.write().insert(target, AccountInfo::default());
+        backend
+            .cache
+            .0
+            .db()
+            .storage
+            .write()
+            .entry(target)
+            .or_default()
+            .insert(U256::ZERO, U256::from(9));
+        drop(handler);
+
+        backend.evict(target, None);
+        backend.evict(target, Some(U256::ZERO));
+        let reader = backend.clone();
+        let (account, slot) = tokio::task::spawn_blocking(move || {
+            (reader.account(target), reader.storage_at(target, U256::ZERO))
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(account, Err(DatabaseError::Send(_))), "{account:?}");
+        assert!(matches!(slot, Err(DatabaseError::Send(_))), "{slot:?}");
+        assert_eq!(backend.pending_writes.load(Ordering::Acquire), 0);
     }
 }

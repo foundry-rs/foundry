@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use url::Url;
@@ -461,9 +461,40 @@ pub struct JsonBlockCacheDB<B> {
     /// Object that's stored in a json file
     data: JsonBlockCacheData<B>,
     /// Number of database requests that were served from the cache.
-    cache_hits: AtomicU64,
+    cache_hits: HitCounter,
     /// Number of cache lookups that scheduled a provider request.
     cache_misses: AtomicU64,
+}
+
+/// Number of [`HitCounter`] slots. A thread always counts into the same slot.
+const HIT_SLOTS: usize = 16;
+
+/// Counts cache hits in per-thread slots, each on its own cache line.
+///
+/// Every thread that reads a cached value counts a hit, so one shared counter would move its
+/// cache line between those threads on every read.
+#[derive(Debug, Default)]
+struct HitCounter([CacheLine; HIT_SLOTS]);
+
+/// A counter alone on a 128-byte line: the line size of Apple silicon, and the pair of lines
+/// that x86 prefetches together.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct CacheLine(AtomicU64);
+
+impl HitCounter {
+    fn increment(&self) {
+        static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static SLOT: usize = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % HIT_SLOTS;
+        }
+        let slot = SLOT.with(|slot| *slot);
+        self.0[slot].0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> u64 {
+        self.0.iter().map(|line| line.0.load(Ordering::Relaxed)).sum()
+    }
 }
 
 impl<B> JsonBlockCacheDB<B> {
@@ -472,7 +503,7 @@ impl<B> JsonBlockCacheDB<B> {
         Self {
             cache_path,
             data: JsonBlockCacheData { meta, data: Arc::new(Default::default()) },
-            cache_hits: AtomicU64::new(0),
+            cache_hits: HitCounter::default(),
             cache_misses: AtomicU64::new(0),
         }
     }
@@ -498,7 +529,7 @@ impl<B> JsonBlockCacheDB<B> {
     }
 
     pub(crate) fn record_cache_hit(&self) {
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        self.cache_hits.increment();
     }
 
     pub(crate) fn record_cache_miss(&self) {
@@ -506,7 +537,7 @@ impl<B> JsonBlockCacheDB<B> {
     }
 
     pub(crate) fn cache_hits(&self) -> u64 {
-        self.cache_hits.load(Ordering::Relaxed)
+        self.cache_hits.get()
     }
 
     pub(crate) fn cache_misses(&self) -> u64 {
@@ -543,7 +574,7 @@ impl<B: ForkBlockEnv> JsonBlockCacheDB<B> {
         Ok(Self {
             cache_path: Some(path),
             data,
-            cache_hits: AtomicU64::new(0),
+            cache_hits: HitCounter::default(),
             cache_misses: AtomicU64::new(0),
         })
     }
@@ -708,6 +739,18 @@ mod tests {
 
     use crate::test_utils::BlockEnv;
     use alloy_primitives::{hex, keccak256};
+
+    #[test]
+    fn hit_counter_sums_every_thread() {
+        let counter = HitCounter::default();
+        let threads = HIT_SLOTS as u64 + 3;
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| (0..1_000).for_each(|_| counter.increment()));
+            }
+        });
+        assert_eq!(counter.get(), threads * 1_000);
+    }
 
     #[test]
     fn can_deserialize_cache() {
