@@ -469,11 +469,16 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
                  */ // name follows
             y = a;
         if (a > 2) { /** a */ /* b */ a++; }
+        if (a > 2) {
+            /** */
+            /* b */ a++;
+        }
         a += /**
  * one
  * two
  */ // c
             a;
+        g(a, /** a */ /* b */ /* c */ a);
         assembly { /** */ let y := a }
         unchecked { /* p */ /**
      * doc
@@ -517,11 +522,21 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
             /* b */
             a++;
         }
+        if (a > 2) {
+            /* b */
+            a++;
+        }
         a +=
             /// one
             /// two
             // c
             a;
+        g(
+            a,
+            /// a
+            /* b */ /* c */
+            a
+        );
         assembly { let y := a }
         unchecked { /* p */
             /// doc
@@ -544,7 +559,8 @@ fn docs_line_keeps_inline_doc_comments_beside_code() {
             wrap_comments,
             ..Default::default()
         });
-        assert_eq!(format(source, Path::new("test.sol"), config), expected);
+        assert_eq!(format(source, Path::new("test.sol"), config.clone()), expected);
+        assert_eq!(format(expected, Path::new("test.sol"), config), expected);
     }
 
     // Wrapping splits a run of plain comments, so this one is checked without it.

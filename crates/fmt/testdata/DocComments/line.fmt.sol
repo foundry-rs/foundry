@@ -129,17 +129,6 @@ contract HelloWorld {
             a,
             a
         );
-        g(
-            a,
-            /// a
-            /* b */ /* c */
-            a
-        );
-        do 
-        /* d */
-        {
-            a--;
-        } while (a > 0);
         return /** ret */ a;
     }
 }

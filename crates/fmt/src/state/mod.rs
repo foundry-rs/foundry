@@ -353,16 +353,25 @@ impl<'sess> State<'sess, '_> {
             && !self.has_code_after_on_its_line(span)
     }
 
-    /// Returns whether a mixed comment is a multi-line block doc comment that is printed as
-    /// `///` with `docs_style = "line"`, and so ends its line.
-    fn converts_to_line_doc(&self, cmnt: &Comment) -> bool {
+    /// Returns whether the comment is a non-empty block doc comment that `docs_style = "line"`
+    /// prints as `///` unless it is kept beside code.
+    fn is_line_style_block_doc(&self, cmnt: &Comment) -> bool {
         self.config.docs_style == DocCommentStyle::Line
-            && cmnt.style.is_mixed()
             && cmnt.is_doc
             && cmnt.kind == ast::CommentKind::Block
-            && cmnt.lines.len() > 3
+            && cmnt.lines.len() > 2
             && !self.preserve_doc_comment(cmnt)
-            && !self.has_code_after_on_its_line(cmnt.span)
+    }
+
+    /// Returns whether a line style block doc comment after code stays a block. A single-line one
+    /// or one with code after it stays beside that code, and so does a trailing one, as that is
+    /// what a kept mixed one becomes when a line break follows it. A multi-line mixed one followed
+    /// only by a line comment is printed as `///` and ends its line.
+    fn keeps_line_style_block_doc(&self, cmnt: &Comment) -> bool {
+        self.is_line_style_block_doc(cmnt)
+            && (cmnt.style.is_trailing()
+                || cmnt.style.is_mixed()
+                    && (cmnt.lines.len() == 3 || self.has_code_after_on_its_line(cmnt.span)))
     }
 
     /// Returns whether anything but whitespace or a line comment follows the span on its last line.
@@ -823,7 +832,8 @@ impl<'sess> State<'sess, '_> {
 
             // A comment that follows another one on its source line is not on a line of its own,
             // even without code before it, so it trails the previous comment.
-            if cmnt.style.is_isolated()
+            if self.config.docs_style == DocCommentStyle::Line
+                && cmnt.style.is_isolated()
                 && !self.is_bol_or_only_ind()
                 && previous_hi
                     .is_some_and(|hi| self.source_line(hi) == self.source_line(cmnt.span.lo()))
@@ -838,14 +848,11 @@ impl<'sess> State<'sess, '_> {
             // Likewise for a block doc comment printed as `///` that starts a line, or that has no
             // code beside it in the source and so gets a line of its own. An empty one prints
             // nothing, so it stays mixed.
-            let doc_to_line = cmnt.style.is_mixed()
-                && cmnt.is_doc
-                && cmnt.lines.len() > 2
-                && self.config.docs_style == DocCommentStyle::Line
-                && !self.preserve_doc_comment(&cmnt)
+            if cmnt.style.is_mixed()
+                && self.is_line_style_block_doc(&cmnt)
                 && (self.is_bol_or_only_ind()
-                    || (!config.iso_no_break && self.has_no_code_on_its_lines(cmnt.span)));
-            if doc_to_line {
+                    || (!config.iso_no_break && self.has_no_code_on_its_lines(cmnt.span)))
+            {
                 cmnt.style = CommentStyle::Isolated;
             }
 
@@ -857,7 +864,11 @@ impl<'sess> State<'sess, '_> {
                     .take_while(|c| c.pos() < pos)
                     .filter(|c| !c.style.is_blank())
                     .nth(n)
-                    .is_some_and(|c| this.converts_to_line_doc(c))
+                    .is_some_and(|c| {
+                        c.style.is_mixed()
+                            && this.is_line_style_block_doc(c)
+                            && !this.keeps_line_style_block_doc(c)
+                    })
             };
             if cmnt.style.is_mixed() && !self.is_bol_or_only_ind() && ends_line_at(self, 0) {
                 cmnt.style = CommentStyle::Trailing;
@@ -899,11 +910,11 @@ impl<'sess> State<'sess, '_> {
             last_style = Some(cmnt.style);
             previous_mixed_at_bol = cmnt.style.is_mixed() && self.is_bol_or_only_ind();
             previous_hi = Some(cmnt.span.hi());
-            previous_line_doc = doc_to_line
-                || (self.config.docs_style == DocCommentStyle::Line
-                    && cmnt.is_doc
-                    && cmnt.kind == ast::CommentKind::Line
-                    && cmnt.style.is_isolated());
+            // Line style prints every non-empty isolated doc comment as `///`.
+            previous_line_doc = self.config.docs_style == DocCommentStyle::Line
+                && cmnt.is_doc
+                && cmnt.style.is_isolated()
+                && (cmnt.kind == ast::CommentKind::Line || cmnt.lines.len() > 2);
             self.print_comment(cmnt, config);
             config = config_cache;
         }
@@ -1064,23 +1075,12 @@ impl<'sess> State<'sess, '_> {
 
         let preserve = self.preserve_doc_comment(&cmnt);
         let mut wrap_comments = self.config.wrap_comments && !preserve;
-        // With `docs_style = "line"`, a block doc comment between code stays a block, since `///`
-        // would swallow the code after it. A trailing one stays a block too, as that is what a
-        // kept mixed one becomes when a line break follows it, and so does a single-line one
-        // followed by a line comment, which can stay glued to the code before it. It is glued to
-        // the code on both sides and kept on one line, so that the next run classifies it the same
-        // way.
+        // With `docs_style = "line"`, a block doc comment after code may stay a block, since
+        // `///` would swallow the code after it. It is glued to the code on both sides and kept on
+        // one line, so that the next run classifies it the same way.
         let mut glue = false;
         if cmnt.is_doc && !preserve {
-            if self.config.docs_style == DocCommentStyle::Line
-                && cmnt.kind == ast::CommentKind::Block
-                && !cmnt.style.is_isolated()
-                && !self.is_bol_or_only_ind()
-                && cmnt.lines.len() > 2
-                && (cmnt.style.is_trailing()
-                    || cmnt.lines.len() == 3
-                    || self.has_code_after_on_its_line(cmnt.span))
-            {
+            if !self.is_bol_or_only_ind() && self.keeps_line_style_block_doc(&cmnt) {
                 glue = true;
                 if let [_, line, _] = &cmnt.lines[..] {
                     let content = line.trim_start().strip_prefix('*').unwrap_or(line).trim();
@@ -1168,8 +1168,12 @@ impl<'sess> State<'sess, '_> {
             CommentStyle::Isolated => {
                 let Some(mut prefix) = cmnt.prefix() else { return };
                 if !config.iso_no_break {
-                    // A line comment starts its own line on every run, so drop the space before it.
-                    if cmnt.kind == ast::CommentKind::Line && !self.is_bol_or_only_ind() {
+                    // With line doc style, a line comment here may be a `///` converted from a
+                    // block doc comment after code, so drop the space left before it.
+                    if self.config.docs_style == DocCommentStyle::Line
+                        && cmnt.kind == ast::CommentKind::Line
+                        && !self.is_bol_or_only_ind()
+                    {
                         self.s.trim_trailing_space();
                     }
                     config.hardbreak_if_not_bol(self.is_bol_or_only_ind(), &mut self.s);

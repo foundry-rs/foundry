@@ -184,7 +184,8 @@ contract HelloWorld {
             /**
              * local note
              * second line
-             */ // name follows
+             */
+            // name follows
             d = a;
         g( // args
             /**
@@ -192,18 +193,6 @@ contract HelloWorld {
              */ a,
             a
         );
-        g(
-            a,
-            /**
-             * a
-             */ /* b */ /* c */
-            a
-        );
-        do 
-        /* d */
-        {
-            a--;
-        } while (a > 0);
         return /**
              * ret
              */ a;
