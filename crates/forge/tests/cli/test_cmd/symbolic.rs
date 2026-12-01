@@ -15302,3 +15302,89 @@ contract SymbolicFeeFromAccruedInterest {
         }
     }
 }
+
+// Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
+// multiplier capped at `MAX_LOCK_MULTIPLIER`, so the weight is at most `liquidity * 3`, also with
+// the multiplier from its linear lock-time formula, without the solver. A multiplier above the cap
+// fails, and so do a strict bound, which zero liquidity breaks, and a cap `x * 3` that wraps.
+#[forgetest_init]
+fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_capped_multiple");
+    prj.add_test(
+        "SymbolicCappedMultiple.t.sol",
+        r#"
+contract SymbolicCappedMultiple {
+    uint256 internal constant MAX_LOCK_TIME = 3 * 365 days;
+
+    function checkLockWeight(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkLockFormula(uint128 liquidity, uint32 secs) public pure {
+        require(secs <= MAX_LOCK_TIME);
+        uint256 lockMultiplier = 1e18 + uint256(secs) * (3e18 - 1e18) / MAX_LOCK_TIME;
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkAboveCap(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18 + 1);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkLockWeightStrict(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 < uint256(liquidity) * 3);
+    }
+
+    function checkWrappedCap(uint256 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = x * 3;
+            weight = x * lockMultiplier;
+        }
+        require(cap <= 10);
+        assert(weight / 1e18 <= cap);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicCappedMultiple"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in ["checkLockWeight(uint128,uint64)", "checkLockFormula(uint128,uint32)"] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkAboveCap(uint128,uint64)",
+            "checkLockWeightStrict(uint128,uint64)",
+            "checkWrappedCap(uint256,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
