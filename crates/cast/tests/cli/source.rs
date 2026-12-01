@@ -1,7 +1,7 @@
 //! CLI tests for source commands.
 
 use super::*;
-use alloy_primitives::map::HashMap;
+use alloy_primitives::{bytes, map::HashMap};
 use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
 use foundry_test_utils::TestCommand;
@@ -236,6 +236,61 @@ interface WETH9 {
 }
 
 "#]]);
+}
+
+#[casttest]
+async fn creation_code_selects_contract_from_deployment(prj: _) {
+    let (_api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let sender = handle.dev_accounts().next().unwrap();
+    // The child returns a single STOP byte. The parent stores the child's four init code
+    // bytes at the end of a word, then executes CREATE(0, 28, 4).
+    let child_init = bytes!("60015ff3");
+    let parent_init = bytes!("6360015ff35f526004601c5ff000");
+    let receipt = handle
+        .http_provider()
+        .send_transaction(
+            TransactionRequest::default()
+                .from(sender)
+                .with_deploy_code(parent_init.clone())
+                .gas_limit(1_000_000)
+                .into(),
+        )
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let parent = receipt.contract_address().unwrap();
+    let child = parent.create(1);
+    assert_eq!(handle.http_provider().get_code_at(child).await.unwrap(), bytes!("00"));
+    let tx_hash = receipt.transaction_hash();
+
+    // The explorer returns the same deployment transaction for both addresses.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api",
+        get(move |Query(query): Query<HashMap<String, String>>| async move {
+            Json(json!({ "status": "1", "message": "OK", "result": [{
+                "contractAddress": query["contractaddresses"], "contractCreator": sender,
+                "txHash": tx_hash,
+            }] }))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        prj.config(),
+        format!("[etherscan]\nlocal = {{ key = 'test', chain = 31337, url = '{url}' }}\n"),
+    )
+    .unwrap();
+
+    for (address, init) in [(parent, parent_init), (child, child_init)] {
+        prj.cast_command()
+            .args(["creation-code", &address.to_string(), "--rpc-url", &handle.http_endpoint()])
+            .assert_success()
+            .stdout_eq(format!("{init}\n"));
+    }
+    server.abort();
 }
 
 // tests that fetches a sample contract creation code

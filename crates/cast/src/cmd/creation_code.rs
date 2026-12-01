@@ -170,18 +170,19 @@ pub(crate) async fn fetch_creation_code(config: &mut Config, contract: Address) 
         .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?
         .into_client_with_no_proxy(config.eth_rpc_no_proxy)?;
     let creation_tx_hash = client.contract_creation_data(contract).await?.transaction_hash;
-    let tx_data = provider
-        .get_transaction_by_hash(creation_tx_hash)
-        .await?
-        .ok_or_eyre("Could not find creation tx data.")?;
-
-    if tx_data.to().is_none() {
-        // Contract was created using a standard transaction.
-        return Ok(tx_data.input().clone());
+    // The transaction input is the init code of the top-level contract only.
+    if let Some(receipt) = provider.get_transaction_receipt(creation_tx_hash).await?
+        && receipt.to.is_none()
+        && receipt.contract_address == Some(contract)
+    {
+        let tx = provider
+            .get_transaction_by_hash(creation_tx_hash)
+            .await?
+            .ok_or_eyre("Could not find creation tx data.")?;
+        return Ok(tx.input().clone());
     }
 
-    // Contract was created using a factory pattern or create2: extract the init code from the
-    // creation trace.
+    // A constructor or factory can create other contracts in the same transaction.
     let traces = provider
         .trace_transaction(creation_tx_hash)
         .await
