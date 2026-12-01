@@ -243,8 +243,9 @@ interface WETH9 {
 
 #[casttest]
 async fn creation_code_selects_contract_from_deployment(prj: _) {
-    let (_api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
     let sender = handle.dev_accounts().next().unwrap();
+    api.anvil_set_nonce(sender, U256::ONE).await.unwrap();
     // The child returns a single STOP byte. The parent stores the child's four init code
     // bytes at the end of a word, then executes CREATE(0, 28, 4).
     let child_init = bytes!("60015ff3");
@@ -297,8 +298,13 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
         "receipt unavailable",
     )
     .await;
+    let deposit = json!({
+        "type": "0x7e", "sourceHash": B256::ZERO, "hash": tx_hash, "from": sender,
+        "to": null, "nonce": "0x1", "input": parent_init,
+    });
     for (to, expected_receipts) in [(Some(parent), 0), (None, 1)] {
-        let tx = json!({ "type": "0x7e", "hash": tx_hash, "from": sender, "to": to });
+        let mut tx = deposit.clone();
+        tx["to"] = json!(to);
         let (rpc, _) =
             spawn_rpc_proxy_canned_method(no_receipt.clone(), "eth_getTransactionByHash", tx).await;
         let (rpc, receipts) = spawn_rpc_proxy_recording_method(rpc, receipt_method).await;
@@ -314,7 +320,13 @@ async fn creation_code_selects_contract_from_deployment(prj: _) {
             .await;
     let untraced =
         spawn_rpc_proxy_method_not_found_before(pruned, "trace_transaction", usize::MAX).await;
-    for (address, init, rpc) in [(parent, parent_init, untraced), (child, child_init, endpoint)] {
+    let (direct_deposit, _) =
+        spawn_rpc_proxy_canned_method(untraced.clone(), "eth_getTransactionByHash", deposit).await;
+    for (address, init, rpc) in [
+        (parent, &parent_init, direct_deposit),
+        (parent, &parent_init, untraced),
+        (child, &child_init, endpoint),
+    ] {
         prj.cast_command()
             .args(["creation-code", &address.to_string(), "--rpc-url", &rpc])
             .assert_success()
