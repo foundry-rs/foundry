@@ -15302,3 +15302,98 @@ contract SymbolicFeeFromAccruedInterest {
         }
     }
 }
+
+// Liquity's `StabilityPool._computeRewardsPerUnitStaked` rounds the loss per unit staked up as
+// `numerator / totalDeposits + 1` and carries `perUnit * totalDeposits - numerator` as the error.
+// That next multiple is at most `totalDeposits` above the numerator and cannot wrap, so the bound
+// holds without the solver. A strict bound fails for a numerator that is a multiple. The error
+// against a different divisor can wrap, and its checked multiple can overflow.
+#[forgetest_init]
+fn symbolic_proves_next_multiple_error(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_next_multiple_error");
+    prj.add_test(
+        "SymbolicNextMultipleError.t.sol",
+        r#"
+contract SymbolicNextMultipleError {
+    function checkDebtError(uint128 debt, uint128 lastErr, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits && uint256(debt) * 1e18 > lastErr);
+        uint256 numerator = uint256(debt) * 1e18 - lastErr;
+        uint256 perUnit = numerator / totalDeposits + 1;
+        assert(perUnit * totalDeposits - numerator <= totalDeposits);
+    }
+
+    function checkDebtErrorStrict(uint128 debt, uint128 lastErr, uint128 totalDeposits)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && lastErr < totalDeposits && uint256(debt) * 1e18 > lastErr);
+        uint256 numerator = uint256(debt) * 1e18 - lastErr;
+        uint256 perUnit = numerator / totalDeposits + 1;
+        assert(perUnit * totalDeposits - numerator < totalDeposits);
+    }
+
+    function checkOtherDivisor(uint128 numerator, uint128 totalDeposits, uint128 other)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && other != 0);
+        uint256 error;
+        unchecked {
+            error = (uint256(numerator) / other + 1) * totalDeposits - numerator;
+        }
+        assert(error <= totalDeposits);
+    }
+
+    function nextMultiple(uint128 numerator, uint256 totalDeposits, uint256 other)
+        external
+        pure
+        returns (uint256)
+    {
+        return (uint256(numerator) / other + 1) * totalDeposits;
+    }
+
+    function checkOtherDivisorOverflow(uint128 numerator, uint256 totalDeposits, uint256 other)
+        public
+        view
+    {
+        require(totalDeposits <= 2**200 && other != 0);
+        try this.nextMultiple(numerator, totalDeposits, other) returns (uint256) {}
+        catch {
+            assert(false);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicNextMultipleError"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkDebtError(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkDebtErrorStrict(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
+            "checkOtherDivisorOverflow(uint128,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}

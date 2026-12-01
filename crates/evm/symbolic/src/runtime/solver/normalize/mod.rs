@@ -3083,12 +3083,25 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        // `(a / d) * k <= a` once `k <= d`, so it never wraps.
+        // `(a / d) * k <= a` once `k <= d`, so it never wraps. Likewise `(n / d + 1) * d <= n + d`,
+        // so the next multiple of `d` never wraps once `n + d` does not. A zero `d` wraps
+        // `n / d + 1` to zero, so the product is zero.
         if self.has_non_wrapping_product(left, right)
             || [(left, right), (right, left)].into_iter().any(|(quotient, factor)| {
                 quotient.udiv_operands().is_some_and(|(_, divisor)| {
                     self.factor_within_divisor(factor, divisor, intervals, remaining)
                 })
+            })
+            || [(left, right), (right, left)].into_iter().any(|(successor, factor)| {
+                if let SymExprKind::BinOp(SymBinOp::Add, floor, one) = successor.kind()
+                    && one.as_const() == Some(U256::ONE)
+                    && let Some((n, divisor)) = floor.udiv_operands()
+                    && divisor == factor
+                {
+                    self.sum_cannot_wrap(n, factor, intervals, remaining)
+                } else {
+                    false
+                }
             })
         {
             return true;
