@@ -11,6 +11,9 @@ use std::os::unix::{
     net::UnixListener,
 };
 
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
 #[test]
 fn metadata_rejects_hidden_contract_roots() {
     for name in ["", ".", "..", ".git", "a/b", "/abs"] {
@@ -523,4 +526,148 @@ fn concurrent_identical_exports_both_succeed() {
         }
     });
     assert_eq!(fs::read(dir.path().join("C.sol")).unwrap(), contents.as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
+fn export_missing_leaves_an_identical_files_parent_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("C");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("A.sol"), "same").unwrap();
+    let directory = fs::File::open(&parent).unwrap();
+    directory.set_permissions(fs::Permissions::from_mode(0o555)).unwrap();
+    directory.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let modified = directory.metadata().unwrap().modified().unwrap();
+
+    let result = source_tree([("C/A.sol", "same")]).export_missing(dir.path());
+    directory.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    assert_eq!(directory.metadata().unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn existing_source_aliases_are_checked_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.sol");
+    fs::write(&path, "same").unwrap();
+    let alias = if dir.path().join("a.sol").exists() { "a.sol" } else { "A.sol" };
+    let tree = source_tree([("New.sol", "new"), ("A.sol", "same"), (alias, "same")]);
+    for result in [tree.export_missing(dir.path()), tree.export_in_place(dir.path())] {
+        assert!(matches!(result, Err(ExportError::Conflict(p)) if p == dir.path().join(alias)));
+        assert!(!dir.path().join("New.sol").exists());
+        assert_eq!(fs::read(&path).unwrap(), b"same");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_export_updates_the_file_in_a_read_only_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.sol");
+    fs::write(&path, "original").unwrap();
+    let file = fs::File::open(&path).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let result = source_tree([("A.sol", "updated")]).export_in_place(dir.path());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    assert_eq!(std::io::read_to_string(file).unwrap(), "updated");
+}
+
+#[test]
+fn export_missing_accepts_distinct_hard_link_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("A.sol");
+    fs::write(&first, "same").unwrap();
+    fs::hard_link(&first, dir.path().join("B.sol")).unwrap();
+    let tree = source_tree([("A.sol", "same"), ("B.sol", "same")]);
+    tree.export_missing(dir.path()).unwrap();
+
+    if dir.path().join("a.sol").try_exists().unwrap() {
+        #[cfg(unix)]
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let distinct =
+            source_tree([("a.sol", "same"), ("B.sol", "same")]).export_missing(dir.path());
+        let both_aliases =
+            source_tree([("a.sol", "same"), ("b.sol", "same")]).export_missing(dir.path());
+        let alias = source_tree([("a.sol", "same"), ("A.sol", "same")]).export_missing(dir.path());
+        #[cfg(unix)]
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        distinct.unwrap();
+        both_aliases.unwrap();
+        assert!(matches!(alias, Err(ExportError::Conflict(path)) if path == first));
+    }
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let result = tree.export_missing(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn in_place_export_updates_agreeing_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("A.sol");
+    let second = dir.path().join("B.sol");
+    fs::write(&first, "old").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+
+    source_tree([("A.sol", "new"), ("B.sol", "new")]).export_in_place(dir.path()).unwrap();
+    assert_eq!(fs::read(&first).unwrap(), b"new");
+    assert_eq!(fs::read(&second).unwrap(), b"new");
+    fs::write(first, "still linked").unwrap();
+    assert_eq!(fs::read(second).unwrap(), b"still linked");
+}
+
+#[test]
+fn in_place_export_rejects_disagreeing_hard_links_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("A.sol");
+    let second = dir.path().join("B.sol");
+    fs::write(&first, "old").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+
+    let tree = source_tree([("New.sol", "new"), ("A.sol", "one"), ("B.sol", "two")]);
+    let error = tree.export_in_place(dir.path()).unwrap_err();
+    assert!(matches!(error, ExportError::Conflict(path) if path == second));
+    assert_eq!(fs::read(first).unwrap(), b"old");
+    assert!(!dir.path().join("New.sol").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_export_checks_write_access_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.sol");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    // Privileged users can still open a read-only file for writing.
+    if fs::File::options().write(true).open(&path).is_ok() {
+        return;
+    }
+
+    let result =
+        source_tree([("New.sol", "new"), ("A.sol", "updated")]).export_in_place(dir.path());
+    assert!(matches!(result, Err(ExportError::Io { path: p, source })
+        if p == path && source.kind() == std::io::ErrorKind::PermissionDenied));
+    assert!(!dir.path().join("New.sol").exists());
+    assert_eq!(fs::read(path).unwrap(), b"old");
+}
+
+#[cfg(windows)]
+#[test]
+fn in_place_export_does_not_require_read_access() {
+    const FILE_SHARE_WRITE: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.sol");
+    fs::write(&path, "old").unwrap();
+    let writer = fs::File::options().write(true).share_mode(FILE_SHARE_WRITE).open(&path).unwrap();
+    assert!(fs::File::open(&path).is_err());
+    source_tree([("A.sol", "updated")]).export_in_place(dir.path()).unwrap();
+    drop(writer);
+    assert_eq!(fs::read(path).unwrap(), b"updated");
 }
