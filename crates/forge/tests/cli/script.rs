@@ -9030,46 +9030,45 @@ async fn tempo_script_assigns_expiring_nonce_discriminators(prj: _, cmd: _) {
 
 // A 2D nonce lane has its own counter: each run's transactions take the lane's next nonces in
 // order, not the protocol nonces they were planned with, and wait on the lane's counter between
-// sends. Before T1 the expiring nonce key is such a lane too.
+// sends.
 #[forgetest_init]
 async fn tempo_script_uses_nonce_lane_nonces(prj: _, cmd: _) {
     let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
-    for (hardfork, key) in [(TempoHardfork::T14, U256::from(42)), (TempoHardfork::T0, U256::MAX)] {
-        let (_api, handle) =
-            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
-        let provider = handle.http_provider();
-        let sender = handle.dev_accounts().next().unwrap();
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
 
-        // The second run plans protocol nonces 0 and 1 while the lane is at 2.
-        for lane_nonces in [["0x0", "0x1"], ["0x2", "0x3"]] {
-            cmd.forge_fuse().arg("script").arg(&script).args([
-                "--rpc-url",
-                &handle.http_endpoint(),
-                "--private-key",
-                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-                "--broadcast",
-                "--tempo.nonce-key",
-                &key.to_string(),
-            ]);
-            cmd.assert_success();
+    // The second run plans protocol nonces 0 and 1 while the lane is at 2.
+    for lane_nonces in [["0x0", "0x1"], ["0x2", "0x3"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--broadcast",
+            "--tempo.nonce-key",
+            "42",
+        ]);
+        cmd.assert_success();
 
-            let json: Value =
-                foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
-            let mut sent = Vec::new();
-            for transaction in json["transactions"].as_array().unwrap() {
-                let hash = transaction["hash"].as_str().unwrap().to_string();
-                let tx = provider
-                    .raw_request::<_, Value>("eth_getTransactionByHash".into(), (hash,))
-                    .await
-                    .unwrap();
-                sent.push((tx["nonceKey"].clone(), tx["nonce"].clone()));
-            }
-            let key = Value::from(format!("{key:#x}"));
-            assert_eq!(sent, lane_nonces.map(|nonce| (key.clone(), Value::from(nonce))));
+        let json: Value =
+            foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+        let mut sent = Vec::new();
+        for transaction in json["transactions"].as_array().unwrap() {
+            let hash = transaction["hash"].as_str().unwrap().to_string();
+            let tx = provider
+                .raw_request::<_, Value>("eth_getTransactionByHash".into(), (hash,))
+                .await
+                .unwrap();
+            sent.push((tx["nonceKey"].clone(), tx["nonce"].clone()));
         }
-        assert_eq!(foundry_common::tempo::lane_nonce(&provider, sender, key).await.unwrap(), 4);
-        assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 0);
+        assert_eq!(sent, lane_nonces.map(|nonce| (Value::from("0x2a"), Value::from(nonce))));
     }
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        4
+    );
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 0);
 }
 
 // A lane transaction signed but not sent before `--resume` keeps its lane nonce, so the

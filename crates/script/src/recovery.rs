@@ -1139,17 +1139,14 @@ where
     // never reads nonce state and is signed with 0 or, from T12, with its complete-plan ordinal as
     // the TIP-1106 discriminator. Accept sequence-local indices from older recovery snapshots
     // too. A 2D nonce lane transaction is signed with the lane nonce read when it is broadcast.
-    // Before T1 the expiring nonce key is a lane too; from T1 an expiring nonce transaction needs
-    // `valid_before`, so one without it is a lane transaction.
     let nonce = envelope.nonce();
-    let request = <N::TransactionRequest as From<N::TxEnvelope>>::from(envelope.clone());
     let nonce_matches = transaction.nonce() == Some(nonce)
-        || match request.nonce_key().unwrap_or_default() {
+        || match <N::TransactionRequest as From<N::TxEnvelope>>::from(envelope.clone())
+            .nonce_key()
+            .unwrap_or_default()
+        {
             TEMPO_EXPIRING_NONCE_KEY => {
-                request.valid_before().is_none()
-                    || nonce == 0
-                    || nonce == ordinal as u64
-                    || nonce == index as u64
+                nonce == 0 || nonce == ordinal as u64 || nonce == index as u64
             }
             key => !key.is_zero(),
         };
