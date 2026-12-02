@@ -551,6 +551,35 @@ impl SymBoolExpr {
         self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
     }
 
+    /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,
+    /// which the solver passes substitute on a path that assumes it. Each distinct node is
+    /// visited once, so shared subconditions do not make the walk exponential.
+    pub(crate) fn equates_var_with_nonzero_const(&self) -> bool {
+        let mut visited = HashSet::<&Self>::default();
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            if !visited.insert(expr) {
+                continue;
+            }
+            match expr.kind() {
+                SymBoolExprKind::Const(_) => {}
+                SymBoolExprKind::Not(value) => pending.push(value),
+                SymBoolExprKind::And(values) => pending.extend(values.iter()),
+                SymBoolExprKind::Cmp(op, left, right) => {
+                    if *op == SymCmpOp::Eq
+                        && [(left, right), (right, left)].into_iter().any(|(var, value)| {
+                            matches!(var.kind(), SymExprKind::Var(_))
+                                && value.as_const().is_some_and(|value| !value.is_zero())
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn implies_unsigned_less_or_equal(
         &self,
         expected: bool,

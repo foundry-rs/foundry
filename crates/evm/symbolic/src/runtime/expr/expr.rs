@@ -1150,6 +1150,12 @@ impl SymExpr {
             .is_some_and(|nodes| nodes <= MAX_BRANCHLESS_REWRITE_UNFOLDED_NODES)
     }
 
+    /// Returns whether this word, unfolded as a tree, stays within the size a branchless rewrite
+    /// may produce, so passes that walk it occurrence by occurrence stay bounded.
+    pub(crate) fn fits_unfolded_rewrite_size(&self) -> bool {
+        UnfoldedNodeCounter::new().expr_nodes(self).is_some()
+    }
+
     fn commutative_binop(cx: &mut SymCx, op: SymBinOp, left: Self, right: Self) -> Self {
         // `a + b => b + a`.
         let (left, right) = Self::ordered_commutative_operands(left, right);
@@ -2154,6 +2160,27 @@ impl SymExpr {
 
     pub(crate) fn is_raw_gasleft(&self) -> bool {
         matches!(self.kind(), SymExprKind::GasLeft(_))
+    }
+
+    /// Returns whether this node multiplies two symbolic words, divides, or reduces, which the
+    /// bound passes and the solver handle best when no selection between words wraps it.
+    pub(crate) fn is_nonlinear_arith(&self) -> bool {
+        match self.kind() {
+            SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
+                left.as_const().is_none() && right.as_const().is_none()
+            }
+            SymExprKind::BinOp(
+                SymBinOp::UDiv
+                | SymBinOp::URem
+                | SymBinOp::SDiv
+                | SymBinOp::SRem
+                | SymBinOp::MulHigh,
+                _,
+                _,
+            )
+            | SymExprKind::TernOp(..) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn add_const(cx: &mut SymCx, expr: Self, value: U256) -> Self {

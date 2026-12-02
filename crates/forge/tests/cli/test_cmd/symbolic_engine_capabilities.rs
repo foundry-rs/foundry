@@ -881,3 +881,199 @@ Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
 ...
 "#]]);
 }
+
+// Short-circuit operators and ternaries compile into forward branches whose arms only compute
+// stack words. A role check that runs a few of them per lookup multiplies the paths of every call
+// that checks several roles, so the executor merges such branches instead of forking on them.
+#[forgetest_init]
+fn merges_pure_branch_diamonds_in_role_checks(prj: _, cmd: _) {
+    skip_unless_z3!("merges_pure_branch_diamonds_in_role_checks");
+
+    prj.add_test(
+        "RoleManager.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract RoleManager {
+    struct Access {
+        uint48 since;
+        uint112 delay;
+    }
+
+    struct Role {
+        mapping(address => Access) members;
+        uint64 admin;
+        uint64 guardian;
+    }
+
+    uint64 constant ADMIN_ROLE = 0;
+    uint64 constant PUBLIC_ROLE = type(uint64).max;
+
+    mapping(uint64 => Role) roles;
+    mapping(address => mapping(bytes4 => uint64)) targetRoles;
+    mapping(address => address) parents;
+    mapping(bytes32 => uint48) public schedules;
+
+    function operationId(address caller, address target, bytes4 selector) public pure returns (bytes32) {
+        return keccak256(abi.encode(caller, target, selector));
+    }
+
+    function roleGuardian(uint64 roleId) public view returns (uint64) {
+        return roles[roleId].guardian;
+    }
+
+    function targetRole(address target, bytes4 selector) public view returns (uint64) {
+        return targetRoles[target][selector];
+    }
+
+    function parentOf(address target) public view returns (address) {
+        return parents[target];
+    }
+
+    function hasRole(uint64 roleId, address account) public view returns (bool isMember, uint32 executionDelay) {
+        if (roleId == PUBLIC_ROLE) return (true, 0);
+        Access storage access = roles[roleId].members[account];
+        uint48 since = access.since;
+        uint112 delay = access.delay;
+        uint48 effect = uint48(delay >> 64);
+        executionDelay = effect <= block.timestamp ? uint32(delay >> 32) : uint32(delay);
+        isMember = since != 0 && since <= block.timestamp;
+    }
+
+    function canCancel(address caller, address target, bytes4 selector) internal view returns (bool) {
+        if (caller == msg.sender) return true;
+        (bool isAdmin,) = hasRole(ADMIN_ROLE, msg.sender);
+        (bool isGuardian,) = hasRole(roleGuardian(targetRole(target, selector)), msg.sender);
+        if (isAdmin || isGuardian) return true;
+        address parent = parents[target];
+        if (parent == address(0)) return false;
+        uint64 parentRole = targetRole(parent, selector);
+        if (parentRole == ADMIN_ROLE) return false;
+        (bool isParentGuardian,) = hasRole(roleGuardian(parentRole), msg.sender);
+        return isParentGuardian;
+    }
+
+    function cancel(address caller, address target, bytes4 selector) external {
+        bytes32 id = operationId(caller, target, selector);
+        require(schedules[id] != 0, "not scheduled");
+        require(canCancel(caller, target, selector), "unauthorized");
+        delete schedules[id];
+    }
+}
+
+contract RoleManagerTest is Test {
+    RoleManager manager;
+
+    function setUp() public {
+        manager = new RoleManager();
+        vm.setArbitraryStorage(address(manager));
+    }
+
+    /// forge-config: default.symbolic.max_paths = 512
+    function checkParentGuardianCancels(address sender, address caller, address target, bytes4 selector) public {
+        bytes32 id = manager.operationId(caller, target, selector);
+        vm.assume(manager.schedules(id) != 0);
+        address parent = manager.parentOf(target);
+        vm.assume(parent != address(0));
+        uint64 parentRole = manager.targetRole(parent, selector);
+        vm.assume(parentRole != 0);
+        (bool isGuardian,) = manager.hasRole(manager.roleGuardian(parentRole), sender);
+        vm.assume(isGuardian);
+
+        vm.prank(sender);
+        manager.cancel(caller, target, selector);
+
+        assert(manager.schedules(id) == 0);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 256
+    function checkGuardianCancels(address sender, address caller, address target, bytes4 selector) public {
+        bytes32 id = manager.operationId(caller, target, selector);
+        vm.assume(manager.schedules(id) != 0);
+        (bool isGuardian,) = manager.hasRole(manager.roleGuardian(manager.targetRole(target, selector)), sender);
+        vm.assume(isGuardian);
+
+        vm.prank(sender);
+        manager.cancel(caller, target, selector);
+
+        assert(manager.schedules(id) == 0);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 256
+    function checkUnauthorizedCancelReverts(address sender, address caller, address target, bytes4 selector) public {
+        bytes32 id = manager.operationId(caller, target, selector);
+        vm.assume(manager.schedules(id) != 0);
+        vm.assume(caller != sender);
+        (bool isAdmin,) = manager.hasRole(0, sender);
+        (bool isGuardian,) = manager.hasRole(manager.roleGuardian(manager.targetRole(target, selector)), sender);
+        vm.assume(!isAdmin && !isGuardian);
+        vm.assume(manager.parentOf(target) == address(0));
+
+        vm.prank(sender);
+        (bool ok,) = address(manager).call(abi.encodeCall(manager.cancel, (caller, target, selector)));
+
+        assert(!ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "RoleManagerTest"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
+[PASS] checkGuardianCancels(address,address,address,bytes4) ([METRICS])
+[PASS] checkParentGuardianCancels(address,address,address,bytes4) ([METRICS])
+[PASS] checkUnauthorizedCancelReverts(address,address,address,bytes4) ([METRICS])
+...
+"#]]);
+}
+
+// A ternary whose arms are distinct constants keeps forking, so a value that is concrete on every
+// path, such as an allocation size, stays concrete, and so does a ternary on the remaining gas,
+// which a model cannot assign. A ternary over words does not fork, also when it runs in a loop.
+#[forgetest_init]
+fn constant_ternary_stays_concrete(prj: _, cmd: _) {
+    skip_unless_z3!("constant_ternary_stays_concrete");
+
+    prj.add_test(
+        "ConstantTernary.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ConstantTernary is Test {
+    function checkConstantTernaryLength(bool c) public pure {
+        uint256 n = c ? 2 : 3;
+        uint256[] memory xs = new uint256[](n);
+        assert(xs.length == n);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 8
+    function checkTernaryInLoop(uint256 x, uint8 a, uint8 b) public pure {
+        uint256 acc;
+        for (uint256 i; i < 4; i++) {
+            acc += (x >> i) & 1 == 1 ? a : b;
+        }
+        assert(acc <= 4 * uint256(type(uint8).max));
+    }
+
+    function checkGasTernary(uint256 a, uint256 b) public view {
+        uint256 x = gasleft() > 100000 ? a : b;
+        assert(x == a || x == b);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstantTernary"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/ConstantTernary.t.sol:ConstantTernary
+[PASS] checkConstantTernaryLength(bool) ([METRICS])
+[PASS] checkGasTernary(uint256,uint256) ([METRICS])
+[PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
+...
+"#]]);
+}

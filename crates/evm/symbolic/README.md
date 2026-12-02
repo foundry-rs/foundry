@@ -552,6 +552,28 @@ Pending symbolic paths are explored in breadth-first order by default. Set
 only changes which queued path is explored next; it does not change path limits,
 solver query limits, or solver portfolio scheduling.
 
+A symbolic `JUMPI` forks the path, except for the forward branches compilers
+emit for short-circuit operators and ternaries such as `a != 0 && a <= b` or
+`c ? x : y`. When both arms of such a branch only compute stack words and reach
+a common `JUMPDEST` within 32 instructions each, the path continues there once,
+and each of up to 8 stack words the arms disagree on selects the taken arm's
+value when the branch condition holds and the fall-through arm's value
+otherwise. The merge is exact, so it neither adds nor drops behaviors, but
+`paths:` counts and solver statistics drop, and code that repeats such checks,
+such as role lookups, stays within `max_paths`.
+
+The arms may follow jumps to constant destinations and branches on constant
+conditions, but not backward jumps while `symbolic.loop` is set. Arms that
+touch memory, storage, calldata, or gas, divide, call, or branch on a symbolic
+condition still fork. So does a branch whose arms leave different constants
+other than `0` and `1` in a stack word, such as return addresses or allocation
+sizes, which would become symbolic; one whose condition or differing words
+multiply two symbolic words, divide, read the remaining gas, or pin a symbolic
+input to a nonzero constant, which the solver passes decide best on separate
+paths; and one whose merged word would grow beyond the size a branchless rewrite
+may produce, which bounds words that a loop merges on every iteration. Branches
+are also not merged while a branch-target search has not yet reached its target.
+
 Supported ABI shapes include:
 
 - integers, booleans, addresses, fixed bytes, and dynamic bytes
