@@ -649,7 +649,9 @@ On every pair of feasible paths it compares:
 - whether the call succeeded or reverted,
 - the return or revert data,
 - when both succeed, the emitted logs (emitter, topics and data, in order) and
-  the storage, balance, nonce and code of every account either code changed.
+  the storage, balance, nonce and code of every account either code changed,
+  after the transaction ends and deletes the accounts it self-destructed under
+  the configured `evm_version` or `hardfork`.
 
 ```sh
 forge equivalence --code-a "$(forge inspect A deployedBytecode)" \

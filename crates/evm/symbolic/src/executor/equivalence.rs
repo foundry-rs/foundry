@@ -209,6 +209,9 @@ impl SymbolicExecutor {
             {
                 let end_a = self.equivalence_end(&outcome_a);
                 let mut state_a = outcome_a.state;
+                // The transaction ends before its state is compared, which deletes the accounts
+                // it self-destructed.
+                state_a.world.clear_transaction_scoped_state(&mut self.cx);
 
                 // B starts from the same pre-state, constrained to A's path, and its fresh
                 // symbols come after A's.
@@ -225,6 +228,7 @@ impl SymbolicExecutor {
                     self.check_timeout()?;
                     let end_b = self.equivalence_end(&outcome_b);
                     let mut state_b = outcome_b.state;
+                    state_b.world.clear_transaction_scoped_state(&mut self.cx);
                     let mismatch = self.equivalence_mismatch(
                         &input.executor,
                         &mut state_a,
