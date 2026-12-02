@@ -2408,6 +2408,9 @@ pub(crate) struct SymbolicWorldState {
     /// Symbols that links in reverted code tied together. A stored slot no longer reads what
     /// those reads drew, so its reads use other symbols.
     reverted_linked_symbols: HashSet<Symbol>,
+    /// First symbols kept from reverted code that no read since saved, as Forge saves the value
+    /// a read draws, so a stored slot may no longer read them.
+    unsaved_first_symbols: HashSet<Symbol>,
 }
 
 #[derive(Clone, Debug)]
@@ -3171,6 +3174,9 @@ impl SymbolicWorld {
                 // Other reads of this key term, such as one made before the path fixed it, drew
                 // its own value, so keep it and equate it with the slot's first value.
                 let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
+                if self.unsaved_first_symbols.contains(&first) {
+                    Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
+                }
                 if first != symbol {
                     let own = SymExpr::get_var(cx, symbol);
                     let first_value = SymExpr::get_var(cx, first);
@@ -3236,15 +3242,26 @@ impl SymbolicWorld {
         {
             return;
         }
-        let reverted = other
+        // A first read this world saved still holds after the revert, so its links hold here,
+        // until this world reverts too.
+        let saved = self
+            .concrete_slot_symbols
+            .values()
+            .filter(|symbol| !self.unsaved_first_symbols.contains(symbol))
+            .collect::<HashSet<_>>();
+        let (held, mut reverted) = other
             .linked_symbols
             .difference(&self.linked_symbols)
-            .chain(&other.reverted_linked_symbols)
             .copied()
-            .collect::<Vec<_>>();
+            .partition::<Vec<_>, _>(|symbol| saved.contains(symbol));
+        reverted.extend(&other.reverted_linked_symbols);
         let state = Arc::make_mut(&mut self.state);
+        state.linked_symbols.extend(held);
         for (slot, symbol) in &other.concrete_slot_symbols {
-            state.concrete_slot_symbols.entry(*slot).or_insert(*symbol);
+            if !state.concrete_slot_symbols.contains_key(slot) {
+                state.concrete_slot_symbols.insert(*slot, *symbol);
+                state.unsaved_first_symbols.insert(*symbol);
+            }
         }
         state.stored_slots.extend(other.stored_slots.iter().copied());
         state.reverted_linked_symbols.extend(reverted);

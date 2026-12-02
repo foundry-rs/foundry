@@ -2462,7 +2462,8 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // before the path fixed the key, while a wrong balance claim still replays as a counterexample.
 // A slot that `vm.store` wrote stays explicit across the revert and no longer reads the value
 // drawn before, so a claim that it does still fails, whether the value was read in the reverted
-// region, tied to the key there, or read in an earlier reverted call.
+// region, tied to the key there, or read in an earlier reverted call. A value read and saved
+// before the region still holds after it.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_arbitrary_storage_fixed_keys_read_one_slot");
@@ -2629,6 +2630,29 @@ contract SymbolicFixedKeys {
         assert(seen == balances.readWord(5));
     }
 
+    function checkSavedReadAfterLinkAndRevertToState(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 saved = balances.readWord(5);
+        uint256 id = vm.snapshotState();
+        balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(saved == balances.readWord(5));
+    }
+
+    function linkStoreRevert(uint256 key) external {
+        balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function checkSavedReadAfterLinkInRevertedCall(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 saved = balances.readWord(5);
+        try this.linkStoreRevert(key) {} catch {}
+        assert(saved == balances.readWord(5));
+    }
+
     function checkReadBeforeFixedKey(uint256 account) public view {
         uint256 before = balances.balanceOfWord(account);
         fixAccount(account);
@@ -2644,7 +2668,7 @@ contract SymbolicFixedKeys {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
+Ran 11 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
 [PASS] checkFixedKeyAfterRevertToState(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterRevertedCall(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterSettledRevertToState(address,uint256) ([METRICS])
@@ -2654,7 +2678,9 @@ Ran 9 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLinkedKeyAfterStoreAndRevertToState(uint256) ([METRICS])
 [PASS] checkReadBeforeFixedKey(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadInRevertedCallBeforeStore(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 4 failed; 0 skipped; [ELAPSED]
+[PASS] checkSavedReadAfterLinkAndRevertToState(uint256) ([METRICS])
+[PASS] checkSavedReadAfterLinkInRevertedCall(uint256) ([METRICS])
+Suite result: FAILED. 7 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
