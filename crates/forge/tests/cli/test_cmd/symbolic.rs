@@ -15333,9 +15333,11 @@ contract SymbolicFeeFromAccruedInterest {
 
 // Seaport 1.0's and the reference `AmountDeriver` interpolate an ascending consideration amount
 // and round it up as `(s * remaining + e * elapsed + (duration - 1)) / duration`, which stays at
-// most the end amount without the solver. A descending range fails, and so do rounding with the
-// whole duration added, which reaches `e + 1` once both amounts are equal, adding one less than
-// another value, and subtracting two from a duration of one, which wraps.
+// most the end amount without the solver. Its unchecked `duration - 1` is `sub` without the
+// optimizer and `add(duration, not(0))` with it. The final addition is unchecked because intervals
+// do not yet bound the optimized overflow guard on `duration + MAX`. A descending range fails, and
+// so do rounding with the whole duration added, which reaches `e + 1` once both amounts are equal,
+// adding one less than another value, and subtracting two from a duration of one, which wraps.
 #[forgetest_init]
 fn symbolic_proves_weighted_ceiling(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_weighted_ceiling");
@@ -15352,12 +15354,18 @@ contract SymbolicWeightedCeiling {
         uint256 elapsed = uint256(nowTs) - start;
         uint256 remaining = duration - elapsed;
         uint256 totalBeforeDivision = uint256(s) * remaining + uint256(e) * elapsed;
-        return (totalBeforeDivision + extra) / duration;
+        unchecked {
+            return (totalBeforeDivision + extra) / duration;
+        }
     }
 
     function checkRoundUp(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs) public pure {
         require(start <= nowTs && nowTs < end && s <= e);
-        assert(locate(s, e, start, end, nowTs, uint256(end) - start - 1) <= e);
+        uint256 extra;
+        unchecked {
+            extra = uint256(end) - start - 1;
+        }
+        assert(locate(s, e, start, end, nowTs, extra) <= e);
     }
 
     function checkDescending(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)

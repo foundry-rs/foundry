@@ -267,15 +267,13 @@ impl ConstraintContext {
         // A weighted sum rounded up as `(s + (k - 1)) / k`, as Seaport 1.0's and the reference
         // `AmountDeriver` do for consideration amounts, adds less than `k` to a dividend at most `b
         // * k`, so the quotient stays at most `b`. A wrapped sum only lowers the dividend, and `k -
-        // 1` is exact for the nonzero `k`.
+        // 1`, which optimized solc emits as `k + MAX`, is exact for the nonzero `k`.
         if let Some((dividend, divisor)) = small.udiv_operands()
             && let sum = match dividend.kind() {
                 SymExprKind::BinOp(SymBinOp::Add, a, b) => [(a, b), (b, a)]
                     .into_iter()
                     .find_map(|(sum, rounding)| {
-                        matches!(rounding.kind(), SymExprKind::BinOp(SymBinOp::Sub, k, one)
-                            if k == divisor && one.as_const() == Some(U256::ONE))
-                        .then_some(sum)
+                        (rounding.constant_difference(divisor) == Some(U256::MAX)).then_some(sum)
                     })
                     .unwrap_or(dividend),
                 _ => dividend,
