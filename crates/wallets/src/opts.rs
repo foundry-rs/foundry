@@ -99,7 +99,8 @@ pub struct WalletOpts {
         long = "password-file",
         help_heading = "Wallet options - keystore",
         value_name = "PASSWORD_FILE",
-        env = "ETH_PASSWORD"
+        env = "ETH_PASSWORD",
+        hide_env_values = true
     )]
     pub keystore_password_file: Option<String>,
 
@@ -144,6 +145,7 @@ pub struct WalletOpts {
         help_heading = "Wallet options - Tempo",
         value_name = "PRIVATE_KEY",
         env = "TEMPO_ACCESS_KEY",
+        hide_env_values = true,
         hide = !cfg!(feature = "tempo")
     )]
     pub tempo_access_key: Option<String>,
@@ -285,8 +287,10 @@ impl From<RawWalletOpts> for WalletOpts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MultiWalletOpts;
     #[allow(redundant_imports)]
     use alloy_signer::Signer;
+    use clap::CommandFactory;
     use std::{path::Path, str::FromStr};
 
     #[cfg(feature = "tempo")]
@@ -410,5 +414,37 @@ mod tests {
             Address::from_str("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap()
         );
         assert!(no_wallet.is_ok());
+    }
+
+    #[test]
+    fn help_hides_secret_env_values() {
+        const CHILD_MODE: &str = "FOUNDRY_WALLETS_HELP_TEST";
+        if std::env::var_os(CHILD_MODE).is_some() {
+            for mut cmd in [WalletOpts::command(), MultiWalletOpts::command()] {
+                println!("{}\n{}", cmd.render_help(), cmd.render_long_help());
+            }
+            return;
+        }
+
+        // Set the secrets in a child process so other tests in this process do not see them.
+        let secrets = [
+            (
+                "TEMPO_ACCESS_KEY",
+                "0x59c6995e998f97a5a004497e5da3b5d2b2b66a87f064d39c44da0b6d6e4f8ff0",
+            ),
+            ("ETH_PASSWORD", "/secret/password-file"),
+        ];
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "opts::tests::help_hides_secret_env_values", "--nocapture"])
+            .env(CHILD_MODE, "1")
+            .envs(secrets)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("ETH_PASSWORD"), "help was not rendered:\n{help}");
+        for (key, value) in secrets {
+            assert!(!help.contains(value), "{key} value leaked in help:\n{help}");
+        }
     }
 }

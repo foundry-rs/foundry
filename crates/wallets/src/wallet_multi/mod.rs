@@ -207,7 +207,8 @@ pub struct MultiWalletOpts {
         long = "password-file",
         help_heading = "Wallet options - keystore",
         value_name = "PATHS",
-        env = "ETH_PASSWORD"
+        env = "ETH_PASSWORD",
+        hide_env_values = true
     )]
     #[builder(default = "None")]
     pub keystore_password_files: Option<Vec<String>>,
