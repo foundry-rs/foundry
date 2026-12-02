@@ -2443,7 +2443,17 @@ impl Config {
                             key != "CHAIN"
                                 || Env::var("FOUNDRY_CHAIN_ID").is_none_or(|value| value.is_empty())
                         })
-                        .map(|key| Self::foundry_env_key(key.as_str()).into())
+                        .map(|key| {
+                            // A table value still configures the `api_key` explorer alias.
+                            if key == "ETHERSCAN_API_KEY"
+                                && Env::var("FOUNDRY_ETHERSCAN_API_KEY").is_some_and(|value| {
+                                    value.parse::<Value>().is_ok_and(|v| v.as_dict().is_some())
+                                })
+                            {
+                                return "ETHERSCAN.API_KEY".into();
+                            }
+                            Self::foundry_env_key(key.as_str()).into()
+                        })
                         .global()
                         .legacy_labels(),
                 )
@@ -4988,7 +4998,7 @@ mod tests {
     use crate::{
         cache::{CachedChains, CachedEndpoints},
         endpoints::RpcEndpointType,
-        etherscan::ResolvedEtherscanConfigs,
+        etherscan::{EtherscanApiKey, ResolvedEtherscanConfigs},
         fmt::IndentStyle,
     };
     use NamedChain::Moonbeam;
@@ -7743,6 +7753,12 @@ mod tests {
             assert_eq!(config.invariant.corpus.mutation_weights.mutation_weight_cmp, 7);
             assert_eq!(config.symbolic.max_paths, 64);
             assert!(config.symbolic.dump_smt);
+
+            jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\",chain=10}");
+            let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key, None);
+            assert_eq!(config.etherscan["api_key"].key, EtherscanApiKey::Key("T".to_string()));
+            assert_eq!(config.etherscan.len(), 2);
 
             Ok(())
         });
