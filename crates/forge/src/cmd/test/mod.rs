@@ -93,6 +93,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use unicase::UniCase;
 use yansi::Paint;
 
 #[cfg(feature = "base")]
@@ -2101,29 +2102,18 @@ impl TestArgs {
                     )
                     .await?;
                 let libraries = runner.libraries.clone();
-                let (mut outcome, mut gas_snapshots) = self
+                let (mut outcome, gas_snapshots) = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
-                let check_snapshots = self.gas_snapshot_check_enabled(&config_for_mutation);
+                let mut snapshot_passes = vec![gas_snapshots];
                 for pass in override_passes {
                     let (pass_outcome, pass_snapshots) =
                         self.run_network_pass(pass, output, &mut filter, execution.clone()).await?;
                     merge_outcomes(&mut outcome, pass_outcome);
-                    for (group, snapshots) in pass_snapshots {
-                        if check_snapshots && let Some(collected) = gas_snapshots.get(&group) {
-                            for (name, value) in &snapshots {
-                                if let Some(previous) = collected.get(name) && previous != value {
-                                    bail!(
-                                        "conflicting gas snapshot [{group}][{name}] across networks: {previous} and {value}"
-                                    );
-                                }
-                            }
-                        }
-                        gas_snapshots.entry(group).or_default().extend(snapshots);
-                    }
+                    snapshot_passes.push(pass_snapshots);
                 }
                 // Every pass must check against the original files before replacing a shared group.
-                self.write_gas_snapshots(&config_for_mutation, &gas_snapshots)?;
+                self.merge_and_write_gas_snapshots(&config_for_mutation, snapshot_passes)?;
                 if is_multi_pass {
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
@@ -3060,14 +3050,29 @@ impl TestArgs {
         Ok(())
     }
 
-    /// Writes the snapshots collected across all network passes when emission is enabled.
-    fn write_gas_snapshots(&self, config: &Config, gas_snapshots: &GasSnapshots) -> Result<()> {
-        if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
-            for (group, snapshots) in gas_snapshots {
+    /// Merges network passes before writing each physical snapshot group once.
+    fn merge_and_write_gas_snapshots(
+        &self,
+        config: &Config,
+        mut passes: Vec<GasSnapshots>,
+    ) -> Result<()> {
+        let check = self.gas_snapshot_check_enabled(config);
+        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
+        passes.retain(|pass| !pass.is_empty());
+        if passes.is_empty() || (!check && !emit) {
+            return Ok(());
+        }
+        let snapshots = if passes.len() == 1 {
+            passes.pop().unwrap()
+        } else {
+            merge_gas_snapshots(&config.snapshots, passes, check, emit)?
+        };
+        if emit {
+            for (group, entries) in snapshots {
                 // Groups may be nested, such as `core/Pool`.
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-                fs::write_pretty_json_file(&path, &snapshots)?;
+                fs::write_pretty_json_file(&path, &entries)?;
             }
         }
         Ok(())
@@ -3566,6 +3571,94 @@ fn matching_fuzz_replay_targets(
         }
     }
     Ok(targets)
+}
+
+/// Merges cross-network snapshots by destination, retaining the first spelling of a group.
+fn merge_gas_snapshots(
+    dir: &Path,
+    passes: Vec<GasSnapshots>,
+    check: bool,
+    emit: bool,
+) -> Result<GasSnapshots> {
+    let mut collected = GasSnapshots::new();
+    let mut spellings = BTreeMap::<UniCase<String>, Vec<String>>::new();
+    for pass in passes {
+        let mut pass_groups = GasSnapshots::new();
+        for (group, snapshots) in pass {
+            let candidates = spellings.entry(UniCase::new(group.clone())).or_default();
+            let group = 'resolve: {
+                for candidate in candidates.iter() {
+                    if candidate == &group
+                        || same_snapshot_destination(dir, candidate, &group, emit)?
+                    {
+                        break 'resolve candidate.clone();
+                    }
+                }
+                candidates.push(group.clone());
+                group
+            };
+            pass_groups.entry(group).or_default().extend(snapshots);
+        }
+        for (group, snapshots) in pass_groups {
+            let entries = collected.entry(group.clone()).or_default();
+            for (name, value) in snapshots {
+                if check
+                    && let Some(previous) = entries.get(&name)
+                    && previous != &value
+                {
+                    bail!(
+                        "conflicting gas snapshot [{group}][{name}] across networks: {previous} and {value}"
+                    );
+                }
+                entries.insert(name, value);
+            }
+        }
+    }
+    Ok(collected)
+}
+
+/// Compares two possible spellings using the filesystem that will store the snapshots.
+fn same_snapshot_destination(dir: &Path, first: &str, second: &str, emit: bool) -> Result<bool> {
+    fn existing_prefix(path: &Path) -> Result<(&Path, &Path)> {
+        for prefix in path.ancestors() {
+            if prefix.try_exists()? {
+                return Ok((prefix, path.strip_prefix(prefix)?));
+            }
+        }
+        bail!("could not locate snapshot directory for {}", path.display())
+    }
+
+    let first = dir.join(format!("{first}.json"));
+    let second = dir.join(format!("{second}.json"));
+    let (first_parent, first_tail) = existing_prefix(&first)?;
+    let (second_parent, second_tail) = existing_prefix(&second)?;
+    if !same_file::is_same_file(first_parent, second_parent)? {
+        return Ok(false);
+    }
+    if first_tail == second_tail {
+        return Ok(true);
+    }
+
+    // When the baseline is missing, try the two spellings in a private directory on the
+    // destination filesystem. Leave the real snapshot paths untouched until every check passes.
+    let probe = match TempDir::new_in(first_parent) {
+        Ok(probe) => probe,
+        // A read-only check has no stored file to compare and no pending write to overwrite.
+        Err(err)
+            if !emit
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let marker = probe.path().join(first_tail);
+    fs::create_dir_all(marker.parent().unwrap())?;
+    fs::write(marker, [])?;
+    Ok(probe.path().join(second_tail).try_exists()?)
 }
 
 /// Merges `other` into `base` by extending suite results.

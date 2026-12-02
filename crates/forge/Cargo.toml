@@ -106,7 +106,9 @@ opener = "0.8"
 soldeer-commands.workspace = true
 soldeer-core.workspace = true
 quick-junit = "0.7.0"
+same-file = "1"
 tempfile.workspace = true
+unicase = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

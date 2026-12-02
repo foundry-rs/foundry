@@ -3204,6 +3204,40 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
 
     prj.add_test("Snapshot.t.sol", &shared_key.replace(r#""tempo", 2"#, r#""tempo", 1"#));
     cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
+
+    // The snapshot directory decides whether the two group names share a file.
+    let other_path = path.with_file_name("shared.json");
+    let shares_file = other_path.exists();
+    fs::remove_file(&path).unwrap();
+    let case_variant = shared_key.replace(r#""Shared", "tempo", 2"#, r#""shared", "tempo", 2"#);
+    prj.add_test("Snapshot.t.sol", &case_variant);
+    let run = cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]);
+    if shares_file {
+        run.assert_failure().stderr_eq(str![[r#"
+Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
+
+"#]]);
+        assert!(!path.exists());
+
+        let different_keys = source.replace(r#""Shared", "tempo""#, r#""shared", "tempo""#);
+        prj.add_test("Snapshot.t.sol", &different_keys);
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
+        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    } else {
+        run.assert_success();
+        assert_data_eq!(
+            fs::read_to_string(&path).unwrap(),
+            str![[r#"{
+  "tempo": "1"
+}"#]]
+        );
+        assert_data_eq!(
+            fs::read_to_string(&other_path).unwrap(),
+            str![[r#"{
+  "tempo": "2"
+}"#]]
+        );
+    }
 }
 
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write
