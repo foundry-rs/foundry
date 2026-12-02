@@ -31,7 +31,7 @@ fn rpc_subscriber(file: &tempfile::NamedTempFile, trace: bool) -> tracing::Dispa
     if trace {
         tracing::Dispatch::new(
             tracing_subscriber::fmt()
-                .with_env_filter("off,rpc=trace,node::user=info")
+                .with_env_filter("off,rpc=trace,node::user=info,node::rpc=info")
                 .without_time()
                 .with_ansi(false)
                 .with_writer(writer)
@@ -129,43 +129,37 @@ async fn assert_rpc_logs_preserve_failed_requests(trace: bool) {
         str![[r#"
 TRACE rpc: received method call id=Number(0) method="anvil_setRpcUrl" params=Array [String("https://example.invalid/")]
 TRACE rpc::api: executing eth request
- INFO node::user: anvil_setRpcUrl
+ INFO node::rpc: anvil_setRpcUrl
 TRACE rpc: received method call id=Number(1) method="eth_sendRawTransaction" params=Array [String("[SIGNED_TX]")]
 TRACE rpc::api: executing eth request
- INFO node::user: eth_sendRawTransaction
+ INFO node::rpc: eth_sendRawTransaction
 TRACE rpc: received method call id=Number(2) method="eth_sendRawTransaction" params=Array [String("[SIGNED_TX]")]
 TRACE rpc::api: executing eth request
- INFO node::user: eth_sendRawTransaction
+ INFO node::rpc: eth_sendRawTransaction
  INFO node::user: RPC request failed method="eth_sendRawTransaction" id=Number(2) params=["[RAW_TX]"] error=Transaction rejected: transaction already imported
 TRACE rpc: received method call id=Number(3) method="anvil_setAutomine" params=Array [String("https://example.invalid/rpc/synthetic-api-key")]
 ERROR rpc: failed to deserialize method id=Number(3) method="anvil_setAutomine" err=[..]
 TRACE rpc: received method call id=Number(4) method="eth_call" params=Array [Object {"to": String("0x1111111111111111111111111111111111111111"), "data": String("0x12345678")}, String("0x100000")]
 TRACE rpc::api: executing eth request
- INFO node::user: eth_call
+ INFO node::rpc: eth_call
  INFO node::user: RPC request failed method="eth_call" id=Number(4) params=[{"to":"0x1111111111111111111111111111111111111111","data":"0x12345678"},"0x100000"] error=Invalid params: BlockOutOfRangeError: block height is 0 but requested was 1048576
 TRACE rpc: received method call id=Number(5) method="unsupported_method" params=Array []
 ERROR rpc: failed to deserialize method due to unknown variant id=Number(5) method="unsupported_method"
 TRACE rpc: received method call id=Number(6) method="anvil_reset" params=Array [Object {"forking": Object {"jsonRpcUrl": String("[REDACTED_URL]"), "blockNumber": Number(42)}}]
 TRACE rpc::api: executing eth request
- INFO node::user: anvil_reset
+ INFO node::rpc: anvil_reset
  INFO node::user: RPC request failed method="anvil_reset" id=Number(6) params=[{"forking":{"jsonRpcUrl":"[REDACTED_URL]","blockNumber":42}}] error=Internal error: failed to establish provider to fork url
 TRACE rpc: received method call id=Number(7) method="hardhat_reset" params=Array [Array [Array [String("[REDACTED_URL]"), String("0x2b")]]]
 TRACE rpc::api: executing eth request
- INFO node::user: anvil_reset
+ INFO node::rpc: anvil_reset
  INFO node::user: RPC request failed method="hardhat_reset" id=Number(7) params=[[["[REDACTED_URL]","0x2b"]]] error=Internal error: failed to establish provider to fork url
 
 "#]]
     } else {
         str![[r#"
-anvil_setRpcUrl
-eth_sendRawTransaction
-eth_sendRawTransaction
 RPC request failed method="eth_sendRawTransaction" id=Number(2) params=["[RAW_TX]"] error=Transaction rejected: transaction already imported
-eth_call
 RPC request failed method="eth_call" id=Number(4) params=[{"to":"0x1111111111111111111111111111111111111111","data":"0x12345678"},"0x100000"] error=Invalid params: BlockOutOfRangeError: block height is 0 but requested was 1048576
-anvil_reset
 RPC request failed method="anvil_reset" id=Number(6) params=[{"forking":{"jsonRpcUrl":"[REDACTED_URL]","blockNumber":42}}] error=Internal error: failed to establish provider to fork url
-anvil_reset
 RPC request failed method="hardhat_reset" id=Number(7) params=[[["[REDACTED_URL]","0x2b"]]] error=Internal error: failed to establish provider to fork url
 
 "#]]
@@ -261,7 +255,7 @@ async fn assert_pubsub_logs_preserve_failed_reset(ipc: bool) {
         str![[r#"
 TRACE rpc: received method call id=Number(0) method="hardhat_reset" params=Array [Array [String("[REDACTED_URL]"), Number(42)]]
 TRACE rpc::api: executing eth request
- INFO node::user: anvil_reset
+ INFO node::rpc: anvil_reset
  INFO node::user: RPC request failed method="hardhat_reset" id=Number(0) params=[["[REDACTED_URL]",42]] error=Internal error: failed to establish provider to fork url
 
 "#]]

@@ -27,7 +27,7 @@ use crate::{
             FeeDetails, FeeHistoryCache, FeeHistoryCacheItem, MIN_SUGGESTED_PRIORITY_FEE,
             create_fee_history_cache_item,
         },
-        macros::node_info,
+        macros::rpc_info,
         miner::FixedBlockTimeMiner,
         pool::{
             Pool, PoolSnapshot,
@@ -322,7 +322,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `anvil_getAutomine`
     pub fn anvil_get_auto_mine(&self) -> Result<bool> {
-        node_info!("anvil_getAutomine");
+        rpc_info!("anvil_getAutomine");
         Ok(self.miner.is_auto_mine())
     }
 
@@ -330,7 +330,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `anvil_getIntervalMining`.
     pub fn anvil_get_interval_mining(&self) -> Result<Option<u64>> {
-        node_info!("anvil_getIntervalMining");
+        rpc_info!("anvil_getIntervalMining");
         Ok(self.miner.get_interval())
     }
 
@@ -339,7 +339,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `evm_setAutomine`
     pub async fn anvil_set_auto_mine(&self, enable_automine: bool) -> Result<()> {
-        node_info!("evm_setAutomine");
+        rpc_info!("evm_setAutomine");
         if self.miner.is_auto_mine() {
             if enable_automine {
                 return Ok(());
@@ -358,7 +358,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `evm_setIntervalMining`
     pub fn anvil_set_interval_mining(&self, secs: u64) -> Result<()> {
-        node_info!("evm_setIntervalMining");
+        rpc_info!("evm_setIntervalMining");
         let mining_mode = if secs == 0 {
             MiningMode::None
         } else {
@@ -381,7 +381,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setMiningPaused`
     pub async fn anvil_set_mining_paused(&self, paused: bool) -> Result<()> {
-        node_info!("anvil_setMiningPaused");
+        rpc_info!("anvil_setMiningPaused");
         self.miner.set_paused(paused);
         if paused {
             // Wait for a block that is already being mined. Candidates that take the lock after
@@ -395,7 +395,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_getMiningPaused`
     pub fn anvil_get_mining_paused(&self) -> Result<bool> {
-        node_info!("anvil_getMiningPaused");
+        rpc_info!("anvil_getMiningPaused");
         Ok(self.miner.is_paused())
     }
 
@@ -403,7 +403,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_dropTransaction`
     pub async fn anvil_drop_transaction(&self, tx_hash: B256) -> Result<Option<B256>> {
-        node_info!("anvil_dropTransaction");
+        rpc_info!("anvil_dropTransaction");
         Ok(self.pool.drop_transaction(tx_hash).map(|tx| tx.hash()))
     }
 
@@ -411,7 +411,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_dropAllTransactions`
     pub async fn anvil_drop_all_transactions(&self) -> Result<()> {
-        node_info!("anvil_dropAllTransactions");
+        rpc_info!("anvil_dropAllTransactions");
         self.pool.clear();
         Ok(())
     }
@@ -420,13 +420,13 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `debug_clearTxpool`
     pub async fn debug_clear_txpool(&self) -> Result<()> {
-        node_info!("debug_clearTxpool");
+        rpc_info!("debug_clearTxpool");
         self.pool.clear();
         Ok(())
     }
 
     pub async fn anvil_set_chain_id(&self, chain_id: u64) -> Result<()> {
-        node_info!("anvil_setChainId");
+        rpc_info!("anvil_setChainId");
         self.backend.set_chain_id(chain_id);
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
@@ -445,7 +445,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setBalance`
     pub async fn anvil_set_balance(&self, address: Address, balance: U256) -> Result<()> {
-        node_info!("anvil_setBalance");
+        rpc_info!("anvil_setBalance");
         self.backend.set_balance(address, balance).await?;
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
@@ -459,7 +459,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setCode`
     pub async fn anvil_set_code(&self, address: Address, code: Bytes) -> Result<()> {
-        node_info!("anvil_setCode");
+        rpc_info!("anvil_setCode");
         // Check the precompile under the write guard so a reset cannot change the hardfork first.
         let mut db = self.backend.get_db().write().await;
         if self.backend.is_tempo()
@@ -482,7 +482,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setNonce`
     pub async fn anvil_set_nonce(&self, address: Address, nonce: U256) -> Result<()> {
-        node_info!("anvil_setNonce");
+        rpc_info!("anvil_setNonce");
         self.backend.set_nonce(address, nonce).await?;
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
@@ -498,7 +498,7 @@ impl<N: Network> EthApi<N> {
         slot: U256,
         val: B256,
     ) -> Result<bool> {
-        node_info!("anvil_setStorageAt");
+        rpc_info!("anvil_setStorageAt");
         self.backend.set_storage_at(address, slot, val).await?;
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
@@ -509,7 +509,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setLoggingEnabled`
     pub async fn anvil_set_logging(&self, enable: bool) -> Result<()> {
-        node_info!("anvil_setLoggingEnabled");
+        rpc_info!("anvil_setLoggingEnabled");
         self.logger.set_enabled(enable);
         Ok(())
     }
@@ -518,7 +518,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setMinGasPrice`
     pub async fn anvil_set_min_gas_price(&self, gas: U256) -> Result<()> {
-        node_info!("anvil_setMinGasPrice");
+        rpc_info!("anvil_setMinGasPrice");
         if self.backend.is_eip1559() {
             return Err(RpcError::invalid_params(
                 "anvil_setMinGasPrice is not supported when EIP-1559 is active",
@@ -533,7 +533,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setNextBlockBaseFeePerGas`
     pub async fn anvil_set_next_block_base_fee_per_gas(&self, basefee: U256) -> Result<()> {
-        node_info!("anvil_setNextBlockBaseFeePerGas");
+        rpc_info!("anvil_setNextBlockBaseFeePerGas");
         if !self.backend.is_eip1559() {
             return Err(RpcError::invalid_params(
                 "anvil_setNextBlockBaseFeePerGas is only supported when EIP-1559 is active",
@@ -548,7 +548,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setCoinbase`
     pub async fn anvil_set_coinbase(&self, address: Address) -> Result<()> {
-        node_info!("anvil_setCoinbase");
+        rpc_info!("anvil_setCoinbase");
         self.backend.set_coinbase(address);
         Ok(())
     }
@@ -560,7 +560,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setNextBlockPrevRandao`
     pub async fn anvil_set_next_block_prevrandao(&self, prevrandao: B256) -> Result<()> {
-        node_info!("anvil_setNextBlockPrevRandao");
+        rpc_info!("anvil_setNextBlockPrevRandao");
         self.backend.set_next_block_prevrandao(prevrandao);
         Ok(())
     }
@@ -573,7 +573,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setNextBlockParentBeaconBlockRoot`
     pub async fn anvil_set_next_block_parent_beacon_block_root(&self, root: B256) -> Result<()> {
-        node_info!("anvil_setNextBlockParentBeaconBlockRoot");
+        rpc_info!("anvil_setNextBlockParentBeaconBlockRoot");
         self.backend.set_next_block_parent_beacon_block_root(root);
         Ok(())
     }
@@ -582,7 +582,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_nodeInfo`
     pub async fn anvil_node_info(&self) -> Result<WithOtherFields<NodeInfo>> {
-        node_info!("anvil_nodeInfo");
+        rpc_info!("anvil_nodeInfo");
         // Lifecycle transitions publish under the database write lock.
         let _epoch = self.backend.get_db().read().await;
 
@@ -637,7 +637,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_metadata`
     pub async fn anvil_metadata(&self) -> Result<Metadata> {
-        node_info!("anvil_metadata");
+        rpc_info!("anvil_metadata");
         // Lifecycle transitions publish under the database write lock.
         let _epoch = self.backend.get_db().read().await;
         let fork_config = self.backend.get_fork();
@@ -660,7 +660,7 @@ impl<N: Network> EthApi<N> {
     }
 
     pub async fn anvil_remove_pool_transactions(&self, address: Address) -> Result<()> {
-        node_info!("anvil_removePoolTransactions");
+        rpc_info!("anvil_removePoolTransactions");
         self.pool.remove_transactions_by_address(address);
         Ok(())
     }
@@ -669,7 +669,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `evm_snapshot`
     pub async fn evm_snapshot(&self) -> Result<U256> {
-        node_info!("evm_snapshot");
+        rpc_info!("evm_snapshot");
         let _mining = self.backend.lock_mining().await;
         let pool = self.pool.snapshot();
         let id = self.backend.create_state_snapshot().await;
@@ -681,7 +681,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `evm_increaseTime`
     pub async fn evm_increase_time(&self, seconds: U256) -> Result<i64> {
-        node_info!("evm_increaseTime");
+        rpc_info!("evm_increaseTime");
         Ok(self.backend.time().increase_time(seconds.try_into().unwrap_or(u64::MAX)) as i64)
     }
 
@@ -689,7 +689,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `evm_setNextBlockTimestamp`
     pub fn evm_set_next_block_timestamp(&self, seconds: u64) -> Result<()> {
-        node_info!("evm_setNextBlockTimestamp");
+        rpc_info!("evm_setNextBlockTimestamp");
         self.backend.time().set_next_block_timestamp(seconds)
     }
 
@@ -702,7 +702,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `evm_setTime`
     pub fn evm_set_time(&self, timestamp: u64) -> Result<u64> {
-        node_info!("evm_setTime");
+        rpc_info!("evm_setTime");
         let now = self.backend.time().current_wall_timestamp();
         self.backend.time().set_time(timestamp);
 
@@ -715,7 +715,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `evm_setBlockGasLimit`
     pub fn evm_set_block_gas_limit(&self, gas_limit: U256) -> Result<bool> {
-        node_info!("evm_setBlockGasLimit");
+        rpc_info!("evm_setBlockGasLimit");
         self.backend.set_gas_limit(gas_limit.saturating_to());
         Ok(true)
     }
@@ -724,7 +724,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_setBlockTimestampInterval`
     pub fn evm_set_block_timestamp_interval(&self, seconds: u64) -> Result<()> {
-        node_info!("anvil_setBlockTimestampInterval");
+        rpc_info!("anvil_setBlockTimestampInterval");
         self.backend.time().set_block_timestamp_interval(seconds);
         Ok(())
     }
@@ -733,7 +733,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_removeBlockTimestampInterval`
     pub fn evm_remove_block_timestamp_interval(&self) -> Result<bool> {
-        node_info!("anvil_removeBlockTimestampInterval");
+        rpc_info!("anvil_removeBlockTimestampInterval");
         Ok(self.backend.time().remove_block_timestamp_interval())
     }
 
@@ -741,7 +741,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `anvil_setRpcUrl`
     pub async fn anvil_set_rpc_url(&self, url: String) -> Result<()> {
-        node_info!("anvil_setRpcUrl");
+        rpc_info!("anvil_setRpcUrl");
         let api = self.clone();
         self.run_lifecycle_transition(async move { api.set_rpc_url(url).await }).await
     }
@@ -805,7 +805,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `txpool_status`
     pub async fn txpool_status(&self) -> Result<TxpoolStatus> {
-        node_info!("txpool_status");
+        rpc_info!("txpool_status");
         Ok(self.pool.txpool_status())
     }
 
@@ -895,7 +895,7 @@ impl<N: Network> EthApi<N> {
         &self,
         hash: B256,
     ) -> Result<Option<alloy_consensus::Blob>> {
-        node_info!("anvil_getBlobByHash");
+        rpc_info!("anvil_getBlobByHash");
         Ok(self.backend.get_blob_by_versioned_hash(hash)?)
     }
 
@@ -910,7 +910,7 @@ impl<N: Network> EthApi<N> {
         block_id: impl Into<BlockId>,
         versioned_hashes: Vec<B256>,
     ) -> Result<Option<Vec<Blob>>> {
-        node_info!("anvil_getBlobsByBlockId");
+        rpc_info!("anvil_getBlobsByBlockId");
         let block_id = block_id.into();
         let block_time = self.backend.node_config.read().await.block_time;
         if let BlockId::Number(BlockNumber::Number(slot)) = block_id
@@ -926,7 +926,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for Beacon API call: `GET /eth/v1/beacon/genesis`
     pub fn anvil_get_genesis_time(&self) -> Result<u64> {
-        node_info!("anvil_getGenesisTime");
+        rpc_info!("anvil_getGenesisTime");
         Ok(self.backend.genesis_time())
     }
 
@@ -934,7 +934,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_getLastBlockWallTime`
     pub fn anvil_get_last_block_wall_time(&self) -> Result<u64> {
-        node_info!("anvil_getLastBlockWallTime");
+        rpc_info!("anvil_getLastBlockWallTime");
         Ok(self.backend.time().last_block_wall_time())
     }
 
@@ -944,7 +944,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `anvil_reset`
     pub async fn anvil_reset(&self, forking: Option<Forking>) -> Result<()> {
-        node_info!("anvil_reset");
+        rpc_info!("anvil_reset");
         let api = self.clone();
         self.run_lifecycle_transition(async move { api.reset(forking).await }).await
     }
@@ -986,7 +986,7 @@ impl<N: Network> EthApi<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        node_info!("evm_revert");
+        rpc_info!("evm_revert");
         let _mining = self.backend.lock_mining().await;
         let reverted = self.backend.revert_state_snapshot(id).await?;
         if reverted {
@@ -1007,7 +1007,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `anvil_impersonateAccount`
     pub async fn anvil_impersonate_account(&self, address: Address) -> Result<()> {
-        node_info!("anvil_impersonateAccount");
+        rpc_info!("anvil_impersonateAccount");
         self.backend.impersonate(address);
         Ok(())
     }
@@ -1016,7 +1016,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `anvil_stopImpersonatingAccount`
     pub async fn anvil_stop_impersonating_account(&self, address: Address) -> Result<()> {
-        node_info!("anvil_stopImpersonatingAccount");
+        rpc_info!("anvil_stopImpersonatingAccount");
         self.backend.stop_impersonating(address);
         Ok(())
     }
@@ -1025,7 +1025,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `anvil_autoImpersonateAccount`
     pub async fn anvil_auto_impersonate_account(&self, enabled: bool) -> Result<()> {
-        node_info!("anvil_autoImpersonateAccount");
+        rpc_info!("anvil_autoImpersonateAccount");
         self.backend.auto_impersonate_account(enabled);
         Ok(())
     }
@@ -1036,7 +1036,7 @@ impl<N: Network> EthApi<N> {
         signature: Bytes,
         address: Address,
     ) -> Result<()> {
-        node_info!("anvil_impersonateSignature");
+        rpc_info!("anvil_impersonateSignature");
         self.backend.impersonate_signature(signature, address).await
     }
 
@@ -1050,7 +1050,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `web3_clientVersion`
     pub fn client_version(&self) -> Result<String> {
-        node_info!("web3_clientVersion");
+        rpc_info!("web3_clientVersion");
         Ok(CLIENT_VERSION.to_string())
     }
 
@@ -1058,7 +1058,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `web3_sha3`
     pub fn sha3(&self, bytes: Bytes) -> Result<String> {
-        node_info!("web3_sha3");
+        rpc_info!("web3_sha3");
         let hash = alloy_primitives::keccak256(bytes.as_ref());
         Ok(alloy_primitives::hex::encode_prefixed(&hash[..]))
     }
@@ -1067,7 +1067,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_protocolVersion`
     pub fn protocol_version(&self) -> Result<u64> {
-        node_info!("eth_protocolVersion");
+        rpc_info!("eth_protocolVersion");
         Ok(1)
     }
 
@@ -1075,7 +1075,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_hashrate`
     pub fn hashrate(&self) -> Result<U256> {
-        node_info!("eth_hashrate");
+        rpc_info!("eth_hashrate");
         Ok(U256::ZERO)
     }
 
@@ -1083,7 +1083,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_coinbase`
     pub fn author(&self) -> Result<Address> {
-        node_info!("eth_coinbase");
+        rpc_info!("eth_coinbase");
         Ok(self.backend.coinbase())
     }
 
@@ -1091,7 +1091,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_mining`
     pub fn is_mining(&self) -> Result<bool> {
-        node_info!("eth_mining");
+        rpc_info!("eth_mining");
         Ok(self.is_mining)
     }
 
@@ -1101,7 +1101,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_chainId`
     pub fn eth_chain_id(&self) -> Result<Option<U64>> {
-        node_info!("eth_chainId");
+        rpc_info!("eth_chainId");
         Ok(Some(self.backend.chain_id().to::<U64>()))
     }
 
@@ -1109,7 +1109,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_networkId`
     pub fn network_id(&self) -> Result<Option<String>> {
-        node_info!("eth_networkId");
+        rpc_info!("eth_networkId");
         let chain_id = self.backend.chain_id().to::<u64>();
         Ok(Some(format!("{chain_id}")))
     }
@@ -1118,13 +1118,13 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `net_listening`
     pub fn net_listening(&self) -> Result<bool> {
-        node_info!("net_listening");
+        rpc_info!("net_listening");
         Ok(self.net_listening)
     }
 
     /// Returns the current gas price
     fn eth_gas_price(&self) -> Result<U256> {
-        node_info!("eth_gasPrice");
+        rpc_info!("eth_gasPrice");
         Ok(U256::from(self.gas_price()))
     }
 
@@ -1132,7 +1132,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_baseFee`
     pub fn base_fee(&self) -> Result<Option<U256>> {
-        node_info!("eth_baseFee");
+        rpc_info!("eth_baseFee");
         Ok(self.backend.is_eip1559().then(|| U256::from(self.backend.base_fee())))
     }
 
@@ -1165,7 +1165,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_accounts`
     pub fn accounts(&self) -> Result<Vec<Address>> {
-        node_info!("eth_accounts");
+        rpc_info!("eth_accounts");
         let mut unique = AddressSet::default();
         let mut accounts: Vec<Address> = Vec::new();
         for signer in self.signers.iter() {
@@ -1185,7 +1185,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_blockNumber`
     pub fn block_number(&self) -> Result<U256> {
-        node_info!("eth_blockNumber");
+        rpc_info!("eth_blockNumber");
         Ok(U256::from(self.backend.best_number()))
     }
 
@@ -1193,7 +1193,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockByHash`
     pub async fn block_by_hash(&self, hash: B256) -> Result<Option<AnyRpcBlock>> {
-        node_info!("eth_getBlockByHash");
+        rpc_info!("eth_getBlockByHash");
         self.backend.block_by_hash(hash).await
     }
 
@@ -1204,7 +1204,7 @@ impl<N: Network> EthApi<N> {
         &self,
         hash: B256,
     ) -> Result<Option<WithOtherFields<AnyRpcHeader>>> {
-        node_info!("eth_getHeaderByHash");
+        rpc_info!("eth_getHeaderByHash");
         Ok(self.backend.block_by_hash(hash).await?.map(rpc_header))
     }
 
@@ -1212,7 +1212,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockByHash`
     pub async fn block_by_hash_full(&self, hash: B256) -> Result<Option<AnyRpcBlock>> {
-        node_info!("eth_getBlockByHash");
+        rpc_info!("eth_getBlockByHash");
         self.backend.block_by_hash_full(hash).await
     }
 
@@ -1220,7 +1220,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockTransactionCountByHash`
     pub async fn block_transaction_count_by_hash(&self, hash: B256) -> Result<Option<U256>> {
-        node_info!("eth_getBlockTransactionCountByHash");
+        rpc_info!("eth_getBlockTransactionCountByHash");
         let block = self.backend.block_by_hash(hash).await?;
         let txs = block.map(|b| match b.transactions() {
             BlockTransactions::Full(txs) => U256::from(txs.len()),
@@ -1234,7 +1234,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_getUncleCountByBlockHash`
     pub async fn block_uncles_count_by_hash(&self, hash: B256) -> Result<U256> {
-        node_info!("eth_getUncleCountByBlockHash");
+        rpc_info!("eth_getUncleCountByBlockHash");
         let block =
             self.backend.block_by_hash(hash).await?.ok_or(BlockchainError::BlockNotFound)?;
         Ok(U256::from(block.uncles.len()))
@@ -1244,7 +1244,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_getUncleCountByBlockNumber`
     pub async fn block_uncles_count_by_number(&self, block_number: BlockNumber) -> Result<U256> {
-        node_info!("eth_getUncleCountByBlockNumber");
+        rpc_info!("eth_getUncleCountByBlockNumber");
         let block = self
             .backend
             .block_by_number(block_number)
@@ -1261,7 +1261,7 @@ impl<N: Network> EthApi<N> {
         _address: Address,
         _data: serde_json::Value,
     ) -> Result<String> {
-        node_info!("eth_signTypedData");
+        rpc_info!("eth_signTypedData");
         Err(BlockchainError::RpcUnimplemented)
     }
 
@@ -1273,7 +1273,7 @@ impl<N: Network> EthApi<N> {
         _address: Address,
         _data: serde_json::Value,
     ) -> Result<String> {
-        node_info!("eth_signTypedData_v3");
+        rpc_info!("eth_signTypedData_v3");
         Err(BlockchainError::RpcUnimplemented)
     }
 
@@ -1281,7 +1281,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_signTypedData_v4`
     pub async fn sign_typed_data_v4(&self, address: Address, data: &TypedData) -> Result<String> {
-        node_info!("eth_signTypedData_v4");
+        rpc_info!("eth_signTypedData_v4");
         let signer = self.get_signer(address).ok_or(BlockchainError::NoSignerAvailable)?;
         let signature = signer.sign_typed_data(address, data).await?;
         Ok(alloy_primitives::hex::encode_prefixed(signature.as_bytes()))
@@ -1291,7 +1291,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_sign`
     pub async fn sign(&self, address: Address, content: impl AsRef<[u8]>) -> Result<String> {
-        node_info!("eth_sign");
+        rpc_info!("eth_sign");
         let signer = self.get_signer(address).ok_or(BlockchainError::NoSignerAvailable)?;
         let signature = signer.sign(address, content.as_ref()).await?;
         Ok(alloy_primitives::hex::encode_prefixed(signature.as_bytes()))
@@ -1305,7 +1305,7 @@ impl<N: Network> EthApi<N> {
         hash: B256,
         index: Index,
     ) -> Result<Option<AnyRpcTransaction>> {
-        node_info!("eth_getTransactionByBlockHashAndIndex");
+        rpc_info!("eth_getTransactionByBlockHashAndIndex");
         self.backend.transaction_by_block_hash_and_index(hash, index).await
     }
 
@@ -1317,7 +1317,7 @@ impl<N: Network> EthApi<N> {
         block_hash: B256,
         idx: Index,
     ) -> Result<Option<AnyRpcBlock>> {
-        node_info!("eth_getUncleByBlockHashAndIndex");
+        rpc_info!("eth_getUncleByBlockHashAndIndex");
         let number = self.backend.ensure_block_number(Some(BlockId::hash(block_hash))).await?;
         if let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
@@ -1336,7 +1336,7 @@ impl<N: Network> EthApi<N> {
         block_number: BlockNumber,
         idx: Index,
     ) -> Result<Option<AnyRpcBlock>> {
-        node_info!("eth_getUncleByBlockNumberAndIndex");
+        rpc_info!("eth_getUncleByBlockNumberAndIndex");
         let number = self.backend.ensure_block_number(Some(BlockId::Number(block_number))).await?;
         if let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
@@ -1351,7 +1351,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_getWork`
     pub fn work(&self) -> Result<Work> {
-        node_info!("eth_getWork");
+        rpc_info!("eth_getWork");
         Err(BlockchainError::RpcUnimplemented)
     }
 
@@ -1359,7 +1359,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_syncing`
     pub fn syncing(&self) -> Result<bool> {
-        node_info!("eth_syncing");
+        rpc_info!("eth_syncing");
         Ok(false)
     }
 
@@ -1374,7 +1374,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_config`
     pub fn config(&self) -> Result<EthConfig> {
-        node_info!("eth_config");
+        rpc_info!("eth_config");
         Ok(EthConfig {
             current: EthForkConfig {
                 activation_time: 0,
@@ -1393,7 +1393,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_submitWork`
     pub fn submit_work(&self, _: B64, _: B256, _: B256) -> Result<bool> {
-        node_info!("eth_submitWork");
+        rpc_info!("eth_submitWork");
         Err(BlockchainError::RpcUnimplemented)
     }
 
@@ -1401,7 +1401,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_submitHashrate`
     pub fn submit_hashrate(&self, _: U256, _: B256) -> Result<bool> {
-        node_info!("eth_submitHashrate");
+        rpc_info!("eth_submitHashrate");
         Err(BlockchainError::RpcUnimplemented)
     }
 
@@ -1417,7 +1417,7 @@ impl<N: Network> EthApi<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        node_info!("eth_feeHistory");
+        rpc_info!("eth_feeHistory");
 
         if reward_percentiles.iter().any(|p| !(0.0..=100.0).contains(p))
             || reward_percentiles.windows(2).any(|pair| pair[0] >= pair[1])
@@ -1608,7 +1608,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for ETH RPC call: `eth_maxPriorityFeePerGas`
     pub fn max_priority_fee_per_gas(&self) -> Result<U256> {
-        node_info!("eth_maxPriorityFeePerGas");
+        rpc_info!("eth_maxPriorityFeePerGas");
         Ok(U256::from(self.lowest_suggestion_tip()))
     }
 
@@ -1620,7 +1620,7 @@ impl<N: Network> EthApi<N> {
         hash: B256,
         block_id: Option<BlockId>,
     ) -> Result<Option<Bytes>> {
-        node_info!("debug_codeByHash");
+        rpc_info!("debug_codeByHash");
         self.backend.debug_code_by_hash(hash, block_id).await
     }
 
@@ -1629,7 +1629,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `debug_dbGet`
     pub async fn debug_db_get(&self, key: String) -> Result<Option<Bytes>> {
-        node_info!("debug_dbGet");
+        rpc_info!("debug_dbGet");
         self.backend.debug_db_get(key).await
     }
 
@@ -1639,13 +1639,13 @@ impl<N: Network> EthApi<N> {
         _start_number: u64,
         _end_number: u64,
     ) -> Result<()> {
-        node_info!("debug_getModifiedAccountsByNumber");
+        rpc_info!("debug_getModifiedAccountsByNumber");
         Ok(())
     }
 
     /// Handles reth's no-op `debug_freeOSMemory` endpoint.
     pub fn debug_free_os_memory(&self) -> Result<()> {
-        node_info!("debug_freeOSMemory");
+        rpc_info!("debug_freeOSMemory");
         Ok(())
     }
 
@@ -1661,7 +1661,7 @@ impl<N: Network> EthApi<N> {
     where
         N: Network<TxEnvelope = FoundryTxEnvelope, ReceiptEnvelope = FoundryReceiptEnvelope>,
     {
-        node_info!("trace_call");
+        rpc_info!("trace_call");
         let block_id = block_id.unwrap_or_default();
         let block_request = self.trace_block_request(block_id).await?;
         let inner = request.as_ref();
@@ -1683,7 +1683,7 @@ impl<N: Network> EthApi<N> {
         &self,
         tx_hash: B256,
     ) -> Result<Option<Vec<LocalizedTransactionTrace>>> {
-        node_info!("trace_transaction");
+        rpc_info!("trace_transaction");
         self.backend.trace_transaction(tx_hash).await
     }
 
@@ -1691,7 +1691,7 @@ impl<N: Network> EthApi<N> {
     ///
     /// Handler for RPC call: `trace_block`
     pub async fn trace_block(&self, block: BlockNumber) -> Result<Vec<LocalizedTransactionTrace>> {
-        node_info!("trace_block");
+        rpc_info!("trace_block");
         self.backend.trace_block(block).await
     }
 
@@ -1702,7 +1702,7 @@ impl<N: Network> EthApi<N> {
         &self,
         filter: TraceFilter,
     ) -> Result<Vec<LocalizedTransactionTrace>> {
-        node_info!("trace_filter");
+        rpc_info!("trace_filter");
         self.backend.trace_filter(filter).await
     }
 
@@ -1714,7 +1714,7 @@ impl<N: Network> EthApi<N> {
         hash: B256,
         indices: Vec<Index>,
     ) -> Result<Option<LocalizedTransactionTrace>> {
-        node_info!("trace_get");
+        rpc_info!("trace_get");
         self.backend.trace_get(hash, indices).await
     }
 
@@ -1726,7 +1726,7 @@ impl<N: Network> EthApi<N> {
         block: BlockNumber,
         trace_types: HashSet<TraceType>,
     ) -> Result<Vec<TraceResultsWithTransactionHash>> {
-        node_info!("trace_replayBlockTransactions");
+        rpc_info!("trace_replayBlockTransactions");
         self.backend.trace_replay_block_transactions(block, trace_types).await
     }
 
@@ -1738,7 +1738,7 @@ impl<N: Network> EthApi<N> {
         transaction: B256,
         trace_types: HashSet<TraceType>,
     ) -> Result<Option<TraceResultsWithTransactionHash>> {
-        node_info!("trace_replayTransaction");
+        rpc_info!("trace_replayTransaction");
         self.backend.trace_replay_transaction(transaction, trace_types).await
     }
 
@@ -1797,7 +1797,7 @@ impl EthApi<FoundryNetwork> {
         block: BlockNumber,
         idx: Index,
     ) -> Result<Option<AnyRpcTransaction>> {
-        node_info!("eth_getTransactionByBlockNumberAndIndex");
+        rpc_info!("eth_getTransactionByBlockNumberAndIndex");
         if block.is_pending() {
             return Ok(self.pending_block_full().await?.and_then(|block| {
                 let WithOtherFields { inner: block, .. } = block.0;
@@ -1816,7 +1816,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         preserve_historical_states: Option<bool>,
     ) -> Result<Bytes> {
-        node_info!("anvil_dumpState");
+        rpc_info!("anvil_dumpState");
         self.backend.dump_state(preserve_historical_states.unwrap_or(false)).await
     }
 
@@ -1825,7 +1825,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `anvil_loadState`
     pub async fn anvil_load_state(&self, buf: Bytes) -> Result<bool> {
-        node_info!("anvil_loadState");
+        rpc_info!("anvil_loadState");
         let loaded = self.backend.load_state_bytes(buf).await?;
         #[cfg(feature = "base")]
         if loaded {
@@ -1860,7 +1860,7 @@ impl EthApi<FoundryNetwork> {
         tx_index: Index,
         address: Address,
     ) -> Result<Option<AccountInfo>> {
-        node_info!("debug_accountInfoAt");
+        rpc_info!("debug_accountInfoAt");
         self.backend.debug_account_info_at(block_id, tx_index, address).await
     }
 
@@ -1870,7 +1870,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `debug_executionWitness`.
     pub async fn debug_execution_witness(&self, block: BlockNumber) -> Result<ExecutionWitness> {
-        node_info!("debug_executionWitness");
+        rpc_info!("debug_executionWitness");
         self.backend.debug_execution_witness(block).await
     }
 
@@ -1881,7 +1881,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         tx_hash: B256,
     ) -> Result<Option<TransactionOpcodeGas>> {
-        node_info!("trace_transactionOpcodeGas");
+        rpc_info!("trace_transactionOpcodeGas");
         self.backend.trace_transaction_opcode_gas(tx_hash).await
     }
 
@@ -1892,7 +1892,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         block_id: BlockId,
     ) -> Result<Option<BlockOpcodeGas>> {
-        node_info!("trace_blockOpcodeGas");
+        rpc_info!("trace_blockOpcodeGas");
         self.backend.trace_block_opcode_gas(block_id).await
     }
 
@@ -1905,7 +1905,7 @@ impl EthApi<FoundryNetwork> {
         trace_types: HashSet<TraceType>,
         block_number: Option<BlockId>,
     ) -> Result<TraceResults> {
-        node_info!("trace_rawTransaction");
+        rpc_info!("trace_rawTransaction");
 
         if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
@@ -1935,7 +1935,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `anvil_addBalance`
     pub async fn anvil_add_balance(&self, address: Address, balance: U256) -> Result<()> {
-        node_info!("anvil_addBalance");
+        rpc_info!("anvil_addBalance");
         self.backend.add_balance(address, balance).await?;
         Ok(())
     }
@@ -1985,7 +1985,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `anvil_rollback`
     pub async fn anvil_rollback(&self, depth: Option<u64>) -> Result<()> {
-        node_info!("anvil_rollback");
+        rpc_info!("anvil_rollback");
         let api = self.clone();
         self.run_lifecycle_transition(async move { api.rollback(depth).await }).await
     }
@@ -2852,7 +2852,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getBalance`
     pub async fn balance(&self, address: Address, block_number: Option<BlockId>) -> Result<U256> {
-        node_info!("eth_getBalance");
+        rpc_info!("eth_getBalance");
         let block_request = self.block_request(block_number).await?;
 
         // check if the number predates the fork, if in fork mode
@@ -2874,7 +2874,7 @@ impl EthApi<FoundryNetwork> {
         address: Address,
         block_number: Option<BlockId>,
     ) -> Result<TrieAccount> {
-        node_info!("eth_getAccount");
+        rpc_info!("eth_getAccount");
         let block_request = self.block_request(block_number).await?;
 
         // check if the number predates the fork, if in fork mode
@@ -2896,7 +2896,7 @@ impl EthApi<FoundryNetwork> {
         address: Address,
         block_number: Option<BlockId>,
     ) -> Result<alloy_rpc_types::eth::AccountInfo> {
-        node_info!("eth_getAccountInfo");
+        rpc_info!("eth_getAccountInfo");
 
         let block_request = self.block_request(block_number).await?;
         if let BlockRequest::Number(number) = block_request
@@ -2933,7 +2933,7 @@ impl EthApi<FoundryNetwork> {
         index: U256,
         block_number: Option<BlockId>,
     ) -> Result<B256> {
-        node_info!("eth_getStorageAt");
+        rpc_info!("eth_getStorageAt");
         let block_request = self.block_request(block_number).await?;
 
         // check if the number predates the fork, if in fork mode
@@ -2957,7 +2957,7 @@ impl EthApi<FoundryNetwork> {
         requests: HashMap<Address, Vec<B256>>,
         block_number: Option<BlockId>,
     ) -> Result<HashMap<Address, Vec<B256>>> {
-        node_info!("eth_getStorageValues");
+        rpc_info!("eth_getStorageValues");
 
         if requests.is_empty() {
             return Err(RpcError::invalid_params("empty request").into());
@@ -2998,7 +2998,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockByNumber`
     pub async fn block_by_number(&self, number: BlockNumber) -> Result<Option<AnyRpcBlock>> {
-        node_info!("eth_getBlockByNumber");
+        rpc_info!("eth_getBlockByNumber");
         if number.is_pending() {
             return Ok(Some(self.pending_block().await?));
         }
@@ -3013,7 +3013,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         number: BlockNumber,
     ) -> Result<Option<WithOtherFields<AnyRpcHeader>>> {
-        node_info!("eth_getHeaderByNumber");
+        rpc_info!("eth_getHeaderByNumber");
         if number.is_pending() {
             return Ok(Some(rpc_header(self.pending_block().await?)));
         }
@@ -3025,7 +3025,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockByNumber`
     pub async fn block_by_number_full(&self, number: BlockNumber) -> Result<Option<AnyRpcBlock>> {
-        node_info!("eth_getBlockByNumber");
+        rpc_info!("eth_getBlockByNumber");
         if number.is_pending() {
             return self.pending_block_full().await;
         }
@@ -3036,7 +3036,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockAccessList`
     pub async fn block_access_list(&self, block_id: BlockId) -> Result<Option<serde_json::Value>> {
-        node_info!("eth_getBlockAccessList");
+        rpc_info!("eth_getBlockAccessList");
         let block_request = self.block_request(Some(block_id)).await?;
         let BlockRequest::Number(number) = block_request else { return Ok(None) };
 
@@ -3061,7 +3061,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         block_hash: B256,
     ) -> Result<Option<serde_json::Value>> {
-        node_info!("eth_getBlockAccessListByBlockHash");
+        rpc_info!("eth_getBlockAccessListByBlockHash");
         if let Some(block_access_list) = self.backend.block_access_list_by_hash(block_hash) {
             return Ok(Some(
                 serde_json::to_value(block_access_list).expect("BAL serialization is infallible"),
@@ -3088,7 +3088,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<serde_json::Value>> {
-        node_info!("eth_getBlockAccessListByBlockNumber");
+        rpc_info!("eth_getBlockAccessListByBlockNumber");
         let block_request = self.block_request(Some(BlockId::Number(block_number))).await?;
         let BlockRequest::Number(number) = block_request else { return Ok(None) };
 
@@ -3108,7 +3108,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockAccessListRaw`
     pub async fn block_access_list_raw(&self, block_id: BlockId) -> Result<Option<Bytes>> {
-        node_info!("eth_getBlockAccessListRaw");
+        rpc_info!("eth_getBlockAccessListRaw");
         let block_request = self.block_request(Some(block_id)).await?;
         let BlockRequest::Number(number) = block_request else { return Ok(None) };
 
@@ -3140,7 +3140,7 @@ impl EthApi<FoundryNetwork> {
         address: Address,
         block_number: Option<BlockId>,
     ) -> Result<U256> {
-        node_info!("eth_getTransactionCount");
+        rpc_info!("eth_getTransactionCount");
         self.get_transaction_count(address, block_number).await.map(U256::from)
     }
 
@@ -3185,7 +3185,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<U256>> {
-        node_info!("eth_getBlockTransactionCountByNumber");
+        rpc_info!("eth_getBlockTransactionCountByNumber");
         if block_number.is_pending() {
             let txs = self.pool.ready_transactions().collect();
             let block = self.backend.pending_block(txs).await?;
@@ -3205,7 +3205,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getCode`
     pub async fn get_code(&self, address: Address, block_number: Option<BlockId>) -> Result<Bytes> {
-        node_info!("eth_getCode");
+        rpc_info!("eth_getCode");
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
         if let BlockRequest::Number(number) = block_request
@@ -3227,7 +3227,7 @@ impl EthApi<FoundryNetwork> {
         keys: Vec<B256>,
         block_number: Option<BlockId>,
     ) -> Result<EIP1186AccountProofResponse> {
-        node_info!("eth_getProof");
+        rpc_info!("eth_getProof");
         let block_request = self.block_request(block_number).await?;
 
         // If we're in forking mode, or still on the forked block (no blocks mined yet) then we can
@@ -3250,7 +3250,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<String> {
-        node_info!("eth_signTransaction");
+        rpc_info!("eth_signTransaction");
         let request = self.parse_transaction_request(request)?;
 
         let from = request.from().map(Ok).unwrap_or_else(|| {
@@ -3272,7 +3272,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
-        node_info!("eth_sendTransaction");
+        rpc_info!("eth_sendTransaction");
         let request = self.parse_transaction_request(request)?;
 
         let from = request.from().map(Ok).unwrap_or_else(|| {
@@ -3313,7 +3313,7 @@ impl EthApi<FoundryNetwork> {
         gas_price: Option<U256>,
         gas_limit: Option<U64>,
     ) -> Result<TxHash> {
-        node_info!("eth_resend");
+        rpc_info!("eth_resend");
         let mut request = self.parse_transaction_request(request)?;
 
         let from = request.from().map(Ok).unwrap_or_else(|| {
@@ -3406,7 +3406,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FoundryTxReceipt> {
-        node_info!("eth_sendTransactionSync");
+        rpc_info!("eth_sendTransactionSync");
         let hash = self.send_transaction(request).await?;
 
         let receipt = self.check_transaction_inclusion(hash, None).await?;
@@ -3418,7 +3418,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_sendRawTransaction`
     pub async fn send_raw_transaction(&self, tx: Bytes) -> Result<TxHash> {
-        node_info!("eth_sendRawTransaction");
+        rpc_info!("eth_sendRawTransaction");
         if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
@@ -3485,13 +3485,13 @@ impl EthApi<FoundryNetwork> {
         tx: Bytes,
         _condition: TransactionConditional,
     ) -> Result<TxHash> {
-        node_info!("eth_sendRawTransactionConditional");
+        rpc_info!("eth_sendRawTransactionConditional");
         self.send_raw_transaction(tx).await
     }
 
     /// Classifies a raw transaction with the active Anvil Tempo/T5 payment-lane classifier.
     pub fn anvil_classify_transaction(&self, tx: Bytes) -> Result<PaymentLaneClassification> {
-        node_info!("anvil_classifyTransaction");
+        rpc_info!("anvil_classifyTransaction");
         if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
@@ -3522,7 +3522,7 @@ impl EthApi<FoundryNetwork> {
         tx: Bytes,
         timeout_ms: Option<u64>,
     ) -> Result<FoundryTxReceipt> {
-        node_info!("eth_sendRawTransactionSync");
+        rpc_info!("eth_sendRawTransactionSync");
 
         let hash = self.send_raw_transaction(tx).await?;
         let receipt = self.check_transaction_inclusion(hash, timeout_ms).await?;
@@ -3539,7 +3539,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_signRawTransaction`
     pub async fn sign_raw_transaction(&self, tx: Bytes) -> Result<Bytes> {
-        node_info!("eth_signRawTransaction");
+        rpc_info!("eth_signRawTransaction");
         if !self.backend.is_tempo() {
             return Err(BlockchainError::RpcUnimplemented);
         }
@@ -3632,7 +3632,7 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         overrides: EvmOverrides,
     ) -> Result<Bytes> {
-        node_info!("eth_call");
+        rpc_info!("eth_call");
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
@@ -3683,7 +3683,7 @@ impl EthApi<FoundryNetwork> {
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> Result<Vec<Vec<EthCallResponse>>> {
-        node_info!("eth_callMany");
+        rpc_info!("eth_callMany");
         let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
         if transaction_index.is_some_and(|index| index.index().is_some()) {
             return Err(BlockchainError::RpcError(RpcError::invalid_params(
@@ -3715,7 +3715,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_callBundle`.
     pub async fn call_bundle(&self, bundle: EthCallBundle) -> Result<EthCallBundleResponse> {
-        node_info!("eth_callBundle");
+        rpc_info!("eth_callBundle");
         if bundle.txs.is_empty() {
             return Err(BlockchainError::RpcError(RpcError::invalid_params(
                 "bundle missing txs".to_string(),
@@ -3768,7 +3768,7 @@ impl EthApi<FoundryNetwork> {
         request: SimulatePayload<WithOtherFields<TransactionRequest>>,
         block_number: Option<BlockId>,
     ) -> Result<Vec<SimulatedBlock<AnyRpcBlock>>> {
-        node_info!("eth_simulateV1");
+        rpc_info!("eth_simulateV1");
         match self.simulation_base(request, block_number).await? {
             SimulationBase::Fork { fork, request, block } => {
                 Ok(fork.simulate_v1(&request, Some(block)).await?)
@@ -3898,7 +3898,7 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult> {
-        node_info!("eth_createAccessList");
+        rpc_info!("eth_createAccessList");
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
@@ -3978,7 +3978,7 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         overrides: EvmOverrides,
     ) -> Result<U256> {
-        node_info!("eth_estimateGas");
+        rpc_info!("eth_estimateGas");
         ensure_blob_fee_has_hashes(&request, true)?;
         self.do_estimate_gas(request, block_number.or_else(|| Some(BlockId::pending())), overrides)
             .await
@@ -3995,7 +3995,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FillTransaction<AnyRpcTransaction>> {
-        node_info!("eth_fillTransaction");
+        rpc_info!("eth_fillTransaction");
         let mut request = self.parse_transaction_request(request)?;
 
         let from = match request.from() {
@@ -4029,7 +4029,7 @@ impl EthApi<FoundryNetwork> {
 
     /// Handler for RPC call: `anvil_getBlobsByTransactionHash`
     pub fn anvil_get_blob_by_tx_hash(&self, hash: B256) -> Result<Option<Vec<Blob>>> {
-        node_info!("anvil_getBlobsByTransactionHash");
+        rpc_info!("anvil_getBlobsByTransactionHash");
         Ok(self.backend.get_blob_by_tx_hash(hash)?)
     }
 
@@ -4040,7 +4040,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getTransactionByHash`
     pub async fn transaction_by_hash(&self, hash: B256) -> Result<Option<AnyRpcTransaction>> {
-        node_info!("eth_getTransactionByHash");
+        rpc_info!("eth_getTransactionByHash");
         let mut tx =
             self.pool.get_transaction(hash).map(|pending| self.build_pool_transaction(pending));
         if tx.is_none() {
@@ -4075,7 +4075,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_pendingTransactions`
     pub async fn pending_transactions(&self) -> Result<Vec<AnyRpcTransaction>> {
-        node_info!("eth_pendingTransactions");
+        rpc_info!("eth_pendingTransactions");
         Ok(self
             .pool
             .ready_transactions()
@@ -4094,7 +4094,7 @@ impl EthApi<FoundryNetwork> {
         sender: Address,
         nonce: U256,
     ) -> Result<Option<AnyRpcTransaction>> {
-        node_info!("eth_getTransactionBySenderAndNonce");
+        rpc_info!("eth_getTransactionBySenderAndNonce");
 
         // check pending txs first
         for pending_tx in self.pool.ready_transactions().chain(self.pool.pending_transactions()) {
@@ -4170,7 +4170,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getTransactionReceipt`
     pub async fn transaction_receipt(&self, hash: B256) -> Result<Option<FoundryTxReceipt>> {
-        node_info!("eth_getTransactionReceipt");
+        rpc_info!("eth_getTransactionReceipt");
         // The fork cannot know a pooled transaction. The pool drops a transaction only after its
         // block is stored, so its receipt, if any, is local.
         if self.pool.contains(&hash) {
@@ -4183,7 +4183,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getBlockReceipts`
     pub async fn block_receipts(&self, number: BlockId) -> Result<Option<Vec<FoundryTxReceipt>>> {
-        node_info!("eth_getBlockReceipts");
+        rpc_info!("eth_getBlockReceipts");
         if number == BlockId::pending() {
             let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
             return Ok(Some(self.backend.pending_block_receipts(transactions).await?));
@@ -4196,7 +4196,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getLogs`
     pub async fn logs(&self, filter: Filter) -> Result<Vec<Log>> {
-        node_info!("eth_getLogs");
+        rpc_info!("eth_getLogs");
         let best = self.backend.best_number();
         let to_block =
             self.backend.convert_block_number_at(filter.block_option.get_to_block().copied(), best);
@@ -4210,7 +4210,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_newFilter`
     pub async fn new_filter(&self, filter: Filter) -> Result<String> {
-        node_info!("eth_newFilter");
+        rpc_info!("eth_newFilter");
         // Valid future ranges have no historic logs to seed yet.
         let historic = match filter.block_option.get_from_block() {
             Some(BlockNumber::Number(from))
@@ -4237,7 +4237,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_newBlockFilter`
     pub async fn new_block_filter(&self) -> Result<String> {
-        node_info!("eth_newBlockFilter");
+        rpc_info!("eth_newBlockFilter");
         let filter = EthFilter::Blocks(self.new_block_notifications());
         Ok(self.filters.add_filter(filter).await)
     }
@@ -4246,7 +4246,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_newPendingTransactionFilter`
     pub async fn new_pending_transaction_filter(&self, full: bool) -> Result<String> {
-        node_info!("eth_newPendingTransactionFilter");
+        rpc_info!("eth_newPendingTransactionFilter");
         let filter = if full {
             EthFilter::FullPendingTransactions(self.full_pending_transactions_filter())
         } else {
@@ -4259,7 +4259,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getFilterChanges`
     pub async fn get_filter_changes(&self, id: &str) -> ResponseResult {
-        node_info!("eth_getFilterChanges");
+        rpc_info!("eth_getFilterChanges");
         self.filters.get_filter_changes(id).await
     }
 
@@ -4267,7 +4267,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `eth_getFilterLogs`
     pub async fn get_filter_logs(&self, id: &str) -> Result<Vec<Log>> {
-        node_info!("eth_getFilterLogs");
+        rpc_info!("eth_getFilterLogs");
         if let Some(filter) = self.filters.get_log_filter(id).await {
             self.backend.logs(filter).await
         } else {
@@ -4277,7 +4277,7 @@ impl EthApi<FoundryNetwork> {
 
     /// Handler for ETH RPC call: `eth_uninstallFilter`
     pub async fn uninstall_filter(&self, id: &str) -> Result<bool> {
-        node_info!("eth_uninstallFilter");
+        rpc_info!("eth_uninstallFilter");
         Ok(self.filters.uninstall_filter(id).await.is_some())
     }
 
@@ -4285,7 +4285,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `debug_getRawTransaction`
     pub async fn raw_transaction(&self, hash: B256) -> Result<Option<Bytes>> {
-        node_info!("debug_getRawTransaction");
+        rpc_info!("debug_getRawTransaction");
         self.inner_raw_transaction(hash).await
     }
 
@@ -4293,7 +4293,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `debug_getRawReceipts`.
     pub async fn raw_receipts(&self, block: BlockId) -> Result<Vec<Bytes>> {
-        node_info!("debug_getRawReceipts");
+        rpc_info!("debug_getRawReceipts");
 
         // In fork mode, serve pre-fork blocks from the upstream provider.
         if let BlockRequest::Number(number) = self.block_request(Some(block)).await?
@@ -4321,7 +4321,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `debug_getRawTransactions`.
     pub async fn raw_transactions(&self, block: BlockId) -> Result<Vec<Bytes>> {
-        node_info!("debug_getRawTransactions");
+        rpc_info!("debug_getRawTransactions");
 
         if let Some(block) = self.backend.get_block(block) {
             return Ok(block
@@ -4366,7 +4366,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `debug_getRawHeader`.
     pub async fn raw_header(&self, block: BlockId) -> Result<Bytes> {
-        node_info!("debug_getRawHeader");
+        rpc_info!("debug_getRawHeader");
         if let Some(block) = self.backend.get_block(block) {
             return Ok(alloy_rlp::encode(&block.header).into());
         }
@@ -4384,7 +4384,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `debug_getRawBlock`.
     pub async fn raw_block(&self, block: BlockId) -> Result<Bytes> {
-        node_info!("debug_getRawBlock");
+        rpc_info!("debug_getRawBlock");
         if let Some(block) = self.backend.get_block(block) {
             return Ok(alloy_rlp::encode(canonical_block(block)).into());
         }
@@ -4406,7 +4406,7 @@ impl EthApi<FoundryNetwork> {
         block_hash: B256,
         index: Index,
     ) -> Result<Option<Bytes>> {
-        node_info!("eth_getRawTransactionByBlockHashAndIndex");
+        rpc_info!("eth_getRawTransactionByBlockHashAndIndex");
         match self.backend.transaction_by_block_hash_and_index(block_hash, index).await? {
             Some(tx) => self.inner_raw_transaction(tx.tx_hash()).await,
             None => Ok(None),
@@ -4421,7 +4421,7 @@ impl EthApi<FoundryNetwork> {
         block_number: BlockNumber,
         index: Index,
     ) -> Result<Option<Bytes>> {
-        node_info!("eth_getRawTransactionByBlockNumberAndIndex");
+        rpc_info!("eth_getRawTransactionByBlockNumberAndIndex");
         match self.transaction_by_block_number_and_index(block_number, index).await? {
             Some(tx) => self.inner_raw_transaction(tx.tx_hash()).await,
             None => Ok(None),
@@ -4436,7 +4436,7 @@ impl EthApi<FoundryNetwork> {
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<GethTrace> {
-        node_info!("debug_traceTransaction");
+        rpc_info!("debug_traceTransaction");
         self.backend.debug_trace_transaction(tx_hash, opts).await
     }
 
@@ -4448,7 +4448,7 @@ impl EthApi<FoundryNetwork> {
         rlp_block: Bytes,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>> {
-        node_info!("debug_traceBlock");
+        rpc_info!("debug_traceBlock");
         self.backend.debug_trace_block(rlp_block, opts).await
     }
 
@@ -4460,7 +4460,7 @@ impl EthApi<FoundryNetwork> {
         block_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>> {
-        node_info!("debug_traceBlockByHash");
+        rpc_info!("debug_traceBlockByHash");
         self.backend.debug_trace_block_by_hash(block_hash, opts).await
     }
 
@@ -4472,7 +4472,7 @@ impl EthApi<FoundryNetwork> {
         block_number: BlockNumber,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>> {
-        node_info!("debug_traceBlockByNumber");
+        rpc_info!("debug_traceBlockByNumber");
         self.backend.debug_trace_block_by_number(block_number, opts).await
     }
 
@@ -4485,7 +4485,7 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         opts: GethDebugTracingCallOptions,
     ) -> Result<GethTrace> {
-        node_info!("debug_traceCall");
+        rpc_info!("debug_traceCall");
         let block_request = self.block_request(block_number).await?;
         let fees = FeeDetails::new(
             request.gas_price,
@@ -4508,7 +4508,7 @@ impl EthApi<FoundryNetwork> {
         calls: Vec<(WithOtherFields<TransactionRequest>, HashSet<TraceType>)>,
         block_number: Option<BlockId>,
     ) -> Result<Vec<TraceResults>> {
-        node_info!("trace_callMany");
+        rpc_info!("trace_callMany");
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
         self.backend.trace_call_many(calls, Some(block_request)).await
@@ -4522,7 +4522,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `anvil_mine`
     pub async fn anvil_mine(&self, num_blocks: Option<U256>, interval: Option<U256>) -> Result<()> {
-        node_info!("anvil_mine");
+        rpc_info!("anvil_mine");
         let interval = interval.map(|i| i.saturating_to::<u64>());
         let pin_timestamp = interval == Some(0);
         let blocks = num_blocks.unwrap_or(U256::ONE);
@@ -4629,7 +4629,7 @@ impl EthApi<FoundryNetwork> {
         token_address: Address,
         balance: U256,
     ) -> Result<()> {
-        node_info!("anvil_dealERC20");
+        rpc_info!("anvil_dealERC20");
 
         if self.backend.is_tempo()
             && self.backend.try_set_tip20_balance(address, token_address, balance).await?
@@ -4667,7 +4667,7 @@ impl EthApi<FoundryNetwork> {
         token_address: Address,
         balance: U256,
     ) -> Result<()> {
-        node_info!("anvil_dealTIP20");
+        rpc_info!("anvil_dealTIP20");
         self.ensure_tempo_mode()?;
         self.backend.set_tip20_balance(address, token_address, balance).await?;
         Ok(())
@@ -4683,7 +4683,7 @@ impl EthApi<FoundryNetwork> {
         token_address: Address,
         amount: U256,
     ) -> Result<()> {
-        node_info!("anvil_setERC20Allowance");
+        rpc_info!("anvil_setERC20Allowance");
 
         sol! {
             #[sol(rpc)]
@@ -4740,7 +4740,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `anvil_reorg`
     pub async fn anvil_reorg(&self, options: ReorgOptions) -> Result<()> {
-        node_info!("anvil_reorg");
+        rpc_info!("anvil_reorg");
         let api = self.clone();
         self.run_lifecycle_transition(async move { api.reorg(options).await }).await
     }
@@ -4944,7 +4944,7 @@ impl EthApi<FoundryNetwork> {
     /// This will mine the blocks regardless of the configured mining mode.
     /// **Note**: ganache returns `0x0` here as placeholder for additional meta-data in the future.
     pub async fn evm_mine(&self, opts: Option<MineOptions>) -> Result<String> {
-        node_info!("evm_mine");
+        rpc_info!("evm_mine");
 
         self.do_evm_mine(opts).await?;
 
@@ -4961,7 +4961,7 @@ impl EthApi<FoundryNetwork> {
     /// compatibility reasons, this is a separate call since `evm_mine` is not an anvil original.
     /// and `ganache` may change the `0x0` placeholder.
     pub async fn evm_mine_detailed(&self, opts: Option<MineOptions>) -> Result<Vec<AnyRpcBlock>> {
-        node_info!("evm_mine_detailed");
+        rpc_info!("evm_mine_detailed");
 
         // Keep the mining lock for the block reads below: the chain height this reports must still
         // cover every block that was just mined.
@@ -5019,7 +5019,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
-        node_info!("eth_sendUnsignedTransaction");
+        rpc_info!("eth_sendUnsignedTransaction");
         let request = self.parse_transaction_request(request)?;
         // either use the impersonated account of the request's `from` field
         let from = request.from().ok_or(BlockchainError::NoSignerAvailable)?;
@@ -5044,7 +5044,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `txpool_inspect`
     pub async fn txpool_inspect(&self) -> Result<TxpoolInspect> {
-        node_info!("txpool_inspect");
+        rpc_info!("txpool_inspect");
         let mut inspect = TxpoolInspect::default();
 
         fn convert(tx: Arc<PoolTransaction<FoundryTxEnvelope>>) -> TxpoolInspectSummary {
@@ -5082,7 +5082,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for ETH RPC call: `txpool_content`
     pub async fn txpool_content(&self) -> Result<TxpoolContent<AnyRpcTransaction>> {
-        node_info!("txpool_content");
+        rpc_info!("txpool_content");
         self.build_txpool_content(None)
     }
 
@@ -5149,7 +5149,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         from: Address,
     ) -> Result<TxpoolContentFrom<AnyRpcTransaction>> {
-        node_info!("txpool_contentFrom");
+        rpc_info!("txpool_contentFrom");
         let mut content = self.build_txpool_content(Some(from))?;
         Ok(content.remove_from(&from))
     }
@@ -5820,7 +5820,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Only supported when running in Tempo mode (`--tempo`).
     pub async fn anvil_set_fee_token(&self, user: Address, token: Address) -> Result<()> {
-        node_info!("anvil_setFeeToken");
+        rpc_info!("anvil_setFeeToken");
         self.ensure_tempo_mode()?;
         self.backend.set_fee_token(user, token).await?;
         Ok(())
@@ -5836,7 +5836,7 @@ impl EthApi<FoundryNetwork> {
         validator: Address,
         token: Address,
     ) -> Result<()> {
-        node_info!("anvil_setValidatorFeeToken");
+        rpc_info!("anvil_setValidatorFeeToken");
         self.ensure_tempo_mode()?;
         self.backend.set_validator_fee_token(validator, token).await?;
         Ok(())
@@ -5853,7 +5853,7 @@ impl EthApi<FoundryNetwork> {
         validator_token: Address,
         amount: U256,
     ) -> Result<()> {
-        node_info!("anvil_setFeeAmmLiquidity");
+        rpc_info!("anvil_setFeeAmmLiquidity");
         self.ensure_tempo_mode()?;
         self.backend.set_fee_amm_liquidity(user_token, validator_token, amount).await?;
         Ok(())
@@ -5900,7 +5900,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         query: TempoConsensusQuery,
     ) -> Result<TempoCertifiedBlock> {
-        node_info!("consensus_getFinalization");
+        rpc_info!("consensus_getFinalization");
         let height = match query {
             TempoConsensusQuery::Latest => None,
             TempoConsensusQuery::Height(height) => Some(height),
@@ -5918,7 +5918,7 @@ impl EthApi<FoundryNetwork> {
     /// unavailable or no longer matches its commitments, including after rollback to a pruned
     /// body.
     pub async fn consensus_get_latest(&self) -> Result<TempoConsensusState> {
-        node_info!("consensus_getLatest");
+        rpc_info!("consensus_getLatest");
         let finalized = self.backend.tempo_latest_finalization().await?;
         Ok(TempoConsensusState { finalized, notarized: None })
     }
@@ -5927,7 +5927,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for `anvil_tempoConsensusIdentity`.
     pub async fn anvil_tempo_consensus_identity(&self) -> Result<TempoConsensusIdentity> {
-        node_info!("anvil_tempoConsensusIdentity");
+        rpc_info!("anvil_tempoConsensusIdentity");
         self.backend.tempo_consensus_identity().await
     }
 
@@ -5938,7 +5938,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for `anvil_tempoRotateConsensusIdentity`; unavailable on non-Tempo networks.
     pub async fn anvil_tempo_rotate_consensus_identity(&self) -> Result<TempoConsensusIdentity> {
-        node_info!("anvil_tempoRotateConsensusIdentity");
+        rpc_info!("anvil_tempoRotateConsensusIdentity");
         self.backend.tempo_rotate_consensus_identity().await
     }
 
@@ -5949,7 +5949,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         request: TempoCreateTokenRequest,
     ) -> Result<Address> {
-        node_info!("anvil_tempoCreateToken");
+        rpc_info!("anvil_tempoCreateToken");
         self.ensure_tempo_mode()?;
         let _mining = self.backend.lock_mining().await;
         self.backend.create_tempo_token(request).await
@@ -5965,7 +5965,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for `tempo_forkSchedule`; unavailable on non-Tempo networks.
     pub fn tempo_fork_schedule(&self) -> Result<ForkSchedule> {
-        node_info!("tempo_forkSchedule");
+        rpc_info!("tempo_forkSchedule");
         self.ensure_tempo_mode()?;
         let active = self.backend.tempo_hardfork();
         let chain_id = self.backend.protocol_chain_id();
@@ -6011,7 +6011,7 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for `tempo_fundAddress`; unavailable on non-Tempo networks.
     pub async fn tempo_fund_address(&self, address: Address) -> Result<Vec<B256>> {
-        node_info!("tempo_fundAddress");
+        rpc_info!("tempo_fundAddress");
         self.ensure_tempo_mode()?;
         self.backend.fund_tempo_faucet_account(address).await?;
         Ok(Vec::new())
@@ -6030,7 +6030,7 @@ impl EthApi<FoundryNetwork> {
         request: SimulatePayload<WithOtherFields<TransactionRequest>>,
         block: Option<BlockId>,
     ) -> Result<TempoSimulateV1Response> {
-        node_info!("tempo_simulateV1");
+        rpc_info!("tempo_simulateV1");
         self.ensure_tempo_mode()?;
         match self.simulation_base(request, block).await? {
             SimulationBase::Fork { fork, request, block } => {
