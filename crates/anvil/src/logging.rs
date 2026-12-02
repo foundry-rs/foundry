@@ -110,3 +110,91 @@ impl Default for LoggingManager {
         Self { enabled: Arc::new(RwLock::new(true)), verbosity: Arc::new(AtomicU8::new(0)) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::{prelude::*, registry::LookupSpan};
+
+    /// Records the targets of all events that reach it.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<(String, Level)>>>);
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Recorder {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let meta = event.metadata();
+            self.0.lock().unwrap().push((meta.target().to_string(), *meta.level()));
+        }
+    }
+
+    fn emit_all() {
+        macro_rules! emit {
+            ($target:literal) => {
+                tracing::error!(target: $target, "e");
+                tracing::warn!(target: $target, "w");
+                tracing::info!(target: $target, "i");
+                tracing::debug!(target: $target, "d");
+                tracing::trace!(target: $target, "t");
+            };
+        }
+        emit!("node::user");
+        emit!("node::console");
+        emit!("node::rpc");
+        emit!("node");
+        emit!("backend");
+    }
+
+    fn recorded(manager: &LoggingManager) -> Vec<(String, Level)> {
+        let recorder = Recorder::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(NodeLogLayer::new(manager.clone()))
+            .with(recorder.clone());
+        tracing::subscriber::with_default(subscriber, emit_all);
+        recorder.0.lock().unwrap().clone()
+    }
+
+    fn all_levels(target: &str) -> Vec<(String, Level)> {
+        [Level::ERROR, Level::WARN, Level::INFO, Level::DEBUG, Level::TRACE]
+            .into_iter()
+            .map(|level| (target.to_string(), level))
+            .collect()
+    }
+
+    #[test]
+    fn enabled_targets_by_verbosity() {
+        assert_eq!(NODE_USER_LOG_TARGET, "node::user");
+        assert_eq!(EVM_CONSOLE_LOG_TARGET, "node::console");
+        assert_eq!(NODE_RPC_LOG_TARGET, "node::rpc");
+
+        let manager = LoggingManager::default();
+        assert_eq!(manager.verbosity(), 0);
+
+        let base = [all_levels("node::user"), all_levels("node::console")].concat();
+        let with_rpc = [base.clone(), all_levels("node::rpc")].concat();
+
+        for verbosity in 0..=5 {
+            manager.set_verbosity(verbosity);
+            let expected = if verbosity >= RPC_LOG_MIN_VERBOSITY { &with_rpc } else { &base };
+            assert_eq!(&recorded(&manager), expected, "verbosity {verbosity}");
+        }
+
+        // Disabling the logger silences every target, regardless of verbosity.
+        manager.set_enabled(false);
+        assert!(recorded(&manager).is_empty());
+        manager.set_verbosity(0);
+        assert!(recorded(&manager).is_empty());
+    }
+
+    #[test]
+    fn verbosity_is_shared_between_clones() {
+        let manager = LoggingManager::default();
+        let layer = NodeLogLayer::new(manager.clone());
+        assert!(!layer.is_target_enabled(NODE_RPC_LOG_TARGET));
+        manager.set_verbosity(RPC_LOG_MIN_VERBOSITY);
+        assert!(layer.is_target_enabled(NODE_RPC_LOG_TARGET));
+        assert!(layer.is_target_enabled(NODE_USER_LOG_TARGET));
+        assert!(!layer.is_target_enabled("node"));
+    }
+}
