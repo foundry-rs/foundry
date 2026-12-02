@@ -139,10 +139,11 @@ async fn require_session_token<N: Network>(
 #[cfg(test)]
 mod tests {
     use alloy_network::Ethereum;
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
 
     use super::*;
+    use crate::wallet_browser::app::contents;
 
     #[tokio::test]
     async fn rejects_non_loopback_host() {
@@ -164,6 +165,23 @@ mod tests {
                 Request::get("/main.js").header(header::HOST, host).body(Body::empty()).unwrap();
             let resp = router.oneshot(req).await.unwrap();
             assert_eq!(resp.status(), status, "{port} {host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_assets_do_not_leak_session_token() {
+        let state = Arc::new(BrowserWalletState::<Ethereum>::new("token".to_string(), false));
+        let router = build_router(state, 9545).await;
+        for (path, contents) in
+            [("/", contents::INDEX_HTML.as_bytes()), ("/main.js", contents::MAIN_JS.as_bytes())]
+        {
+            let req = Request::get(path)
+                .header(header::HOST, "127.0.0.1:9545")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert!(body == contents, "{path} is not served as built");
         }
     }
 }

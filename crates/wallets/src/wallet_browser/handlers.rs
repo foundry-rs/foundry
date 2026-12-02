@@ -52,13 +52,8 @@ pub(crate) async fn serve_css() -> impl axum::response::IntoResponse {
     (headers, contents::STYLES_CSS)
 }
 
-/// Serve main.js with injected session token.
-pub(crate) async fn serve_js<N: Network>(
-    State(state): State<Arc<BrowserWalletState<N>>>,
-) -> impl axum::response::IntoResponse {
-    let token = state.session_token();
-    let js = format!("window.__SESSION_TOKEN__ = \"{}\";\n{}", token, contents::MAIN_JS);
-
+/// Serve main.js.
+pub(crate) async fn serve_js() -> impl axum::response::IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8"));
     headers.insert(
@@ -67,7 +62,7 @@ pub(crate) async fn serve_js<N: Network>(
     );
     headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(EXPIRES, HeaderValue::from_static("0"));
-    (headers, js)
+    (headers, contents::MAIN_JS)
 }
 
 /// Serve banner.png

@@ -37,7 +37,14 @@ impl<N: Network> BrowserSigner<N> {
 
         // TODO: use sh_* macros once extracted from foundry-common
         eprintln!("Warning: Browser wallet is still in early development. Use with caution!");
-        eprintln!("Opening browser for wallet connection...");
+        // The URL carries the session token, so print it only when the user must open it.
+        if server.open_browser() {
+            eprintln!(
+                "Opening browser for wallet connection (use --browser-disable-open to get the link)..."
+            );
+        } else {
+            eprintln!("Open {} in your browser to connect your wallet.", server.url());
+        }
         eprintln!("Waiting for wallet connection...");
 
         let start = Instant::now();

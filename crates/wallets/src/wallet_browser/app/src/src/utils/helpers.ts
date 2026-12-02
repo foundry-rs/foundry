@@ -72,6 +72,32 @@ export const toBig = (h?: `0x${string}`) => (h ? hexToBigInt(h) : undefined);
 
 export const toNonce = (h?: `0x${string}`) => (h ? fromHex(h, "number") : undefined);
 
+const SESSION_TOKEN_KEY = "foundry-session-token";
+
+let sessionToken: string | null = null;
+
+// The server opens this page with `#token=<session token>`. Keep the token in memory and, when the
+// browser allows site storage, in this tab's storage so reloads still authenticate. Then drop it
+// from the address bar and history entry.
+export const takeSessionTokenFromUrl = () => {
+  const token = new URLSearchParams(window.location.hash.slice(1)).get("token");
+  if (!token) return;
+  sessionToken = token;
+  try {
+    sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+  } catch {}
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+};
+
+const readSessionToken = () => {
+  if (sessionToken) return sessionToken;
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+};
+
 export const api = async <T = unknown>(
   path: string,
   method: "GET" | "POST" = "GET",
@@ -81,7 +107,7 @@ export const api = async <T = unknown>(
     "Content-Type": "application/json",
   };
 
-  const token = typeof window !== "undefined" ? window.__SESSION_TOKEN__ : undefined;
+  const token = readSessionToken();
 
   if (token) {
     headers["X-Session-Token"] = token;

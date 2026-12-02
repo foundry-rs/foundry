@@ -76,7 +76,7 @@ impl<N: Network> BrowserWalletServer<N> {
         });
 
         if self.open_browser {
-            webbrowser::open(&format!("http://127.0.0.1:{}", self.port)).map_err(|e| {
+            webbrowser::open(&self.url()).map_err(|e| {
                 BrowserWalletError::ServerError(format!("Failed to open browser: {e}"))
             })?;
         }
@@ -113,6 +113,12 @@ impl<N: Network> BrowserWalletServer<N> {
     /// Get the session token.
     pub fn session_token(&self) -> &str {
         self.state.session_token()
+    }
+
+    /// The URL that opens the wallet app, with the session token in the fragment, which browsers
+    /// never send to the server.
+    pub(crate) fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/#token={}", self.port, self.session_token())
     }
 
     /// Check if a wallet is connected.
