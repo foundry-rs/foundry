@@ -15419,7 +15419,8 @@ contract SymbolicDivisionRemainderError {
 // Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
 // multiplier capped at `MAX_LOCK_MULTIPLIER`, so the weight is at most `liquidity * 3`, also with
 // the multiplier from its linear lock-time formula, without the solver. A multiplier above the cap
-// fails, and so do a strict bound, which zero liquidity breaks, and a cap `x * c` that wraps.
+// fails, and so do a strict bound, which zero liquidity breaks, a weight of other liquidity, and a
+// cap `x * c` that wraps.
 #[forgetest_init]
 fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_capped_multiple");
@@ -15448,6 +15449,14 @@ contract SymbolicCappedMultiple {
     function checkLockWeightStrict(uint128 liquidity, uint64 lockMultiplier) public pure {
         require(lockMultiplier <= 3e18);
         assert(uint256(liquidity) * lockMultiplier / 1e18 < uint256(liquidity) * 3);
+    }
+
+    function checkOtherLiquidity(uint128 liquidity, uint128 other, uint64 lockMultiplier)
+        public
+        pure
+    {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(other) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
     }
 
     function checkWrappedCap(uint256 x, uint64 lockMultiplier) public pure {
@@ -15487,6 +15496,7 @@ contract SymbolicCappedMultiple {
         for signature in [
             "checkAboveCap(uint128,uint64)",
             "checkLockWeightStrict(uint128,uint64)",
+            "checkOtherLiquidity(uint128,uint128,uint64)",
             "checkWrappedCap(uint256,uint64)",
         ] {
             let result = json_test_result(&output, signature);
