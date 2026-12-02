@@ -2508,7 +2508,12 @@ impl SymbolicExecutor {
                 abi_concrete_bytes_return(&mut self.cx, SEMVER_VERSION.as_bytes()),
             )),
             verbosityCall::SELECTOR => {
-                let level = SymExpr::constant(&mut self.cx, U256::from(shell::verbosity()));
+                let verbosity = shell::verbosity().max(
+                    executor
+                        .cheatcodes
+                        .map_or(0, |cheatcodes| cheatcodes.config.evm_opts.verbosity),
+                );
+                let level = SymExpr::constant(&mut self.cx, U256::from(verbosity));
                 Ok(CheatcodeOutcome::Continue(vec![level]))
             }
             projectRootCall::SELECTOR => {
