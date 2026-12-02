@@ -15330,6 +15330,11 @@ contract SymbolicSplitSpan {
         assert(getMultiplier(from, to, bonusEnd, 10) >= uint256(to) - from);
     }
 
+    function checkCheckedSplit(uint64 from, uint256 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) * 10 + (to - bonusEnd) >= to - from);
+    }
+
     function checkWholeSpan(uint64 from, uint64 to, uint64 bonusEnd) public pure {
         require(from < bonusEnd && bonusEnd < to);
         assert((uint256(bonusEnd) - from) + (uint256(to) - bonusEnd) >= uint256(to) - from);
@@ -15380,9 +15385,11 @@ contract SymbolicSplitSpan {
             .get_output()
             .stdout
             .clone();
-        for signature in
-            ["checkMultiplier(uint64,uint64,uint64)", "checkWholeSpan(uint64,uint64,uint64)"]
-        {
+        for signature in [
+            "checkMultiplier(uint64,uint64,uint64)",
+            "checkCheckedSplit(uint64,uint256,uint64)",
+            "checkWholeSpan(uint64,uint64,uint64)",
+        ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
                 result["symbolic"]["status"], "pass",
