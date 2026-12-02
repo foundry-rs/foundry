@@ -1,4 +1,4 @@
-use super::symbolic_helpers::assert_symbolic_witness;
+use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
 use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
@@ -343,11 +343,12 @@ Ran 2 tests for test/MergedToggleLoop.t.sol:MergedToggleLoop
 "#]]);
 }
 
-// A storage key chosen by a merged ternary must not hide a write or a read: each check is
-// violated, though its counterexample may need initial storage that replay does not set.
+// A storage key chosen by a merged ternary must keep replayable counterexamples: each check is
+// violated when the key aliases the slot it reads, which replay reproduces, while a violation
+// through a nonzero unwritten slot would not replay.
 #[forgetest_init]
-fn merged_ternary_storage_keys_never_pass(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_storage_keys_never_pass");
+fn merged_ternary_storage_keys_replay(prj: _, cmd: _) {
+    skip_unless_z3!("merged_ternary_storage_keys_replay");
 
     prj.add_test(
         "MergedTernaryKeys.t.sol",
@@ -356,14 +357,20 @@ import "forge-std/Test.sol";
 
 contract KeyStore {
     mapping(address => uint256) public values;
+    mapping(address => mapping(address => uint256)) public allowances;
 
     function bump(address key) external {
         values[key] += 1;
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowances[owner][spender] = amount;
     }
 }
 
 contract MergedTernaryKeys is Test {
     mapping(address => uint256) values;
+    mapping(uint256 => uint256) words;
     KeyStore store;
 
     function setUp() public {
@@ -385,23 +392,36 @@ contract MergedTernaryKeys is Test {
         store.bump(c ? a : b);
         assert(store.values(a) == 1);
     }
+
+    function checkTernaryWordKeyWrite(bool c, uint256 a, uint256 b, uint256 v) public {
+        vm.assume(a != b);
+        words[c ? a : b] = v;
+        assert(words[a] == 0);
+    }
+
+    function checkTernaryNestedKeyWrite(bool c, address o, address a, address b, uint256 v) public {
+        store.approve(o, c ? a : b, v);
+        assert(store.allowances(o, a) == 0);
+    }
 }
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "MergedTernaryKeys",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/MergedTernaryKeys.t.sol:MergedTernaryKeys
-[FAIL: [..]] checkTernaryKeyBump(bool,address,address) ([METRICS])
-[FAIL: [..]] checkTernaryKeyRead(bool,address,address,uint256) ([METRICS])
-[FAIL: [..]] checkTernaryKeyWrite(bool,address,address,uint256) ([METRICS])
-...
-"#]]);
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "MergedTernaryKeys"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for signature in [
+        "checkTernaryKeyWrite(bool,address,address,uint256)",
+        "checkTernaryKeyRead(bool,address,address,uint256)",
+        "checkTernaryKeyBump(bool,address,address)",
+        "checkTernaryWordKeyWrite(bool,uint256,uint256,uint256)",
+        "checkTernaryNestedKeyWrite(bool,address,address,address,uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}");
+    }
 }

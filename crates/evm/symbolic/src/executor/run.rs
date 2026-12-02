@@ -652,14 +652,37 @@ impl SymbolicExecutor {
     }
 
     /// Returns a model for `state`, meeting its witness preferences when it can.
+    ///
+    /// It also prefers zero for the abstract values of slots read at symbolic keys that the backend
+    /// does not hold, as replay reads them. A violation then comes from the writes the path made,
+    /// such as one through a `c ? a : b` key that equals `a`, which replays, wherever one exists.
     pub(super) fn witness_model(
         &mut self,
         state: &PathState,
     ) -> Result<SymbolicModel, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
+        let unwritten_slots_read_zero = state
+            .world
+            .abstract_storage_symbols()
+            .iter()
+            .filter(|symbol| !replayable_storage.contains(*symbol))
+            .map(|symbol| {
+                let value = SymExpr::get_var(&mut self.cx, *symbol);
+                SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO)
+            })
+            .collect::<Vec<_>>();
+        // Both attempts keep the witness preferences the path asked for, and the final query drops
+        // every preference.
+        let mut attempts = Vec::new();
+        if !unwritten_slots_read_zero.is_empty() {
+            attempts
+                .push([state.witness_preferences.as_slice(), &unwritten_slots_read_zero].concat());
+        }
         if !state.witness_preferences.is_empty() {
-            let mut constraints = state.constraints.clone();
-            constraints.extend(state.witness_preferences.iter().cloned());
+            attempts.push(state.witness_preferences.clone());
+        }
+        for preferences in attempts {
+            let constraints = [state.constraints.as_slice(), &preferences].concat();
             if let Ok(model) = self.solver.model_with_replayable_storage(
                 &mut self.cx,
                 &constraints,
