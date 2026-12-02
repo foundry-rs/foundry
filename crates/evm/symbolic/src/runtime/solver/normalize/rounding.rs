@@ -163,9 +163,9 @@ impl ConstraintContext {
     /// `a + (c - a) * t / d` is at most `c`, and a decay `c - (c - a) * t / d` is at least `a`,
     /// once `a <= c` and the quotient is at most `c - a`.
     /// A weighted average `(p * u + q * v) / k` with `u + v <= k` is at most a bound on `p` and
-    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`. A virtual-share
-    /// conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant `k` is at
-    /// least 1, and `b + k` cannot wrap.
+    /// `q`, also rounded up as `(p * u + q * v + (k - 1)) / k`. Another conjunct's `x <= m * d`
+    /// gives `x / d <= m` for a nonzero `d`. A virtual-share conversion `x * (a + 1) / (b + k)` is
+    /// at most `a` once `x <= b`, the constant `k` is at least 1, and `b + k` cannot wrap.
     /// The next multiple of a nonzero `d` after `n` is above `n` once `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
     /// `a <= c`.
@@ -264,8 +264,23 @@ impl ConstraintContext {
         {
             return Some(false);
         }
+        // A weighted sum rounded up as `(s + (k - 1)) / k`, as Seaport 1.0's and the reference
+        // `AmountDeriver` do for consideration amounts, adds less than `k` to a dividend at most `b
+        // * k`, so the quotient stays at most `b`. A wrapped sum only lowers the dividend, and `k -
+        // 1` is exact for the nonzero `k`.
         if let Some((dividend, divisor)) = small.udiv_operands()
-            && self.weighted_within(dividend, divisor, large, intervals, remaining)
+            && let sum = match dividend.kind() {
+                SymExprKind::BinOp(SymBinOp::Add, a, b) => [(a, b), (b, a)]
+                    .into_iter()
+                    .find_map(|(sum, rounding)| {
+                        matches!(rounding.kind(), SymExprKind::BinOp(SymBinOp::Sub, k, one)
+                            if k == divisor && one.as_const() == Some(U256::ONE))
+                        .then_some(sum)
+                    })
+                    .unwrap_or(dividend),
+                _ => dividend,
+            }
+            && self.weighted_within(sum, divisor, large, intervals, remaining)
         {
             return Some(false);
         }
