@@ -8,7 +8,7 @@ use alloy_primitives::keccak256;
 use figment::{
     Error, Metadata, Profile, Provider,
     providers::Env,
-    value::{Dict, Map},
+    value::{Dict, Map, Value},
 };
 use heck::ToKebabCase;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -42,6 +42,33 @@ impl Provider for EtherscanEnvProvider {
         }
 
         Ok(Map::from([(Config::selected_profile(), dict)]))
+    }
+}
+
+/// A [Provider] for `FOUNDRY_ETHERSCAN_API_KEY` that routes each non-empty variable by its own
+/// value: a table configures the explorer alias `api_key`, and any other value sets
+/// `etherscan_api_key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FoundryEtherscanEnvProvider;
+
+impl Provider for FoundryEtherscanEnvProvider {
+    fn metadata(&self) -> Metadata {
+        Env::prefixed("FOUNDRY_").metadata()
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, Error> {
+        let mut dict = Dict::new();
+        let env = Env::prefixed("FOUNDRY_").only(&["ETHERSCAN_API_KEY"]).ignore_empty(true);
+        for (_, value) in env.iter() {
+            let value = value.parse::<Value>().expect("infallible");
+            if value.as_dict().is_some() {
+                dict.insert("etherscan".into(), Dict::from([("api_key".into(), value)]).into());
+            } else {
+                dict.insert("etherscan_api_key".into(), value);
+            }
+        }
+
+        Ok(Map::from([(Profile::Global, dict)]))
     }
 }
 

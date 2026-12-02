@@ -8,7 +8,10 @@
 #[macro_use]
 extern crate tracing;
 
-use crate::{cache::StorageCachingConfig, etherscan::EtherscanEnvProvider};
+use crate::{
+    cache::StorageCachingConfig,
+    etherscan::{EtherscanEnvProvider, FoundryEtherscanEnvProvider},
+};
 use alloy_primitives::{Address, B256, U256, address, map::AddressHashMap};
 use eyre::{ContextCompat, WrapErr};
 use figment::{
@@ -2440,23 +2443,17 @@ impl Config {
                         .ignore_empty(true)
                         // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
                         .filter(|key| {
-                            key != "CHAIN"
-                                || Env::var("FOUNDRY_CHAIN_ID").is_none_or(|value| value.is_empty())
+                            // `FoundryEtherscanEnvProvider` routes this one by its value.
+                            key != "ETHERSCAN_API_KEY"
+                                && (key != "CHAIN"
+                                    || Env::var("FOUNDRY_CHAIN_ID")
+                                        .is_none_or(|value| value.is_empty()))
                         })
-                        .map(|key| {
-                            // A table value still configures the `api_key` explorer alias.
-                            if key == "ETHERSCAN_API_KEY"
-                                && Env::var("FOUNDRY_ETHERSCAN_API_KEY").is_some_and(|value| {
-                                    value.parse::<Value>().is_ok_and(|v| v.as_dict().is_some())
-                                })
-                            {
-                                return "ETHERSCAN.API_KEY".into();
-                            }
-                            Self::foundry_env_key(key.as_str()).into()
-                        })
+                        .map(|key| Self::foundry_env_key(key.as_str()).into())
                         .global()
                         .legacy_labels(),
                 )
+                .merge(FoundryEtherscanEnvProvider)
                 .select(profile.clone());
         }
 
@@ -7716,6 +7713,8 @@ mod tests {
             "#,
             )?;
 
+            // An empty case variant listed first is ignored and must not affect routing.
+            jail.set_env("foundry_etherscan_api_key", "");
             jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "ABC");
             jail.set_env("FOUNDRY_MUTATION_DIR", "out/mutation");
             jail.set_env("FOUNDRY_MUTATION_TIMEOUT", "11");
