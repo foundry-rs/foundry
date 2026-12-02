@@ -255,6 +255,10 @@ impl SymbolicExecutor {
                         );
                         state_a.settle_fixed_addresses(&mut self.cx, &input.executor)?;
                         state_a.constraints = constraints_a;
+                        // Both transactions end before their states are compared, which deletes
+                        // the accounts they self-destructed.
+                        state_a.world.clear_transaction_scoped_state(&mut self.cx);
+                        state_b.world.clear_transaction_scoped_state(&mut self.cx);
                     }
                     let mismatch = self.equivalence_mismatch(
                         &input.executor,
