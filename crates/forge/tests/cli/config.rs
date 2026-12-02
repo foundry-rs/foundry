@@ -3228,6 +3228,21 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
     {
         fs::create_dir(dir.join("core")).unwrap();
         symlink("core", dir.join("alias")).unwrap();
+        symlink("../new/Initial.json", dir.join("core/Current.json")).unwrap();
+        let different_keys =
+            source.replacen("Shared", "core/Current", 1).replace("Shared", "new/Initial");
+        prj.add_test("Snapshot.t.sol", &different_keys.replace(r#""eth", 1"#, r#""tempo", 1"#));
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(
+            str![[r#"
+Error: conflicting gas snapshot [core/Current][tempo] across networks: 1 and 2
+
+"#]],
+        );
+        assert!(!dir.join("new").exists());
+
+        prj.add_test("Snapshot.t.sol", &different_keys);
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
+        assert_eq!(fs::read_to_string(dir.join("core/Current.json")).unwrap(), baseline);
     }
     for (first, second) in [
         ("Shared", "shared"),

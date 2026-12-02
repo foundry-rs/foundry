@@ -3572,18 +3572,24 @@ fn matching_fuzz_replay_targets(
     Ok(targets)
 }
 
-/// Merges cross-network snapshots by destination, retaining the first spelling of a group.
+/// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
 fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
-    let mut groups = BTreeMap::<_, Vec<(usize, BTreeMap<String, String>)>>::new();
+    let mut groups = BTreeMap::new();
     let mut spellings = BTreeMap::<_, Vec<(PathBuf, String)>>::new();
     for (pass_index, pass) in passes.into_iter().enumerate() {
         for (group, snapshots) in pass {
-            let path = dir.join(format!("{group}.json"));
-            let (id, prefix, tail) = snapshot_destination(&path)?;
+            let mut target = dir.join(format!("{group}.json"));
+            let mut dangling = false;
+            // A dangling file link names its target even before the first snapshot is written.
+            while target.is_symlink() && !target.try_exists()? {
+                target = target.with_file_name(fs::read_link(&target)?);
+                dangling = true;
+            }
+            let (id, prefix, tail) = snapshot_destination(&target)?;
             // Only the missing suffix needs a spelling comparison on the destination filesystem.
             let key = (id, UniCase::new(tail.to_slash_lossy().nfd().collect::<String>()));
             let candidates = spellings.entry(key).or_default();
-            let group = 'resolve: {
+            let first_group = 'resolve: {
                 for (previous_tail, candidate) in candidates.iter() {
                     if previous_tail == tail || same_snapshot_spelling(prefix, previous_tail, tail)?
                     {
@@ -3591,9 +3597,15 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
                     }
                 }
                 candidates.push((tail.to_owned(), group.clone()));
-                group
+                group.clone()
             };
-            let records = groups.entry(group.clone()).or_default();
+            let (writer, records) = groups
+                .entry(first_group.clone())
+                .or_insert_with(|| (None, Vec::<(usize, BTreeMap<String, String>)>::new()));
+            // A directly named target can create its missing parent directories on first write.
+            if writer.is_none() && !dangling {
+                *writer = Some(group);
+            }
             if check {
                 // Compare every spelling from earlier passes before any value is overwritten.
                 for (_, previous) in records.iter().take_while(|(index, _)| *index != pass_index) {
@@ -3602,7 +3614,7 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
                             && old != value
                         {
                             bail!(
-                                "conflicting gas snapshot [{group}][{name}] across networks: {old} and {value}"
+                                "conflicting gas snapshot [{first_group}][{name}] across networks: {old} and {value}"
                             );
                         }
                     }
@@ -3613,8 +3625,11 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
     }
     Ok(groups
         .into_iter()
-        .map(|(group, records)| {
-            (group, records.into_iter().flat_map(|(_, snapshots)| snapshots).collect())
+        .map(|(group, (writer, records))| {
+            (
+                writer.unwrap_or(group),
+                records.into_iter().flat_map(|(_, snapshots)| snapshots).collect(),
+            )
         })
         .collect())
 }
@@ -3624,7 +3639,9 @@ fn snapshot_destination(path: &Path) -> Result<(FileId, &Path, &Path)> {
     for prefix in path.ancestors() {
         match get_file_id(prefix) {
             Ok(id) => return Ok((id, prefix, path.strip_prefix(prefix)?)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // A missing prefix ending in `..` cannot be traversed through a link target.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound && prefix.file_name().is_some() => {}
             Err(err) => return Err(err.into()),
         }
     }
