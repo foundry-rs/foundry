@@ -1,6 +1,6 @@
 //! Tempo transaction helpers used by Cast-facing commands.
 
-use crate::tx::fill_transaction_gas_fees;
+use crate::tx::{SenderKind, fill_transaction_gas_fees};
 use alloy_network::{Ethereum, Network, TransactionBuilder};
 use alloy_primitives::{Address, B256};
 use alloy_provider::Provider;
@@ -332,6 +332,35 @@ const CAST_OWNERS_HINT: &str = "Pass the other owner keys with --tempo.owner, or
 pub(crate) const CAST_LOCAL_OWNERS_HINT: &str =
     "Pass the other owner keys with --tempo.owner, or keep them in the Tempo Accounts store.";
 
+/// Fails when Tempo configurable account options are given to a transaction signed by `signer`,
+/// such as `--unlocked`, which cannot sign for the account.
+pub(crate) fn ensure_no_configurable_account(tempo: &TempoOpts, signer: &str) -> Result<()> {
+    eyre::ensure!(
+        !tempo.has_configurable_account_options(),
+        "Tempo configurable accounts cannot be combined with {signer}"
+    );
+    Ok(())
+}
+
+/// Returns whether Tempo configurable account senders can be detected: on a Tempo network, and
+/// not in `--curl` mode, whose transport answers with placeholders. Fails when configurable
+/// account options are given where they cannot be.
+fn configurable_accounts_supported<N: Network>(tempo: &TempoOpts, config: &Config) -> Result<bool>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    // Only Tempo requests carry a fee token.
+    let is_tempo = N::TransactionRequest::default().supports_fee_token();
+    if !is_tempo || (config.eth_rpc_curl && !tempo.has_configurable_account_options()) {
+        eyre::ensure!(
+            !tempo.has_configurable_account_options(),
+            "Tempo configurable accounts require a Tempo network and an RPC"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Detects a Tempo configurable account sender and selects its local owners, taking `signer` when
 /// it is one of them.
 ///
@@ -347,13 +376,7 @@ pub(crate) async fn resolve_configurable_account<N: Network>(
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    // Only Tempo requests carry a fee token.
-    let is_tempo = N::TransactionRequest::default().supports_fee_token();
-    if !is_tempo || (config.eth_rpc_curl && !tempo.has_configurable_account_options()) {
-        eyre::ensure!(
-            !tempo.has_configurable_account_options(),
-            "Tempo configurable accounts require a Tempo network and an RPC"
-        );
+    if !configurable_accounts_supported::<N>(tempo, config)? {
         return Ok(None);
     }
     let hint = if tempo.configurable_access_key.is_some() {
@@ -392,12 +415,7 @@ pub(crate) async fn configurable_account_simulation<N: Network>(
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    let is_tempo = N::TransactionRequest::default().supports_fee_token();
-    if !is_tempo || (config.eth_rpc_curl && !tempo.has_configurable_account_options()) {
-        eyre::ensure!(
-            !tempo.has_configurable_account_options(),
-            "Tempo configurable accounts require a Tempo network and an RPC"
-        );
+    if !configurable_accounts_supported::<N>(tempo, config)? {
         return Ok(None);
     }
     let provider = ProviderBuilder::<TempoNetwork>::from_config(config)?.build()?;
@@ -431,6 +449,57 @@ where
         Err(_) => simulation_spec(account, &config, &[]),
     };
     Ok(Some((account, spec)))
+}
+
+/// Returns the sender of a read-only request (`cast call`, `cast access-list`) from `sender`, as
+/// `cast send` sends it: the configurable account `--tempo.configurable-account` names, or the one
+/// linked to the keystore of the sender's key once T14 is active. With
+/// `--tempo.configurable-access-key`, `sender` is the account it signs for and stays.
+pub(crate) async fn read_only_configurable_account_sender<N: Network>(
+    tempo: &TempoOpts,
+    config: &Config,
+    wallet: &WalletOpts,
+    sender: SenderKind<'static>,
+    is_browser: bool,
+    block: BlockId,
+) -> Result<SenderKind<'static>>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    if is_browser {
+        ensure_no_configurable_account(tempo, "--browser")?;
+        return Ok(sender);
+    }
+    // Only these change the sender, so other senders cost no lookup.
+    let linked = tempo.linked_account(wallet)?.is_some_and(|(_, owner)| owner == sender.address());
+    if !linked && !tempo.has_configurable_account_options() {
+        return Ok(sender);
+    }
+    let address = tempo.configurable_account.unwrap_or_else(|| sender.address());
+    // The lookup asks a configurable access key for `--from` itself.
+    eyre::ensure!(
+        !address.is_zero() || tempo.configurable_access_key.is_some(),
+        "configurable account options need a sender: pass --from or --tempo.configurable-account"
+    );
+    // Share the resolved signer with the lookup, so that a keystore is unlocked once.
+    let (sender, signer) = match sender {
+        SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),
+        sender => (Some(sender), None),
+    };
+    let simulation =
+        configurable_account_simulation::<N>(tempo, config, wallet, address, signer.clone(), block)
+            .await?;
+    if let Some((account, _)) = simulation
+        && tempo.configurable_access_key.is_none()
+    {
+        return Ok(account.into());
+    }
+    Ok(match sender {
+        Some(sender) => sender,
+        None => Arc::into_inner(signer.expect("an owned signer"))
+            .expect("the lookup releases the signer")
+            .into(),
+    })
 }
 
 /// Fills a Tempo transaction request that was built outside [`crate::tx::CastTxBuilder`] before

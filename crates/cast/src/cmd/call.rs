@@ -9,6 +9,7 @@ use super::{
 use crate::{
     debug::{ensure_remote_trace_context_unchanged, handle_traces, resolve_remote_trace_hardfork},
     rpc_trace::{call_frame_to_arena, call_tracer_config},
+    tempo,
     traces::TraceKind,
     tx::{CastTxBuilder, SenderKind, read_only_sender},
 };
@@ -445,9 +446,18 @@ impl CallArgs {
                     Some(chain) => chain.id(),
                     None => provider.get_chain_id().await?,
                 };
-                read_only_sender::<FEN::Network>(&browser, wallet, &tx, chain_id).await?.0
+                read_only_sender::<FEN::Network>(&browser, wallet.clone(), &tx, chain_id).await?.0
             }
         };
+        let sender = tempo::read_only_configurable_account_sender::<FEN::Network>(
+            &tx.tempo,
+            &config,
+            &wallet,
+            sender,
+            browser.browser,
+            block.unwrap_or_default(),
+        )
+        .await?;
         let from = sender.address();
 
         // A `delegatecall` runs the destination's code against the caller's storage, which

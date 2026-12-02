@@ -146,6 +146,9 @@ impl EstimateArgs {
         let as_access_key = tx.tempo.configurable_access_key.is_some();
         let simulation_wallet = wallet.clone();
         let (sender, is_browser) = read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
+        if is_browser {
+            tempo::ensure_no_configurable_account(&tx.tempo, "--browser")?;
+        }
         // Share the resolved signer with the configurable account lookup.
         let (sender, signer) = match sender {
             SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),

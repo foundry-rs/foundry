@@ -1,5 +1,8 @@
 use super::auth::confirm_and_build;
-use crate::tx::{CastTxBuilder, read_only_sender};
+use crate::{
+    tempo,
+    tx::{CastTxBuilder, read_only_sender},
+};
 use alloy_ens::NameOrAddress;
 use alloy_network::{Ethereum, Network};
 use alloy_provider::Provider;
@@ -94,7 +97,17 @@ impl AccessListArgs {
             Some(chain) => chain.id(),
             None => provider.get_chain_id().await?,
         };
-        let (sender, _) = read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
+        let (sender, is_browser) =
+            read_only_sender::<N>(&browser, wallet.clone(), &tx, chain_id).await?;
+        let sender = tempo::read_only_configurable_account_sender::<N>(
+            &tx.tempo,
+            &config,
+            &wallet,
+            sender,
+            is_browser,
+            block.unwrap_or_default(),
+        )
+        .await?;
 
         let builder = CastTxBuilder::new(&provider, tx, &config)
             .await?

@@ -229,19 +229,21 @@ impl MakeTxArgs {
             (pre_resolved_signer, None)
         };
         // A configurable account sender is signed by its local owners. Unsigned and externally
-        // signed transactions take the sender as given, and `--tempo.digest` resolves its owner
-        // quorum.
+        // signed transactions take the sender as given, and `--tempo.digest` resolves the owner
+        // quorum of `--from`, reading only `--tempo.config`.
         let configurable_account = if access_key.is_some()
             || raw_unsigned
             || ethsign
             || signature.is_some()
         {
-            // Only local owners can sign the keychain signature of a configurable access key.
-            eyre::ensure!(
-                tx.tempo.configurable_access_key.is_none(),
-                "--tempo.configurable-access-key cannot be combined with --raw-unsigned, \
-                 --ethsign, --signature or a Tempo access key"
-            );
+            let mut options = tx.tempo.clone();
+            if tempo_digest {
+                options.configurable_account_config = None;
+            }
+            tempo::ensure_no_configurable_account(
+                &options,
+                "--raw-unsigned, --ethsign, --signature or a Tempo access key",
+            )?;
             None
         } else {
             tempo::resolve_configurable_account::<N>(&tx.tempo, &config, &eth.wallet, &mut signer)
