@@ -3578,25 +3578,20 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
     let mut spellings = BTreeMap::<_, Vec<(PathBuf, String)>>::new();
     for (pass_index, pass) in passes.into_iter().enumerate() {
         for (group, snapshots) in pass {
-            let mut target = dir.join(format!("{group}.json"));
-            let mut dangling = false;
-            // A dangling file link names its target even before the first snapshot is written.
-            while target.is_symlink() && !target.try_exists()? {
-                target = target.with_file_name(fs::read_link(&target)?);
-                dangling = true;
-            }
-            let (id, prefix, tail) = snapshot_destination(&target)?;
+            let SnapshotDestination { id, prefix, tail, dangling } =
+                snapshot_destination(dir.join(format!("{group}.json")))?;
             // Only the missing suffix needs a spelling comparison on the destination filesystem.
             let key = (id, UniCase::new(tail.to_slash_lossy().nfd().collect::<String>()));
             let candidates = spellings.entry(key).or_default();
             let first_group = 'resolve: {
                 for (previous_tail, candidate) in candidates.iter() {
-                    if previous_tail == tail || same_snapshot_spelling(prefix, previous_tail, tail)?
+                    if *previous_tail == tail
+                        || same_snapshot_spelling(&prefix, previous_tail, &tail)?
                     {
                         break 'resolve candidate.clone();
                     }
                 }
-                candidates.push((tail.to_owned(), group.clone()));
+                candidates.push((tail, group.clone()));
                 group.clone()
             };
             let (writer, records) = groups
@@ -3623,29 +3618,61 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
             records.push((pass_index, snapshots));
         }
     }
-    Ok(groups
-        .into_iter()
-        .map(|(group, (writer, records))| {
-            (
-                writer.unwrap_or(group),
-                records.into_iter().flat_map(|(_, snapshots)| snapshots).collect(),
-            )
-        })
-        .collect())
+    let mut snapshots = GasSnapshots::new();
+    for (first, (writer, records)) in groups {
+        // When every spelling goes through a dangling link, create its in-root target parent
+        // only after all passes have agreed. Write through the declared group as usual.
+        if writer.is_none() {
+            let target = snapshot_destination(dir.join(format!("{first}.json")))?;
+            if let Some(parent) = target.tail.parent().filter(|path| !path.as_os_str().is_empty()) {
+                let parent = fs::canonicalize_path(&target.prefix)?.join(parent);
+                let root = snapshot_destination(dir.to_path_buf())?;
+                let root = fs::canonicalize_path(root.prefix)?.join(root.tail);
+                if parent.starts_with(root) {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+        }
+        snapshots.insert(
+            writer.unwrap_or(first),
+            records.into_iter().flat_map(|(_, snapshots)| snapshots).collect(),
+        );
+    }
+    Ok(snapshots)
 }
 
-/// Identifies the existing file or nearest existing directory and the remaining relative path.
-fn snapshot_destination(path: &Path) -> Result<(FileId, &Path, &Path)> {
-    for prefix in path.ancestors() {
-        match get_file_id(prefix) {
-            Ok(id) => return Ok((id, prefix, path.strip_prefix(prefix)?)),
-            // A missing prefix ending in `..` cannot be traversed through a link target.
-            Err(err)
-                if err.kind() == std::io::ErrorKind::NotFound && prefix.file_name().is_some() => {}
+/// The existing file or directory anchoring a snapshot and its missing path components.
+struct SnapshotDestination {
+    id: FileId,
+    prefix: PathBuf,
+    tail: PathBuf,
+    dangling: bool,
+}
+
+/// Collects missing components while following dangling links anywhere in the path.
+fn snapshot_destination(mut path: PathBuf) -> Result<SnapshotDestination> {
+    let mut missing = Vec::new();
+    let mut dangling = false;
+    loop {
+        match get_file_id(&path) {
+            Ok(id) => {
+                let tail = missing.into_iter().rev().collect();
+                return Ok(SnapshotDestination { id, prefix: path, tail, dangling });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // A missing prefix ending in `..` cannot be traversed through a link target.
+                let Some(name) = path.file_name() else { return Err(err.into()) };
+                if path.is_symlink() {
+                    path = path.with_file_name(fs::read_link(&path)?);
+                    dangling = true;
+                } else {
+                    missing.push(name.to_owned());
+                    path.pop();
+                }
+            }
             Err(err) => return Err(err.into()),
         }
     }
-    bail!("could not locate snapshot directory for {}", path.display())
 }
 
 /// Checks whether two missing suffixes name the same file in their shared directory.

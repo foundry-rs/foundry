@@ -3229,20 +3229,36 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
         fs::create_dir(dir.join("core")).unwrap();
         symlink("core", dir.join("alias")).unwrap();
         symlink("../new/Initial.json", dir.join("core/Current.json")).unwrap();
-        let different_keys =
-            source.replacen("Shared", "core/Current", 1).replace("Shared", "new/Initial");
-        prj.add_test("Snapshot.t.sol", &different_keys.replace(r#""eth", 1"#, r#""tempo", 1"#));
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(
-            str![[r#"
-Error: conflicting gas snapshot [core/Current][tempo] across networks: 1 and 2
+        symlink("new", dir.join("stable")).unwrap();
+        symlink("../stable", dir.join("core/latest")).unwrap();
+        for (first, second) in [
+            ("core/Current", "new/Initial"),
+            ("new/Initial", "stable/Initial"),
+            ("stable/Initial", "new/Initial"),
+            ("core/latest/Initial", "new/Initial"),
+            ("core/Current", "core/latest/Initial"),
+        ] {
+            let different_keys = source.replacen("Shared", first, 1).replace("Shared", second);
+            prj.add_test("Snapshot.t.sol", &different_keys.replace(r#""eth", 1"#, r#""tempo", 1"#));
+            cmd.forge_fuse()
+                .args(["test", "--gas-snapshot-check=true"])
+                .assert_failure()
+                .stderr_eq(format!(
+                    "Error: conflicting gas snapshot [{first}][tempo] across networks: 1 and 2\n"
+                ));
+            assert!(!dir.join("new").exists());
 
-"#]],
-        );
-        assert!(!dir.join("new").exists());
+            prj.add_test("Snapshot.t.sol", &different_keys);
+            cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
+            assert_eq!(fs::read_to_string(dir.join("new/Initial.json")).unwrap(), baseline);
+            fs::remove_dir_all(dir.join("new")).unwrap();
+        }
 
-        prj.add_test("Snapshot.t.sol", &different_keys);
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
-        assert_eq!(fs::read_to_string(dir.join("core/Current.json")).unwrap(), baseline);
+        let external = prj.root().join("external-snapshots");
+        symlink(&external, dir.join("external")).unwrap();
+        prj.add_test("Snapshot.t.sol", &source.replace("Shared", "external/Pool"));
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure();
+        assert!(!external.exists());
     }
     for (first, second) in [
         ("Shared", "shared"),
