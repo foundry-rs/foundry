@@ -538,6 +538,18 @@ pub fn combine_approvals(
     Ok(signature)
 }
 
+/// Returns the owners whose approvals of `inner` are valid for `account` at configuration version
+/// 0, which is that of a fresh 1-of-1, salt-0 account. Without a configuration, these keys are
+/// tried to derive the account.
+pub fn initial_approvers(
+    account: Address,
+    inner: B256,
+    approvals: &[PrimitiveSignature],
+) -> Vec<Address> {
+    let digest = configurable_account_digest(inner, account, 0);
+    approvals.iter().filter_map(|approval| approval.recover_signer(&digest).ok()).collect()
+}
+
 /// Parses an owner approval: a hex Tempo primitive signature (65-byte secp256k1, `0x01` P-256 or
 /// `0x02` WebAuthn), a JSON signature, or a WebAuthn assertion made in a browser. A value naming
 /// an existing file is read from it.
