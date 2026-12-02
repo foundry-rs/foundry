@@ -4082,6 +4082,31 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
+    // `vm.isPersistent` saw 0xB0B not persistent where `who == 0xB0B` is.
+    function checkPersistentRead(address who) public {
+        vm.makePersistent(who);
+        require(address(0xB0B).code.length == 0);
+        bool seen = vm.isPersistent(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!seen);
+        }
+    }
+
+    // Temporary code at 0xB0B returned its `SELFBALANCE` of 0 where `who == 0xB0B` holds 5.
+    function checkSelfBalanceRead(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.etch(address(0xB0B), hex"475f5260205ff3");
+        (bool ok, bytes memory data) = address(0xB0B).staticcall("");
+        require(ok && vm.revertToState(snap));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(abi.decode(data, (uint256)) != 5);
+        }
+    }
+
     // The code read saw no code where `who == 0xB0B` holds the etched code.
     function checkCodeReadAfterEtch(address who) public {
         vm.assume(uint160(who) > 0x200);
@@ -4098,7 +4123,7 @@ contract SymbolicSettleAfterRead is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 14 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
+Ran 16 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
@@ -4111,9 +4136,11 @@ Ran 14 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkPersistentRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkSelfBalanceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
-Suite result: FAILED. 0 passed; 14 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

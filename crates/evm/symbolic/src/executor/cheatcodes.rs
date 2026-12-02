@@ -407,7 +407,6 @@ impl SymbolicExecutor {
         }
         let initcode = SymCode::concrete(&mut self.cx, initcode);
 
-        state.world.record_state_read(creator);
         let nonce = state.world.nonce(executor, creator)?;
         // EIP-2681: the create fails at a `u64::MAX` creator nonce, so the cheatcode reverts.
         if nonce == u64::MAX {
@@ -2086,9 +2085,6 @@ impl SymbolicExecutor {
                 let Ok(nonce) = u64::try_from(nonce) else {
                     return Err(SymbolicError::Unsupported("symbolic vm.setNonce nonce"));
                 };
-                if selector == setNonceCall::SELECTOR {
-                    state.world.record_state_read(target);
-                }
                 if selector == setNonceCall::SELECTOR
                     && nonce < state.world.nonce(executor, target)?
                 {
@@ -2169,6 +2165,7 @@ impl SymbolicExecutor {
                 let word = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?
                     .address_operand(&mut self.cx);
                 let exists = if let Some(account) = state.world.resolve_address(&word) {
+                    state.world.record_state_read(account);
                     let exists = state.persistent_accounts.contains(&account);
                     SymExpr::constant(&mut self.cx, U256::from(exists))
                 } else {
@@ -2177,6 +2174,9 @@ impl SymbolicExecutor {
                     let mut accounts =
                         state.persistent_accounts.iter().copied().collect::<Vec<_>>();
                     accounts.sort_unstable();
+                    for &account in &accounts {
+                        state.world.record_state_read(account);
+                    }
                     let conditions = accounts
                         .into_iter()
                         .map(|account| {

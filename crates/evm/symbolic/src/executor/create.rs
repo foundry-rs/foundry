@@ -146,8 +146,6 @@ impl SymbolicExecutor {
                 *max_size,
             ),
         };
-        // The created address depends on the creator's nonce.
-        state.world.record_state_read(creator);
         let nonce = state.world.nonce(executor, creator)?;
         let (created_word, created) = match kind {
             CreateKind::Create => {

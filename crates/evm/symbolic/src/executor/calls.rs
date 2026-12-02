@@ -1858,7 +1858,6 @@ impl SymbolicExecutor {
         }
 
         // A sender balance below `value` fails the call with an `OutOfFunds` revert.
-        state.world.record_state_read(from);
         let balance = state.balance(&mut self.cx, executor, from)?;
         let can_transfer = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Uge, balance, value);
         if can_transfer.as_const() == Some(true) {
@@ -1915,7 +1914,6 @@ impl SymbolicExecutor {
             return Ok(true);
         }
 
-        state.world.record_state_read(from);
         let balance = state.balance(&mut self.cx, executor, from)?;
         let can_pay = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Uge, balance, value);
         match can_pay.as_const() {

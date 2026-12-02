@@ -986,7 +986,7 @@ impl PathState {
     }
 
     pub(crate) fn balance(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -2371,9 +2371,9 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose code was written during the run; `code_cache` also holds backend reads.
     written_code: HashSet<Address>,
     nonces: HashMap<Address, u64>,
-    /// Accounts whose balance, nonce, or storage the run read, or whose existence an
-    /// `EXTCODEHASH` read showed, all of which state written later through an alias of the
-    /// account would change.
+    /// Accounts whose balance, nonce, storage, or persistence the run read, recorded where the
+    /// world answers each query, so every opcode and cheatcode observation is covered. State
+    /// written later through an alias of the account would change these answers.
     state_reads: HashSet<Address>,
     /// Accounts whose code was ever written during the run, which a snapshot restore does not
     /// clear, since a read made while the code was in place may still be held in a local.
@@ -2797,14 +2797,6 @@ impl SymbolicWorld {
     pub(crate) fn record_state_read(&mut self, address: Address) {
         if !self.state_reads.contains(&address) {
             Arc::make_mut(&mut self.state).state_reads.insert(address);
-        }
-    }
-
-    /// Records a read of the account `address_expr` resolves to, if any.
-    fn record_address_read(&mut self, cx: &mut SymCx, address_expr: &SymExpr) {
-        let address_expr = address_expr.clone().address_operand(cx);
-        if let Some(address) = self.resolve_address(&address_expr) {
-            self.record_state_read(address);
         }
     }
 
@@ -3247,11 +3239,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn balance_word_for_address(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(SymExpr::zero(cx));
         }
@@ -3270,7 +3263,6 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.record_address_read(cx, &address_expr);
         self.select_symbolic_account(
             cx,
             executor,
@@ -3318,10 +3310,11 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn nonce(
-        &self,
+        &mut self,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<u64, SymbolicError> {
+        self.record_state_read(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(self.nonces.get(&address).copied().unwrap_or_default());
         }
@@ -3341,7 +3334,6 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.record_address_read(cx, &address_expr);
         self.select_symbolic_account(
             cx,
             executor,
@@ -3382,7 +3374,6 @@ impl SymbolicWorld {
         if self.destroyed_accounts.contains(&address) {
             return Ok(false);
         }
-        self.record_state_read(address);
         Ok(!self.extcode(cx, executor, address)?.is_empty() || self.nonce(executor, address)? != 0)
     }
 
@@ -3509,7 +3500,6 @@ impl SymbolicWorld {
             return Ok(hash);
         }
         // EIP-161: without code or a nonce, the account exists only while it has a balance.
-        self.record_state_read(address);
         let balance = self.balance_word_for_address(cx, executor, address)?;
         let empty = SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO);
         let zero = SymExpr::zero(cx);
