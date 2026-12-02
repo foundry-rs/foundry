@@ -32,6 +32,7 @@ use p256::ecdsa::signature::hazmat::PrehashSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
@@ -412,11 +413,17 @@ pub fn updates_config(to: Option<Address>, input: Option<&Bytes>) -> bool {
 }
 
 /// Returns the largest owner quorum among `owners`, or the smallest one unless `largest` is set,
-/// that the node accepts: at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`] owners that, in address
-/// order, reach `threshold` only on the last one. `owners` are sorted by address. Returns an empty
-/// list when no quorum exists.
+/// that the node accepts: at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`] owners that reach
+/// `threshold` and fall below it without the lightest one. `owners` are sorted by address. Returns
+/// an empty list when no quorum exists.
 pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool) -> Vec<Address> {
     let threshold = usize::from(threshold);
+    // The largest quorum takes owners heaviest first, so the owner that completes it is its
+    // lightest.
+    let mut owners = owners.to_vec();
+    if largest {
+        owners.sort_by_key(|owner| Reverse(owner.weight));
+    }
     // `reach[i][k][w]`: `k` of the first `i` owners weigh `w`, below the threshold.
     let mut reach = vec![[[false; 256]; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES]; owners.len() + 1];
     reach[0][0][0] = true;
@@ -432,7 +439,7 @@ pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool)
         }
     }
 
-    // The last owner in address order completes the quorum from below the threshold.
+    // The last owner in this order completes the quorum from below the threshold.
     let mut best = None;
     for (last, owner) in owners.iter().enumerate() {
         for (k, weights) in reach[last].iter().enumerate() {
@@ -458,7 +465,7 @@ pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool)
             w -= usize::from(owners[i].weight);
         }
     }
-    quorum.reverse();
+    quorum.sort();
     quorum
 }
 
@@ -1193,10 +1200,12 @@ mod tests {
         let mut owners = vec![(0x01, 10)];
         owners.extend((0x10..0x19).map(|byte| (byte, 1)));
         assert_eq!(quorum(10, &owners), [0x01]);
-        // The lightest owners would need ten approvals; eight is the most the node accepts.
-        let mut owners = (0x10..0x1a).map(|byte| (byte, 1)).collect::<Vec<_>>();
-        owners.push((0xff, 10));
-        assert_eq!(quorum(10, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
+        // 0x22 reaches the threshold alone, so the node rejects 0x11 next to it.
+        assert_eq!(quorum(3, &[(0x11, 1), (0x22, 3)]), [0x22]);
+        // The nine lightest owners would need nine approvals; eight is the most the node accepts.
+        let mut owners = (0x10..0x19).map(|byte| (byte, 1)).collect::<Vec<_>>();
+        owners.push((0xff, 2));
+        assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
     }
 
     /// Assembly keeps the fewest supplied approvals that the node accepts, even when all of them
