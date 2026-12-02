@@ -1,7 +1,7 @@
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, eyre};
 use foundry_common::tempo::{EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key};
 use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_primitives::transaction::SignedKeyAuthorization;
@@ -23,10 +23,7 @@ impl TempoArgs {
 
 /// Tempo wallet and zone integration commands.
 #[derive(Debug, Parser)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "parsed once; retaining PrivateKeySigner keeps access-key input typed and redacted"
-)]
+#[allow(clippy::large_enum_variant, reason = "parsed once per process")]
 pub enum TempoSubcommand {
     /// Deposit into and withdraw from Tempo zones.
     Zone(zone::ZoneArgs),
@@ -59,8 +56,9 @@ pub enum TempoSubcommand {
         account: Address,
 
         /// Access-key private key to persist.
+        // Kept as a string and parsed in `run` so a malformed key is never echoed in a clap error.
         #[arg(long, env = "TEMPO_ACCESS_KEY", hide_env_values = true)]
-        access_key: PrivateKeySigner,
+        access_key: String,
 
         /// Signed key authorization encoded as RLP hex.
         #[arg(long)]
@@ -85,6 +83,9 @@ impl TempoSubcommand {
                 Ok(())
             }
             Self::ImportAccessKey { account, access_key, authorization } => {
+                let access_key = access_key.parse::<PrivateKeySigner>().map_err(|_| {
+                    eyre!("invalid access key: expected a hex-encoded secp256k1 private key")
+                })?;
                 let authorization =
                     decode_key_authorization::<SignedKeyAuthorization>(&authorization)?;
                 let chain_id = authorization.chain_id;
