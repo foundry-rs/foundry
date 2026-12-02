@@ -645,6 +645,15 @@ impl SymExpr {
                 (_, SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend)) if *minuend == left => {
                     subtrahend.clone()
                 }
+                // `a - (a / d) * d => a % d`, the inverse of the rule below. Both sides are `a`
+                // under SMT `bvudiv` and `bvurem` for a zero `d`, and a bare division only appears
+                // once `d != 0` is known, so concrete evaluation never sees a zero divisor.
+                (_, SymExprKind::BinOp(SymBinOp::Mul, x, y))
+                    if let Some((dividend, divisor)) = rounded_product_operands(x, y)
+                        && *dividend == left =>
+                {
+                    Self::binop(cx, SymBinOp::URem, left, divisor.clone())
+                }
                 // `a - a % d => (a / d) * d`.
                 (_, SymExprKind::BinOp(SymBinOp::URem, dividend, divisor)) if *dividend == left => {
                     let quotient = Self::binop(cx, SymBinOp::UDiv, left, divisor.clone());

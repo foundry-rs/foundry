@@ -408,6 +408,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         &mut self,
         tx: &FoundryTxEnvelope,
         sender: Address,
+        impersonated: bool,
         context: &TxContext,
         inspector_config: &InspectorTxConfig,
     ) -> Result<CommittedTx, BlockchainError> {
@@ -444,7 +445,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             return Err(BlockchainError::Message("block blob gas limit exceeded".to_string()));
         }
 
-        let evm_tx = evm_tx::<N>(tx, sender, TxPayload::Signed, self.cheats.as_ref())?;
+        let payload = if impersonated { TxPayload::Impersonated } else { TxPayload::Signed };
+        let evm_tx = evm_tx::<N>(tx, sender, payload, self.cheats.as_ref())?;
         N::set_tx_context(&mut self.evm, &evm_tx, context);
         if self.bal {
             // EIP-7928 block access index 0 holds the pre-block system writes, transaction `i` is
@@ -704,7 +706,13 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             let nonce = account.nonce;
             trace!(target: "backend", "[{:?}] executing", pool_tx.hash());
             let tx_context = context(pool_tx);
-            match self.execute_transaction(transaction, sender, &tx_context, inspector_config) {
+            match self.execute_transaction(
+                transaction,
+                sender,
+                pending.transaction.is_impersonated(),
+                &tx_context,
+                inspector_config,
+            ) {
                 Ok(CommittedTx { result, traces }) => {
                     if gas_config.is_cancun {
                         blob_gas_used = blob_gas_used.saturating_add(declared_blob_gas);
@@ -904,6 +912,7 @@ mod tests {
             let result = executor.execute_transaction(
                 &tx,
                 addresses[from],
+                false,
                 &TxContext::default(),
                 &inspector,
             );

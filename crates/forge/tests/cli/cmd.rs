@@ -1638,6 +1638,26 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn snapshot_list_preserves_baseline(prj: _, cmd: _) {
+    prj.add_test("Listed.t.sol", "contract Listed { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Listed:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    cmd.args(["snapshot", "--list", "--json"]).assert_json_stdout(str![[r#"
+{"test/Listed.t.sol":{"Listed":["testGas"]}}
+"#]]);
+    assert_eq!(fs::read(path).unwrap(), baseline);
+}
+
+#[forgetest]
+fn snapshot_list_conflicts_with_comparisons(cmd: _) {
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(["snapshot", "--list", flag]).assert_code(2);
+    }
+}
+
+#[forgetest]
 fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
     prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
     prj.add_test(
