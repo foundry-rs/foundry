@@ -35,7 +35,7 @@ async fn verify_storage_proof(
 ) {
     let expected_proof =
         proof.into_iter().map(Bytes::from_str).collect::<Result<Vec<_>, _>>().unwrap();
-    let proof = api.get_proof(address, vec![slot], None).await.unwrap();
+    let proof = api.get_proof(address, vec![slot.into()], None).await.unwrap();
 
     assert_eq!(proof.storage_proof[0].proof, expected_proof);
 }
@@ -173,7 +173,7 @@ async fn test_missing_account_proof() {
     let state_root = state_root.unwrap().header.state_root;
 
     for address in [deleted, Address::random()] {
-        let proof = api.get_proof(address, vec![B256::ZERO], None).await.unwrap();
+        let proof = api.get_proof(address, vec![B256::ZERO.into()], None).await.unwrap();
         verify_proof(state_root, Nibbles::unpack(keccak256(address)), None, &proof.account_proof)
             .unwrap();
         assert_eq!(
@@ -194,7 +194,7 @@ async fn test_missing_account_proof() {
     // An existing account with no code, balance or storage keeps its own hashes.
     let empty = Address::random();
     api.anvil_set_nonce(empty, U256::ONE).await.unwrap();
-    let proof = api.get_proof(empty, vec![B256::ZERO], None).await.unwrap();
+    let proof = api.get_proof(empty, vec![B256::ZERO.into()], None).await.unwrap();
     assert_eq!(proof.nonce, 1);
     assert_eq!(proof.code_hash, KECCAK_EMPTY);
     assert_eq!(proof.storage_hash, EMPTY_ROOT_HASH);
@@ -225,4 +225,25 @@ async fn can_get_pending_proof() {
         assert_eq!(proof.balance, balance);
         assert_eq!(keccak256(&proof.account_proof[0]), pending_root);
     }
+}
+
+// Storage keys can be quantities and are returned in the form they were requested.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_proof_with_quantity_keys() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let address = Address::random();
+    api.anvil_set_balance(address, U256::ONE).await.unwrap();
+    api.anvil_set_storage_at(address, U256::ONE, B256::with_last_byte(7)).await.unwrap();
+
+    let hash = B256::with_last_byte(1);
+    let proof: EIP1186AccountProofResponse = provider
+        .raw_request("eth_getProof".into(), (address, ("0x1", hash), "latest"))
+        .await
+        .unwrap();
+    let [quantity, full] = &proof.storage_proof[..] else { panic!("{proof:?}") };
+    assert_eq!(quantity.key, JsonStorageKey::Number(U256::ONE));
+    assert_eq!(full.key, JsonStorageKey::Hash(hash));
+    assert_eq!(quantity.value, U256::from(7));
+    assert_eq!((&quantity.value, &quantity.proof), (&full.value, &full.proof));
 }

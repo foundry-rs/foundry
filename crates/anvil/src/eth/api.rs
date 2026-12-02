@@ -71,6 +71,7 @@ use alloy_rpc_types::{
     erc4337::TransactionConditional,
     pubsub::TransactionReceiptsParams,
     request::TransactionRequest,
+    serde_helpers::JsonStorageKey,
     simulate::{MAX_SIMULATE_BLOCKS, SimulatePayload, SimulatedBlock},
     state::{AccountOverride, EvmOverrides, StateOverride, StateOverridesBuilder},
     trace::{
@@ -3224,22 +3225,28 @@ impl EthApi<FoundryNetwork> {
     pub async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<B256>,
+        keys: Vec<JsonStorageKey>,
         block_number: Option<BlockId>,
     ) -> Result<EIP1186AccountProofResponse> {
         node_info!("eth_getProof");
         let block_request = self.block_request(block_number).await?;
+        let slots = keys.iter().map(JsonStorageKey::as_b256).collect();
 
         // If we're in forking mode, or still on the forked block (no blocks mined yet) then we can
         // delegate the call.
-        if let BlockRequest::Number(number) = block_request
+        let mut proof = if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
         {
-            return Ok(fork.get_proof(address, keys, Some(number.into())).await?);
-        }
+            fork.get_proof(address, slots, Some(number.into())).await?
+        } else {
+            self.backend.prove_account_at(address, slots, Some(block_request)).await?
+        };
 
-        let proof = self.backend.prove_account_at(address, keys, Some(block_request)).await?;
+        // Return each storage key in the form it was requested.
+        for (storage_proof, key) in proof.storage_proof.iter_mut().zip(keys) {
+            storage_proof.key = key;
+        }
         Ok(proof)
     }
 
