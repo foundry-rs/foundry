@@ -418,9 +418,13 @@ pub fn updates_config(to: Option<Address>, input: Option<&Bytes>) -> bool {
 /// needed. Returns an empty list when no quorum exists.
 pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool) -> Vec<Address> {
     let threshold = usize::from(threshold);
-    // Heaviest first, so the owner that completes a quorum is its lightest.
+    // The largest quorum takes owners heaviest first, so the owner that completes it is its
+    // lightest. The smallest quorum always needs every owner, so it keeps address order, which
+    // local signing relies on to prefer the lowest owners.
     let mut owners = owners.to_vec();
-    owners.sort_by_key(|owner| Reverse(owner.weight));
+    if largest {
+        owners.sort_by_key(|owner| Reverse(owner.weight));
+    }
     // `reach[i][k][w]`: `k` of the first `i` owners weigh `w`, below the threshold.
     let mut reach = vec![[[false; 256]; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES]; owners.len() + 1];
     reach[0][0][0] = true;
@@ -1210,6 +1214,13 @@ mod tests {
         let mut owners = (0x10..0x19).map(|byte| (byte, 1)).collect::<Vec<_>>();
         owners.push((0xff, 2));
         assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
+
+        // Among equally small quorums, local signing keeps preferring the lowest owner.
+        let owners = [(0x11, 1), (0x22, 2)].map(|(byte, weight)| ConfigurableAccountOwner {
+            owner: Address::repeat_byte(byte),
+            weight,
+        });
+        assert_eq!(super::quorum(&owners, 1, false), [Address::repeat_byte(0x11)]);
     }
 
     /// Assembly keeps the fewest supplied approvals that the node accepts, even when all of them
