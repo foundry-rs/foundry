@@ -973,8 +973,10 @@ impl PathState {
                 .upper_bound_usize(cx, &exponent)
                 .filter(|exponent| *exponent <= exponent_limit as usize)
                 .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
-            let mut expr = SymExpr::zero(cx);
-            for candidate in (0..=max_exponent).rev() {
+            // The exponent is at most `max_exponent`, so its power ends the chain without a
+            // condition. An unreachable zero there would let `x / 10 ** decimals` divide by zero.
+            let mut expr = exp_expr_for_concrete_exponent(cx, base.clone(), max_exponent);
+            for candidate in (0..max_exponent).rev() {
                 let candidate_expr = SymExpr::constant(cx, U256::from(candidate));
                 let condition = SymBoolExpr::eq(cx, exponent.clone(), candidate_expr);
                 let value = exp_expr_for_concrete_exponent(cx, base.clone(), candidate);

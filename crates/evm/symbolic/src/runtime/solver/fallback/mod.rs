@@ -1145,29 +1145,36 @@ impl MaskHints {
     }
 
     fn apply_equality(&mut self, var: &Symbol, left: &SymExpr, right: &SymExpr, inverted: bool) {
-        if let Some(mask) =
-            zero_mask_equality(var, left, right).or_else(|| zero_mask_equality(var, right, left))
-        {
-            if inverted {
-                if mask.is_power_of_two() {
-                    self.one |= mask;
-                }
-            } else {
-                self.zero |= mask;
-            }
+        let Some((mask, value)) =
+            masked_equality(var, left, right).or_else(|| masked_equality(var, right, left))
+        else {
+            return;
+        };
+        // A value with bits outside the mask makes the equality unsatisfiable and the inequality
+        // trivial. Neither fixes a bit, so the solver decides them.
+        if !(value & !mask).is_zero() {
+            return;
+        }
+        if !inverted {
+            // `var & mask == value` fixes every bit of the mask, so a pinned field of a packed word
+            // keeps its value in every candidate while the other fields vary.
+            self.one |= value;
+            self.zero |= mask & !value;
+        } else if value.is_zero() && mask.is_power_of_two() {
+            // `var & bit != 0` sets the bit.
+            self.one |= mask;
         }
     }
 }
 
-fn zero_mask_equality(var: &Symbol, masked: &SymExpr, zero: &SymExpr) -> Option<U256> {
-    if !zero.as_const().is_some_and(|value| value.is_zero()) {
-        return None;
-    }
+/// Returns the mask and the constant of `var & mask == value`.
+fn masked_equality(var: &Symbol, masked: &SymExpr, value: &SymExpr) -> Option<(U256, U256)> {
+    let value = value.as_const()?;
     match masked.kind() {
         SymExprKind::BinOp(SymBinOp::And, left, right)
             if left.kind().get_var().is_some_and(|name| &name == var) =>
         {
-            right.as_const()
+            Some((right.as_const()?, value))
         }
         _ => None,
     }
