@@ -93,7 +93,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use yansi::Paint;
 
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
@@ -106,6 +105,7 @@ use foundry_evm::core::evm::OpEvmNetwork;
 
 mod evm_profile_server;
 mod filter;
+mod gas_snapshots;
 mod summary;
 use filter::RerunFailures;
 use summary::{TestSummaryReport, format_invariant_metrics_table};
@@ -2994,76 +2994,6 @@ impl TestArgs {
         }
 
         Ok(outcome)
-    }
-
-    /// Compares the collected gas snapshots against the ones on disk and writes them back,
-    /// depending on `--gas-snapshot-check` / `--gas-snapshot-emit` and their config defaults.
-    ///
-    /// The CLI flags override the config and environment, so `--gas-snapshot-check=false` disables
-    /// a check enabled in the config. Exits with code 1 if differences are found.
-    fn check_and_write_gas_snapshots(
-        &self,
-        config: &Config,
-        filter: &ProjectPathsAwareFilter,
-        gas_snapshots: BTreeMap<String, BTreeMap<String, String>>,
-    ) -> Result<()> {
-        if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
-            let mut differences_found = false;
-            for (group, snapshots) in &gas_snapshots {
-                let path = config.snapshots.join(format!("{group}.json"));
-                // If the snapshot file doesn't exist, we can't compare so we skip.
-                if !path.exists() {
-                    continue;
-                }
-                let previous_snapshots: BTreeMap<String, String> = fs::read_json_file(&path)?;
-                let diff = snapshots
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        previous_snapshots
-                            .get(k)
-                            .filter(|previous| *previous != v)
-                            .map(|p| (k, p, v))
-                    })
-                    .collect::<Vec<_>>();
-                if diff.is_empty() {
-                    continue;
-                }
-                let _ = sh_eprintln!(
-                    "{}",
-                    format!("\n[{group}] Failed to match snapshots:").red().bold()
-                );
-                for (key, previous_snapshot, snapshot) in diff {
-                    let _ = sh_eprintln!(
-                        "{}",
-                        format!("- [{key}] {previous_snapshot} → {snapshot}").red()
-                    );
-                }
-                differences_found = true;
-            }
-            if differences_found {
-                sh_eprintln!()?;
-                bail!("Snapshots differ from previous run");
-            }
-        }
-
-        if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
-            let filtered = !filter.is_empty() || filter.rerun_failures().is_some();
-            for (group, snapshots) in gas_snapshots {
-                // Groups may be nested, such as `core/Pool`.
-                let path = config.snapshots.join(format!("{group}.json"));
-                // A filtered run only updates the keys it measured.
-                let snapshots = if filtered && path.try_exists()? {
-                    let mut previous = fs::read_json_file::<BTreeMap<_, _>>(&path)?;
-                    previous.extend(snapshots);
-                    previous
-                } else {
-                    snapshots
-                };
-                fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-                fs::write_pretty_json_file(&path, &snapshots)?;
-            }
-        }
-        Ok(())
     }
 
     /// Returns the flattened [`FilterArgs`] arguments merged with [`Config`].

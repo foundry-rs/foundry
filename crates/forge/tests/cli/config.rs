@@ -3147,22 +3147,32 @@ import {Test} from "./utils/Test.sol";
 
 contract Core is Test {
     function testDeposit() public { vm.snapshotValue("Core", "deposit", 2); }
+}
+"#,
+    );
+    prj.add_test(
+        "Withdraw.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+
+contract Withdraw is Test {
     function testWithdraw() public { vm.snapshotValue("Core", "withdraw", 3); }
 }
 "#,
     );
-    let path =
+    let path = prj.root().join("snapshots/Core.json");
+    for selection in [["--match-test", "testDeposit"], ["--skip", "Withdraw.t.sol"]] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
-
-    cmd.args(["test", "--match-test", "testDeposit"]).assert_success();
-    assert_data_eq!(
-        fs::read_to_string(&path).unwrap(),
-        str![[r#"{
+        cmd.forge_fuse().arg("test").args(selection).assert_success();
+        assert_data_eq!(
+            fs::read_to_string(&path).unwrap(),
+            str![[r#"{
   "deposit": "2",
   "removed": "1",
   "withdraw": "1"
 }"#]]
-    );
+        );
+    }
     cmd.forge_fuse()
         .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
         .assert_failure()
@@ -3183,6 +3193,46 @@ Error: Snapshots differ from previous run
   "withdraw": "3"
 }"#]]
     );
+}
+
+#[forgetest]
+fn test_gas_snapshot_concurrent_filtered_runs(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Core.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+
+contract Core is Test {
+    function testDeposit() public { vm.snapshotValue("nested/Core", "deposit", 2); }
+    function testWithdraw() public { vm.snapshotValue("nested/Core", "withdraw", 3); }
+}
+"#,
+    );
+    cmd.args(["build"]).assert_success();
+    let path = prj.root().join("snapshots/nested/Core.json");
+    for baseline_keys in [0, 2500] {
+        let mut expected = serde_json::Map::new();
+        if baseline_keys > 0 {
+            // A populated group makes overlapping read/merge/write operations more likely.
+            for key in 0..baseline_keys {
+                expected.insert(format!("existing-{key}"), "1".into());
+            }
+            fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                prj.forge_command().args(["test", "--match-test", "testDeposit"]).assert_success();
+            });
+            cmd.forge_fuse().args(["test", "--match-test", "testWithdraw"]).assert_success();
+        });
+        expected.insert("deposit".into(), "2".into());
+        expected.insert("withdraw".into(), "3".into());
+        assert_eq!(
+            foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+            Value::Object(expected)
+        );
+    }
 }
 
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write
