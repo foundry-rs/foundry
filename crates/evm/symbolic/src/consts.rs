@@ -62,3 +62,11 @@ pub(crate) const FALLBACK_MODEL_MAX_ASSIGNMENTS: usize =
 /// size of the constraints, so a large constraint without a witness falls through to the solver.
 /// A truncated miss over hard arithmetic may defer the branch, as a multi-variable path does.
 pub(crate) const FALLBACK_SINGLE_VAR_MAX_NODE_EVALS: usize = 1 << 22;
+/// Single-variable candidates built from constant division chains, tried before the generic
+/// portfolio.
+pub(crate) const FALLBACK_MODEL_MAX_DIVISOR_CANDIDATES: usize = 512;
+/// Maximum threshold/scale combinations, including those that overflow or yield duplicates.
+pub(crate) const FALLBACK_MODEL_MAX_DIVISOR_COMBINATIONS: usize = 4096;
+/// Smallest and largest constants each used as division chain thresholds when a query has more
+/// than twice as many.
+pub(crate) const FALLBACK_MODEL_DIVISOR_THRESHOLDS_PER_END: usize = 8;

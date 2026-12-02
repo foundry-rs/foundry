@@ -15331,6 +15331,115 @@ contract SymbolicFeeFromAccruedInterest {
     }
 }
 
+// A loop that strips trailing decimal zeros branches on `x / 10^k`, and the witnesses of a later
+// iteration are multiples of `10^k` next to the bound scaled by `10^k`. The single-variable
+// fallback finds them without SMT queries. Both loop forms prove that the exponent stays bounded,
+// and a bound that is one too tight fails at the deepest iteration, also when the bound scaled by
+// `10^k` overflows, and so does an exponent in the middle.
+#[forgetest_init]
+fn symbolic_solves_trailing_zeros_loop(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_solves_trailing_zeros_loop");
+
+    prj.add_test(
+        "SymbolicTrailingZeros.t.sol",
+        r#"
+contract SymbolicTrailingZeros {
+    function stripZeros(uint256 value, uint256 bits) internal pure returns (uint256 significand, uint256 exponent) {
+        significand = value;
+        while (significand > (1 << bits) - 1) {
+            require(significand % 10 == 0, "inexact");
+            significand /= 10;
+            exponent++;
+        }
+    }
+
+    function stripZerosShift(uint256 value) internal pure returns (uint256 significand, uint256 exponent) {
+        significand = value;
+        while (significand >> 16 != 0) {
+            require(significand % 10 == 0, "inexact");
+            significand /= 10;
+            exponent++;
+        }
+    }
+
+    // 2**128 < 65536 * 10**34, so at most 34 iterations run.
+    function checkExponentBound(uint128 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 16);
+        assert(exponent <= 34);
+    }
+
+    function checkExponentBoundShift(uint128 value) public pure {
+        (, uint256 exponent) = stripZerosShift(value);
+        assert(exponent <= 34);
+    }
+
+    // 2**256 < 2**128 * 10**39, so at most 39 iterations run.
+    function checkWideExponentBound(uint256 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 128);
+        assert(exponent <= 39);
+    }
+
+    // 6554 * 10**34 < 2**128 takes 34 iterations.
+    function checkExponentTooTight(uint128 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 16);
+        assert(exponent < 34);
+    }
+
+    function checkExponentSkipsMiddle(uint128 value) public pure {
+        (, uint256 exponent) = stripZerosShift(value);
+        assert(exponent != 20);
+    }
+
+    // (2**128 / 10 + 1) * 10**39 < 2**256 takes 39 iterations.
+    function checkWideExponentTooTight(uint256 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 128);
+        assert(exponent < 39);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicTrailingZeros"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkExponentBound(uint128)",
+            "checkExponentBoundShift(uint128)",
+            "checkWideExponentBound(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkExponentSkipsMiddle(uint128)",
+            "checkExponentTooTight(uint128)",
+            "checkWideExponentTooTight(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // Liquity's `StabilityPool._computeRewardsPerUnitStaked` carries the rounding error
 // `numerator - perUnit * totalDeposits` with `perUnit = numerator / totalDeposits`. That error is
 // the remainder `numerator % totalDeposits`, so it stays below the deposits without the solver. A

@@ -1008,6 +1008,21 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
         }
     }
 
+    let max_candidates = FALLBACK_SINGLE_VAR_MAX_NODE_EVALS / nodes;
+    let division = division_chain_candidates(constraints, &constants, hints);
+    let division_count = division.len().min(max_candidates);
+    for candidate in division.into_iter().take(division_count) {
+        let mut model = SymbolicModel::default();
+        model.insert(var, candidate);
+        if eval_model_constraints(constraints, &model) {
+            return Some(model);
+        }
+    }
+    let remaining_candidates = max_candidates - division_count;
+    if remaining_candidates == 0 {
+        return None;
+    }
+
     let mut near = HashSet::<U256>::default();
     for constant in constants.iter().copied() {
         push_fallback_candidate(&mut near, constant, hints);
@@ -1027,12 +1042,11 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
 
     // Try the values next to the constraints' constants before the power combinations, so a
     // capped sweep keeps them even when they are large, such as a negative signed bound.
-    let max_candidates = FALLBACK_SINGLE_VAR_MAX_NODE_EVALS / nodes;
     let mut wide = wide.difference(&near).copied().collect::<Vec<_>>();
     wide.sort_unstable();
     let mut near = near.into_iter().collect::<Vec<_>>();
     near.sort_unstable();
-    for candidate in near.into_iter().chain(wide).take(max_candidates) {
+    for candidate in near.into_iter().chain(wide).take(remaining_candidates) {
         let mut model = SymbolicModel::default();
         model.insert(var, candidate);
         if eval_model_constraints(constraints, &model) {
@@ -1111,6 +1125,135 @@ fn collect_bool_constants(expr: &SymBoolExpr, constants: &mut HashSet<U256>) {
         }
         ControlFlow::Continue(())
     });
+}
+
+/// Returns multiples of the constant division chains' divisors near the constraints' thresholds.
+///
+/// A loop such as `while (x > 65535) { require(x % 10 == 0); x /= 10; }` compares `x / 10^j`
+/// with a threshold `T` and requires `x` to be a multiple of `10^k`, so the witnesses of its
+/// branches are multiples of `10^k` near `T * 10^j`. For every cumulative divisor `step`, largest
+/// first, every threshold and every cumulative divisor `scale <= step` or one, this yields the
+/// multiples of `step` next to `T * scale`. The caller still validates every candidate.
+fn division_chain_candidates(
+    constraints: &[SymBoolExpr],
+    constants: &[U256],
+    hints: MaskHints,
+) -> Vec<U256> {
+    let mut chain_scales = HashMap::default();
+    let mut scales = HashSet::<U256>::default();
+    for constraint in constraints {
+        collect_bool_division_scales(constraint, &mut chain_scales, &mut scales);
+    }
+    if scales.is_empty() {
+        return Vec::new();
+    }
+    let mut scales = scales.into_iter().collect::<Vec<_>>();
+    scales.sort_unstable_by(|left, right| right.cmp(left));
+    scales.push(U256::ONE);
+
+    let edge = FALLBACK_MODEL_DIVISOR_THRESHOLDS_PER_END;
+    let constants = if constants.len() > 2 * edge {
+        [&constants[..edge], &constants[constants.len() - edge..]].concat()
+    } else {
+        constants.to_vec()
+    };
+    let mut thresholds = constants
+        .iter()
+        .filter(|&&constant| constant > U256::ZERO && constant < U256::from(256))
+        .map(|&shift| U256::ONE << shift.to::<usize>())
+        .chain(constants.iter().copied())
+        .collect::<Vec<_>>();
+    thresholds.sort_unstable();
+    thresholds.dedup();
+
+    let mut seen = HashSet::<U256>::default();
+    let mut candidates = Vec::new();
+    let mut remaining_combinations = FALLBACK_MODEL_MAX_DIVISOR_COMBINATIONS;
+    for (index, &step) in scales[..scales.len() - 1].iter().enumerate() {
+        for &threshold in &thresholds {
+            for &scale in &scales[index..] {
+                if remaining_combinations == 0 {
+                    return candidates;
+                }
+                remaining_combinations -= 1;
+                // `scale <= step`, so the quotient is at most `threshold`.
+                let quotient = SymTernOp::MulDiv.eval(threshold, scale, step);
+                for multiple in [
+                    quotient.checked_sub(U256::ONE),
+                    Some(quotient),
+                    quotient.checked_add(U256::ONE),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let Some(candidate) = multiple.checked_mul(step) else { continue };
+                    let candidate = (candidate | hints.one) & !hints.zero;
+                    if seen.insert(candidate) {
+                        candidates.push(candidate);
+                        if candidates.len() == FALLBACK_MODEL_MAX_DIVISOR_CANDIDATES {
+                            return candidates;
+                        }
+                    }
+                }
+                // Smaller scales give the same zero quotient.
+                if quotient.is_zero() {
+                    break;
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Collects the product of the constant divisors of each unsigned division chain, such as `100`
+/// for both `x / 10 / 10` and `x / 10 % 10`.
+fn collect_bool_division_scales(
+    expr: &SymBoolExpr,
+    chain_scales: &mut HashMap<SymExpr, Option<U256>>,
+    scales: &mut HashSet<U256>,
+) {
+    let _ = expr.visit_exprs::<()>(&mut |expr| {
+        if let SymExprKind::BinOp(SymBinOp::UDiv | SymBinOp::URem, numerator, divisor) = expr.kind()
+            && let Some(divisor) = divisor.as_const()
+            && divisor > U256::ONE
+            && let Some(scale) = division_chain_scale(numerator, chain_scales)
+            && let Some(scale) = scale.checked_mul(divisor)
+        {
+            scales.insert(scale);
+        }
+        ControlFlow::Continue(())
+    });
+}
+
+/// Returns the product of the constant divisors `expr` divides its innermost numerator by, or
+/// `None` when the product overflows.
+///
+/// Memoizes every chain node so that chains shared by many constraints are walked once.
+fn division_chain_scale(
+    expr: &SymExpr,
+    chain_scales: &mut HashMap<SymExpr, Option<U256>>,
+) -> Option<U256> {
+    let mut chain = Vec::new();
+    let mut current = expr;
+    let mut scale = loop {
+        if let Some(scale) = chain_scales.get(current) {
+            break *scale;
+        }
+        if let Some((numerator, divisor)) = current.udiv_operands()
+            && let Some(divisor) = divisor.as_const()
+            && divisor > U256::ONE
+        {
+            chain.push((current, divisor));
+            current = numerator;
+        } else {
+            break Some(U256::ONE);
+        }
+    };
+    for (node, divisor) in chain.into_iter().rev() {
+        scale = scale.and_then(|scale| scale.checked_mul(divisor));
+        chain_scales.insert(node.clone(), scale);
+    }
+    scale
 }
 
 #[derive(Clone, Copy, Debug, Default)]
