@@ -3189,6 +3189,21 @@ Error: Snapshots differ from previous run
             assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
         }
     }
+
+    // Both passes record the same new key before a baseline exists.
+    fs::remove_file(&path).unwrap();
+    let shared_key = source.replace(r#""eth", 1"#, r#""tempo", 1"#);
+    prj.add_test("Snapshot.t.sol", &shared_key);
+    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![
+        [r#"
+Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
+
+"#]
+    ]);
+    assert!(!path.exists());
+
+    prj.add_test("Snapshot.t.sol", &shared_key.replace(r#""tempo", 2"#, r#""tempo", 1"#));
+    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
 }
 
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write

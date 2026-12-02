@@ -2104,11 +2104,21 @@ impl TestArgs {
                 let (mut outcome, mut gas_snapshots) = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
+                let check_snapshots = self.gas_snapshot_check_enabled(&config_for_mutation);
                 for pass in override_passes {
                     let (pass_outcome, pass_snapshots) =
                         self.run_network_pass(pass, output, &mut filter, execution.clone()).await?;
                     merge_outcomes(&mut outcome, pass_outcome);
                     for (group, snapshots) in pass_snapshots {
+                        if check_snapshots && let Some(collected) = gas_snapshots.get(&group) {
+                            for (name, value) in &snapshots {
+                                if let Some(previous) = collected.get(name) && previous != value {
+                                    bail!(
+                                        "conflicting gas snapshot [{group}][{name}] across networks: {previous} and {value}"
+                                    );
+                                }
+                            }
+                        }
                         gas_snapshots.entry(group).or_default().extend(snapshots);
                     }
                 }
@@ -3002,9 +3012,13 @@ impl TestArgs {
         Ok((outcome, gas_snapshots))
     }
 
+    fn gas_snapshot_check_enabled(&self, config: &Config) -> bool {
+        self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check)
+    }
+
     /// Checks this network pass against the stored snapshots when checking is enabled.
     fn check_gas_snapshots(&self, config: &Config, gas_snapshots: &GasSnapshots) -> Result<()> {
-        if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
+        if self.gas_snapshot_check_enabled(config) {
             let mut differences_found = false;
             for (group, snapshots) in gas_snapshots {
                 let path = config.snapshots.join(format!("{group}.json"));
