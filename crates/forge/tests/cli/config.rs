@@ -3137,6 +3137,60 @@ Error: Snapshots differ from previous run
     assert_eq!(fs::read(&snapshot_path).unwrap(), previous_snapshot);
 }
 
+#[forgetest]
+fn test_gas_snapshot_check_across_networks(prj: _, cmd: _) {
+    let source = r#"
+interface Vm {
+    function snapshotValue(string calldata group, string calldata name, uint256 value) external;
+}
+
+contract SnapshotTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function testEth() public {
+        vm.snapshotValue("Shared", "eth", 1);
+    }
+
+    /// forge-config: default.networks.network = "tempo"
+    function testTempo() public {
+        vm.snapshotValue("Shared", "tempo", 2);
+    }
+}
+"#;
+    prj.add_test("Snapshot.t.sol", source);
+    cmd.args(["test"]).assert_success();
+
+    let path = prj.root().join("snapshots/Shared.json");
+    let baseline = fs::read_to_string(&path).unwrap();
+    assert_data_eq!(
+        baseline.as_str(),
+        str![[r#"{
+  "eth": "1",
+  "tempo": "2"
+}"#]]
+    );
+
+    // A change in the first pass must also fail if the later pass records the old value.
+    for original in [r#""tempo", 2"#, r#""eth", 1"#] {
+        prj.add_test("Snapshot.t.sol", &source.replace(original, r#""tempo", 3"#));
+        for format in [None, Some("--json"), Some("--junit")] {
+            cmd.forge_fuse()
+                .args(["test", "--gas-snapshot-check=true"])
+                .args(format)
+                .assert_failure()
+                .stderr_eq(str![[r#"
+
+[Shared] Failed to match snapshots:
+- [tempo] 2 → 3
+
+Error: Snapshots differ from previous run
+
+"#]]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+        }
+    }
+}
+
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write
 // outside the configured snapshots directory.
 #[forgetest]

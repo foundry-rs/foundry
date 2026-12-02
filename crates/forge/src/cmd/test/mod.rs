@@ -326,6 +326,8 @@ impl TestExecutionOptions {
     }
 }
 
+type GasSnapshots = BTreeMap<String, BTreeMap<String, String>>;
+
 /// Config and EVM options for one network pass of a multi-network run.
 struct NetworkPass {
     config: Config,
@@ -2099,14 +2101,19 @@ impl TestArgs {
                     )
                     .await?;
                 let libraries = runner.libraries.clone();
-                let mut outcome = self
+                let (mut outcome, mut gas_snapshots) = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
                 for pass in override_passes {
-                    let pass_outcome =
+                    let (pass_outcome, pass_snapshots) =
                         self.run_network_pass(pass, output, &mut filter, execution.clone()).await?;
                     merge_outcomes(&mut outcome, pass_outcome);
+                    for (group, snapshots) in pass_snapshots {
+                        gas_snapshots.entry(group).or_default().extend(snapshots);
+                    }
                 }
+                // Every pass must check against the original files before replacing a shared group.
+                self.write_gas_snapshots(&config_for_mutation, &gas_snapshots)?;
                 if is_multi_pass {
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
@@ -2382,7 +2389,7 @@ impl TestArgs {
         output: &ProjectCompileOutput,
         filter: &mut ProjectPathsAwareFilter,
         execution: TestExecutionOptions,
-    ) -> Result<TestOutcome> {
+    ) -> Result<(TestOutcome, GasSnapshots)> {
         let NetworkPass { config, evm_opts, multi_network } = pass;
         let execution = TestExecutionOptions { multi_network, ..execution };
         let verbosity = evm_opts.verbosity;
@@ -2447,7 +2454,7 @@ impl TestArgs {
         verbosity: u8,
         filter: &mut ProjectPathsAwareFilter,
         output: &ProjectCompileOutput,
-    ) -> Result<TestOutcome> {
+    ) -> Result<(TestOutcome, GasSnapshots)> {
         let fuzz_seed = config.fuzz.seed;
 
         trace!(target: "forge::test", "running all tests");
@@ -2519,7 +2526,10 @@ impl TestArgs {
             {
                 sh_println!("{}", serde_json::to_string(&BTreeMap::<String, SuiteResult>::new())?)?;
             }
-            return Ok(TestOutcome::empty(Some(runner.known_contracts.clone()), false));
+            return Ok((
+                TestOutcome::empty(Some(runner.known_contracts.clone()), false),
+                GasSnapshots::new(),
+            ));
         }
 
         let debug_selection_term = Term::stderr();
@@ -2622,7 +2632,7 @@ impl TestArgs {
             };
             sh_println!("{rendered}")?;
 
-            let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
+            let mut gas_snapshots = GasSnapshots::new();
             for result in results.values().flat_map(|suite| suite.test_results.values()) {
                 for (group, new_snapshots) in &result.gas_snapshots {
                     gas_snapshots
@@ -2631,16 +2641,14 @@ impl TestArgs {
                         .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
             }
-            if !gas_snapshots.is_empty() {
-                self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
-            }
-
-            return Ok(TestOutcome::new(
+            self.check_gas_snapshots(&config, &gas_snapshots)?;
+            let outcome = TestOutcome::new(
                 Some(runner.known_contracts),
                 results,
                 self.allow_failure,
                 fuzz_seed,
-            ));
+            );
+            return Ok((outcome, gas_snapshots));
         }
 
         let remote_chain = runner
@@ -2709,7 +2717,7 @@ impl TestArgs {
             )
         });
 
-        let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
+        let mut gas_snapshots = GasSnapshots::new();
 
         let mut outcome = TestOutcome::empty(None, self.allow_failure);
         outcome.fuzz_seed = fuzz_seed;
@@ -2932,10 +2940,8 @@ impl TestArgs {
             }
         }
 
-        // Check and write snapshots once all suites are in, since a group can span several suites.
-        if !gas_snapshots.is_empty() {
-            self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
-        }
+        // Check snapshots once all suites are in, since a group can span several suites.
+        self.check_gas_snapshots(&config, &gas_snapshots)?;
 
         let regressions =
             self.emit_symbolic_regressions(&config, &known_contracts, &mut outcome.results)?;
@@ -2993,19 +2999,11 @@ impl TestArgs {
             outcome.json_file_results = Some(results);
         }
 
-        Ok(outcome)
+        Ok((outcome, gas_snapshots))
     }
 
-    /// Compares the collected gas snapshots against the ones on disk and writes them back,
-    /// depending on `--gas-snapshot-check` / `--gas-snapshot-emit` and their config defaults.
-    ///
-    /// The CLI flags override the config and environment, so `--gas-snapshot-check=false` disables
-    /// a check enabled in the config. Exits with code 1 if differences are found.
-    fn check_and_write_gas_snapshots(
-        &self,
-        config: &Config,
-        gas_snapshots: &BTreeMap<String, BTreeMap<String, String>>,
-    ) -> Result<()> {
+    /// Checks this network pass against the stored snapshots when checking is enabled.
+    fn check_gas_snapshots(&self, config: &Config, gas_snapshots: &GasSnapshots) -> Result<()> {
         if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
             let mut differences_found = false;
             for (group, snapshots) in gas_snapshots {
@@ -3045,6 +3043,11 @@ impl TestArgs {
             }
         }
 
+        Ok(())
+    }
+
+    /// Writes the snapshots collected across all network passes when emission is enabled.
+    fn write_gas_snapshots(&self, config: &Config, gas_snapshots: &GasSnapshots) -> Result<()> {
         if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
             for (group, snapshots) in gas_snapshots {
                 // Groups may be nested, such as `core/Pool`.
