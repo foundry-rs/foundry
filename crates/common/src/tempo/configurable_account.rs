@@ -314,7 +314,7 @@ pub async fn config_from_logs<N: Network, P: Provider<N>>(
 }
 
 /// Rebuilds the configuration that a configuration event announces.
-fn config_from_log(log: &Log) -> Result<Option<ConfigurableAccountConfig>> {
+pub fn config_from_log(log: &Log) -> Result<Option<ConfigurableAccountConfig>> {
     let owners = |owners: Vec<AbiOwner>| {
         owners
             .into_iter()
