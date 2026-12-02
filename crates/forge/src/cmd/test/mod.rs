@@ -96,6 +96,11 @@ use std::{
 use tempfile::{TempDir, TempPath};
 use yansi::Paint;
 
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags, mkdirat, openat};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
 
@@ -3571,25 +3576,36 @@ fn matching_fuzz_replay_targets(
 
 /// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
 fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
+    let mut destinations = Vec::with_capacity(passes.len());
+    let mut other_extensions = BTreeSet::new();
+    for pass in passes {
+        let mut resolved = Vec::with_capacity(pass.len());
+        for (group, snapshots) in pass {
+            let dest = snapshot_destination(dir.join(format!("{group}.json")))?;
+            // A dangling link may resolve to a filename with a different extension.
+            if !dest.tail.as_os_str().is_empty()
+                && dest.tail.extension().is_none_or(|ext| ext != "json")
+            {
+                other_extensions.insert(dest.id);
+            }
+            resolved.push((group, snapshots, dest));
+        }
+        destinations.push(resolved);
+    }
+
     let mut groups = BTreeMap::new();
     let mut probes = BTreeMap::new();
-    for (pass_index, pass) in passes.into_iter().enumerate() {
-        for (group, snapshots) in pass {
-            let SnapshotDestination { id, prefix, tail, dangling } =
-                snapshot_destination(dir.join(format!("{group}.json")))?;
+    for (pass_index, pass) in destinations.into_iter().enumerate() {
+        for (group, snapshots, SnapshotDestination { id, prefix, tail, dangling }) in pass {
             let id = if tail.as_os_str().is_empty() {
                 id
             } else {
                 // Probe on the destination filesystem before writing any baseline.
                 let probe = match probes.entry(id) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(match TempDir::new_in(&prefix) {
-                        Ok(dir) => SnapshotProbe::Directory(dir),
-                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                            SnapshotProbe::Files(Vec::new())
-                        }
-                        Err(err) => return Err(err.into()),
-                    }),
+                    Entry::Vacant(entry) => {
+                        entry.insert(SnapshotProbe::new(&prefix, !other_extensions.contains(&id))?)
+                    }
                 };
                 probe.file_id(&prefix, &tail)?
             };
@@ -3643,35 +3659,94 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
 /// Temporary counterparts for missing snapshot paths beneath one existing directory.
 enum SnapshotProbe {
     Directory(TempDir),
-    Files(Vec<(TempPath, FileId)>),
+    Files { markers: Vec<(TempPath, FileId)>, json_names: bool },
 }
 
 impl SnapshotProbe {
+    fn new(dir: &Path, json_names: bool) -> Result<Self> {
+        // A four-character directory name fits wherever a new `*.json` file would fit.
+        match tempfile::Builder::new().prefix("").rand_bytes(4).tempdir_in(dir) {
+            Ok(probe) => Ok(Self::Directory(probe)),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                #[cfg(target_os = "macos")]
+                if !json_names {
+                    // Local macOS volumes apply filename comparison rules volume-wide. Keep the
+                    // original leaf names when the output directory only permits creating files.
+                    let device = std::fs::metadata(dir)?.dev();
+                    let temp = std::env::temp_dir();
+                    for parent in dir.ancestors().skip(1).chain([temp.as_path()]) {
+                        if std::fs::metadata(parent).is_ok_and(|metadata| metadata.dev() == device)
+                            && let Ok(probe) = TempDir::new_in(parent)
+                        {
+                            return Ok(Self::Directory(probe));
+                        }
+                    }
+                }
+                Ok(Self::Files { markers: Vec::new(), json_names })
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
         match self {
+            #[cfg(unix)]
+            Self::Directory(probe) => {
+                // Relative lookups keep the temporary prefix out of the path length limit.
+                let mut parent = fs::open(probe.path())?;
+                for name in tail.parent().unwrap().iter() {
+                    match mkdirat(&parent, name, Mode::RWXU) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                    parent =
+                        openat(&parent, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?
+                            .into();
+                }
+                let marker = openat(
+                    parent,
+                    tail.file_name().unwrap(),
+                    OFlags::WRONLY | OFlags::CREATE,
+                    Mode::RUSR | Mode::WUSR,
+                )?;
+                let stat = std::fs::File::from(marker).metadata()?;
+                Ok(FileId::new_inode(stat.dev(), stat.ino()))
+            }
+            #[cfg(not(unix))]
             Self::Directory(probe) => {
                 let marker = probe.path().join(tail);
                 fs::create_dir_all(marker.parent().unwrap())?;
                 fs::write(&marker, [])?;
                 Ok(get_file_id(marker)?)
             }
-            Self::Files(files) => {
+            Self::Files { markers, json_names } => {
                 // An existing parent may allow creating files but deny creating subdirectories.
                 // Use a random extension per probe so the actual snapshot names stay untouched.
                 if tail.parent() != Some(Path::new("")) {
                     bail!("cannot create snapshot subdirectories in {}", dir.display());
                 }
-                for (probe, id) in files.iter() {
-                    let candidate = dir.join(tail).with_added_extension(probe.extension().unwrap());
+                // When every leaf ends in the same literal suffix, replace it with a tag of
+                // the same length. Keep the separator so the filesystem compares the full stem.
+                let mut prefix = if *json_names { tail.file_stem() } else { tail.file_name() }
+                    .unwrap()
+                    .to_owned();
+                prefix.push(".");
+                for (probe, id) in markers.iter() {
+                    let mut name = prefix.clone();
+                    name.push(probe.extension().unwrap());
+                    let candidate = dir.join(name);
                     if candidate.try_exists()? && get_file_id(candidate)? == *id {
                         return Ok(*id);
                     }
                 }
-                let mut prefix = tail.file_name().unwrap().to_owned();
-                prefix.push(".");
-                let file = tempfile::Builder::new().prefix(&prefix).tempfile_in(dir)?;
+                let mut builder = tempfile::Builder::new();
+                if *json_names {
+                    prefix.push("_");
+                    builder.rand_bytes(3);
+                }
+                let file = builder.prefix(&prefix).tempfile_in(dir)?;
                 let id = get_file_id(file.path())?;
-                files.push((file.into_temp_path(), id));
+                markers.push((file.into_temp_path(), id));
                 Ok(id)
             }
         }

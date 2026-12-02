@@ -3260,6 +3260,19 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
         cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure();
         assert!(!external.exists());
     }
+    #[cfg(target_os = "macos")]
+    {
+        // Leave enough room for the snapshot itself at PATH_MAX, including its terminator.
+        let mut parent = dir.to_path_buf();
+        while 1023 - parent.as_os_str().len() > 255 {
+            parent.push("p".repeat(200));
+        }
+        let group = parent.join("g".repeat(1023 - parent.as_os_str().len() - "/.json".len()));
+        let group = group.strip_prefix(dir).unwrap().to_str().unwrap();
+        prj.add_test("Snapshot.t.sol", &source.replace("Shared", group));
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
+        assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
+    }
     // Flat groups only need permission to create files, including on their first write.
     #[cfg(target_os = "macos")]
     assert!(
@@ -3270,6 +3283,14 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
             .unwrap()
             .success()
     );
+    #[cfg(target_os = "macos")]
+    {
+        // With the JSON extension, this filename reaches NAME_MAX.
+        let group = "g".repeat(250);
+        prj.add_test("Snapshot.t.sol", &source.replace("Shared", &group));
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
+        assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
+    }
     for (first, second) in [
         ("Eth", "Tempo"),
         ("Shared", "shared"),

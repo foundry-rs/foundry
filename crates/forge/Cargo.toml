@@ -110,7 +110,7 @@ quick-junit = "0.7.0"
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 alloy-rpc-types.workspace = true
