@@ -2062,10 +2062,18 @@ async fn tempo_t14_configurable_account_run_moderato_fork_matches_receipt(cmd: _
         assert!(signed.signature().is_configurable_account());
         assert_eq!(signed.tx().nonce, nonce);
 
+        // Moderato returns block access lists, from which replay would read the prestate
+        // instead of running the transactions before this one; `--no-bal` makes it run them.
         cmd.cast_fuse();
         let output = cmd
-            .args(["run", &hash.to_string(), "--rpc-url", &rpc])
+            .args(["run", &hash.to_string(), "--rpc-url", &rpc, "--no-bal"])
             .assert_success()
+            .stderr_eq(str![[r#"
+...
+Executing previous transactions from the block.
+...
+
+"#]])
             .stdout_eq(str![[r#"
 ...
 Transaction successfully executed.
