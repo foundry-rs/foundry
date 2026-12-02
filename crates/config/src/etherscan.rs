@@ -6,8 +6,8 @@ use crate::{
 };
 use alloy_primitives::keccak256;
 use figment::{
-    Error, Metadata, Profile, Provider,
-    providers::Env,
+    Error, Figment, Metadata, Profile, Provider,
+    providers::{Env, Serialized},
     value::{Dict, Map, Value},
 };
 use heck::ToKebabCase;
@@ -57,18 +57,16 @@ impl Provider for FoundryEtherscanEnvProvider {
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
-        let mut dict = Dict::new();
+        // Zipmerge like `Env`, so case variants of the variable merge their tables field by field.
+        let mut figment = Figment::new();
         let env = Env::prefixed("FOUNDRY_").only(&["ETHERSCAN_API_KEY"]).ignore_empty(true);
         for (_, value) in env.iter() {
             let value = value.parse::<Value>().expect("infallible");
-            if value.as_dict().is_some() {
-                dict.insert("etherscan".into(), Dict::from([("api_key".into(), value)]).into());
-            } else {
-                dict.insert("etherscan_api_key".into(), value);
-            }
+            let key =
+                if value.as_dict().is_some() { "etherscan.api_key" } else { "etherscan_api_key" };
+            figment = figment.zipmerge(Serialized::global(key, value));
         }
-
-        Ok(Map::from([(Profile::Global, dict)]))
+        figment.data()
     }
 }
 
