@@ -8,7 +8,10 @@
 #[macro_use]
 extern crate tracing;
 
-use crate::{cache::StorageCachingConfig, etherscan::EtherscanEnvProvider};
+use crate::{
+    cache::StorageCachingConfig,
+    etherscan::{EtherscanEnvProvider, FoundryEtherscanEnvProvider},
+};
 use alloy_primitives::{Address, B256, U256, address, map::AddressHashMap};
 use eyre::{ContextCompat, WrapErr};
 use figment::{
@@ -2067,12 +2070,17 @@ impl Config {
     pub(crate) const DAPP_TEST_ENV_IGNORED: &'static [&'static str] =
         &["CACHE", "FUZZ_RUNS", "DEPTH", "FFI", "FS_PERMISSIONS"];
 
+    /// Top-level keys whose names start with a standalone section's name.
+    const FOUNDRY_ENV_TOP_LEVEL: &'static [&'static str] = &["ETHERSCAN_API_KEY", "MUTATION_DIR"];
+
     /// Maps the name of a `FOUNDRY_` environment variable, without its prefix, to the config key
-    /// it sets: a variable that starts with a standalone section's name sets a key in that section.
+    /// it sets: a variable that starts with a standalone section's name sets a key in that section,
+    /// unless it names a top-level key.
     pub(crate) fn foundry_env_key(key: &str) -> String {
-        if Self::STANDALONE_SECTIONS
-            .iter()
-            .any(|section| key.starts_with(&format!("{}_", section.to_ascii_uppercase())))
+        if !Self::FOUNDRY_ENV_TOP_LEVEL.iter().any(|k| key.eq_ignore_ascii_case(k))
+            && Self::STANDALONE_SECTIONS
+                .iter()
+                .any(|section| key.starts_with(&format!("{}_", section.to_ascii_uppercase())))
         {
             key.replacen('_', ".", 1)
         } else if key.eq_ignore_ascii_case("CHAIN") {
@@ -2435,13 +2443,17 @@ impl Config {
                         .ignore_empty(true)
                         // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
                         .filter(|key| {
-                            key != "CHAIN"
-                                || Env::var("FOUNDRY_CHAIN_ID").is_none_or(|value| value.is_empty())
+                            // `FoundryEtherscanEnvProvider` routes this one by its value.
+                            key != "ETHERSCAN_API_KEY"
+                                && (key != "CHAIN"
+                                    || Env::var("FOUNDRY_CHAIN_ID")
+                                        .is_none_or(|value| value.is_empty()))
                         })
                         .map(|key| Self::foundry_env_key(key.as_str()).into())
                         .global()
                         .legacy_labels(),
                 )
+                .merge(FoundryEtherscanEnvProvider)
                 .select(profile.clone());
         }
 
@@ -4983,7 +4995,7 @@ mod tests {
     use crate::{
         cache::{CachedChains, CachedEndpoints},
         endpoints::RpcEndpointType,
-        etherscan::ResolvedEtherscanConfigs,
+        etherscan::{EtherscanApiKey, ResolvedEtherscanConfigs},
         fmt::IndentStyle,
     };
     use NamedChain::Moonbeam;
@@ -7689,15 +7701,23 @@ mod tests {
         figment::Jail::expect_with(|jail| {
             jail.create_file(
                 "foundry.toml",
-                r"
+                r#"
                 [fuzz]
                 runs = 100
 
                 [invariant]
                 depth = 1
-            ",
+
+                [etherscan]
+                mainnet = { key = "K", chain = 1 }
+            "#,
             )?;
 
+            // An empty case variant listed first is ignored and must not affect routing.
+            jail.set_env("foundry_etherscan_api_key", "");
+            jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "ABC");
+            jail.set_env("FOUNDRY_MUTATION_DIR", "out/mutation");
+            jail.set_env("FOUNDRY_MUTATION_TIMEOUT", "11");
             jail.set_env("FOUNDRY_FMT_LINE_LENGTH", "95");
             jail.set_env("FOUNDRY_FUZZ_DICTIONARY_WEIGHT", "99");
             jail.set_env("FOUNDRY_FUZZ_MAX_FUZZ_DICTIONARY_VALUES", "max");
@@ -7712,6 +7732,10 @@ mod tests {
             jail.set_env("FOUNDRY_SYMBOLIC_DUMP_SMT", "true");
 
             let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key.as_deref(), Some("ABC"));
+            assert_eq!(config.etherscan.len(), 1);
+            assert_eq!(config.mutation_dir, PathBuf::from("out/mutation"));
+            assert_eq!(config.mutation.timeout, Some(11));
             assert_eq!(config.fmt.line_length, 95);
             assert_eq!(config.fuzz.dictionary.dictionary_weight, 99);
             assert_eq!(config.fuzz.dictionary.max_fuzz_dictionary_values, usize::MAX);
@@ -7729,8 +7753,31 @@ mod tests {
             assert_eq!(config.symbolic.max_paths, 64);
             assert!(config.symbolic.dump_smt);
 
+            // Case variants of the variable merge their tables field by field. Windows treats
+            // them as one variable, so it sets the whole table at once.
+            if cfg!(windows) {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\",chain=10}");
+            } else {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\"}");
+                jail.set_env("FOUNDRY_ETHERSCAN_api_key", "{chain=10}");
+            }
+            let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key, None);
+            assert_eq!(config.etherscan["api_key"].key, EtherscanApiKey::Key("T".to_string()));
+            assert_eq!(config.etherscan["api_key"].chain, Some(Chain::optimism_mainnet()));
+            assert_eq!(config.etherscan.len(), 2);
+
             Ok(())
         });
+    }
+
+    #[test]
+    fn foundry_env_key_keeps_top_level_keys() {
+        let data = Config::default().data().unwrap();
+        for key in data[&Config::DEFAULT_PROFILE].keys() {
+            let mapped = Config::foundry_env_key(&key.to_uppercase());
+            assert!(!mapped.contains('.'), "FOUNDRY_{} maps to `{mapped}`", key.to_uppercase());
+        }
     }
 
     #[test]

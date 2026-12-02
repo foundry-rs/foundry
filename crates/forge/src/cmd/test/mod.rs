@@ -615,7 +615,7 @@ pub struct TestArgs {
 
     /// List tests instead of running them.
     #[arg(long, short, conflicts_with_all = ["show_progress", "decode_internal", "summary"], help_heading = "Display options")]
-    list: bool,
+    pub(super) list: bool,
 
     /// Set seed used to generate randomness during your fuzz runs.
     #[arg(long, value_parser = parse_uint::<U256>)]

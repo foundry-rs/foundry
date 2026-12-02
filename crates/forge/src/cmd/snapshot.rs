@@ -35,7 +35,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with = "snap",
+        conflicts_with_all = ["snap", "list"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -48,7 +48,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with = "diff",
+        conflicts_with_all = ["diff", "list"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -109,6 +109,9 @@ impl GasSnapshotArgs {
         }
 
         let outcome = self.test.compile_and_run().await?;
+        if self.test.list {
+            return Ok(());
+        }
         if !shell::is_quiet()
             && !outcome.allow_failure
             && self.diff.is_none()

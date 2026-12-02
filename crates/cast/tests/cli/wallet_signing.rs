@@ -387,6 +387,45 @@ Continue anyway? [y/N] Aborted.
 "#]]);
 }
 
+// tests that `cast wallet sign-auth` uses the configured chain over the RPC's, and `--chain` over
+// both.
+#[casttest]
+async fn wallet_sign_auth_configured_chain(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    prj.update_config(|config| config.chain = Some(1.into()));
+    let args = [
+        "wallet",
+        "sign-auth",
+        "--private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--nonce",
+        "100",
+        "--rpc-url",
+        &endpoint,
+        "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+    ];
+
+    // Same authorization as `wallet_sign_auth` signs with `--chain 1`.
+    cmd.args(args).assert_success().stdout_eq(str![[r#"
+0xf85a01947e5f4552091a69125d5dfcb7b8c2659029395bdf6401a0ad489ee0314497c3f06567f3080a46a63908edc1c7cdf2ac2d609ca911212086a065a6ba951c8748dd8634740fe498efb61770097d99ff5fdcb9a863b62ea899f6
+
+"#]]);
+
+    let output = cmd
+        .cast_fuse()
+        .args(args)
+        .args(["--chain", "10"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+    let bytes = hex::decode(output.strip_prefix("0x").unwrap()).unwrap();
+    let auth = alloy_eips::eip7702::SignedAuthorization::decode(&mut bytes.as_slice()).unwrap();
+    assert_eq!(*auth.chain_id(), U256::from(10));
+}
+
 // tests that `cast wallet sign-auth --self-broadcast` uses nonce + 1
 #[casttest]
 async fn wallet_sign_auth_self_broadcast(cmd: _) {

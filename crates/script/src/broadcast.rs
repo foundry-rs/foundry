@@ -863,6 +863,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
         owner_approvals::assemble(
             &mut self.sequence,
             &self.args.tempo_owner_signatures,
+            &self.script_wallets,
+            &self.script_config.tempo,
             &self.script_config.config,
         )
         .await?;
