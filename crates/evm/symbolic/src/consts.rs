@@ -54,6 +54,20 @@ pub(crate) const HARD_ARITH_DEFER_MAX_VARS: usize = 4;
 pub(crate) const HARD_ARITH_FALLBACK_MAX_ASSIGNMENTS: usize = 50_000;
 /// Budget for retrying a missed preferred selection with up to `HARD_ARITH_FALLBACK_MAX_VARS`.
 pub(crate) const HARD_ARITH_FALLBACK_RETRY_MAX_ASSIGNMENTS: usize = 10_000;
+/// Expression nodes one witness search may charge for checking partial assignments, so the cost
+/// of a search does not grow with the size of its constraints.
+///
+/// Each check is charged the full size of every constraint it evaluates. Evaluation only follows
+/// the taken branch of a selection, so the work is usually far smaller than the charge.
+pub(crate) const HARD_ARITH_FALLBACK_MAX_CHECK_VISITS: usize = 1 << 23;
+/// Expression nodes one witness search may visit while completing and seeding candidate models.
+pub(crate) const HARD_ARITH_FALLBACK_MAX_SUPPORT_VISITS: usize = 1 << 21;
+/// Check visit budget for the wide retry.
+pub(crate) const HARD_ARITH_FALLBACK_RETRY_MAX_CHECK_VISITS: usize =
+    HARD_ARITH_FALLBACK_MAX_CHECK_VISITS / 4;
+/// Support visit budget for the wide retry.
+pub(crate) const HARD_ARITH_FALLBACK_RETRY_MAX_SUPPORT_VISITS: usize =
+    HARD_ARITH_FALLBACK_MAX_SUPPORT_VISITS / 4;
 pub(crate) const FALLBACK_MODEL_MAX_VARS: usize = 5;
 pub(crate) const FALLBACK_MODEL_MAX_CANDIDATES_PER_VAR: usize = 24;
 pub(crate) const FALLBACK_MODEL_MAX_ASSIGNMENTS: usize =
@@ -70,3 +84,7 @@ pub(crate) const FALLBACK_MODEL_MAX_DIVISOR_COMBINATIONS: usize = 4096;
 /// Smallest and largest constants each used as division chain thresholds when a query has more
 /// than twice as many.
 pub(crate) const FALLBACK_MODEL_DIVISOR_THRESHOLDS_PER_END: usize = 8;
+/// Check visit budget for the bounded search of easy constraints.
+pub(crate) const FALLBACK_MODEL_MAX_CHECK_VISITS: usize = HARD_ARITH_FALLBACK_MAX_CHECK_VISITS;
+/// Support visit budget for the bounded search of easy constraints.
+pub(crate) const FALLBACK_MODEL_MAX_SUPPORT_VISITS: usize = HARD_ARITH_FALLBACK_MAX_SUPPORT_VISITS;
