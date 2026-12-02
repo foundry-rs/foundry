@@ -2476,6 +2476,7 @@ interface Vm {
 contract Ledger {
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
+    mapping(uint256 => uint256) public amounts;
 }
 
 contract SymbolicKeptStorageReplay {
@@ -2494,6 +2495,10 @@ contract SymbolicKeptStorageReplay {
 
     function checkAllowance(address owner, address spender) public view {
         assert(ledger.allowance(owner, spender) != 42);
+    }
+
+    function checkUnconstrainedKey(uint256 id) public view {
+        assert(ledger.amounts(id) != 42);
     }
 
     function checkAliasedBalance(address account, address holder) public view {
@@ -2516,11 +2521,12 @@ contract SymbolicKeptStorageReplay {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicKeptStorageReplay.t.sol:SymbolicKeptStorageReplay
+Ran 4 tests for test/SymbolicKeptStorageReplay.t.sol:SymbolicKeptStorageReplay
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedBalance(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAllowance(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalance(address) ([METRICS])
-Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkUnconstrainedKey(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 

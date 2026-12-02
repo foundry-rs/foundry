@@ -2637,6 +2637,7 @@ impl SymbolicWorld {
     /// different values, the first value wins, or with `reject_aliases` none does.
     pub(crate) fn replay_storage_assignments(
         &self,
+        cx: &SymCx,
         model: &SymbolicModel,
         reject_aliases: bool,
     ) -> Result<Vec<SymbolicStorageAssignment>, SymbolicError> {
@@ -2656,11 +2657,18 @@ impl SymbolicWorld {
         for (symbol, reads) in &self.replay_symbolic_storage_keys {
             let Some(value) = model.get(symbol).copied() else { continue };
             for (address, key) in reads {
-                if let Some(slot) = key.eval_model_if_complete(model)? {
-                    let entry = symbolic.entry((*address, slot)).or_insert(Some(value));
-                    if reject_aliases && *entry != Some(value) {
-                        *entry = None;
-                    }
+                // Calldata materialization sets unassigned input words to zero. Use the same
+                // defaults here, while keeping reads that depend on unknown internal values out.
+                let mut vars = SymbolicVars::default();
+                key.collect_eval_vars(&mut vars);
+                if vars.iter().any(|var| !model.contains_key(var) && !cx.is_replayable_input(*var))
+                {
+                    continue;
+                }
+                let slot = key.eval_model(model)?;
+                let entry = symbolic.entry((*address, slot)).or_insert(Some(value));
+                if reject_aliases && *entry != Some(value) {
+                    *entry = None;
                 }
             }
         }
