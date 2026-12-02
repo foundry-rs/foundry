@@ -665,13 +665,15 @@ impl SmtLibSubprocessSolver {
             trace!("skipping repeated hard arithmetic witness search miss");
             return None;
         }
-        let model = validated_hard_arith_fallback_model(cx, smt_constraints, constraints);
-        if model.is_none()
-            && self.hard_arith_fallback_misses.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES
-        {
+        if let Some(model) = hard_arith_fallback_model(cx, smt_constraints) {
+            // Different original constraints can normalize to the same search key. Only the
+            // search is reusable across them; validate each candidate against this caller.
+            return eval_model_constraints(constraints, &model).then_some(model);
+        }
+        if self.hard_arith_fallback_misses.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
             self.hard_arith_fallback_misses.insert(smt_constraints.to_vec());
         }
-        model
+        None
     }
 
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
@@ -944,16 +946,6 @@ fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> boo
     }
 
     visit_bool(constraint, vars)
-}
-
-/// Returns a hard-arithmetic fallback model only after validating it against original constraints.
-fn validated_hard_arith_fallback_model(
-    cx: &SymCx,
-    normalized_constraints: &[SymBoolExpr],
-    original_constraints: &[SymBoolExpr],
-) -> Option<SymbolicModel> {
-    let model = hard_arith_fallback_model(cx, normalized_constraints)?;
-    eval_model_constraints(original_constraints, &model).then_some(model)
 }
 
 #[derive(Clone, Debug, Default)]
