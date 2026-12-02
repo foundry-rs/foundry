@@ -430,6 +430,14 @@ fn expr_less_or_equal_uncached<'a>(
         {
             true
         }
+        // `left <= ite(c, a, b)` once `left` is at most both branches, as for a value below the
+        // floor of Solady's `divWadUp`, whichever way its remainder test goes.
+        (_, SymExprKind::Ite(_, a, b))
+            if expr_less_or_equal(left, a, facts, bounds)
+                && expr_less_or_equal(left, b, facts, bounds) =>
+        {
+            true
+        }
         // `~x <= ~y` for `y <= x`, as `~x` is `MAX - x`.
         (SymExprKind::Not(x), SymExprKind::Not(y)) => expr_less_or_equal(y, x, facts, bounds),
         // `x - e <= right` when `e <= x`, so the difference does not wrap, and either `x <= right`,

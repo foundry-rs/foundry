@@ -15330,3 +15330,94 @@ contract SymbolicFeeFromAccruedInterest {
         }
     }
 }
+
+// Solady's `divWadUp(x, y)` rounds `x * WAD / y` up as `ite(r != 0, q + 1, q)`, so it is at least
+// `x` for `y <= WAD`, as for shares rounded up from assets, once `x` is at most both selected
+// values, without the solver. A `y` above `WAD` fails, and so do a selection whose lower branch is
+// below `x` and one whose upper branch wraps to zero.
+#[forgetest_init]
+fn symbolic_proves_selection_lower_bound(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_selection_lower_bound");
+    prj.add_test(
+        "SymbolicSelectionLowerBound.t.sol",
+        r#"
+contract SymbolicSelectionLowerBound {
+    function divWadUp(uint256 x, uint256 y) internal pure returns (uint256 z) {
+        assembly {
+            if iszero(mul(y, lt(x, add(1, div(not(0), 1000000000000000000))))) { revert(0, 0) }
+            z := add(
+                iszero(iszero(mod(mul(x, 1000000000000000000), y))),
+                div(mul(x, 1000000000000000000), y)
+            )
+        }
+    }
+
+    function checkDivWadUp(uint256 x, uint256 y) public pure {
+        require(y <= 1e18);
+        assert(divWadUp(x, y) >= x);
+    }
+
+    function checkAboveWad(uint256 x, uint256 y) public pure {
+        require(y <= 1e18 + 1);
+        assert(divWadUp(x, y) >= x);
+    }
+
+    function checkLowerBranchBelow(uint128 x, uint128 y, bool flag) public pure {
+        require(x != 0 && y != 0 && y <= 1e18);
+        uint256 z;
+        assembly {
+            z := add(iszero(iszero(flag)), sub(div(mul(x, 1000000000000000000), y), 1))
+        }
+        assert(z >= x);
+    }
+
+    function checkUpperBranchWraps(uint256 x, uint256 y, bool flag) public pure {
+        require(y != 0 && y < type(uint256).max);
+        uint256 q = x / y;
+        uint256 z;
+        assembly {
+            z := add(iszero(iszero(flag)), q)
+        }
+        assert(z >= x / (y + 1));
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicSelectionLowerBound",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkDivWadUp(uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkAboveWad(uint256,uint256)",
+            "checkLowerBranchBelow(uint128,uint128,bool)",
+            "checkUpperBranchWraps(uint256,uint256,bool)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
