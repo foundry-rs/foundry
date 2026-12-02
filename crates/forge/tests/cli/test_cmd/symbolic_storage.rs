@@ -2457,7 +2457,9 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 
 // Storage made arbitrary without `overwrite` keeps its `setUp` values, and replay only draws a
 // modeled value where it would draw a random one, so a counterexample that depends on a slot keyed
-// by calldata replays there too, and so does its artifact.
+// by calldata replays there too, and so does its artifact. A calldata key that resolves to a slot
+// read at a concrete key reads its own symbol, which the model can set differently, and that slot
+// still replays the value the concrete key needs, along with the other storage the model needs.
 #[forgetest_init]
 fn symbolic_replays_calldata_keys_of_kept_arbitrary_storage(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_replays_calldata_keys_of_kept_arbitrary_storage");
@@ -2466,7 +2468,9 @@ fn symbolic_replays_calldata_keys_of_kept_arbitrary_storage(prj: _, cmd: _) {
         "SymbolicKeptStorageReplay.t.sol",
         r#"
 interface Vm {
+    function assume(bool condition) external pure;
     function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
 }
 
 contract Ledger {
@@ -2477,9 +2481,11 @@ contract Ledger {
 contract SymbolicKeptStorageReplay {
     Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
     Ledger immutable ledger = new Ledger();
+    Ledger immutable overwritten = new Ledger();
 
     function setUp() public {
         vm.setArbitraryStorage(address(ledger));
+        vm.setArbitraryStorage(address(overwritten), true);
     }
 
     function checkBalance(address account) public view {
@@ -2488,6 +2494,14 @@ contract SymbolicKeptStorageReplay {
 
     function checkAllowance(address owner, address spender) public view {
         assert(ledger.allowance(owner, spender) != 42);
+    }
+
+    function checkAliasedBalance(address account, address holder) public view {
+        uint256 own = ledger.balanceOf(address(this));
+        uint256 aliased = ledger.balanceOf(account);
+        vm.assume(account == address(this));
+        if (aliased > 1000) return;
+        assert(own != 42 || overwritten.balanceOf(holder) != 7);
     }
 }
 "#,
@@ -2502,10 +2516,11 @@ contract SymbolicKeptStorageReplay {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicKeptStorageReplay.t.sol:SymbolicKeptStorageReplay
+Ran 3 tests for test/SymbolicKeptStorageReplay.t.sol:SymbolicKeptStorageReplay
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedBalance(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAllowance(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalance(address) ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 

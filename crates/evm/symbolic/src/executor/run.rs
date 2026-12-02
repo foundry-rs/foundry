@@ -560,10 +560,10 @@ impl SymbolicExecutor {
                             .iter()
                             .map(|ret| ret.bytes.eval_model(&mut self.cx, &model).map(Bytes::from))
                             .collect::<Result<_, _>>()?;
-                        // Conflicting assignments replay without storage, leaving replay to
-                        // reject the counterexample if it depends on them. Storage the test
-                        // itself made arbitrary was concrete when the call started, so replay
-                        // does not set it either.
+                        // Symbolic keys with conflicting assignments replay without their
+                        // values, leaving replay to reject the counterexample if it depends on
+                        // them. Storage the test itself made arbitrary was concrete when the call
+                        // started, so replay does not set it either.
                         let generic =
                             matches!(self.config.storage_layout, SymbolicStorageLayout::Generic);
                         let executor = &input.executor;
