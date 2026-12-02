@@ -15330,3 +15330,116 @@ contract SymbolicFeeFromAccruedInterest {
         }
     }
 }
+
+// Solmate's `mulDivUp` and Solady's `mulWadUp` round up as `x * y / d + (x * y % d != 0)`, which
+// is at most `x` for `y <= d`, as for shares rounded up from a fraction of assets, without the
+// solver. A `y` above `d` fails, and so do a remainder of another dividend or by another divisor
+// and an increment on a nonzero divisor alone, which are not ceilings.
+#[forgetest_init]
+fn symbolic_proves_mod_ceiling(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_mod_ceiling");
+    prj.add_test(
+        "SymbolicModCeiling.t.sol",
+        r#"
+contract SymbolicModCeiling {
+    function mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            if iszero(mul(d, iszero(mul(y, gt(x, div(not(0), y)))))) { revert(0, 0) }
+            z := add(gt(mod(mul(x, y), d), 0), div(mul(x, y), d))
+        }
+    }
+
+    function mulWadUp(uint256 x, uint256 y) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            if iszero(eq(div(z, y), x)) {
+                if y { revert(0, 0) }
+            }
+            z := add(iszero(iszero(mod(z, 1000000000000000000))), div(z, 1000000000000000000))
+        }
+    }
+
+    function checkMulDivUp(uint256 x, uint256 y, uint256 d) public pure {
+        require(y <= d);
+        assert(mulDivUp(x, y, d) <= x);
+    }
+
+    function checkMulWadUp(uint256 x, uint256 y) public pure {
+        require(y <= 1e18);
+        assert(mulWadUp(x, y) <= x);
+    }
+
+    function checkAboveDivisor(uint256 x, uint256 y, uint256 d) public pure {
+        require(y <= d + 1);
+        assert(mulDivUp(x, y, d) <= x);
+    }
+
+    function checkOtherRemainder(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(gt(mod(x, d), 0), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+
+    function checkOtherDivisor(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(gt(mod(mul(x, y), 7), 0), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+
+    function checkDivisorIncrement(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(iszero(iszero(d)), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicModCeiling"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in
+            ["checkMulDivUp(uint256,uint256,uint256)", "checkMulWadUp(uint256,uint256)"]
+        {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkAboveDivisor(uint256,uint256,uint256)",
+            "checkOtherRemainder(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
+            "checkDivisorIncrement(uint128,uint128,uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
