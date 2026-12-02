@@ -15330,3 +15330,102 @@ contract SymbolicFeeFromAccruedInterest {
         }
     }
 }
+
+// Morpho Blue packs `totalSupplyAssets` and `totalSupplyShares` into one slot, so reading the
+// assets back after `totalSupplyAssets += interest` masks a word that already holds masked
+// halves. Nested disjoint constant masks fold to zero, and a mask that keeps every bit of an inner
+// one drops away, so the accrued total minus its fee is decided without the solver. A fee above
+// 100% fails, and so does a wrapping increase of the packed field.
+#[forgetest_init]
+fn symbolic_proves_nested_mask_fold(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_nested_mask_fold");
+    prj.add_test(
+        "SymbolicNestedMaskFold.t.sol",
+        r#"
+contract SymbolicNestedMaskFold {
+    struct Market {
+        uint128 totalSupplyAssets;
+        uint128 totalSupplyShares;
+    }
+
+    Market internal market;
+
+    function checkAccrue(uint128 assets, uint128 shares, uint128 interest, uint64 fee) public {
+        require(fee <= 0.25e18);
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        market.totalSupplyAssets += interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(market.totalSupplyAssets - feeAmount >= assets);
+    }
+
+    function checkNestedMasks(uint256 value) public pure {
+        uint256 disjoint;
+        uint256 wider;
+        uint256 inner;
+        assembly {
+            disjoint := and(and(value, 0xff00), 0x00ff)
+            wider := and(and(value, 0x0f00), 0xff00)
+            inner := and(value, 0x0f00)
+        }
+        assert(disjoint == 0 && wider == inner);
+    }
+
+    function checkFeeAboveWad(uint128 assets, uint128 shares, uint128 interest, uint64 fee) public {
+        require(fee <= 1e18 + 1);
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        market.totalSupplyAssets += interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(market.totalSupplyAssets - feeAmount >= assets);
+    }
+
+    function checkWrappingAccrue(uint128 assets, uint128 shares, uint128 interest) public {
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        unchecked {
+            market.totalSupplyAssets += interest;
+        }
+        assert(market.totalSupplyAssets >= assets);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicNestedMaskFold"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in
+            ["checkAccrue(uint128,uint128,uint128,uint64)", "checkNestedMasks(uint256)"]
+        {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkFeeAboveWad(uint128,uint128,uint128,uint64)",
+            "checkWrappingAccrue(uint128,uint128,uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
