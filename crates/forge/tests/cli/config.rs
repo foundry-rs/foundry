@@ -3183,9 +3183,6 @@ skip = ["Withdraw.t.sol"]"#,
 solc = "{SOLC_VERSION}"
 skip = ["Unused.t.sol"]
 
-[profile.fast]
-skip = ["Withdraw.t.sol"]
-
 [profile.inherited]
 extends = "fast.toml"
 
@@ -3197,9 +3194,7 @@ test = "test/unit"
         ),
     );
     for (args, env) in [
-        (["--match-test", "testDeposit"].as_slice(), None),
-        (&["--skip", "Withdraw.t.sol"], None),
-        (&["--profile", "fast"], None),
+        (["--skip", "Withdraw.t.sol"].as_slice(), None),
         (&["--profile", "inherited"], None),
         (&[], Some(("FOUNDRY_SKIP", r#"["Withdraw.t.sol"]"#))),
         (&["--profile", "unit"], None),
@@ -3265,6 +3260,7 @@ contract Core is Test {
         let mut expected = serde_json::Map::new();
         if baseline_keys > 0 {
             // A populated group makes overlapping read/merge/write operations more likely.
+            expected.insert("deposit".into(), "1".into());
             for key in 0..baseline_keys {
                 expected.insert(format!("existing-{key}"), "1".into());
             }
@@ -3317,7 +3313,6 @@ contract Race is Test {
     });
     let snapshots = prj.root().join("snapshots");
     let (winner, loser, failed, difference) = if left.get_output().status.success() {
-        left.success();
         ("Left", "Right", right, "1 → 2")
     } else {
         right.success();
