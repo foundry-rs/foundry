@@ -964,9 +964,16 @@ fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
 pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
     let mut vars = SymbolicVars::default();
     let mut constants = HashSet::<U256>::default();
+    let mut nodes = 0usize;
     for constraint in constraints {
         constraint.collect_vars(&mut vars);
-        collect_bool_constants(constraint, &mut constants);
+        let _ = constraint.visit_exprs::<()>(&mut |expr| {
+            nodes += 1;
+            if let SymExprKind::Const(value) = expr.kind() {
+                constants.insert(*value);
+            }
+            ControlFlow::Continue(())
+        });
     }
     let mut constants = constants.into_iter().collect::<Vec<_>>();
     constants.sort_unstable();
@@ -1001,25 +1008,31 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
         }
     }
 
-    let mut candidates = HashSet::<U256>::default();
+    let mut near = HashSet::<U256>::default();
     for constant in constants.iter().copied() {
-        push_fallback_candidate(&mut candidates, constant, hints);
-        push_fallback_candidate(&mut candidates, constant.wrapping_add(U256::ONE), hints);
-        push_fallback_candidate(&mut candidates, constant.wrapping_sub(U256::ONE), hints);
+        push_fallback_candidate(&mut near, constant, hints);
+        push_fallback_candidate(&mut near, constant.wrapping_add(U256::ONE), hints);
+        push_fallback_candidate(&mut near, constant.wrapping_sub(U256::ONE), hints);
     }
 
+    let mut wide = HashSet::<U256>::default();
     for bit in 0..256 {
         let power = U256::ONE << bit;
-        push_fallback_candidate(&mut candidates, power, hints);
+        push_fallback_candidate(&mut wide, power, hints);
         for constant in constants.iter().copied().take(64) {
-            push_fallback_candidate(&mut candidates, power | constant, hints);
-            push_fallback_candidate(&mut candidates, power.wrapping_add(constant), hints);
+            push_fallback_candidate(&mut wide, power | constant, hints);
+            push_fallback_candidate(&mut wide, power.wrapping_add(constant), hints);
         }
     }
 
-    let mut candidates = candidates.into_iter().collect::<Vec<_>>();
-    candidates.sort_unstable();
-    for candidate in candidates {
+    // Try the values next to the constraints' constants before the power combinations, so a
+    // capped sweep keeps them even when they are large, such as a negative signed bound.
+    let max_candidates = FALLBACK_SINGLE_VAR_MAX_NODE_EVALS / nodes;
+    let mut wide = wide.difference(&near).copied().collect::<Vec<_>>();
+    wide.sort_unstable();
+    let mut near = near.into_iter().collect::<Vec<_>>();
+    near.sort_unstable();
+    for candidate in near.into_iter().chain(wide).take(max_candidates) {
         let mut model = SymbolicModel::default();
         model.insert(var, candidate);
         if eval_model_constraints(constraints, &model) {
