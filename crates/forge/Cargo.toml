@@ -105,8 +105,8 @@ opener = "0.8"
 # soldeer
 soldeer-commands.workspace = true
 soldeer-core.workspace = true
+file-id = "0.2"
 quick-junit = "0.7.0"
-same-file = "1"
 tempfile.workspace = true
 unicase = "2"
 unicode-normalization = "0.1"

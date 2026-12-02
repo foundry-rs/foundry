@@ -3193,6 +3193,12 @@ Error: Snapshots differ from previous run
     // Both passes record the same new key before a baseline exists.
     fs::remove_file(&path).unwrap();
     let shared_key = source.replace(r#""eth", 1"#, r#""tempo", 1"#);
+    prj.add_test("Snapshot.t.sol", &shared_key);
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
+        .assert_success();
+    assert!(!path.exists());
+
     // A later spelling in the Tempo pass must not hide its first value from Ethereum.
     let two_spellings = shared_key.replace(
         r#"vm.snapshotValue("Shared", "tempo", 2);"#,
@@ -3212,13 +3218,32 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
     prj.add_test("Snapshot.t.sol", &shared_key.replace(r#""tempo", 2"#, r#""tempo", 1"#));
     cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
 
-    // The snapshot directory decides whether the two group names share a file.
-    for (first, second) in [("Shared", "shared"), ("Café", "Cafe\u{301}")] {
-        let path = path.with_file_name(format!("{first}.json"));
-        let other_path = path.with_file_name(format!("{second}.json"));
+    fs::remove_file(&path).unwrap();
+
+    // Links can make unrelated spellings share the same destination.
+    let dir = path.parent().unwrap();
+    fs::write(dir.join("Pool.json"), "{}").unwrap();
+    fs::hard_link(dir.join("Pool.json"), dir.join("Linked.json")).unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(dir.join("core")).unwrap();
+        symlink("core", dir.join("alias")).unwrap();
+    }
+    for (first, second) in [
+        ("Shared", "shared"),
+        ("Café", "Cafe\u{301}"),
+        ("Pool", "Linked"),
+        #[cfg(unix)]
+        ("core/Pool", "alias/Pool"),
+    ] {
+        let path = dir.join(format!("{first}.json"));
+        let other_path = dir.join(format!("{second}.json"));
+        let previous = fs::read(&path).ok();
         fs::write(&path, "{}").unwrap();
         let shares_file = other_path.exists();
-        fs::remove_file(&path).unwrap();
+        if previous.is_none() {
+            fs::remove_file(&path).unwrap();
+        }
 
         let different_keys = source
             .replace(r#""Shared", "eth""#, &format!(r#"unicode"{first}", "eth""#))
@@ -3229,7 +3254,7 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
             run.assert_failure().stderr_eq(format!(
                 "Error: conflicting gas snapshot [{first}][tempo] across networks: 1 and 2\n"
             ));
-            assert!(!path.exists());
+            assert_eq!(fs::read(&path).ok(), previous);
 
             prj.add_test("Snapshot.t.sol", &different_keys);
             cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();

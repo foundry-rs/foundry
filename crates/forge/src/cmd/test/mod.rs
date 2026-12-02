@@ -34,6 +34,7 @@ use clap::{Parser, ValueEnum, ValueHint};
 use dialoguer::{Select, console::Term};
 use evm2::interpreter::opcode::OpCode;
 use eyre::{Context, OptionExt, Result, bail};
+use file_id::{FileId, get_file_id};
 use foundry_cli::{
     opts::{BuildOpts, EvmArgs, GlobalArgs, TracingArgs},
     utils::{self, FoundryPathExt, LoadConfig, parse_uint},
@@ -81,6 +82,7 @@ use foundry_evm::{
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
+use path_slash::PathExt;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
 use regex::Regex;
@@ -3057,24 +3059,20 @@ impl TestArgs {
         config: &Config,
         mut passes: Vec<GasSnapshots>,
     ) -> Result<()> {
-        let check = self.gas_snapshot_check_enabled(config);
-        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
-        passes.retain(|pass| !pass.is_empty());
-        if passes.is_empty() || (!check && !emit) {
+        if !self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
             return Ok(());
         }
+        passes.retain(|pass| !pass.is_empty());
         let snapshots = if passes.len() == 1 {
             passes.pop().unwrap()
         } else {
-            merge_gas_snapshots(&config.snapshots, passes, check, emit)?
+            merge_gas_snapshots(&config.snapshots, passes, self.gas_snapshot_check_enabled(config))?
         };
-        if emit {
-            for (group, entries) in snapshots {
-                // Groups may be nested, such as `core/Pool`.
-                let path = config.snapshots.join(format!("{group}.json"));
-                fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-                fs::write_pretty_json_file(&path, &entries)?;
-            }
+        for (group, entries) in snapshots {
+            // Groups may be nested, such as `core/Pool`.
+            let path = config.snapshots.join(format!("{group}.json"));
+            fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
+            fs::write_pretty_json_file(&path, &entries)?;
         }
         Ok(())
     }
@@ -3575,27 +3573,24 @@ fn matching_fuzz_replay_targets(
 }
 
 /// Merges cross-network snapshots by destination, retaining the first spelling of a group.
-fn merge_gas_snapshots(
-    dir: &Path,
-    passes: Vec<GasSnapshots>,
-    check: bool,
-    emit: bool,
-) -> Result<GasSnapshots> {
+fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
     let mut groups = BTreeMap::<_, Vec<(usize, BTreeMap<String, String>)>>::new();
-    let mut spellings = BTreeMap::<UniCase<String>, Vec<String>>::new();
+    let mut spellings = BTreeMap::<_, Vec<(PathBuf, String)>>::new();
     for (pass_index, pass) in passes.into_iter().enumerate() {
         for (group, snapshots) in pass {
-            // Canonically equivalent spellings can also name the same file.
-            let candidates = spellings.entry(UniCase::new(group.nfd().collect())).or_default();
+            let path = dir.join(format!("{group}.json"));
+            let (id, prefix, tail) = snapshot_destination(&path)?;
+            // Only the missing suffix needs a spelling comparison on the destination filesystem.
+            let key = (id, UniCase::new(tail.to_slash_lossy().nfd().collect::<String>()));
+            let candidates = spellings.entry(key).or_default();
             let group = 'resolve: {
-                for candidate in candidates.iter() {
-                    if candidate == &group
-                        || same_snapshot_destination(dir, candidate, &group, emit)?
+                for (previous_tail, candidate) in candidates.iter() {
+                    if previous_tail == tail || same_snapshot_spelling(prefix, previous_tail, tail)?
                     {
                         break 'resolve candidate.clone();
                     }
                 }
-                candidates.push(group.clone());
+                candidates.push((tail.to_owned(), group.clone()));
                 group
             };
             let records = groups.entry(group.clone()).or_default();
@@ -3624,48 +3619,27 @@ fn merge_gas_snapshots(
         .collect())
 }
 
-/// Compares two possible spellings using the filesystem that will store the snapshots.
-fn same_snapshot_destination(dir: &Path, first: &str, second: &str, emit: bool) -> Result<bool> {
-    fn existing_prefix(path: &Path) -> Result<(&Path, &Path)> {
-        for prefix in path.ancestors() {
-            if prefix.try_exists()? {
-                return Ok((prefix, path.strip_prefix(prefix)?));
-            }
+/// Identifies the existing file or nearest existing directory and the remaining relative path.
+fn snapshot_destination(path: &Path) -> Result<(FileId, &Path, &Path)> {
+    for prefix in path.ancestors() {
+        match get_file_id(prefix) {
+            Ok(id) => return Ok((id, prefix, path.strip_prefix(prefix)?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
         }
-        bail!("could not locate snapshot directory for {}", path.display())
     }
+    bail!("could not locate snapshot directory for {}", path.display())
+}
 
-    let first = dir.join(format!("{first}.json"));
-    let second = dir.join(format!("{second}.json"));
-    let (first_parent, first_tail) = existing_prefix(&first)?;
-    let (second_parent, second_tail) = existing_prefix(&second)?;
-    if !same_file::is_same_file(first_parent, second_parent)? {
-        return Ok(false);
-    }
-    if first_tail == second_tail {
-        return Ok(true);
-    }
-
+/// Checks whether two missing suffixes name the same file in their shared directory.
+fn same_snapshot_spelling(dir: &Path, first: &Path, second: &Path) -> Result<bool> {
     // When the baseline is missing, try the two spellings in a private directory on the
     // destination filesystem. Leave the real snapshot paths untouched until every check passes.
-    let probe = match TempDir::new_in(first_parent) {
-        Ok(probe) => probe,
-        // A read-only check has no stored file to compare and no pending write to overwrite.
-        Err(err)
-            if !emit
-                && matches!(
-                    err.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-        {
-            return Ok(false);
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let marker = probe.path().join(first_tail);
+    let probe = TempDir::new_in(dir)?;
+    let marker = probe.path().join(first);
     fs::create_dir_all(marker.parent().unwrap())?;
     fs::write(marker, [])?;
-    Ok(probe.path().join(second_tail).try_exists()?)
+    Ok(probe.path().join(second).try_exists()?)
 }
 
 /// Merges `other` into `base` by extending suite results.
