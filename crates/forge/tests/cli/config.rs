@@ -3161,9 +3161,17 @@ contract Withdraw is Test {
 "#,
     );
     let path = prj.root().join("snapshots/Core.json");
-    for selection in [["--match-test", "testDeposit"], ["--skip", "Withdraw.t.sol"]] {
+    for selection in
+        [Some(["--match-test", "testDeposit"]), Some(["--skip", "Withdraw.t.sol"]), None]
+    {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
-        cmd.forge_fuse().arg("test").args(selection).assert_success();
+        let cmd = cmd.forge_fuse().arg("test");
+        if let Some(args) = selection {
+            cmd.args(args);
+        } else {
+            cmd.env("FOUNDRY_SKIP", r#"["Withdraw.t.sol"]"#);
+        }
+        cmd.assert_success();
         assert_data_eq!(
             fs::read_to_string(&path).unwrap(),
             str![[r#"{
@@ -3185,6 +3193,8 @@ Error: Snapshots differ from previous run
 
 "#]]);
 
+    // Project-wide exclusions still allow a full run to prune stale entries.
+    prj.update_config(|config| config.skip = vec!["Unused.t.sol".parse().unwrap()]);
     cmd.forge_fuse().args(["test"]).assert_success();
     assert_data_eq!(
         fs::read_to_string(path).unwrap(),
@@ -3233,6 +3243,51 @@ contract Core is Test {
             Value::Object(expected)
         );
     }
+}
+
+#[forgetest]
+fn test_gas_snapshot_concurrent_checks(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Race.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+
+contract Race is Test {
+    function testLeft() public {
+        vm.snapshotValue("Left", "value", 1);
+        vm.snapshotValue("Shared", "value", 1);
+    }
+
+    function testRight() public {
+        vm.snapshotValue("Right", "value", 2);
+        vm.snapshotValue("Shared", "value", 2);
+    }
+}
+"#,
+    );
+    cmd.args(["build"]).assert_success();
+    let run = |test| {
+        prj.forge_command().args(["test", "--mt", test, "--gas-snapshot-check=true"]).assert()
+    };
+    let (left, right) = thread::scope(|scope| {
+        let left = scope.spawn(|| run("testLeft"));
+        let right = run("testRight");
+        (left.join().unwrap(), right)
+    });
+    let snapshots = prj.root().join("snapshots");
+    let (winner, loser, failed, difference) = if left.get_output().status.success() {
+        left.success();
+        ("Left", "Right", right, "1 → 2")
+    } else {
+        right.success();
+        ("Right", "Left", left, "2 → 1")
+    };
+    failed.failure().stderr_eq(format!(
+        "\n[Shared] Failed to match snapshots:\n- [value] {difference}\n\nError: Snapshots differ from previous run\n"
+    ));
+    assert!(snapshots.join(format!("{winner}.json")).is_file());
+    assert!(!snapshots.join(format!("{loser}.json")).exists());
 }
 
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write
