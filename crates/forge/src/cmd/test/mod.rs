@@ -3659,7 +3659,12 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
 /// Temporary counterparts for missing snapshot paths beneath one existing directory.
 enum SnapshotProbe {
     Directory(TempDir),
-    Files { markers: Vec<(TempPath, FileId)>, json_names: bool },
+    #[cfg(unix)]
+    ExactNames(Vec<(PathBuf, std::fs::File, FileId)>),
+    Files {
+        markers: Vec<(TempPath, FileId)>,
+        json_names: bool,
+    },
 }
 
 impl SnapshotProbe {
@@ -3689,6 +3694,25 @@ impl SnapshotProbe {
     }
 
     fn file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
+        let result = self.probe_file_id(dir, tail);
+        #[cfg(unix)]
+        if let Self::Files { markers, json_names: false } = self
+            && let Err(err) = &result
+            && let Some(err) = err.downcast_ref::<std::io::Error>()
+            && err.kind() == std::io::Error::from(rustix::io::Errno::NAMETOOLONG).kind()
+        {
+            // Retain the inode IDs already assigned to shorter filenames.
+            let mut names = Vec::with_capacity(markers.len());
+            for (marker, id) in markers.iter() {
+                names.push((PathBuf::from(marker.file_stem().unwrap()), fs::open(marker)?, *id));
+            }
+            *self = Self::ExactNames(names);
+            return self.probe_file_id(dir, tail);
+        }
+        result
+    }
+
+    fn probe_file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
         match self {
             #[cfg(unix)]
             Self::Directory(probe) => {
@@ -3718,6 +3742,75 @@ impl SnapshotProbe {
                 fs::create_dir_all(marker.parent().unwrap())?;
                 fs::write(&marker, [])?;
                 Ok(get_file_id(marker)?)
+            }
+            #[cfg(unix)]
+            Self::ExactNames(names) => {
+                if tail.parent() != Some(Path::new("")) {
+                    bail!("cannot create snapshot subdirectories in {}", dir.display());
+                }
+                let path = dir.join(tail);
+                if let Some((_, _, id)) = names.iter().find(|(name, _, _)| name == tail) {
+                    return Ok(*id);
+                }
+
+                // The marker has a valid empty baseline before it becomes visible. Readers can
+                // open it, and read-only permissions prevent a concurrent Forge writer from
+                // truncating the marker during the comparison.
+                let mut builder = tempfile::Builder::new();
+                builder.prefix("").rand_bytes(tail.as_os_str().len().min(6));
+                let mut marker = builder.tempfile_in(dir)?;
+                std::io::Write::write_all(marker.as_file_mut(), b"{}")?;
+                let mut permissions = marker.as_file().metadata()?.permissions();
+                permissions.set_readonly(true);
+                marker.as_file().set_permissions(permissions)?;
+                let id = get_file_id(marker.path())?;
+                let mut quarantine = builder.tempfile_in(dir)?.into_temp_path();
+                let file = match marker.persist_noclobber(&path) {
+                    Ok(file) => file,
+                    Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // A short random scratch name can coincide with the requested leaf.
+                        drop(err);
+                        drop(quarantine);
+                        return match get_file_id(&path) {
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                self.probe_file_id(dir, tail)
+                            }
+                            id => Ok(id?),
+                        };
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+
+                // Move the entry back to a private name before cleanup. A rename by another
+                // writer can replace it while the other spellings are being looked up.
+                let matched = names.iter().try_fold(None, |matched, (name, _, previous)| {
+                    match get_file_id(dir.join(name)) {
+                        Ok(candidate) if candidate == id => Ok(Some(*previous)),
+                        Ok(_) => Ok(matched),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(matched),
+                        Err(err) => Err(err),
+                    }
+                });
+                std::fs::rename(&path, &quarantine)?;
+                quarantine.disable_cleanup(true);
+                let stat = std::fs::symlink_metadata(&quarantine)?;
+                if FileId::new_inode(stat.dev(), stat.ino()) != id {
+                    if let Err(err) = quarantine.persist_noclobber(&path) {
+                        bail!(
+                            "snapshot changed during merge; replacement preserved at {}",
+                            err.path.display()
+                        );
+                    }
+                    bail!("snapshot changed during merge: {}", path.display());
+                }
+                quarantine.disable_cleanup(false);
+                quarantine.close()?;
+                if let Some(previous) = matched? {
+                    return Ok(previous);
+                }
+                // Holding the marker preserves its inode as the identity of this group.
+                names.push((tail.to_owned(), file, id));
+                Ok(id)
             }
             Self::Files { markers, json_names } => {
                 // An existing parent may allow creating files but deny creating subdirectories.
@@ -4512,5 +4605,34 @@ mod tests {
             };
             assert!(ensure_mutation_workspace_safe(&config).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_only_snapshot_probe_at_name_max() {
+        let dir = TempDir::new().unwrap();
+        let mut probe = SnapshotProbe::Files { markers: Vec::new(), json_names: false };
+        let json = format!("{}.json", "a".repeat(250));
+        let other = "b".repeat(255);
+        let names = [Path::new(&json), Path::new(&other)];
+        let short = Path::new("data");
+        let short_id = probe.file_id(dir.path(), short).unwrap();
+        let first = probe.file_id(dir.path(), names[0]).unwrap();
+        let second = probe.file_id(dir.path(), names[1]).unwrap();
+        assert_ne!(first, second);
+        for (name, id) in names.into_iter().zip([first, second]) {
+            assert_eq!(probe.file_id(dir.path(), name).unwrap(), id);
+            assert!(!dir.path().join(name).exists());
+        }
+        assert_eq!(probe.file_id(dir.path(), short).unwrap(), short_id);
+
+        // Compare a second spelling using the actual directory's case rules.
+        let upper = json.to_uppercase();
+        fs::write(dir.path().join(&json), b"baseline").unwrap();
+        let aliases = dir.path().join(&upper).exists();
+        fs::remove_file(dir.path().join(&json)).unwrap();
+        assert_eq!(probe.file_id(dir.path(), Path::new(&upper)).unwrap() == first, aliases);
+        drop(probe);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }
