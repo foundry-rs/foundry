@@ -3694,7 +3694,7 @@ impl SnapshotProbe {
             Self::Directory(probe) => {
                 // Relative lookups keep the temporary prefix out of the path length limit.
                 let mut parent = fs::open(probe.path())?;
-                for name in tail.parent().unwrap().iter() {
+                for name in tail.parent().unwrap() {
                     match mkdirat(&parent, name, Mode::RWXU) {
                         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                         Err(err) => return Err(err.into()),
