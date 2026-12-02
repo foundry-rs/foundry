@@ -3137,6 +3137,54 @@ Error: Snapshots differ from previous run
     assert_eq!(fs::read(&snapshot_path).unwrap(), previous_snapshot);
 }
 
+#[forgetest]
+fn test_gas_snapshot_filtered_run(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Core.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+
+contract Core is Test {
+    function testDeposit() public { vm.snapshotValue("Core", "deposit", 2); }
+    function testWithdraw() public { vm.snapshotValue("Core", "withdraw", 3); }
+}
+"#,
+    );
+    let path =
+        prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
+
+    cmd.args(["test", "--match-test", "testDeposit"]).assert_success();
+    assert_data_eq!(
+        fs::read_to_string(&path).unwrap(),
+        str![[r#"{
+  "deposit": "2",
+  "removed": "1",
+  "withdraw": "1"
+}"#]]
+    );
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+
+[Core] Failed to match snapshots:
+- [withdraw] 1 → 3
+
+Error: Snapshots differ from previous run
+
+"#]]);
+
+    cmd.forge_fuse().args(["test"]).assert_success();
+    assert_data_eq!(
+        fs::read_to_string(path).unwrap(),
+        str![[r#"{
+  "deposit": "2",
+  "withdraw": "3"
+}"#]]
+    );
+}
+
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write
 // outside the configured snapshots directory.
 #[forgetest]

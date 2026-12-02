@@ -2632,7 +2632,7 @@ impl TestArgs {
                 }
             }
             if !gas_snapshots.is_empty() {
-                self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
+                self.check_and_write_gas_snapshots(&config, filter, gas_snapshots)?;
             }
 
             return Ok(TestOutcome::new(
@@ -2934,7 +2934,7 @@ impl TestArgs {
 
         // Check and write snapshots once all suites are in, since a group can span several suites.
         if !gas_snapshots.is_empty() {
-            self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
+            self.check_and_write_gas_snapshots(&config, filter, gas_snapshots)?;
         }
 
         let regressions =
@@ -3004,11 +3004,12 @@ impl TestArgs {
     fn check_and_write_gas_snapshots(
         &self,
         config: &Config,
-        gas_snapshots: &BTreeMap<String, BTreeMap<String, String>>,
+        filter: &ProjectPathsAwareFilter,
+        gas_snapshots: BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<()> {
         if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
             let mut differences_found = false;
-            for (group, snapshots) in gas_snapshots {
+            for (group, snapshots) in &gas_snapshots {
                 let path = config.snapshots.join(format!("{group}.json"));
                 // If the snapshot file doesn't exist, we can't compare so we skip.
                 if !path.exists() {
@@ -3046,9 +3047,18 @@ impl TestArgs {
         }
 
         if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
+            let filtered = !filter.is_empty() || filter.rerun_failures().is_some();
             for (group, snapshots) in gas_snapshots {
                 // Groups may be nested, such as `core/Pool`.
                 let path = config.snapshots.join(format!("{group}.json"));
+                // A filtered run only updates the keys it measured.
+                let snapshots = if filtered && path.try_exists()? {
+                    let mut previous = fs::read_json_file::<BTreeMap<_, _>>(&path)?;
+                    previous.extend(snapshots);
+                    previous
+                } else {
+                    snapshots
+                };
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
                 fs::write_pretty_json_file(&path, &snapshots)?;
             }
