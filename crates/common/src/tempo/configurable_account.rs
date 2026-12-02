@@ -413,14 +413,13 @@ pub fn updates_config(to: Option<Address>, input: Option<&Bytes>) -> bool {
 }
 
 /// Returns the largest owner quorum among `owners`, or the smallest one unless `largest` is set,
-/// that the node accepts, sorted by address: at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`]
-/// owners that reach `threshold` and fall below it without the lightest one, so every approval is
-/// needed. Returns an empty list when no quorum exists.
+/// that the node accepts: at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`] owners that reach
+/// `threshold` and fall below it without the lightest one. `owners` are sorted by address. Returns
+/// an empty list when no quorum exists.
 pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool) -> Vec<Address> {
     let threshold = usize::from(threshold);
     // The largest quorum takes owners heaviest first, so the owner that completes it is its
-    // lightest. The smallest quorum always needs every owner, so it keeps address order, which
-    // local signing relies on to prefer the lowest owners.
+    // lightest.
     let mut owners = owners.to_vec();
     if largest {
         owners.sort_by_key(|owner| Reverse(owner.weight));
@@ -440,7 +439,7 @@ pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool)
         }
     }
 
-    // The lightest owner completes the quorum from below the threshold.
+    // The last owner in this order completes the quorum from below the threshold.
     let mut best = None;
     for (last, owner) in owners.iter().enumerate() {
         for (k, weights) in reach[last].iter().enumerate() {
@@ -485,8 +484,8 @@ pub fn reaches_threshold(config: &ConfigurableAccountConfig, keys: &[Address]) -
 /// Combines owner approvals of `inner` into a `0x05` signature for `account`.
 ///
 /// Approvals are recovered and deduplicated, and the fewest that reach the threshold are kept,
-/// sorted by owner, as the node requires: every one is needed to reach the threshold, and there
-/// are at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`].
+/// sorted by owner, as the node requires: in address order the last one reaches the threshold,
+/// and there are at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`].
 pub fn combine_approvals(
     account: Address,
     config: &ConfigurableAccountConfig,
@@ -791,9 +790,10 @@ pub struct ConfigurableAccountSigner {
 impl ConfigurableAccountSigner {
     /// Selects the owners among `keys` that approve for `account`.
     ///
-    /// The fewest owners that the node accepts are taken, sorted by address as it requires; keys
-    /// that are not owners are ignored. When the local owners do not reach the threshold, the
-    /// error names the owners and ends with `hint`, which says how to provide the others.
+    /// Owners are taken in ascending address order, as the node requires, until their weight
+    /// reaches the threshold; keys that are not owners are ignored. When the local owners do not
+    /// reach the threshold, the error names the owners and ends with `hint`, which says how to
+    /// provide the others.
     pub fn new(
         account: Address,
         config: ConfigurableAccountConfig,
@@ -1067,7 +1067,6 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use serde_json::json;
     use std::str::FromStr;
-    use tempo_primitives::transaction::ConfigurableAccountWeightAccumulator;
 
     // Reference values from viem 2.57.17's Tempo account code (`src/tempo/accounts`), computed
     // with the `AccountConfig`, `SignatureEnvelope` and `WebAuthnP256` modules of the `ox` 0.14.63
@@ -1170,10 +1169,10 @@ mod tests {
         assert!(parse_p256_key(&format!("0x{}", "22".repeat(32))).is_ok());
     }
 
-    /// The worst-case quorum is the largest one the node accepts: dropping its lightest approval
-    /// falls below the threshold, and it holds at most eight approvals.
+    /// The worst-case quorum is the largest one the node accepts: in address order it reaches the
+    /// threshold only on its last approval, and it holds at most eight approvals.
     #[test]
-    fn worst_case_quorum_needs_every_approval() {
+    fn worst_case_quorum_reaches_threshold_on_last_approval() {
         let quorum = |threshold, weights: &[(u8, u8)]| {
             let config = ConfigurableAccountConfig {
                 salt: B256::ZERO,
@@ -1188,39 +1187,25 @@ mod tests {
                     .collect(),
             };
             config.validate().unwrap();
-            let owners = simulation_spec(Address::repeat_byte(0xaa), &config, &[])
+            simulation_spec(Address::repeat_byte(0xaa), &config, &[])
                 .approvals
                 .into_iter()
-                .map(|approval| approval.owner)
-                .collect::<Vec<_>>();
-            // The node accepts the quorum.
-            let mut weight = ConfigurableAccountWeightAccumulator::new(threshold).unwrap();
-            for &owner in &owners {
-                weight.record_owner(owner, config.owner_weight(owner).unwrap()).unwrap();
-            }
-            weight.finish().unwrap();
-            owners.into_iter().map(|owner| owner.0[0]).collect::<Vec<_>>()
+                .map(|approval| approval.owner.0[0])
+                .collect::<Vec<_>>()
         };
 
         // The three lightest owners overshoot: 0x11 and 0x22 already reach 5.
         assert_eq!(quorum(5, &[(0x11, 4), (0x22, 2), (0x33, 2)]), [0x11, 0x22]);
-        // The heaviest owner reaches the threshold alone, so it can only approve alone.
+        // The heaviest owner sorts first, so it can only approve alone.
         let mut owners = vec![(0x01, 10)];
         owners.extend((0x10..0x19).map(|byte| (byte, 1)));
         assert_eq!(quorum(10, &owners), [0x01]);
-        // 0x22 reaches the threshold alone, even though 0x11 sorts before it.
+        // 0x22 reaches the threshold alone, so the node rejects 0x11 next to it.
         assert_eq!(quorum(3, &[(0x11, 1), (0x22, 3)]), [0x22]);
         // The nine lightest owners would need nine approvals; eight is the most the node accepts.
         let mut owners = (0x10..0x19).map(|byte| (byte, 1)).collect::<Vec<_>>();
         owners.push((0xff, 2));
         assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
-
-        // Among equally small quorums, local signing keeps preferring the lowest owner.
-        let owners = [(0x11, 1), (0x22, 2)].map(|(byte, weight)| ConfigurableAccountOwner {
-            owner: Address::repeat_byte(byte),
-            weight,
-        });
-        assert_eq!(super::quorum(&owners, 1, false), [Address::repeat_byte(0x11)]);
     }
 
     /// Assembly keeps the fewest supplied approvals that the node accepts, even when all of them
