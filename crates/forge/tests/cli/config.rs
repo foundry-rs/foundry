@@ -3143,7 +3143,7 @@ fn test_gas_snapshot_filtered_run(prj: _, cmd: _) {
     prj.add_test(
         "unit/Core.t.sol",
         r#"
-import {Test} from "../utils/Test.sol";
+import {Test} from "test/utils/Test.sol";
 
 contract Core is Test {
     function testDeposit() public {
@@ -3164,6 +3164,12 @@ contract Withdraw is Test {
 "#,
     );
     let path = prj.root().join("snapshots/Core.json");
+    #[cfg(unix)]
+    {
+        let unit = prj.root().join("test/unit");
+        fs::rename(&unit, prj.root().join("shared-unit")).unwrap();
+        symlink("../shared-unit", unit).unwrap();
+    }
     prj.create_file(
         "fast.toml",
         r#"[profile.inherited]

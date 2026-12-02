@@ -4284,7 +4284,18 @@ impl Config {
             defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
         let default_test = canonic(self.root.join(default_test));
         let test = canonic(self.root.join(&self.test));
-        test != default_test && test.starts_with(default_test)
+        if default_test.starts_with(&test) {
+            return false;
+        }
+        // Test discovery follows directory symlinks, including those that lead outside the root.
+        test.starts_with(&default_test)
+            || walkdir::WalkDir::new(default_test).follow_links(true).into_iter().flatten().any(
+                |entry| {
+                    entry.path_is_symlink()
+                        && entry.file_type().is_dir()
+                        && canonicalize(entry.path()).is_ok_and(|dir| test.starts_with(dir))
+                },
+            )
     }
 
     fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
