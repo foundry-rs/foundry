@@ -2525,9 +2525,13 @@ where
                 }
                 let expiring = match tx {
                     TransactionMaybeSigned::Unsigned(request) => request.supports_fee_token(),
+                    // A presigned CALL already ran with its own nonce key in simulation, so it
+                    // only desynchronizes the protocol nonce in expiring nonce mode.
                     TransactionMaybeSigned::Signed { tx, .. } => {
-                        <N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone()).nonce_key()
-                            == Some(TEMPO_EXPIRING_NONCE_KEY)
+                        !lane
+                            && <N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone())
+                                .nonce_key()
+                                == Some(TEMPO_EXPIRING_NONCE_KEY)
                     }
                 };
                 if expiring && tx.to().is_some() {
@@ -3109,6 +3113,32 @@ mod tests {
             "Tempo nonce lane scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or the protocol nonce"
         );
         reject_expiring_call_before_create(&sequences, true, |sequence, _| sequence != 0).unwrap();
+        // A presigned expiring CALL already left the protocol nonce unchanged in simulation, so
+        // only expiring nonce mode counts it.
+        let presigned = sequences[0].transactions[0].clone();
+        let TransactionMaybeSigned::Unsigned(mut request) = presigned.tx().clone() else {
+            unreachable!()
+        };
+        request.inner.nonce = Some(0);
+        request.inner.chain_id = Some(4217);
+        request.inner.gas = Some(100_000);
+        request.inner.max_fee_per_gas = Some(10);
+        request.inner.max_priority_fee_per_gas = Some(1);
+        request.nonce_key = Some(TEMPO_EXPIRING_NONCE_KEY);
+        request.valid_before = NonZeroU64::new(100);
+        let tx = TempoTxEnvelope::AA(
+            request.build_aa().unwrap().into_signed(tempo_primitives::TempoSignature::default()),
+        );
+        let unsigned_call = std::mem::replace(
+            &mut sequences[0].transactions[0],
+            TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::Signed {
+                tx,
+                from: sender,
+            }),
+        );
+        reject_expiring_call_before_create(&sequences, true, |_, _| true).unwrap();
+        assert!(reject_expiring_call_before_create(&sequences, false, |_, _| true).is_err());
+        sequences[0].transactions[0] = unsigned_call;
         sequences[2].chain = 4219;
         reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
         sequences[2].chain = 4217;
