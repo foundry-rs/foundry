@@ -632,9 +632,9 @@ Replay uses the storage values of the solver model at the slots observed during
 symbolic execution, for single-call tests and invariant sequences alike. On
 arbitrary-storage accounts, a value is used only where concrete arbitrary storage
 would draw a random one, so slots fixed in `setUp` by `vm.store` or a read keep
-their values. Slots keyed by symbolic calldata are replayed only when the storage
-ignores its `setUp` values: under the generic storage layout or for
-`vm.setArbitraryStorage(address, true)`. A counterexample whose model needs a
+their values. Slots keyed by symbolic calldata are replayed the same way, with or
+without `overwrite`, so a slot that `setUp` fixed keeps its value there too. A
+counterexample whose model needs a
 different value than concrete execution provides, such as different values for
 two keys that resolve to the same slot, replay-filters to `Incomplete` or
 `mismatch` instead of a confirmed counterexample.

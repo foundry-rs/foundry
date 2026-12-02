@@ -2676,43 +2676,49 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns the storage values of `model` at the slots replay applies. With `reject_aliases`,
-    /// symbolic keys that resolve to one slot but need different values are an error; otherwise
-    /// the first value wins.
+    /// Returns the storage values of `model` at the slots replay applies. A slot read at a
+    /// concrete key takes that read's value. Where symbolic keys resolve to one slot but need
+    /// different values, the first value wins, or with `reject_aliases` none does.
     pub(crate) fn replay_storage_assignments(
         &self,
+        cx: &SymCx,
         model: &SymbolicModel,
         reject_aliases: bool,
     ) -> Result<Vec<SymbolicStorageAssignment>, SymbolicError> {
         let mut assignments = BTreeMap::<(Address, U256), U256>::new();
-        let mut assign = |address, slot, value, reject_conflict: bool| match assignments
-            .entry((address, slot))
-        {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(value);
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(entry)
-                if *entry.get() == value || !reject_conflict =>
-            {
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(_) => Err(SymbolicError::Solver(
-                "conflicting symbolic storage replay assignments".to_string(),
-            )),
-        };
         for (symbol, slots) in &self.replay_storage_slots {
             let Some(value) = model.get(symbol).copied() else { continue };
             for slot in slots {
-                assign(slot.address, slot.slot, value, true)?;
+                if *assignments.entry((slot.address, slot.slot)).or_insert(value) != value {
+                    return Err(SymbolicError::Solver(
+                        "conflicting symbolic storage replay assignments".to_string(),
+                    ));
+                }
             }
         }
+        // Each key expression reads its own symbol, so keys that resolve to one slot can disagree.
+        let mut symbolic = BTreeMap::<(Address, U256), Option<U256>>::new();
         for (symbol, reads) in &self.replay_symbolic_storage_keys {
             let Some(value) = model.get(symbol).copied() else { continue };
             for (address, key) in reads {
-                if let Some(slot) = key.eval_model_if_complete(model)? {
-                    assign(*address, slot, value, reject_aliases)?;
+                // Calldata materialization sets unassigned input words to zero. Use the same
+                // defaults here, while keeping reads that depend on unknown internal values out.
+                let mut vars = SymbolicVars::default();
+                key.collect_eval_vars(&mut vars);
+                if vars.iter().any(|var| !model.contains_key(var) && !cx.is_replayable_input(*var))
+                {
+                    continue;
                 }
+                let slot = key.eval_model(model)?;
+                let entry = symbolic.entry((*address, slot)).or_insert(Some(value));
+                if reject_aliases && *entry != Some(value) {
+                    *entry = None;
+                }
+            }
+        }
+        for (slot, value) in symbolic {
+            if let Some(value) = value {
+                assignments.entry(slot).or_insert(value);
             }
         }
         Ok(assignments
@@ -3187,8 +3193,7 @@ impl SymbolicWorld {
         key: &SymExpr,
         concrete_key: Option<U256>,
     ) -> Option<SymExpr> {
-        let overwrite_arbitrary_storage = self.arbitrary_storage_accounts.get(&address).copied();
-        let has_arbitrary_storage = overwrite_arbitrary_storage.is_some();
+        let has_arbitrary_storage = self.arbitrary_storage_accounts.contains_key(&address);
         let copied_source = (!has_arbitrary_storage)
             .then(|| self.arbitrary_storage_copies.get(&address).copied())
             .flatten();
@@ -3247,10 +3252,9 @@ impl SymbolicWorld {
                 self.record_replay_storage_slot(symbol, source, slot);
                 self.record_replay_storage_slot(symbol, address, slot);
             }
-        } else if copied_source.is_none()
-            && (self.arbitrary_storage_all || overwrite_arbitrary_storage == Some(true))
-        {
-            // Storage that ignores setUp values replays reads at symbolic keys too.
+        } else if copied_source.is_none() && (self.arbitrary_storage_all || has_arbitrary_storage) {
+            // Replay only draws a modeled value where arbitrary storage would draw a random one,
+            // so storage that keeps its setUp values replays reads at symbolic keys too.
             self.record_replay_symbolic_storage_key(symbol, address, key);
         }
         let value = SymExpr::get_var(cx, symbol);
