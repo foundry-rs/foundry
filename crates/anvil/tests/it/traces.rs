@@ -1637,8 +1637,8 @@ async fn test_debug_trace_transaction_reports_transaction_gas() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_debug_trace_transaction_struct_logs_with_steps_tracing() {
-    let (api, handle) = spawn(NodeConfig::test().with_steps_tracing(true)).await;
+async fn test_debug_trace_transaction_struct_logs() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
     api.anvil_set_auto_mine(false).await.unwrap();
@@ -1672,7 +1672,16 @@ async fn test_debug_trace_transaction_struct_logs_with_steps_tracing() {
     for memory in [false, true] {
         let config = GethDefaultTracingOptions::default().with_enable_memory(memory);
         let opts = GethDebugTracingOptions { config, ..Default::default() };
-        let trace = provider.debug_trace_transaction(receipt.transaction_hash, opts).await.unwrap();
+        let trace =
+            provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
+        let block = provider
+            .debug_trace_block_by_number(receipt.block_number.unwrap().into(), opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            block[1],
+            TraceResult::Success { result: trace.clone(), tx_hash: Some(receipt.transaction_hash) }
+        );
         let GethTrace::Default(frame) = trace else { unreachable!("expected default trace") };
         assert_eq!(frame.gas, receipt.gas_used);
         assert!(!frame.failed);
@@ -1700,7 +1709,7 @@ async fn test_debug_trace_transaction_struct_logs_with_steps_tracing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_replays_blob_base_fee() {
-    let (api, handle) = spawn(NodeConfig::test().with_steps_tracing(true)).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
     let blob_update_fraction = u64::try_from(api.backend.blob_params().update_fraction).unwrap();
@@ -1737,7 +1746,7 @@ async fn test_debug_trace_transaction_replays_blob_base_fee() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_replays_report_unavailable_historical_state() {
-    let (api, handle) = spawn(NodeConfig::test().with_steps_tracing(true)).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let from = handle.dev_wallets().next().unwrap().address();
     let tx = TransactionRequest::default().from(from).to(from).value(U256::ONE);
     let receipt = handle
@@ -1751,8 +1760,7 @@ async fn test_trace_replays_report_unavailable_historical_state() {
 
     // Restoring without historical states keeps the transaction but not its parent state.
     let state = api.serialized_state(false).await.unwrap();
-    let (api, handle) =
-        spawn(NodeConfig::test().with_steps_tracing(true).with_init_state(Some(state))).await;
+    let (api, handle) = spawn(NodeConfig::test().with_init_state(Some(state))).await;
     let provider = handle.http_provider();
     let message = "historical state needed to replay block 1 is not available";
 
@@ -3191,9 +3199,7 @@ fault: function(log) {}
 #[cfg(feature = "js-tracer")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_js_tracer_matches_struct_logs() {
-    let node_config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_steps_tracing(true);
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
     let (api, handle) = spawn(node_config).await;
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let deployer: EthereumWallet = wallets[0].clone().into();
@@ -3638,7 +3644,7 @@ async fn test_trace_replay_state_diff_account_lifecycle() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_replay_transaction_preserves_prefix_state() {
-    let (api, handle) = spawn(NodeConfig::test().with_steps_tracing(true)).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
     let from = handle.dev_wallets().next().unwrap().address();
     let contract = Address::random();
@@ -3808,7 +3814,7 @@ async fn test_debug_trace_block_without_history() {
                 trace.is_error(),
                 matches!(
                     options.tracer,
-                    Some(GethDebugTracerType::BuiltInTracer(
+                    None | Some(GethDebugTracerType::BuiltInTracer(
                         GethDebugBuiltInTracerType::CallTracer
                     ))
                 ),
@@ -3941,7 +3947,7 @@ async fn test_debug_trace_loaded_state_with_genesis_number() {
         .await
         .unwrap();
     assert_eq!(receipt.block_number, Some(1));
-    let state = source_api.anvil_dump_state(None).await.unwrap();
+    let state = source_api.anvil_dump_state(Some(true)).await.unwrap();
 
     let (api, handle) = spawn(NodeConfig::test().with_genesis_block_number(Some(1u64))).await;
     assert!(api.anvil_load_state(state).await.unwrap());

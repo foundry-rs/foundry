@@ -145,7 +145,7 @@ use evm2::{
 use evm2_inspectors::{
     access_list::AccessListInspector,
     opcode::OpcodeGasInspector,
-    tracing::{FourByteInspector, GethTraceBuilder, TracingInspector, TracingInspectorConfig},
+    tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig},
 };
 use eyre::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -1264,7 +1264,6 @@ pub struct Backend<N: Network> {
     active_state_snapshots: Arc<Mutex<HashMap<U256, StateSnapshot>>>,
     /// Local gas limits that transaction-hash fork replays executed with, by replayed block hash.
     fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, u64>>>,
-    enable_steps_tracing: bool,
     print_logs: bool,
     print_traces: bool,
     /// Recorder used for decoding traces, used together with print_traces.
@@ -1319,7 +1318,6 @@ impl<N: Network> Clone for Backend<N> {
             new_block_listeners: self.new_block_listeners.clone(),
             active_state_snapshots: self.active_state_snapshots.clone(),
             fork_replayed_blocks: self.fork_replayed_blocks.clone(),
-            enable_steps_tracing: self.enable_steps_tracing,
             print_logs: self.print_logs,
             print_traces: self.print_traces,
             call_trace_decoder: self.call_trace_decoder.clone(),
@@ -4752,7 +4750,6 @@ impl<N: Network> Backend<N> {
         genesis: GenesisConfig,
         fees: FeeManager,
         fork: Arc<RwLock<Option<ClientFork>>>,
-        enable_steps_tracing: bool,
         print_logs: bool,
         print_traces: bool,
         call_trace_decoder: Arc<CallTraceDecoder>,
@@ -4896,7 +4893,6 @@ impl<N: Network> Backend<N> {
             genesis,
             active_state_snapshots: Arc::new(Mutex::new(Default::default())),
             fork_replayed_blocks: Arc::new(Mutex::new(Default::default())),
-            enable_steps_tracing,
             print_logs,
             print_traces,
             call_trace_decoder: Arc::new(RwLock::new(call_trace_decoder)),
@@ -8650,8 +8646,7 @@ where
                         )
                     })
                 }
-                // Without steps tracing, struct logs come from the traces stored while mining.
-                None if self.enable_steps_tracing => Some(self.replay_block_geth_traces(
+                None => Some(self.replay_block_geth_traces(
                     block,
                     TracingInspectorConfig::from_geth_config(&opts.config),
                     |inspector, gas_used, output| {
@@ -8850,24 +8845,14 @@ where
 
         // Steps are not recorded when mining because they would be kept for every transaction, so
         // replay the transaction to record only what this request asks for.
-        if self.enable_steps_tracing {
-            let inspector =
-                TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
-            return self.replay_tx_with_inspector(
-                tx.info.transaction_hash,
-                inspector,
-                |_, _, inspector, _, _| {
-                    inspector
-                        .geth_builder()
-                        .geth_traces(tx.info.gas_used, return_value, config)
-                        .into()
-                },
-            );
-        }
-
-        Ok(GethTraceBuilder::new_borrowed(&tx.info.traces)
-            .geth_traces(tx.info.gas_used, return_value, config)
-            .into())
+        let inspector = TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        self.replay_tx_with_inspector(
+            tx.info.transaction_hash,
+            inspector,
+            |_, _, inspector, _, _| {
+                inspector.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into()
+            },
+        )
     }
 
     async fn mined_geth_trace_transaction(
