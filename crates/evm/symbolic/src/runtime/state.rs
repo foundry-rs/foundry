@@ -2399,11 +2399,15 @@ pub(crate) struct SymbolicWorldState {
     /// the path constraints fix reads at a concrete key too, so key terms that differ but name
     /// the same slot, such as an address word with and without its cleanup mask, read one value.
     concrete_slot_symbols: HashMap<(Address, U256), Symbol>,
-    /// How many times `vm.store` wrote each slot, or any slot of an account for a slot the path
-    /// does not fix. Like Forge's explicit slots, the counts survive reverts, where a slot no
-    /// longer reads the value drawn before the write, so reads of the slot after the revert draw
-    /// symbols that the reverted reads did not use.
-    stored_slot_generations: HashMap<(Address, Option<U256>), u64>,
+    /// Slots that `vm.store` wrote, or every slot of an account for a slot the path does not fix.
+    /// Like Forge's explicit slots, they stay marked across reverts. Their reads keep their own
+    /// symbols without the first reads or the links.
+    stored_slots: HashSet<(Address, Option<U256>)>,
+    /// Symbols that links tied to other reads of their slot.
+    linked_symbols: HashSet<Symbol>,
+    /// Symbols that links in reverted code tied together. A stored slot no longer reads what
+    /// those reads drew, so its reads use other symbols.
+    reverted_linked_symbols: HashSet<Symbol>,
 }
 
 #[derive(Clone, Debug)]
@@ -2432,12 +2436,6 @@ pub(crate) struct SymbolicWorld {
 }
 
 impl SymbolicWorldState {
-    /// Returns the `vm.store` counts of `slot` of `address` and of all its slots.
-    fn slot_generation(&self, address: Address, slot: U256) -> (u64, u64) {
-        let count = |slot| self.stored_slot_generations.get(&(address, slot)).copied();
-        (count(Some(slot)).unwrap_or_default(), count(None).unwrap_or_default())
-    }
-
     /// Deletes the accounts that self-destructed in the transaction that just ended.
     fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx) {
         for address in std::mem::take(&mut self.pending_selfdestructs) {
@@ -2903,15 +2901,14 @@ impl SymbolicWorld {
                 (true, None) => None,
             })
             .collect();
-        for ((address, slot), generation) in std::mem::take(&mut state.stored_slot_generations) {
-            let address = match (address == representative, to) {
-                (false, _) => address,
-                (true, Some(to)) => to,
-                (true, None) => continue,
-            };
-            let entry = state.stored_slot_generations.entry((address, slot)).or_default();
-            *entry = (*entry).max(generation);
-        }
+        state.stored_slots = std::mem::take(&mut state.stored_slots)
+            .into_iter()
+            .filter_map(|(address, slot)| match (address == representative, to) {
+                (false, _) => Some((address, slot)),
+                (true, Some(to)) => Some((to, slot)),
+                (true, None) => None,
+            })
+            .collect();
         let moved_slots = state
             .concrete_slot_symbols
             .keys()
@@ -3088,7 +3085,7 @@ impl SymbolicWorld {
             let mut value = if self.zero_init_symbolic_storage {
                 SymExpr::zero(cx)
             } else {
-                let name = symbolic_storage_symbol(cx, address, key, (0, 0));
+                let name = symbolic_storage_symbol(cx, address, key, false);
                 SymExpr::get_var(cx, name)
             };
             for (slot, slot_value) in executor.backend.storage_slots(address) {
@@ -3155,24 +3152,37 @@ impl SymbolicWorld {
         } else {
             copied_source?
         };
-        let slot = concrete_key.or_else(|| key.as_const());
-        let generation = slot.map_or((0, 0), |slot| self.slot_generation(symbol_address, slot));
-        let mut symbol = symbolic_storage_symbol(cx, symbol_address, key, generation);
-        if let Some(slot) = slot {
-            let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
-            if key.as_const().is_some() {
-                symbol = first;
-            } else if first != symbol {
-                // An earlier read at this key term, made before the path fixed it, drew this
-                // key's own value, so keep it and equate it with the slot's first value.
-                let own = SymExpr::get_var(cx, symbol);
-                let first = SymExpr::get_var(cx, first);
-                self.slot_symbol_links.push(SymBoolExpr::eq(cx, own, first));
+        let mut symbol = symbolic_storage_symbol(cx, symbol_address, key, false);
+        if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
+            let stored = |address| {
+                self.stored_slots.contains(&(address, Some(slot)))
+                    || self.stored_slots.contains(&(address, None))
+            };
+            let mut replayed = true;
+            if stored(address) || stored(symbol_address) {
+                // Reads of a slot `vm.store` wrote keep their own symbols, as before the first
+                // reads, unless links of reverted code tied them to reads that no longer apply.
+                // Forge draws no value for such a read, so it seeds no replay value either.
+                if self.reverted_linked_symbols.contains(&symbol) {
+                    symbol = symbolic_storage_symbol(cx, symbol_address, key, true);
+                    replayed = false;
+                }
+            } else {
+                // Other reads of this key term, such as one made before the path fixed it, drew
+                // its own value, so keep it and equate it with the slot's first value.
+                let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
+                if first != symbol {
+                    let own = SymExpr::get_var(cx, symbol);
+                    let first_value = SymExpr::get_var(cx, first);
+                    self.slot_symbol_links.push(SymBoolExpr::eq(cx, own, first_value));
+                    let state = Arc::make_mut(&mut self.state);
+                    state.linked_symbols.extend([symbol, first]);
+                }
             }
-            if self.arbitrary_storage_all || has_arbitrary_storage {
+            if replayed && (self.arbitrary_storage_all || has_arbitrary_storage) {
                 self.record_replay_storage_slot(symbol, address, slot);
             }
-            if let Some(source) = copied_source {
+            if let Some(source) = copied_source.filter(|_| replayed) {
                 self.record_replay_storage_slot(symbol, source, slot);
                 self.record_replay_storage_slot(symbol, address, slot);
             }
@@ -3204,43 +3214,40 @@ impl SymbolicWorld {
         std::mem::take(&mut self.slot_symbol_links)
     }
 
-    /// Counts a `vm.store` write to `slot` of `address`, or to any slot of it without `slot`.
+    /// Marks `slot` of `address`, or every slot of it without `slot`, as written by `vm.store`.
     pub(crate) fn mark_cheatcode_stored_slot(&mut self, address: Address, slot: Option<U256>) {
-        *Arc::make_mut(&mut self.state)
-            .stored_slot_generations
-            .entry((address, slot))
-            .or_default() += 1;
+        if !self.stored_slots.contains(&(address, slot)) {
+            Arc::make_mut(&mut self.state).stored_slots.insert((address, slot));
+        }
     }
 
-    /// Adds the first concrete slot reads of `other` that this state lacks. A revert does not
-    /// change the storage they read, so a slot read again after it keeps its symbol, unless
-    /// `vm.store` wrote it.
+    /// Keeps the first concrete slot reads, `vm.store` marks, and links of reverted code
+    /// `other`. A revert does not change the storage those reads drew from, unless `vm.store`
+    /// wrote it.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
         // A settled alias moves or drops slots, so an equal count does not mean the same slots.
         if other
             .concrete_slot_symbols
             .keys()
             .all(|slot| self.concrete_slot_symbols.contains_key(slot))
-            && other.stored_slot_generations == self.stored_slot_generations
+            && other.stored_slots.is_subset(&self.stored_slots)
+            && other.linked_symbols.is_subset(&self.linked_symbols)
+            && other.reverted_linked_symbols.is_subset(&self.reverted_linked_symbols)
         {
             return;
         }
-        let kept = other
-            .concrete_slot_symbols
-            .iter()
-            .filter(|&(&(address, slot), _)| {
-                self.slot_generation(address, slot) == other.slot_generation(address, slot)
-            })
-            .map(|(slot, symbol)| (*slot, *symbol))
+        let reverted = other
+            .linked_symbols
+            .difference(&self.linked_symbols)
+            .chain(&other.reverted_linked_symbols)
+            .copied()
             .collect::<Vec<_>>();
         let state = Arc::make_mut(&mut self.state);
-        for (slot, symbol) in kept {
-            state.concrete_slot_symbols.entry(slot).or_insert(symbol);
+        for (slot, symbol) in &other.concrete_slot_symbols {
+            state.concrete_slot_symbols.entry(*slot).or_insert(*symbol);
         }
-        for (slot, &generation) in &other.stored_slot_generations {
-            let entry = state.stored_slot_generations.entry(*slot).or_default();
-            *entry = (*entry).max(generation);
-        }
+        state.stored_slots.extend(other.stored_slots.iter().copied());
+        state.reverted_linked_symbols.extend(reverted);
     }
 
     fn record_replay_storage_slot(&mut self, symbol: Symbol, address: Address, slot: U256) {
@@ -3785,21 +3792,19 @@ impl SymbolicWorld {
     }
 }
 
-/// Names the arbitrary value at `key` of `address`. A slot that `vm.store` wrote draws a new
-/// value for each `generation` of its writes, as reads after a revert see.
+/// Names the arbitrary value at `key` of `address`, or its value at a stored slot after the
+/// links of reverted code tied the plain name to reads that no longer apply.
 fn symbolic_storage_symbol(
     cx: &mut SymCx,
     address: Address,
     key: &SymExpr,
-    generation: (u64, u64),
+    stored: bool,
 ) -> Symbol {
-    let key = ExpressionDigests::identity([key]);
-    let name = if generation == (0, 0) {
-        format!("{address:?}:{key:?}")
-    } else {
-        format!("{address:?}:{key:?}:{}:{}", generation.0, generation.1)
-    };
-    stable_symbol(cx, "storage", name.as_bytes())
+    stable_symbol(
+        cx,
+        if stored { "stored storage" } else { "storage" },
+        format!("{address:?}:{:?}", ExpressionDigests::identity([key])).as_bytes(),
+    )
 }
 
 /// Moves the entry of `from` in `map` to `to`, or drops it without `to`.
