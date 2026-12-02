@@ -3164,9 +3164,36 @@ contract Withdraw is Test {
 "#,
     );
     let path = prj.root().join("snapshots/Core.json");
-    for selection in
-        [Some(["--match-test", "testDeposit"]), Some(["--skip", "Withdraw.t.sol"]), None]
-    {
+    prj.create_file(
+        "fast.toml",
+        r#"[profile.inherited]
+skip = ["Withdraw.t.sol"]"#,
+    );
+    prj.create_file(
+        Config::FILE_NAME,
+        &format!(
+            r#"
+[profile.default]
+solc = "{SOLC_VERSION}"
+skip = ["Unused.t.sol"]
+
+[profile.fast]
+skip = ["Withdraw.t.sol"]
+
+[profile.inherited]
+extends = "fast.toml"
+
+[profile.full]
+"#
+        ),
+    );
+    for selection in [
+        Some(["--match-test", "testDeposit"]),
+        Some(["--skip", "Withdraw.t.sol"]),
+        Some(["--profile", "fast"]),
+        Some(["--profile", "inherited"]),
+        None,
+    ] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
         let cmd = cmd.forge_fuse().arg("test");
         if let Some(args) = selection {
@@ -3197,8 +3224,7 @@ Error: Snapshots differ from previous run
 "#]]);
 
     // Project-wide exclusions still allow a full run to prune stale entries.
-    prj.update_config(|config| config.skip = vec!["Unused.t.sol".parse().unwrap()]);
-    cmd.forge_fuse().args(["test"]).assert_success();
+    cmd.forge_fuse().args(["test", "--profile", "full"]).assert_success();
     assert_data_eq!(
         fs::read_to_string(path).unwrap(),
         str![[r#"{

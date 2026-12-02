@@ -6,6 +6,7 @@ use foundry_common::fs;
 use foundry_config::Config;
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
     path::Path,
@@ -28,21 +29,27 @@ impl TestArgs {
     ) -> Result<()> {
         let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
         let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
-        // Hold the directory lock from the first comparison through the last write. Writers that
-        // only emit may run together because each group is locked during its update.
-        let _lock = if emit { Some(lock_snapshot_dir(&config.snapshots, check)?) } else { None };
+        let dir = &config.snapshots;
+        if !emit && (!check || !dir.try_exists()?) {
+            return Ok(());
+        }
+
+        // Each checker needs a stable view of all groups. Emit-only runs may share the lock.
+        let lock = lock_snapshot_dir(dir, check, emit)?;
         if check {
-            let mut differences_found = false;
-            for (group, snapshots) in &groups {
-                let path = config.snapshots.join(format!("{group}.json"));
-                if path.try_exists()? {
-                    let previous = serde_json::from_slice(&fs::locked_read(&path)?)
-                        .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
-                    differences_found |= differs(group, snapshots, &previous);
-                }
-            }
-            if differences_found {
-                sh_eprintln!()?;
+            let differences = snapshot_differences(dir, &groups);
+            // A checkout can contain baselines without the Windows writer lock file. If the
+            // first writer appeared during the read, discard that view and reread under its lock.
+            let differences = if lock.is_none()
+                && let Some(_guard) = lock_snapshot_dir(dir, true, false)?
+            {
+                snapshot_differences(dir, &groups)
+            } else {
+                differences
+            };
+            let differences = differences?;
+            if !differences.is_empty() {
+                sh_eprintln!("{differences}")?;
                 bail!("Snapshots differ from previous run");
             }
         }
@@ -51,7 +58,7 @@ impl TestArgs {
             let filtered = !filter.is_empty()
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
-                || filter.has_env_skip;
+                || filter.has_skip_override;
             for (group, snapshots) in groups {
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
@@ -63,42 +70,60 @@ impl TestArgs {
     }
 }
 
-fn differs(group: &str, snapshots: &Snapshots, previous: &Snapshots) -> bool {
-    let mut differences = snapshots
-        .iter()
-        .filter_map(|(key, value)| {
-            let old = previous.get(key)?;
-            (old != value).then_some((key, old, value))
-        })
-        .peekable();
-    if differences.peek().is_none() {
-        return false;
+fn snapshot_differences(dir: &Path, groups: &BTreeMap<String, Snapshots>) -> Result<String> {
+    let mut output = String::new();
+    for (group, snapshots) in groups {
+        let path = dir.join(format!("{group}.json"));
+        if path.try_exists()? {
+            let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
+                .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
+            let mut differences = snapshots
+                .iter()
+                .filter_map(|(key, value)| {
+                    let old = previous.get(key)?;
+                    (old != value).then_some((key, old, value))
+                })
+                .peekable();
+            if differences.peek().is_some() {
+                writeln!(
+                    output,
+                    "{}",
+                    format!("\n[{group}] Failed to match snapshots:").red().bold()
+                )?;
+                for (key, old, value) in differences {
+                    writeln!(output, "{}", format!("- [{key}] {old} → {value}").red())?;
+                }
+            }
+        }
     }
-    let _ = sh_eprintln!("{}", format!("\n[{group}] Failed to match snapshots:").red().bold());
-    for (key, old, value) in differences {
-        let _ = sh_eprintln!("{}", format!("- [{key}] {old} → {value}").red());
-    }
-    true
+    Ok(output)
 }
 
-fn lock_snapshot_dir(dir: &Path, check: bool) -> Result<File> {
-    fs::create_dir_all(dir)?;
+fn lock_snapshot_dir(dir: &Path, check: bool, emit: bool) -> Result<Option<File>> {
+    if emit {
+        fs::create_dir_all(dir)?;
+    }
     #[cfg(unix)]
     let lock = fs::open(dir)?;
-    // Windows locks file ranges, so use a stable file in the shared snapshot directory.
+    // Windows locks file ranges. A read-only check can use an existing lock file, but should
+    // also work on read-only checkouts that have never been updated by Forge.
     #[cfg(not(unix))]
-    let lock = File::options()
+    let lock = match File::options()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(emit)
+        .create(emit)
         .truncate(false)
-        .open(dir.join(".gas-snapshot.lock"))?;
+        .open(dir.join(".gas-snapshot.lock"))
+    {
+        Err(err) if !emit && err.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
     if check {
         lock.lock()?;
     } else {
         lock.lock_shared()?;
     }
-    Ok(lock)
+    Ok(Some(lock))
 }
 
 fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<()> {
@@ -170,6 +195,12 @@ fn persist_with_lock(temp: NamedTempFile, path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::test::FilterArgs;
+    use std::{
+        fs::TryLockError,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn first_snapshot_wins_without_noreplace() {
@@ -181,5 +212,53 @@ mod tests {
             assert_eq!(persist_with_lock(temp, &path).unwrap(), published);
         }
         assert_eq!(fs::read_to_string(path).unwrap(), "first");
+    }
+
+    #[test]
+    fn read_only_check_excludes_emission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_root(dir.path());
+        config.snapshots = dir.path().join("snapshots");
+        let filter = FilterArgs::default().merge_with_config(&config);
+        let args = TestArgs {
+            gas_snapshot_check: Some(true),
+            gas_snapshot_emit: Some(false),
+            ..Default::default()
+        };
+        let groups =
+            BTreeMap::from([("Core".into(), Snapshots::from([("value".into(), "2".into())]))]);
+        args.check_and_write_gas_snapshots(&config, &filter, groups.clone()).unwrap();
+        assert!(!config.snapshots.exists());
+
+        fs::create_dir_all(&config.snapshots).unwrap();
+        let path = config.snapshots.join("Core.json");
+        fs::write(&path, r#"{"value":"2"}"#).unwrap();
+        args.check_and_write_gas_snapshots(&config, &filter, groups.clone()).unwrap();
+        assert_eq!(std::fs::read_dir(&config.snapshots).unwrap().count(), 1);
+
+        thread::scope(|scope| {
+            let writer = lock_snapshot_dir(&config.snapshots, false, true).unwrap().unwrap();
+            writer.unlock().unwrap();
+            // Hold the group file so the checker stays inside its comparison until we release it.
+            let group = File::open(&path).unwrap();
+            group.lock().unwrap();
+            let checker =
+                scope.spawn(|| args.check_and_write_gas_snapshots(&config, &filter, groups));
+            let start = Instant::now();
+            let excluded = loop {
+                match writer.try_lock_shared() {
+                    Err(TryLockError::WouldBlock) => break true,
+                    result => result.unwrap(),
+                }
+                writer.unlock().unwrap();
+                if start.elapsed() >= Duration::from_secs(5) {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            drop(group);
+            checker.join().unwrap().unwrap();
+            assert!(excluded, "emit-only writer could acquire the lock during a read-only check");
+        });
     }
 }

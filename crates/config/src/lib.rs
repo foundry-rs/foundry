@@ -2387,28 +2387,9 @@ impl Config {
 
         let root = self.root.as_path();
         let profile = Self::selected_profile();
-        let mut figment = Figment::default()
+        let figment = Figment::default()
             .merge(DappHardhatDirProvider { root, detect_src: self.uses_default_src() });
-
-        // merge global foundry.toml file
-        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
-            figment = Self::merge_toml_provider(
-                figment,
-                TomlFileProvider::new(None, global_toml),
-                profile.clone(),
-                !providers.is_dependency(),
-            );
-        }
-        // merge local foundry.toml file
-        figment = Self::merge_toml_provider(
-            figment,
-            TomlFileProvider::new(
-                (!providers.is_dependency()).then_some("FOUNDRY_CONFIG"),
-                root.join(Self::FILE_NAME),
-            ),
-            profile.clone(),
-            !providers.is_dependency(),
-        );
+        let mut figment = self.merge_toml_files(figment, &profile, !providers.is_dependency());
 
         // merge environment variables
         if !providers.is_dependency() {
@@ -4271,6 +4252,39 @@ impl Config {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Returns whether the selected profile adds skip patterns to the project-wide exclusions.
+    pub fn has_profile_skip_override(&self) -> bool {
+        if self.profile == Self::DEFAULT_PROFILE || self.skip.is_empty() {
+            return false;
+        }
+        let defaults = self
+            .merge_toml_files(Figment::new(), &Self::DEFAULT_PROFILE, true)
+            .extract_inner::<Vec<GlobMatcher>>("skip")
+            .unwrap_or_default();
+        self.skip.iter().any(|pattern| !defaults.contains(pattern))
+    }
+
+    fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
+        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
+            figment = Self::merge_toml_provider(
+                figment,
+                TomlFileProvider::new(None, global_toml, profile.clone()),
+                profile.clone(),
+                use_env,
+            );
+        }
+        Self::merge_toml_provider(
+            figment,
+            TomlFileProvider::new(
+                use_env.then_some("FOUNDRY_CONFIG"),
+                self.get_config_path(),
+                profile.clone(),
+            ),
+            profile.clone(),
+            use_env,
+        )
     }
 
     /// Merges `toml_provider` for `profile` into `figment`.
