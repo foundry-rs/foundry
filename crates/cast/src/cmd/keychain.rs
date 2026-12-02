@@ -25,7 +25,7 @@ use eyre::Result;
 use foundry_cli::{
     json::{print_json_object, print_json_success},
     opts::{RpcOpts, TempoOpts, TransactionOpts},
-    utils::{LoadConfig, now, parse_fee_token_address, parse_json, resolve_lane},
+    utils::{LoadConfig, now, parse_fee_token_address, parse_json, parse_uint, resolve_lane},
 };
 use foundry_common::{
     provider::ProviderBuilder,
@@ -343,6 +343,7 @@ pub enum KeychainSubcommand {
         token: Address,
 
         /// The new spending limit.
+        #[arg(value_parser = parse_uint::<U256>)]
         new_limit: U256,
 
         /// Skip the EIP-7702 authorization disclosure confirmation.
@@ -432,13 +433,13 @@ pub enum KeyAuthorizationSubcommand {
     ///
     /// With `--tempo.configurable-account`, the configurable account's owners sign the
     /// authorization (T14, TIP-1111) and it is bound to the account. Its configuration is read
-    /// from the RPC.
+    /// from the RPC or supplied with `--tempo.config` for a fresh multisig.
     Sign {
         #[command(flatten)]
         authorization: KeyAuthorizationArgs,
 
         #[command(flatten)]
-        configurable: ConfigurableAccountArgs,
+        configurable: Box<ConfigurableAccountArgs>,
 
         #[command(flatten)]
         rpc: RpcOpts,
@@ -564,7 +565,7 @@ pub enum KeychainPolicySubcommand {
         token: Address,
 
         /// New raw token-denominated limit.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_uint::<U256>)]
         amount: U256,
 
         /// Limit period such as 7d, 24h, or 3600s.
@@ -646,7 +647,7 @@ fn parse_auth_limit(s: &str) -> Result<AuthTokenLimit, String> {
     };
     Ok(AuthTokenLimit {
         token: token.parse().map_err(|e| format!("invalid token address '{token}': {e}"))?,
-        limit: amount.parse().map_err(|e| format!("invalid amount '{amount}': {e}"))?,
+        limit: parse_uint(amount).map_err(|e| format!("invalid amount '{amount}': {e}"))?,
         period: period.map_or(Ok(0), parse_period)?,
     })
 }
@@ -934,7 +935,7 @@ impl KeyAuthorizationSubcommand {
                     );
                     return sign_configurable_key_authorization(
                         authorization,
-                        &configurable,
+                        *configurable,
                         configurable_account,
                         account,
                         &wallet,
@@ -2774,7 +2775,7 @@ async fn run_key_auth_sign(
 /// The wallet signer, when given, approves as one owner.
 async fn sign_configurable_key_authorization(
     args: KeyAuthorizationArgs,
-    configurable: &ConfigurableAccountArgs,
+    configurable: ConfigurableAccountArgs,
     account: Address,
     bind_account: Option<Address>,
     wallet: &WalletOpts,
@@ -3044,13 +3045,17 @@ async fn run_policy_add_call(
         };
     }
 
-    send_keychain_call(
-        &IAccountKeychain::setAllowedCallsCall { keyId: key_address, scopes: vec![scope] },
+    // The merged scope was read from `root_account`, so only that root may install it.
+    send_keychain_tx(
+        IAccountKeychain::setAllowedCallsCall { keyId: key_address, scopes: vec![scope] }
+            .abi_encode(),
         tx_opts,
         &send_tx,
+        Some(root_account),
         force,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3088,11 +3093,15 @@ pub(crate) async fn resolve_keychain_root_signer(
     print_sponsor_hash: bool,
 ) -> Result<KeychainRootSigner> {
     const WHAT: &str = "AccountKeychain transaction";
-    let expected_from = expected_from.or(send_tx.eth.wallet.from);
+    // The signer must match both the caller's expected root and any requested `--from`.
+    let ensure_sender = |actual| {
+        ensure_root_sender(actual, expected_from, WHAT)?;
+        ensure_root_sender(actual, send_tx.eth.wallet.from, WHAT)
+    };
     let (signer, tempo_access_key) =
         foundry_common::tempo::maybe_signer(&send_tx.eth.wallet, None).await?;
     if let Some(browser) = send_tx.browser.run::<TempoNetwork>().await? {
-        ensure_root_sender(browser.address(), expected_from, WHAT)?;
+        ensure_sender(browser.address())?;
         return Ok(KeychainRootSigner::Browser(browser));
     }
 
@@ -3119,7 +3128,7 @@ pub(crate) async fn resolve_keychain_root_signer(
         ),
         None => send_tx.eth.wallet.signer().await?,
     };
-    ensure_root_sender(signer.address(), expected_from, WHAT)?;
+    ensure_sender(signer.address())?;
     Ok(KeychainRootSigner::Wallet(Box::new(signer)))
 }
 

@@ -1,5 +1,5 @@
 use foundry_cheatcodes_spec::Vm::*;
-use foundry_common::{contracts::ContractsByArtifact, version::SEMVER_VERSION};
+use foundry_common::{contracts::ContractsByArtifact, shell, version::SEMVER_VERSION};
 use foundry_evm::{
     core::{backend::GLOBAL_FAIL_SLOT, decode::ASSERTION_FAILED_PREFIX},
     inspectors::cheatcodes::current_execution_context,
@@ -313,7 +313,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         selector: [u8; 4],
         in_offset: usize,
         out_offset: SymExpr,
@@ -353,7 +353,7 @@ impl SymbolicExecutor {
             executor,
             state,
             worklist,
-            completed_paths,
+            used_paths,
             artifact,
             constructor_args,
             out_offset,
@@ -368,7 +368,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         artifact: String,
         constructor_args: Vec<u8>,
         out_offset: SymExpr,
@@ -454,7 +454,7 @@ impl SymbolicExecutor {
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
 
-        let outcomes = self.execute_external_call(executor, child, &initcode, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -943,39 +943,16 @@ impl SymbolicExecutor {
     /// Guards each of `words` for the candidates a fork is about to decide.
     ///
     /// An alias another cheatcode gave a word stands for the accounts the fork rules out, so a
-    /// branch that fixes the word to a known account sees that account. An alias may hold state
-    /// written while that account was not known yet, which such a branch would drop, so that
-    /// reports incomplete.
+    /// branch that fixes the word to a known account sees that account once the path settles
+    /// the word.
     pub(super) fn guard_free_address_words(
         &mut self,
         state: &mut PathState,
         words: &[(SymExpr, Vec<Address>)],
-    ) -> Result<(), SymbolicError> {
+    ) {
         for (word, candidates) in words {
-            let unguarded = state.world.unguarded_alias_candidates(
-                word,
-                candidates,
-                &state.persistent_accounts,
-            );
-            if !unguarded.is_empty() {
-                let address = word.clone().address_operand(&mut self.cx);
-                let names_candidate = unguarded
-                    .iter()
-                    .map(|&candidate| {
-                        SymBoolExpr::eq_word_const(&mut self.cx, &address, address_word(candidate))
-                    })
-                    .collect();
-                let names_candidate = SymBoolExpr::or(&mut self.cx, names_candidate);
-                if self.constraints_for_condition(state, names_candidate)?.is_some() {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic address whose representative account holds state from \
-                         before the run knew an account it may name",
-                    ));
-                }
-            }
-            state.world.guard_symbolic_address(word, candidates);
+            state.world.guard_symbolic_address(word, candidates, false);
         }
-        Ok(())
     }
 
     /// Forks an address word over `candidates`, concrete accounts the run knows, so a cheatcode
@@ -1954,6 +1931,7 @@ impl SymbolicExecutor {
                 }
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
+                self.resolve_folded_slot(&state.world, None, &slot);
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
@@ -1968,6 +1946,7 @@ impl SymbolicExecutor {
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
+                self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
@@ -2528,6 +2507,10 @@ impl SymbolicExecutor {
             getFoundryVersionCall::SELECTOR => Ok(CheatcodeOutcome::ContinueData(
                 abi_concrete_bytes_return(&mut self.cx, SEMVER_VERSION.as_bytes()),
             )),
+            verbosityCall::SELECTOR => {
+                let level = SymExpr::constant(&mut self.cx, U256::from(shell::verbosity()));
+                Ok(CheatcodeOutcome::Continue(vec![level]))
+            }
             projectRootCall::SELECTOR => {
                 self.stateless_retry_safe = false;
                 let root = std::env::current_dir()

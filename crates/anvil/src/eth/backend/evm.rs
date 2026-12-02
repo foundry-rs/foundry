@@ -176,6 +176,13 @@ pub trait AnvilEvmNetwork: FoundryEvmNetwork {
     /// Returns the network spec executing `hardfork`.
     fn spec(hardfork: FoundryHardfork) -> SpecFor<Self>;
 
+    /// Converts an Anvil envelope for execution on this network.
+    fn transaction_envelope(
+        tx: &FoundryTxEnvelope,
+    ) -> Result<TxEnvelopeFor<Self>, BlockchainError> {
+        decode_envelope::<Self>(tx)
+    }
+
     /// Returns the factory configured by `opts`.
     fn factory(_opts: &EvmOptions) -> EvmFactoryFor<Self> {
         Default::default()
@@ -276,6 +283,16 @@ fn override_authorities(tx: &mut evm2::ethereum::LazyTxEip7702, overrides: &[(us
 }
 
 impl AnvilEvmNetwork for EthEvmNetwork {
+    fn transaction_envelope(
+        tx: &FoundryTxEnvelope,
+    ) -> Result<TxEnvelopeFor<Self>, BlockchainError> {
+        // Pooled blob transactions use the wire decoder to validate the sidecar representation.
+        if tx.sidecar().is_some() {
+            return decode_envelope::<Self>(tx);
+        }
+        tx.clone().try_into_eth().or_else(|tx| decode_envelope::<Self>(&tx))
+    }
+
     fn spec(hardfork: FoundryHardfork) -> evm2::SpecId {
         hardfork.into()
     }
@@ -462,12 +479,21 @@ pub struct EvmOptions {
     pub arbitrum_block_number: Option<u64>,
     /// BSC's `P256VERIFY` on BSC chains: whether it is active, and its Osaka variant.
     pub bsc_p256: Option<Option<bool>>,
-    /// Precompile moves requested by `eth_simulateV1` state overrides.
-    pub precompile_moves: Vec<(Address, Address)>,
+    /// Precompile changes requested by state overrides.
+    pub precompile_overrides: PrecompileOverrides,
     /// Source chain ID of the active fork.
     pub fork_source_chain_id: Option<u64>,
     /// Base activation registry admin.
     pub base_activation_admin: Option<Address>,
+}
+
+/// Precompile changes requested by state overrides.
+#[derive(Clone, Debug, Default)]
+pub struct PrecompileOverrides {
+    /// Precompiles moved from their source to their destination address.
+    pub moves: Vec<(Address, Address)>,
+    /// Addresses with a code override, which replaces a precompile at the address.
+    pub code: Vec<Address>,
 }
 
 impl Default for EvmOptions {
@@ -479,7 +505,7 @@ impl Default for EvmOptions {
             cheats: None,
             arbitrum_block_number: None,
             bsc_p256: None,
-            precompile_moves: Vec::new(),
+            precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: None,
             base_activation_admin: None,
         }
@@ -492,7 +518,7 @@ impl fmt::Debug for EvmOptions {
             .field("hardfork", &self.hardfork)
             .field("celo_transfer", &self.celo_transfer)
             .field("arbitrum_block_number", &self.arbitrum_block_number)
-            .field("precompile_moves", &self.precompile_moves)
+            .field("precompile_overrides", &self.precompile_overrides)
             .finish_non_exhaustive()
     }
 }
@@ -569,13 +595,15 @@ pub fn build_evm<'a, N: AnvilEvmNetwork>(
     let mut evm = factory.new_evm(db, net_env);
     let inner = factory.precompiles(&net_env, evm.ext());
     let mut precompiles = AnvilPrecompiles::new(inner, opts);
-    if !opts.precompile_moves.is_empty() {
-        precompiles.move_precompiles(&opts.precompile_moves).map_err(
+    let PrecompileOverrides { moves, code } = &opts.precompile_overrides;
+    if !moves.is_empty() {
+        precompiles.move_precompiles(moves).map_err(
             |MovePrecompileError::NotAPrecompile(address)| {
                 BlockchainError::Message(format!("account {address} is not a precompile"))
             },
         )?;
     }
+    precompiles.moved_from.extend(code.iter().copied());
     evm.set_precompiles(precompiles);
     Ok(evm)
 }
@@ -587,7 +615,7 @@ pub fn evm_tx<N: AnvilEvmNetwork>(
     payload: TxPayload,
     cheats: Option<&CheatsManager>,
 ) -> Result<Recovered<TxFor<N>>, BlockchainError> {
-    let envelope = decode_envelope::<N>(tx)?;
+    let envelope = N::transaction_envelope(tx)?;
     let mut evm_tx = TypesFor::<N>::evm_tx(envelope, sender, payload)
         .map_err(|err| BlockchainError::Message(err.to_string()))?;
     if !payload.is_simulated() {
@@ -711,14 +739,15 @@ enum ExtraPrecompile {
     CeloTransfer,
 }
 
-/// Wraps a network's precompiles with Anvil's extras, cheat ecrecover and simulation moves.
+/// Wraps a network's precompiles with Anvil's extras, cheat ecrecover and state override changes.
 struct AnvilPrecompiles<'a, T: evm2::EvmTypes> {
     inner: Box<dyn PrecompileProvider<T> + 'a>,
     extra: AddressMap<ExtraPrecompile>,
     cheats: Option<CheatsManager>,
     /// Destination to source of moved precompiles.
     moved_to: AddressMap<Address>,
-    /// Sources of moved precompiles, no longer served at their protocol address.
+    /// Precompiles no longer served at their protocol address: the sources of moves and the
+    /// precompiles replaced by code overrides.
     moved_from: AddressSet,
     /// Network precompiles the chain has not activated, such as BSC's `P256VERIFY` before Haber.
     removed: AddressSet,
@@ -769,7 +798,7 @@ impl<'a, T: evm2::EvmTypes> AnvilPrecompiles<'a, T> {
 impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
     /// Returns the protocol precompile addresses.
     ///
-    /// EIP-2929 warms the protocol addresses, so a precompile moved by `eth_simulateV1` stays warm
+    /// EIP-2929 warms the protocol addresses, so a precompile moved by a state override stays warm
     /// at its source and its destination is not warmed.
     fn addresses(&self) -> Vec<Address> {
         let mut addresses = self
@@ -924,9 +953,25 @@ fn execute_extra<T: evm2::EvmTypes>(
                 evm2::precompiles::secp256r1::run(evm.message_input(message), gas)
             }
         }
-        ExtraPrecompile::CeloTransfer => {
-            let input = Bytes::copy_from_slice(evm.message_input(message));
-            celo_transfer(evm, &input, gas)
-        }
+        ExtraPrecompile::CeloTransfer => celo_transfer(evm, message, gas),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{Transaction, TxEip1559};
+    use alloy_primitives::Signature;
+
+    #[test]
+    fn ethereum_execution_shares_transaction_input() {
+        let tx = Signed::new_unhashed(
+            TxEip1559 { input: Bytes::from(vec![0x42; 4096]), ..Default::default() },
+            Signature::new(U256::ONE, U256::ONE, false),
+        );
+        let envelope = FoundryTxEnvelope::Eip1559(tx);
+        let converted = EthEvmNetwork::transaction_envelope(&envelope).unwrap();
+        assert_eq!(converted, decode_envelope::<EthEvmNetwork>(&envelope).unwrap());
+        assert!(std::ptr::eq(converted.input().as_ptr(), envelope.input().as_ptr()));
     }
 }

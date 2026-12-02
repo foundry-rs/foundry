@@ -1,7 +1,6 @@
 use super::{fuzz::FuzzRunArgs, watch::WatchArgs};
 use crate::{
     MultiContractRunner, MultiContractRunnerBuilder, brutalizer,
-    decode::decode_console_logs,
     gas_report::GasReport,
     multi_runner::{
         FuzzFailureReplayConfig, FuzzMinimizeConfig, FuzzMinimizeEdgeIndices, FuzzMinimizeMode,
@@ -37,7 +36,7 @@ use evm2::interpreter::opcode::OpCode;
 use eyre::{Context, OptionExt, Result, bail};
 use foundry_cli::{
     opts::{BuildOpts, EvmArgs, GlobalArgs, TracingArgs},
-    utils::{self, FoundryPathExt, LoadConfig},
+    utils::{self, FoundryPathExt, LoadConfig, parse_uint},
 };
 use foundry_common::{
     ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionExt, TestFunctionKind,
@@ -383,7 +382,7 @@ pub struct CampaignArgs {
     pub timeout: Option<u32>,
 
     /// Set seed used to generate randomness during fuzz runs.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     pub seed: Option<U256>,
 
     /// Number of calls executed to try to break invariants in one run.
@@ -619,7 +618,7 @@ pub struct TestArgs {
     list: bool,
 
     /// Set seed used to generate randomness during your fuzz runs.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     pub fuzz_seed: Option<U256>,
 
     #[arg(long, env = "FOUNDRY_FUZZ_RUNS", value_name = "RUNS")]
@@ -2136,7 +2135,12 @@ impl TestArgs {
                 if let Some(path) = &self.json_file {
                     let mut results =
                         outcome.json_file_results.take().unwrap_or_else(|| outcome.results.clone());
-                    prepare_results_for_json(&mut results, verbosity, json_trace_depth);
+                    prepare_results_for_json(
+                        &mut results,
+                        verbosity,
+                        json_trace_depth,
+                        self.suppress_successful_traces,
+                    );
                     fs::write_json_file(path, &results)?;
                 }
 
@@ -2597,10 +2601,21 @@ impl TestArgs {
         if serialize_json || self.junit {
             let mut results = runner.test_collect(filter)?;
             if serialize_json {
-                prepare_results_for_json(&mut results, verbosity, tracing.trace_depth);
+                prepare_results_for_json(
+                    &mut results,
+                    verbosity,
+                    tracing.trace_depth,
+                    // The debugger reads traces from these results, so `-s` then applies only to
+                    // the printed copy below.
+                    self.suppress_successful_traces && !self.debug,
+                );
             }
             self.emit_symbolic_regressions(&config, &runner.known_contracts, &mut results)?;
-            let rendered = if serialize_json {
+            let rendered = if serialize_json && self.debug && self.suppress_successful_traces {
+                let mut printed = results.clone();
+                prepare_results_for_json(&mut printed, verbosity, None, true);
+                serde_json::to_string(&printed)?
+            } else if serialize_json {
                 serde_json::to_string(&results)?
             } else {
                 junit_xml_report(&results, verbosity).to_string()?
@@ -2773,7 +2788,7 @@ impl TestArgs {
                     // We only display logs at level 2 and above
                     if verbosity >= 2 && show_traces {
                         // We only decode logs from Hardhat and DS-style console events
-                        let console_logs = decode_console_logs(&result.logs);
+                        let console_logs = result.logs.decode();
                         if !console_logs.is_empty() {
                             sh_println!("Logs:")?;
                             for log in console_logs {
@@ -3089,13 +3104,17 @@ fn prepare_results_for_json(
     results: &mut BTreeMap<String, SuiteResult>,
     verbosity: u8,
     trace_depth: Option<usize>,
+    suppress_successful_traces: bool,
 ) {
     let decoder = CallTraceDecoder::new();
     for test_result in results.values_mut().flat_map(|suite| suite.test_results.values_mut()) {
+        if suppress_successful_traces && !test_result.status.is_failure() {
+            test_result.traces = Vec::new();
+        }
         if verbosity >= 2 {
-            test_result.decoded_logs = decode_console_logs(&test_result.logs);
+            test_result.decoded_logs = test_result.logs.decode();
         } else {
-            test_result.logs = Vec::new();
+            test_result.logs = Default::default();
         }
         for (_, arena) in &mut test_result.traces {
             // Discard presentation-only decoding populated by the streaming renderer.
@@ -3808,7 +3827,7 @@ impl JunitOutput {
         Self {
             result_report: test_result.kind.report(),
             logs: (verbosity >= 2 && !test_result.logs.is_empty())
-                .then(|| decode_console_logs(&test_result.logs)),
+                .then(|| test_result.logs.decode()),
         }
     }
 

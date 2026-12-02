@@ -293,8 +293,8 @@ fn test_bind_json_failure_keeps_bindings(prj: _, cmd: _) {
     assert_eq!(std::fs::metadata(&bindings_path).unwrap().modified().unwrap(), modified);
 }
 
-// Stripping imports of existing bindings must not parse files solar can't parse, such as Yul or
-// Solidity for an old compiler: reruns must succeed like the first run.
+// Stripping imports of existing bindings must skip files solar can't parse, such as Yul or
+// Solidity with removed syntax: reruns must succeed like the first run.
 #[forgetest]
 fn test_bind_json_rerun_with_unparsable_sources(prj: _, cmd: _) {
     std::fs::write(prj.root().join("src/Y.yul"), "object \"Y\" { code { sstore(0, 1) } }\n")
@@ -302,8 +302,9 @@ fn test_bind_json_rerun_with_unparsable_sources(prj: _, cmd: _) {
     prj.add_raw_source(
         "Old",
         r#"
-pragma solidity ^0.4.24;
+pragma solidity =0.8.25;
 
+// Mentions JsonBindings.sol, so the rerun's stripping of bindings imports parses this file.
 contract Old {
     function f() public {
         throw;
