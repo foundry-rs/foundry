@@ -1156,7 +1156,7 @@ impl SymExpr {
         Self::from_kind(cx, SymExprKind::BinOp(op, left, right))
     }
 
-    pub(in crate::runtime::expr) fn ordered_commutative_operands(
+    pub(in crate::runtime) fn ordered_commutative_operands(
         left: Self,
         right: Self,
     ) -> (Self, Self) {
