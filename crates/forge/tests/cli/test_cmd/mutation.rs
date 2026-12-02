@@ -2527,3 +2527,39 @@ contract CounterInvariantTest {
     );
     assert_eq!(run(&["--mutation-timeout", "5"]), unbounded);
 }
+
+#[forgetest]
+fn snapshot_mutate_preserves_baseline(prj: _, cmd: _) {
+    prj.add_source(
+        "Counter.sol",
+        r#"
+contract Counter {
+    function inc(uint256 x) public pure returns (uint256) {
+        return x + 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Counter.t.sol",
+        r#"
+import "../src/Counter.sol";
+
+contract CounterTest {
+    function testInc() public {
+        assert(new Counter().inc(1) == 2);
+    }
+}
+"#,
+    );
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"CounterTest:testInc() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    cmd.args(["snapshot", "--mutate", "src/Counter.sol", "--mutation-jobs", "1"]).assert_success();
+    assert_eq!(fs::read(path).unwrap(), baseline);
+
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(["snapshot", "--mutate", "src/Counter.sol", flag]).assert_code(2);
+    }
+}
