@@ -257,8 +257,10 @@ pub struct ScriptArgs {
     /// `--broadcast` saves its transactions unsigned and prints the digest of each. Owners sign
     /// the digests with `cast wallet sign --no-hash <DIGEST>` or with a passkey, and `--resume`
     /// sends the transactions once their approvals reach the threshold. Repeat for each approval,
-    /// in any order. Takes a hex signature, a JSON signature, or a browser WebAuthn assertion, as
-    /// `cast wallet assemble` does; a value naming a file is read from it.
+    /// in any order. An owner who resumes with their own key, such as `--tempo.owner`,
+    /// `--private-key` or a keystore, approves without this option. Takes a hex signature, a JSON
+    /// signature, or a browser WebAuthn assertion, as `cast wallet assemble` does; a value naming
+    /// a file is read from it.
     #[arg(
         long = "tempo.owner-signature",
         value_name = "SIGNATURE",
