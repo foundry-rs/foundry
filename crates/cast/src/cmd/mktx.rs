@@ -238,7 +238,7 @@ impl MakeTxArgs {
         {
             let mut options = tx.tempo.clone();
             if tempo_digest {
-                options.configurable_account_config = None;
+                options.configurable.config = None;
             }
             tempo::ensure_no_configurable_account(
                 &options,

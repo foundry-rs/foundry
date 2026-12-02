@@ -434,7 +434,7 @@ pub enum KeyAuthorizationSubcommand {
     ///
     /// With `--tempo.configurable-account`, the configurable account's owners sign the
     /// authorization (T14, TIP-1111) and it is bound to the account. Its configuration is read
-    /// from the RPC or supplied with `--tempo.config` for a fresh multisig.
+    /// from the RPC or supplied with `--tempo.config` for an unregistered configurable account.
     Sign {
         #[command(flatten)]
         authorization: KeyAuthorizationArgs,

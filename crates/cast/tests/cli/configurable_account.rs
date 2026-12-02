@@ -1160,6 +1160,17 @@ linked (Local)
     assert_data_eq!(send(&t13.http_endpoint(), &keystore), paying);
     assert_eq!(last_receipt(&t13.http_provider()).await["from"], serde_json::json!(owner));
 
+    // `cast wallet sign` signs with the key, offline too.
+    let mut sign = |args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["wallet", "sign", "hello"])
+            .args(args)
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+    };
+    assert_eq!(sign(&keystore), sign(&["--private-key", &key]));
+
     // `call` runs as the account that `send` sends from, and `--eoa` as the key.
     let echo = Address::repeat_byte(0x74);
     // `mstore(0, caller())`, `return(0, 0x20)`.
