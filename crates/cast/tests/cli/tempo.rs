@@ -2,7 +2,7 @@
 
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{AnyNetwork, ReceiptResponse, TransactionBuilder};
-use alloy_primitives::{Address, B256, U256, address, hex, keccak256};
+use alloy_primitives::{Address, B256, U256, address, b256, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionRequest;
 use alloy_serde::WithOtherFields;
@@ -11,9 +11,12 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use anvil::NodeConfig;
 use foundry_cli::utils::parse_json;
-use foundry_common::tempo::NATIVE_BALANCE_PLACEHOLDER;
+use foundry_common::{provider::ProviderBuilder, tempo::NATIVE_BALANCE_PLACEHOLDER};
 use foundry_evm::core::tempo::{ALPHA_USD_ADDRESS, PATH_USD_ADDRESS};
-use foundry_test_utils::{rpc::spawn_rpc_proxy_recording_method, util::OutputExt};
+use foundry_test_utils::{
+    rpc::{next_tempo_testnet_rpc_endpoint, spawn_rpc_proxy_recording_method},
+    util::OutputExt,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IConfigurableAccount,
@@ -1878,8 +1881,9 @@ fn abi_owners(
 /// replays the block up to it, and reproduces the status and gas the node charged: the
 /// transaction that registers the account, its `updateConfig`, and a later transaction that the
 /// updated owners authorize. The last two read the configuration commitment, which the account
-/// extension stores, from the fork. No public Tempo network schedules T14 yet, so the node is a
-/// local Anvil T14 node.
+/// extension stores, from the fork. The node is a local Anvil T14 node so the test controls the
+/// account's owners; `tempo_t14_configurable_account_run_moderato_fork_matches_receipt` replays
+/// transactions that Moderato executed.
 #[casttest]
 async fn tempo_t14_configurable_account_run_fork_replay_matches_node(cmd: _) {
     let (api, handle) =
@@ -2017,6 +2021,48 @@ async fn tempo_t14_configurable_account_run_fork_replay_matches_node(cmd: _) {
 
         cmd.cast_fuse();
         cmd.env("FOUNDRY_HARDFORK", "tempo:T14");
+        let output = cmd
+            .args(["run", &hash.to_string(), "--rpc-url", &rpc])
+            .assert_success()
+            .stdout_eq(str![[r#"
+...
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+        // The snapshot redacts gas, which must match the node's.
+        let stdout = output.get_output().stdout_lossy();
+        let gas = stdout.lines().find_map(|line| line.strip_prefix("Gas used: ")?.parse().ok());
+        assert_eq!(gas, Some(receipt.gas_used), "replayed {hash}:\n{stdout}");
+    }
+}
+
+/// `cast run` replays `0x05` transactions that Moderato executed under T14 with the status and gas
+/// in their receipts, selecting T14 from the block timestamp. Account
+/// `0x800bc40f66919760de7b61c455ea5fa964fbb893` registers with its first transaction, a TIP-20
+/// transfer, and calls `updateConfig` in the next block. Neither is the first transaction of its
+/// block, so replay runs the transactions before it.
+#[casttest]
+async fn tempo_t14_configurable_account_run_moderato_fork_matches_receipt(cmd: _) {
+    let rpc = next_tempo_testnet_rpc_endpoint();
+    let provider = ProviderBuilder::<AnyNetwork>::new(&rpc).build().unwrap();
+    let account = address!("0x800bc40f66919760de7b61c455ea5fa964fbb893");
+    for (hash, nonce) in [
+        (b256!("0x0e72123fb7034cab90afdf5a3e68ed0c10910eb0d5c416156aa254d9706486da"), 0),
+        (b256!("0x9d27c73c01412c1f0619c5389ad5257bdeccaeb2d8219d262bb84e5ab2866061"), 1),
+    ] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status(), "{receipt:?}");
+        assert_eq!(receipt.from, account);
+        assert_ne!(receipt.transaction_index, Some(0));
+        let raw = provider.get_raw_transaction_by_hash(hash).await.unwrap().unwrap();
+        let TempoTxEnvelope::AA(signed) = TempoTxEnvelope::decode_2718_exact(&raw).unwrap() else {
+            panic!("expected a Tempo transaction");
+        };
+        assert!(signed.signature().is_configurable_account());
+        assert_eq!(signed.tx().nonce, nonce);
+
+        cmd.cast_fuse();
         let output = cmd
             .args(["run", &hash.to_string(), "--rpc-url", &rpc])
             .assert_success()
