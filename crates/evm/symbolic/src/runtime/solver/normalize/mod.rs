@@ -657,6 +657,8 @@ pub(super) struct ConstraintContext {
     order_facts: HashMap<SymExpr, Vec<SymExpr>>,
     /// The `(small, large)` pairs of `order_facts` asserted by a strict `<` conjunct.
     strict_order_facts: HashSet<(SymExpr, SymExpr)>,
+    /// The least signed upper bound each word is asserted to have, by a `<s` conjunct.
+    signed_upper_bounds: HashMap<SymExpr, I256>,
 }
 
 #[derive(Clone, Copy)]
@@ -781,6 +783,10 @@ impl ConstraintContext {
         for fact in &context.facts {
             if let Some((value, divisor)) = Self::exact_multiple_fact(fact) {
                 context.exact_multiples.insert((value.clone(), divisor.clone()));
+            }
+            if let Some((value, max)) = signed_upper_bound(fact) {
+                let bound = context.signed_upper_bounds.entry(value.clone()).or_insert(max);
+                *bound = (*bound).min(max);
             }
             let (small, large) = match fact.kind() {
                 SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
@@ -2151,14 +2157,17 @@ impl ConstraintContext {
                 SignedInterval::new(I256::from_raw(mask), I256::MINUS_ONE)
             }
             // A sign extension such as an ABI `int128` selects one of two branches. Bounds recorded
-            // for the selection itself, such as `0 < x`, hold for the selected branch, so clip each
-            // branch by them and join what remains.
+            // for the selection itself, such as `0 < x` or a signed `x <= 0`, hold for the selected
+            // branch, so clip each branch by them and join what remains.
             SymExprKind::Ite(_, a, b) => {
                 let branches = [operand(a, remaining)?, operand(b, remaining)?];
-                let own = self
+                let mut own = self
                     .interval_cached(expr, intervals, remaining)
                     .and_then(SignedInterval::from_unsigned)
                     .unwrap_or(SignedInterval { min: I256::MIN, max: I256::MAX });
+                if let Some(max) = self.signed_upper_bounds.get(expr) {
+                    own.max = own.max.min(*max);
+                }
                 branches
                     .into_iter()
                     .filter_map(|branch| {
@@ -2200,6 +2209,24 @@ fn signed_non_negative_lower_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr
         SymBoolExprKind::Not(value) => match value.kind() {
             SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => {
                 right.as_const().filter(|bound| *bound <= SIGNED_MAX).map(|bound| (left, bound))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `x` and its greatest signed value when `constraint` is `x <s C` or `!(C <s x)` for a
+/// signed constant `C`; normalization already turned `>s` into `<s`.
+fn signed_upper_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr, I256)> {
+    match constraint.kind() {
+        SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => right
+            .as_const()
+            .and_then(|bound| I256::from_raw(bound).checked_sub(I256::ONE))
+            .map(|max| (left, max)),
+        SymBoolExprKind::Not(value) => match value.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => {
+                left.as_const().map(|bound| (right, I256::from_raw(bound)))
             }
             _ => None,
         },

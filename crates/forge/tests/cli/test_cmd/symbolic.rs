@@ -11748,13 +11748,15 @@ contract SymbolicPayoutShare {
 
 // A perpetuals position's profit and loss, `size * (price - lastPrice) / UNIT` in checked `int256`
 // as in Synthetix v3's `Position.getPnl`, stays non-negative for a long when the price rises and
-// non-positive when it falls: signed ranges show the checked multiplication cannot overflow and fix
-// the sign of the price move from the asserted order. Adding it to the margin, `margin + pnl`
-// compares with `margin` as `pnl` compares with zero once the signed sum cannot overflow. A gain or
-// a loss may round to zero, a long loses on a fall and a short on a rise, a non-negative margin
-// plus a non-negative gain can overflow unchecked, and a wider size can overflow, checked or not.
-// Unsigned order fixes the sign of a difference only between non-negative words, not mixed-sign
-// ones.
+// non-positive when it falls, and the reverse for a short: signed ranges show the checked
+// multiplication cannot overflow and fix the sign of the price move from the asserted order. Adding
+// it to the margin, `margin + pnl` compares with `margin` as `pnl` compares with zero once the
+// signed sum cannot overflow. A long's funding `size * fundingDelta / UNIT` at a non-positive rate
+// is non-positive, but not a short's. A gain or a loss may round to zero, a long loses on a fall
+// and a short on a rise, a non-negative margin plus a non-negative gain can overflow unchecked, and
+// a wider size can overflow, checked or not. Unsigned order fixes the sign of a difference only
+// between non-negative words, not mixed-sign ones. A size at most zero, or below one, may still be
+// zero.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_signed_position_pnl");
@@ -11852,6 +11854,36 @@ contract SymbolicSignedPnl {
         assert(pnl(size, lastPrice, price) >= 0);
     }
 
+    function checkShortGainsOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price <= lastPrice);
+        assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function checkShortLosesOnRise(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price >= lastPrice);
+        assert(pnl(size, lastPrice, price) <= 0);
+    }
+
+    function checkFundingNonPositive(int128 size, int128 fundingDelta) public pure {
+        require(size > 0 && fundingDelta <= 0);
+        assert(int256(size) * fundingDelta / UNIT <= 0);
+    }
+
+    function checkShortFundingNonPositive(int128 size, int128 fundingDelta) public pure {
+        require(size < 0 && fundingDelta <= 0);
+        assert(int256(size) * fundingDelta / UNIT <= 0);
+    }
+
+    function checkAtMostZeroIsNegative(int128 size) public pure {
+        require(size <= 0);
+        assert(size < 0);
+    }
+
+    function checkBelowOneIsNegative(int128 size) public pure {
+        require(size < 1);
+        assert(size < 0);
+    }
+
     function scale(int136 size, int128 priceShift) external pure returns (int256) {
         return int256(size) * priceShift;
     }
@@ -11900,6 +11932,9 @@ contract SymbolicSignedPnl {
             "checkLongLosesOnFall(int128,uint128,uint128)",
             "checkMarginGrowsOnRise(uint128,int128,uint128,uint128)",
             "checkMarginShrinksOnFall(uint128,uint64,uint128,uint128)",
+            "checkShortGainsOnFall(int128,uint128,uint128)",
+            "checkShortLosesOnRise(int128,uint128,uint128)",
+            "checkFundingNonPositive(int128,int128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -11915,6 +11950,9 @@ contract SymbolicSignedPnl {
             "checkMarginGrowsOnFall(uint128,int128,uint128,uint128)",
             "checkUncheckedMarginOverflows(int256,int256)",
             "checkShortGainsOnRise(int128,uint128,uint128)",
+            "checkShortFundingNonPositive(int128,int128)",
+            "checkAtMostZeroIsNegative(int128)",
+            "checkBelowOneIsNegative(int128)",
             "checkUncheckedFullSize(int256,uint128,uint128)",
             "checkCheckedWideSizeOverflows(int136,int128)",
             "checkMixedSignShiftAtMostZero(uint128,int128)",
@@ -15317,6 +15355,91 @@ contract SymbolicFeeFromAccruedInterest {
             "checkFeeBaseStrict(uint128,uint128,uint64)",
             "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
             "checkWrappedTotal(uint256,uint128,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
+// Liquity's `StabilityPool._computeRewardsPerUnitStaked` carries the rounding error
+// `numerator - perUnit * totalDeposits` with `perUnit = numerator / totalDeposits`. That error is
+// the remainder `numerator % totalDeposits`, so it stays below the deposits without the solver. A
+// bound one lower fails, and so does the error against a different divisor or dividend.
+#[forgetest_init]
+fn symbolic_proves_division_remainder_error(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_division_remainder_error");
+    prj.add_test(
+        "SymbolicDivisionRemainderError.t.sol",
+        r#"
+contract SymbolicDivisionRemainderError {
+    function checkCollError(uint128 coll, uint128 lastErr, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits);
+        uint256 numerator = uint256(coll) * 1e18 + lastErr;
+        uint256 perUnit = numerator / totalDeposits;
+        assert(numerator - perUnit * totalDeposits < totalDeposits);
+    }
+
+    function checkCollErrorStrict(uint128 coll, uint128 lastErr, uint128 totalDeposits)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && lastErr < totalDeposits);
+        uint256 numerator = uint256(coll) * 1e18 + lastErr;
+        uint256 perUnit = numerator / totalDeposits;
+        assert(numerator - perUnit * totalDeposits + 1 < totalDeposits);
+    }
+
+    function checkOtherDivisor(uint128 coll, uint128 totalDeposits, uint128 other) public pure {
+        require(totalDeposits != 0 && other != 0);
+        uint256 numerator = uint256(coll) * 1e18;
+        uint256 perUnit = numerator / other;
+        assert(numerator - perUnit * totalDeposits < totalDeposits);
+    }
+
+    function checkOtherDividend(uint128 x, uint128 y, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0);
+        uint256 error;
+        unchecked {
+            error = uint256(x) - uint256(y) / totalDeposits * totalDeposits;
+        }
+        assert(error < totalDeposits);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicDivisionRemainderError",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkCollError(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkCollErrorStrict(uint128,uint128,uint128)",
+            "checkOtherDividend(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(

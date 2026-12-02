@@ -319,6 +319,203 @@ contract KeepAll {
     assert!(out.contains("Not equivalent"), "{out}");
 }
 
+// Fixing the caller and then reaching a CALL-family opcode on one side only must not make the
+// two sides compare different caller accounts.
+#[forgetest]
+fn equivalence_fixed_caller_with_call_on_one_side(prj: _, cmd: _) {
+    skip_unless_z3!("equivalence_fixed_caller_with_call_on_one_side");
+    prj.add_source(
+        "Gated.sol",
+        r#"
+contract GatedCall {
+    function f() external {
+        require(msg.sender == address(0xB0B));
+        assembly {
+            pop(staticcall(gas(), 0x4, 0, 0, 0, 0))
+            sstore(0, caller())
+        }
+    }
+}
+
+contract Gated {
+    function f() external {
+        require(msg.sender == address(0xB0B));
+        assembly {
+            sstore(0, 0xB0B)
+        }
+    }
+}
+
+contract GatedOther {
+    function f() external {
+        require(msg.sender == address(0xB0B));
+        assembly {
+            sstore(0, 0xB0C)
+        }
+    }
+}
+"#,
+    );
+    let gated_call = deployed_bytecode(&mut cmd, "GatedCall");
+    let gated = deployed_bytecode(&mut cmd, "Gated");
+    let gated_other = deployed_bytecode(&mut cmd, "GatedOther");
+
+    let out = cmd
+        .forge_fuse()
+        .args(["equivalence", "--code-a", &gated_call, "--code-b", &gated, "--sig", "f()"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+
+    let out = cmd
+        .forge_fuse()
+        .args(["equivalence", "--code-a", &gated_call, "--code-b", &gated_other, "--sig", "f()"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+}
+
+// A replayed counterexample keeps the sender's modeled balance when the caller is settled, and
+// paths that both revert compare only their revert data.
+#[forgetest]
+fn equivalence_fixed_caller_replays_balance_and_reverts(prj: _, cmd: _) {
+    skip_unless_z3!("equivalence_fixed_caller_replays_balance_and_reverts");
+    prj.add_source(
+        "Fallbacks.sol",
+        r#"
+contract BalanceGated {
+    fallback() external payable {
+        if (tx.origin == msg.sender && msg.sender.balance > 10 && msg.sender == address(0xB0B)) {
+            assembly {
+                mstore(0, 1)
+                return(0, 32)
+            }
+        }
+    }
+}
+
+contract Silent {
+    fallback() external payable {}
+}
+"#,
+    );
+    let gated = deployed_bytecode(&mut cmd, "BalanceGated");
+    let silent = deployed_bytecode(&mut cmd, "Silent");
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &gated,
+            "--code-b",
+            &silent,
+            "--value",
+            "1",
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+
+    // Reads 0xB0B's balance, branches on `caller() == 0xB0B`, and reverts empty either way.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b315033610b0b146010575f5ffd5b5f5ffd",
+            "--code-b",
+            "0x5f5ffd",
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+
+    // Only A succeeds, self-destructing to 0xB0B when it holds a balance and is the caller, so
+    // replay must keep 0xB0B's modeled balance.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b31151533610b0b1416323314166016575f5ffd5b610b0bff",
+            "--code-b",
+            "0x5f5ffd",
+            "--calldata-lengths",
+            "0",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+
+    // A reads 0xB0B's balance, then returns 0x01 when 0xB0B is the caller; B returns nothing.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b315033610b0b14600e57005b60015f5360015ff3",
+            "--code-b",
+            "0x00",
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+
+    // A fixes the caller to the default sender, whose balance the call value already changed,
+    // and stops either way.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x33731804c8ab1f12e6bbf3894d4083f33e07309d1f3814601b57005b00",
+            "--code-b",
+            "0x00",
+            "--calldata-lengths",
+            "0",
+            "--value",
+            "1",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+
+    // Both succeed without a call value; only A self-destructs to 0xB0B when it is the caller
+    // and holds a balance, so replay must keep 0xB0B's modeled balance.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b31151533610b0b141632331416601457005b610b0bff",
+            "--code-b",
+            "0x00",
+            "--calldata-lengths",
+            "0",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+}
+
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,
 // then revert with the call's return data.
 fn static_call_then_revert(size: &str) -> String {
