@@ -995,7 +995,7 @@ impl PathState {
     }
 
     pub(crate) fn balance(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -1069,6 +1069,12 @@ impl PathState {
                 ));
             }
             let account = word_to_address(value);
+            // The word names its own representative, a real account such as the default sender,
+            // so the state written on it is already where it belongs.
+            if account == representative {
+                self.world.settle_symbolic_address(&word, representative, Some(representative));
+                continue;
+            }
             let persistent = self.persistent_accounts.contains(&representative);
             let to = if !persistent && !self.world.alias_holds_state(&word) {
                 None
@@ -1078,7 +1084,7 @@ impl PathState {
             {
                 // The guarded writes, which set balances and storage, reached the account.
                 None
-            } else if self.world.knows_account(executor, account)
+            } else if self.world.knows_account(executor, account, representative)
                 || self.persistent_accounts.contains(&account)
             {
                 return Err(SymbolicError::Unsupported(
@@ -2374,6 +2380,13 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose code was written during the run; `code_cache` also holds backend reads.
     written_code: HashSet<Address>,
     nonces: HashMap<Address, u64>,
+    /// Accounts whose balance, nonce, storage, or persistence the run read, recorded where the
+    /// world answers each query, so every opcode and cheatcode observation is covered. State
+    /// written later through an alias of the account would change these answers.
+    state_reads: HashSet<Address>,
+    /// Accounts whose code was ever written during the run, which a snapshot restore does not
+    /// clear, since a read made while the code was in place may still be held in a local.
+    code_write_history: HashSet<Address>,
     existing_accounts: HashSet<Address>,
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
@@ -2483,6 +2496,7 @@ impl SymbolicWorld {
         key: SymExpr,
         concrete_key: Option<U256>,
     ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
         let base = self.storage_base(cx, executor, address, &key, concrete_key)?;
         let read_key = concrete_key.map(|key| SymExpr::constant(cx, key)).unwrap_or(key);
         Ok(StorageWrite::select_from(cx, &self.storage, address, read_key, base))
@@ -2808,6 +2822,12 @@ impl SymbolicWorld {
             || self.arbitrary_storage_accounts.contains_key(&representative)
     }
 
+    pub(crate) fn record_state_read(&mut self, address: Address) {
+        if !self.state_reads.contains(&address) {
+            Arc::make_mut(&mut self.state).state_reads.insert(address);
+        }
+    }
+
     pub(crate) fn has_written_code(&self, address: Address) -> bool {
         self.written_code.contains(&address)
     }
@@ -2844,10 +2864,26 @@ impl SymbolicWorld {
             .is_some_and(|guarded| guarded.contains_key(&address))
     }
 
-    /// Returns whether the run knows `address` or wrote state to it.
-    pub(crate) fn knows_account(&self, executor: &ExecutorView<'_>, address: Address) -> bool {
-        self.representative_holds_state(address)
-            || self.concrete_alias_candidates(executor).contains(&address)
+    /// Returns whether the run knows `address`, wrote state to it, or read state of it that the
+    /// state written on `representative` would change. A backend read that found no code there
+    /// only saw its code, so it conflicts only with code written on `representative`.
+    pub(crate) fn knows_account(
+        &self,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        representative: Address,
+    ) -> bool {
+        if self.representative_holds_state(address) || self.state_reads.contains(&address) {
+            return true;
+        }
+        if self.code_cache.get(&address).is_some_and(|code| code.is_empty())
+            && !self.existing_accounts.contains(&address)
+            && !executor.account_addresses.contains(&address)
+            && address != CHEATCODE_ADDRESS
+        {
+            return self.code_write_history.contains(&representative);
+        }
+        self.concrete_alias_candidates(executor).contains(&address)
     }
 
     /// Ends the alias of the word `expr`, which the path fixed to an account: the state written
@@ -3033,7 +3069,11 @@ impl SymbolicWorld {
         let snapshot = self.snapshots.get(&id)?;
         let current = std::mem::replace(&mut self.state, Arc::clone(&snapshot.state));
         let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
+        // Reverting state does not undo what the run observed.
         self.keep_concrete_slot_symbols_from(&current);
+        let state = Arc::make_mut(&mut self.state);
+        state.state_reads.extend(&current.state_reads);
+        state.code_write_history.extend(&current.code_write_history);
         Some(restored)
     }
 
@@ -3322,6 +3362,8 @@ impl SymbolicWorld {
         }
         self.keep_concrete_slot_symbols_from(&other.state);
         let state = Arc::make_mut(&mut self.state);
+        state.state_reads.extend(&other.state_reads);
+        state.code_write_history.extend(&other.code_write_history);
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);
         }
@@ -3346,11 +3388,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn balance_word_for_address(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(SymExpr::zero(cx));
         }
@@ -3416,10 +3459,11 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn nonce(
-        &self,
+        &mut self,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<u64, SymbolicError> {
+        self.record_state_read(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(self.nonces.get(&address).copied().unwrap_or_default());
         }
@@ -3486,6 +3530,7 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.code_cache.insert(address, code);
         state.written_code.insert(address);
+        state.code_write_history.insert(address);
         state.existing_accounts.insert(address);
         state.destroyed_accounts.remove(&address);
     }

@@ -58,3 +58,7 @@ pub(crate) const FALLBACK_MODEL_MAX_VARS: usize = 5;
 pub(crate) const FALLBACK_MODEL_MAX_CANDIDATES_PER_VAR: usize = 24;
 pub(crate) const FALLBACK_MODEL_MAX_ASSIGNMENTS: usize =
     FALLBACK_MODEL_MAX_CANDIDATES_PER_VAR * FALLBACK_MODEL_MAX_CANDIDATES_PER_VAR;
+/// Word nodes the single-variable candidate sweep may evaluate, counting each candidate as the
+/// size of the constraints, so a large constraint without a witness falls through to the solver.
+/// A truncated miss over hard arithmetic may defer the branch, as a multi-variable path does.
+pub(crate) const FALLBACK_SINGLE_VAR_MAX_NODE_EVALS: usize = 1 << 22;

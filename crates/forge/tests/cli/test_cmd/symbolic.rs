@@ -13394,7 +13394,9 @@ contract SymbolicFeeOnRemainder {
 // reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
 // The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
 // product fits; Solmate's says nothing of another product sharing one factor.
-// Products by a power of two, built as shifts, order as products.
+// Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
+// power of two, built as right shifts, but not right shifts of a product that wraps or by
+// different amounts.
 // Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
 // still wraps.
 #[forgetest_init]
@@ -13917,6 +13919,28 @@ contract FullPrecisionMulDivTest {
         );
     }
 
+    function proveSoladyMulDivPow2DenominatorMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 96) <= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
+    }
+
+    function proveSoladyMulDivPow2DenominatorAntitone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 96) >= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
+    }
+
+    function proveWrappingProductShiftMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        unchecked {
+            assert((x1 * y) >> 96 <= (x2 * y) >> 96);
+        }
+    }
+
+    function proveSoladyMulDivUnevenPow2DenominatorMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 95) <= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
+    }
+
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
         (uint256 zdHi, uint256 zdLo) = mul512(z, d);
         (uint256 xyHi, uint256 xyLo) = mul512(x, y);
@@ -13998,6 +14022,7 @@ contract FullPrecisionMulDivTest {
             ("proveOzConstantIdentityFloor", "uint256"),
             ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
             ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
+            ("proveSoladyMulDivPow2DenominatorMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -14034,6 +14059,9 @@ contract FullPrecisionMulDivTest {
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyMulDivPow2DenominatorAntitone", "uint256,uint256,uint256"),
+            ("proveWrappingProductShiftMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyMulDivUnevenPow2DenominatorMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
@@ -15289,6 +15317,91 @@ contract SymbolicFeeFromAccruedInterest {
             "checkFeeBaseStrict(uint128,uint128,uint64)",
             "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
             "checkWrappedTotal(uint256,uint128,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
+// Liquity's `StabilityPool._computeRewardsPerUnitStaked` carries the rounding error
+// `numerator - perUnit * totalDeposits` with `perUnit = numerator / totalDeposits`. That error is
+// the remainder `numerator % totalDeposits`, so it stays below the deposits without the solver. A
+// bound one lower fails, and so does the error against a different divisor or dividend.
+#[forgetest_init]
+fn symbolic_proves_division_remainder_error(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_division_remainder_error");
+    prj.add_test(
+        "SymbolicDivisionRemainderError.t.sol",
+        r#"
+contract SymbolicDivisionRemainderError {
+    function checkCollError(uint128 coll, uint128 lastErr, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits);
+        uint256 numerator = uint256(coll) * 1e18 + lastErr;
+        uint256 perUnit = numerator / totalDeposits;
+        assert(numerator - perUnit * totalDeposits < totalDeposits);
+    }
+
+    function checkCollErrorStrict(uint128 coll, uint128 lastErr, uint128 totalDeposits)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && lastErr < totalDeposits);
+        uint256 numerator = uint256(coll) * 1e18 + lastErr;
+        uint256 perUnit = numerator / totalDeposits;
+        assert(numerator - perUnit * totalDeposits + 1 < totalDeposits);
+    }
+
+    function checkOtherDivisor(uint128 coll, uint128 totalDeposits, uint128 other) public pure {
+        require(totalDeposits != 0 && other != 0);
+        uint256 numerator = uint256(coll) * 1e18;
+        uint256 perUnit = numerator / other;
+        assert(numerator - perUnit * totalDeposits < totalDeposits);
+    }
+
+    function checkOtherDividend(uint128 x, uint128 y, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0);
+        uint256 error;
+        unchecked {
+            error = uint256(x) - uint256(y) / totalDeposits * totalDeposits;
+        }
+        assert(error < totalDeposits);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicDivisionRemainderError",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkCollError(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkCollErrorStrict(uint128,uint128,uint128)",
+            "checkOtherDividend(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
