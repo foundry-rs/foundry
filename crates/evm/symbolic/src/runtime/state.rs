@@ -2406,7 +2406,7 @@ pub(crate) struct SymbolicWorldState {
     /// Symbols that links tied to other reads of their slot.
     linked_symbols: HashSet<Symbol>,
     /// Symbols that links in reverted code tied together. A stored slot no longer reads what
-    /// those reads drew, so its reads use other symbols.
+    /// those reads drew, so its reads use other symbols, until a later read saves it again.
     reverted_linked_symbols: HashSet<Symbol>,
     /// First symbols kept from reverted code that no read since saved, as Forge saves the value
     /// a read draws, so a stored slot may no longer read them.
@@ -3176,6 +3176,17 @@ impl SymbolicWorld {
                 let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
                 if self.unsaved_first_symbols.contains(&first) {
                     Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
+                }
+                // This read saves that value again, so a later `vm.store` mark reads it too. Copies
+                // share their source's symbols but save per account, so they keep the marks.
+                if (self.reverted_linked_symbols.contains(&first)
+                    || self.reverted_linked_symbols.contains(&symbol))
+                    && copied_source.is_none()
+                    && !self.arbitrary_storage_copies.values().any(|source| *source == address)
+                {
+                    let state = Arc::make_mut(&mut self.state);
+                    state.reverted_linked_symbols.remove(&first);
+                    state.reverted_linked_symbols.remove(&symbol);
                 }
                 if first != symbol {
                     let own = SymExpr::get_var(cx, symbol);
