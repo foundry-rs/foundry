@@ -411,6 +411,15 @@ impl PathState {
         })
     }
 
+    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
+    pub(crate) fn link_slot_symbols(&mut self) {
+        for link in self.world.take_slot_symbol_links() {
+            if !self.constraints.contains(&link) {
+                self.constraints.push(link);
+            }
+        }
+    }
+
     pub(crate) fn constrained_expr_value(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
         if let Some(value) = expr.eval() {
             return Some(value);
@@ -2412,6 +2421,9 @@ pub(crate) struct SymbolicWorld {
     state: Arc<SymbolicWorldState>,
     snapshots: HashMap<U256, SymbolicSnapshot>,
     next_snapshot_id: u64,
+    /// Equalities between the value a read at a fixed symbolic key draws and the first value of
+    /// its slot, for the path to add to its constraints.
+    slot_symbol_links: Vec<SymBoolExpr>,
 }
 
 impl SymbolicWorldState {
@@ -3125,7 +3137,16 @@ impl SymbolicWorld {
         };
         let mut symbol = symbolic_storage_symbol(cx, symbol_address, key);
         if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
-            symbol = self.concrete_slot_symbol(symbol_address, slot, symbol);
+            let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
+            if key.as_const().is_some() {
+                symbol = first;
+            } else if first != symbol {
+                // An earlier read at this key term, made before the path fixed it, drew this
+                // key's own value, so keep it and equate it with the slot's first value.
+                let own = SymExpr::get_var(cx, symbol);
+                let first = SymExpr::get_var(cx, first);
+                self.slot_symbol_links.push(SymBoolExpr::eq(cx, own, first));
+            }
             if self.arbitrary_storage_all || has_arbitrary_storage {
                 self.record_replay_storage_slot(symbol, address, slot);
             }
@@ -3156,10 +3177,20 @@ impl SymbolicWorld {
         symbol
     }
 
+    /// Returns the equalities that reads at fixed symbolic keys made since the last call.
+    pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
+        std::mem::take(&mut self.slot_symbol_links)
+    }
+
     /// Adds the first concrete slot reads of `other` that this state lacks. A revert does not
     /// change the storage they read, so a slot read again after it keeps its symbol.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
-        if other.concrete_slot_symbols.len() == self.concrete_slot_symbols.len() {
+        // A settled alias moves or drops slots, so an equal count does not mean the same slots.
+        if other
+            .concrete_slot_symbols
+            .keys()
+            .all(|slot| self.concrete_slot_symbols.contains_key(slot))
+        {
             return;
         }
         let state = Arc::make_mut(&mut self.state);

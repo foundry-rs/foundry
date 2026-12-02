@@ -1950,6 +1950,7 @@ impl SymbolicExecutor {
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                state.link_slot_symbols();
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
             getNonce_0Call::SELECTOR => {

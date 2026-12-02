@@ -2458,7 +2458,8 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // Once the path fixes a symbolic key, its read uses the concrete slot, and two key terms can
 // fix to one slot: the address word a getter hashes as is and the masked word of a pranked
 // `msg.sender`. Both must read the same arbitrary value, also after a reverted call or
-// `vm.revertToState`, while a wrong balance claim still replays as a counterexample.
+// `vm.revertToState`, also when an address alias settled in between, and so must a read made
+// before the path fixed the key, while a wrong balance claim still replays as a counterexample.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_arbitrary_storage_fixed_keys_read_one_slot");
@@ -2468,7 +2469,10 @@ fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
         r#"
 interface Vm {
     function assume(bool condition) external pure;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function makePersistent(address account) external;
     function prank(address sender) external;
+    function revokePersistent(address account) external;
     function setArbitraryStorage(address target) external;
     function snapshotState() external returns (uint256);
     function revertToState(uint256 id) external returns (bool);
@@ -2551,6 +2555,29 @@ contract SymbolicFixedKeys {
         vm.revertToState(id);
         assert(balances.balanceOfWord(account) == seen);
     }
+
+    // Reading through the alias of `other` before the snapshot and dropping it once the path
+    // fixes `other` leaves as many first slot reads as the snapshot has, but not the same ones.
+    /// forge-config: default.symbolic.storage_layout = "generic"
+    function checkFixedKeyAfterSettledRevertToState(address other, uint256 account) public {
+        vm.makePersistent(other);
+        vm.revokePersistent(other);
+        vm.load(other, bytes32(0));
+        uint256 id = vm.snapshotState();
+        if (other != address(0xCA201)) return;
+        fixAccount(account);
+        uint256 seen = balances.balanceOfWord(account);
+        vm.revertToState(id);
+        assert(balances.balanceOf(address(uint160(account))) == seen);
+    }
+
+    function checkReadBeforeFixedKey(uint256 account) public view {
+        uint256 before = balances.balanceOfWord(account);
+        fixAccount(account);
+        balances.balanceOf(address(this));
+        balances.balanceOf(address(balances));
+        assert(balances.balanceOfWord(account) == before);
+    }
 }
 "#,
     );
@@ -2559,12 +2586,14 @@ contract SymbolicFixedKeys {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
+Ran 6 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
 [PASS] checkFixedKeyAfterRevertToState(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterRevertedCall(uint256) ([METRICS])
+[PASS] checkFixedKeyAfterSettledRevertToState(address,uint256) ([METRICS])
 [PASS] checkFixedSenderKey(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedSenderKeyWrong(uint256,uint256) ([METRICS])
-Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkReadBeforeFixedKey(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
