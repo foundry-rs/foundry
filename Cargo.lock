@@ -5937,8 +5937,6 @@ dependencies = [
  "toml_edit",
  "tower-http 0.7.1",
  "tracing",
- "unicase",
- "unicode-normalization",
  "url",
  "watchexec",
  "watchexec-events",

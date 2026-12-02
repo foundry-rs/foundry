@@ -82,21 +82,18 @@ use foundry_evm::{
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
-use path_slash::PathExt;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc::channel},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use unicase::UniCase;
-use unicode_normalization::UnicodeNormalization;
 use yansi::Paint;
 
 #[cfg(feature = "base")]
@@ -3575,28 +3572,28 @@ fn matching_fuzz_replay_targets(
 /// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
 fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
     let mut groups = BTreeMap::new();
-    let mut spellings = BTreeMap::<_, Vec<(PathBuf, String)>>::new();
+    let mut probes = BTreeMap::new();
     for (pass_index, pass) in passes.into_iter().enumerate() {
         for (group, snapshots) in pass {
             let SnapshotDestination { id, prefix, tail, dangling } =
                 snapshot_destination(dir.join(format!("{group}.json")))?;
-            // Only the missing suffix needs a spelling comparison on the destination filesystem.
-            let key = (id, UniCase::new(tail.to_slash_lossy().nfd().collect::<String>()));
-            let candidates = spellings.entry(key).or_default();
-            let first_group = 'resolve: {
-                for (previous_tail, candidate) in candidates.iter() {
-                    if *previous_tail == tail
-                        || same_snapshot_spelling(&prefix, previous_tail, &tail)?
-                    {
-                        break 'resolve candidate.clone();
-                    }
-                }
-                candidates.push((tail, group.clone()));
-                group.clone()
+            let id = if tail.as_os_str().is_empty() {
+                id
+            } else {
+                // Mirror missing paths in one private directory per existing parent. The filesystem
+                // gives equivalent spellings the same file ID before any baseline is written.
+                let probe = match probes.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(TempDir::new_in(prefix)?),
+                };
+                let marker = probe.path().join(tail);
+                fs::create_dir_all(marker.parent().unwrap())?;
+                fs::write(&marker, [])?;
+                get_file_id(marker)?
             };
-            let (writer, records) = groups
-                .entry(first_group.clone())
-                .or_insert_with(|| (None, Vec::<(usize, BTreeMap<String, String>)>::new()));
+            let (first_group, writer, records) = groups.entry(id).or_insert_with(|| {
+                (group.clone(), None, Vec::<(usize, BTreeMap<String, String>)>::new())
+            });
             // A directly named target can create its missing parent directories on first write.
             if writer.is_none() && !dangling {
                 *writer = Some(group);
@@ -3619,7 +3616,7 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
         }
     }
     let mut snapshots = GasSnapshots::new();
-    for (first, (writer, records)) in groups {
+    for (first, writer, records) in groups.into_values() {
         // When every spelling goes through a dangling link, create its in-root target parent
         // only after all passes have agreed. Write through the declared group as usual.
         if writer.is_none() {
@@ -3673,17 +3670,6 @@ fn snapshot_destination(mut path: PathBuf) -> Result<SnapshotDestination> {
             Err(err) => return Err(err.into()),
         }
     }
-}
-
-/// Checks whether two missing suffixes name the same file in their shared directory.
-fn same_snapshot_spelling(dir: &Path, first: &Path, second: &Path) -> Result<bool> {
-    // When the baseline is missing, try the two spellings in a private directory on the
-    // destination filesystem. Leave the real snapshot paths untouched until every check passes.
-    let probe = TempDir::new_in(dir)?;
-    let marker = probe.path().join(first);
-    fs::create_dir_all(marker.parent().unwrap())?;
-    fs::write(marker, [])?;
-    Ok(probe.path().join(second).try_exists()?)
 }
 
 /// Merges `other` into `base` by extending suite results.

@@ -108,8 +108,6 @@ soldeer-core.workspace = true
 file-id = "0.2"
 quick-junit = "0.7.0"
 tempfile.workspace = true
-unicase = "2"
-unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

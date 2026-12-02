@@ -3263,6 +3263,8 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
     for (first, second) in [
         ("Shared", "shared"),
         ("Café", "Cafe\u{301}"),
+        // HFS+ ignores the zero-width non-joiner when comparing filenames.
+        ("Gas", "Gas\u{200c}"),
         ("Pool", "Linked"),
         #[cfg(unix)]
         ("core/Pool", "alias/Pool"),
