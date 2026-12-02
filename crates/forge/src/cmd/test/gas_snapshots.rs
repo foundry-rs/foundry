@@ -1,6 +1,6 @@
 //! Comparison and persistence of gas snapshot groups produced by Forge tests.
 
-use super::{ProjectPathsAwareFilter, TestArgs};
+use super::{ProjectPathsAwareFilter, TestArgs, TestOutcome};
 use eyre::{Context, Result, bail};
 use foundry_common::fs;
 use foundry_config::Config;
@@ -25,8 +25,20 @@ impl TestArgs {
         &self,
         config: &Config,
         filter: &ProjectPathsAwareFilter,
-        groups: BTreeMap<String, Snapshots>,
+        outcome: &TestOutcome,
     ) -> Result<()> {
+        let mut groups = BTreeMap::<String, Snapshots>::new();
+        for (_, result) in outcome.tests() {
+            for (group, snapshots) in &result.gas_snapshots {
+                groups
+                    .entry(group.clone())
+                    .or_default()
+                    .extend(snapshots.iter().map(|(key, value)| (key.clone(), value.clone())));
+            }
+        }
+        if groups.is_empty() {
+            return Ok(());
+        }
         let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
         let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
         let dir = &config.snapshots;
@@ -58,7 +70,8 @@ impl TestArgs {
             let filtered = !filter.is_empty()
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
-                || filter.has_selection_override;
+                || filter.has_selection_override
+                || (self.fail_fast && outcome.failures().next().is_some());
             for (group, snapshots) in groups {
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
@@ -189,7 +202,10 @@ fn persist_with_lock(temp: NamedTempFile, path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::test::FilterArgs;
+    use crate::{
+        cmd::test::FilterArgs,
+        result::{SuiteResult, TestResult},
+    };
     use std::{
         fs::TryLockError,
         thread,
@@ -219,15 +235,24 @@ mod tests {
             gas_snapshot_emit: Some(false),
             ..Default::default()
         };
-        let groups =
-            BTreeMap::from([("Core".into(), Snapshots::from([("value".into(), "2".into())]))]);
-        args.check_and_write_gas_snapshots(&config, &filter, groups.clone()).unwrap();
+        let result = TestResult {
+            gas_snapshots: BTreeMap::from([(
+                "Core".into(),
+                Snapshots::from([("value".into(), "2".into())]),
+            )]),
+            ..Default::default()
+        };
+        let suite =
+            SuiteResult::new(Duration::ZERO, BTreeMap::from([("test".into(), result)]), vec![]);
+        let outcome =
+            TestOutcome::new(None, BTreeMap::from([("suite".into(), suite)]), false, None);
+        args.check_and_write_gas_snapshots(&config, &filter, &outcome).unwrap();
         assert!(!config.snapshots.exists());
 
         fs::create_dir_all(&config.snapshots).unwrap();
         let path = config.snapshots.join("Core.json");
         fs::write(&path, r#"{"value":"2"}"#).unwrap();
-        args.check_and_write_gas_snapshots(&config, &filter, groups.clone()).unwrap();
+        args.check_and_write_gas_snapshots(&config, &filter, &outcome).unwrap();
         assert_eq!(std::fs::read_dir(&config.snapshots).unwrap().count(), 1);
 
         thread::scope(|scope| {
@@ -237,7 +262,7 @@ mod tests {
             let group = File::open(&path).unwrap();
             group.lock().unwrap();
             let checker =
-                scope.spawn(|| args.check_and_write_gas_snapshots(&config, &filter, groups));
+                scope.spawn(|| args.check_and_write_gas_snapshots(&config, &filter, &outcome));
             let start = Instant::now();
             let excluded = loop {
                 match writer.try_lock_shared() {

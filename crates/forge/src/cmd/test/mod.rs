@@ -2108,6 +2108,7 @@ impl TestArgs {
                     merge_outcomes(&mut outcome, pass_outcome);
                 }
                 if is_multi_pass {
+                    self.check_and_write_gas_snapshots(&config_for_mutation, &filter, &outcome)?;
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
                 }
@@ -2595,6 +2596,8 @@ impl TestArgs {
             runner.decode_internal = InternalTraceMode::Full;
         }
 
+        let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
+
         // Run tests in a non-streaming fashion and collect results for serialization.
         let serialize_json =
             self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
@@ -2622,25 +2625,16 @@ impl TestArgs {
             };
             sh_println!("{rendered}")?;
 
-            let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
-            for result in results.values().flat_map(|suite| suite.test_results.values()) {
-                for (group, new_snapshots) in &result.gas_snapshots {
-                    gas_snapshots
-                        .entry(group.clone())
-                        .or_default()
-                        .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-            }
-            if !gas_snapshots.is_empty() {
-                self.check_and_write_gas_snapshots(&config, filter, gas_snapshots)?;
-            }
-
-            return Ok(TestOutcome::new(
+            let outcome = TestOutcome::new(
                 Some(runner.known_contracts),
                 results,
                 self.allow_failure,
                 fuzz_seed,
-            ));
+            );
+            if !is_multi_pass {
+                self.check_and_write_gas_snapshots(&config, filter, &outcome)?;
+            }
+            return Ok(outcome);
         }
 
         let remote_chain = runner
@@ -2652,10 +2646,6 @@ impl TestArgs {
         let known_contracts = runner.known_contracts.clone();
         let libraries = runner.libraries.clone();
 
-        // Capture multi-pass state before moving `runner` into the spawn task.
-        // In multi-pass mode the per-pass summary is suppressed; the merged summary is
-        // printed once by the caller after all passes complete.
-        let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
         let resolved_hardfork = runner.tcfg.hardfork;
         let networks = runner.tcfg.evm_opts.networks;
         let extra_cheatcode_addresses = runner.tcfg.executor_builder.extra_cheatcode_addresses();
@@ -2708,8 +2698,6 @@ impl TestArgs {
                 extra_cheatcode_addresses.iter().copied(),
             )
         });
-
-        let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
 
         let mut outcome = TestOutcome::empty(None, self.allow_failure);
         outcome.fuzz_seed = fuzz_seed;
@@ -2908,14 +2896,6 @@ impl TestArgs {
                 }
                 // Clear memory.
                 result.gas_report_traces = Default::default();
-
-                // Collect and merge gas snapshots.
-                for (group, new_snapshots) in &result.gas_snapshots {
-                    gas_snapshots
-                        .entry(group.clone())
-                        .or_default()
-                        .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
             }
 
             // Print suite summary.
@@ -2932,9 +2912,8 @@ impl TestArgs {
             }
         }
 
-        // Check and write snapshots once all suites are in, since a group can span several suites.
-        if !gas_snapshots.is_empty() {
-            self.check_and_write_gas_snapshots(&config, filter, gas_snapshots)?;
+        if !is_multi_pass {
+            self.check_and_write_gas_snapshots(&config, filter, &outcome)?;
         }
 
         let regressions =
