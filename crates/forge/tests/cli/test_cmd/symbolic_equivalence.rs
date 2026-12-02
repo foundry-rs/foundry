@@ -2,6 +2,7 @@
 
 use crate::skip_unless_z3;
 use foundry_compilers::artifacts::EvmVersion;
+use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{forgetest, str, util::OutputExt};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
@@ -483,4 +484,14 @@ Explored [..]
         .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x5b602a60005530ff"])
         .args(args)
         .assert_success();
+    // A hardfork of another family can't run here, rather than falling back to `evm_version`.
+    prj.update_config(|config| config.hardfork = Some(TempoHardfork::T3.into()));
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x30ff"])
+        .args(args)
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
+
+"#]]);
 }

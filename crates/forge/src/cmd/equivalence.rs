@@ -10,7 +10,7 @@ use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
 use foundry_common::{sh_println, shell};
-use foundry_config::{Config, SymbolicStorageLayout};
+use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
     constants::{CALLER, TEST_CONTRACT_ADDRESS},
@@ -128,6 +128,16 @@ impl EquivalenceArgs {
         };
         symbolic.max_calldata_bytes = symbolic.max_calldata_bytes.max(self.max_calldata as u32);
 
+        // The check runs on the Ethereum executor, which would silently replace another family's
+        // hardfork with `evm_version`.
+        if let Some(hardfork) = config.hardfork
+            && !matches!(hardfork, FoundryHardfork::Ethereum(_))
+        {
+            bail!(
+                "forge equivalence only supports Ethereum hardforks, not `{}`",
+                String::from(hardfork)
+            );
+        }
         let evm_opts = Config::figment().extract::<EvmOpts>()?;
         let (mut evm_env, tx_env, fork_context) =
             evm_opts.env_with_fork_context::<EthEvmNetwork>().await?;
