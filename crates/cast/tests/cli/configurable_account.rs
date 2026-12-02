@@ -1182,6 +1182,23 @@ linked (Local)
         "Error: --tempo.configurable-account {account} does not match the sender {owner}\n"
     ));
 
+    // Neither an access key nor `--curl`, which stops at the account lookup, can run as it.
+    let chain = provider.get_chain_id().await.unwrap().to_string();
+    let account_arg = account.to_string();
+    for (command, args) in [
+        ("call", &["--tempo.access-key", &key, "--tempo.root-account", &owner_arg][..]),
+        ("access-list", &["--curl", "--from", &account_arg]),
+    ] {
+        cmd.cast_fuse().env("FOUNDRY_CHAIN_ID", &chain);
+        cmd.args([command, &echo, "--rpc-url", &rpc]).args(args);
+        cmd.args(["--tempo.configurable-account", &account_arg]).assert_failure().stderr_eq(str![
+            [r#"
+Error: Tempo configurable accounts cannot be combined with --browser, --curl or a Tempo access key
+
+"#]
+        ]);
+    }
+
     // An unsigned transaction cannot be built for a configurable account, which needs its owners'
     // signatures, instead of silently leaving the sender out.
     cmd.cast_fuse()

@@ -481,8 +481,9 @@ pub(crate) async fn read_only_configurable_account_sender<N: Network>(
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    if is_browser {
-        ensure_no_configurable_account(tempo, "--browser")?;
+    // `--curl` stops at the lookup's first request, and these senders are not the account.
+    if is_browser || config.eth_rpc_curl || wallet.tempo_access_key.is_some() {
+        ensure_no_configurable_account(tempo, "--browser, --curl or a Tempo access key")?;
         return Ok(sender);
     }
     ensure_configurable_account_is_from(tempo, wallet.from)?;
