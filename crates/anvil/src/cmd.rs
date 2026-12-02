@@ -365,6 +365,7 @@ impl NodeArgs {
             .with_server_config(self.server_config)
             .with_host(self.host)
             .set_silent(shell::is_quiet())
+            .with_verbosity(shell::verbosity())
             .set_config_out(self.config_out)
             .with_transaction_order(self.order)
             .with_genesis(self.init)
