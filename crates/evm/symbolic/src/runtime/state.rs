@@ -411,6 +411,15 @@ impl PathState {
         })
     }
 
+    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
+    pub(crate) fn link_slot_symbols(&mut self) {
+        for link in self.world.take_slot_symbol_links() {
+            if !self.constraints.contains(&link) {
+                self.constraints.push(link);
+            }
+        }
+    }
+
     pub(crate) fn constrained_expr_value(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
         if let Some(value) = expr.eval() {
             return Some(value);
@@ -2401,6 +2410,22 @@ pub(crate) struct SymbolicWorldState {
     guarded_symbolic_addresses: HashMap<SymExpr, BTreeMap<Address, bool>>,
     replay_storage_slots: HashMap<Symbol, Vec<SymbolicReplayStorageSlot>>,
     replay_symbolic_storage_keys: HashMap<Symbol, Vec<(Address, SymExpr)>>,
+    /// The symbol of the first read of each arbitrary slot at a concrete key. A symbolic key that
+    /// the path constraints fix reads at a concrete key too, so key terms that differ but name
+    /// the same slot, such as an address word with and without its cleanup mask, read one value.
+    concrete_slot_symbols: HashMap<(Address, U256), Symbol>,
+    /// Slots that `vm.store` wrote, or every slot of an account for a slot the path does not fix.
+    /// Like Forge's explicit slots, they stay marked across reverts. Their reads keep their own
+    /// symbols without the first reads or the links.
+    stored_slots: HashSet<(Address, Option<U256>)>,
+    /// Symbols that links tied to other reads of their slot.
+    linked_symbols: HashSet<Symbol>,
+    /// Symbols that links in reverted code tied together. A stored slot no longer reads what
+    /// those reads drew, so its reads use other symbols, until a later read saves it again.
+    reverted_linked_symbols: HashSet<Symbol>,
+    /// First symbols kept from reverted code that no read since saved, as Forge saves the value
+    /// a read draws, so a stored slot may no longer read them.
+    unsaved_first_symbols: HashSet<Symbol>,
 }
 
 #[derive(Clone, Debug)]
@@ -2423,6 +2448,9 @@ pub(crate) struct SymbolicWorld {
     state: Arc<SymbolicWorldState>,
     snapshots: HashMap<U256, SymbolicSnapshot>,
     next_snapshot_id: u64,
+    /// Equalities between the value a read at a fixed symbolic key draws and the first value of
+    /// its slot, for the path to add to its constraints.
+    slot_symbol_links: Vec<SymBoolExpr>,
 }
 
 impl SymbolicWorldState {
@@ -2914,6 +2942,26 @@ impl SymbolicWorld {
                 (true, None) => None,
             })
             .collect();
+        state.stored_slots = std::mem::take(&mut state.stored_slots)
+            .into_iter()
+            .filter_map(|(address, slot)| match (address == representative, to) {
+                (false, _) => Some((address, slot)),
+                (true, Some(to)) => Some((to, slot)),
+                (true, None) => None,
+            })
+            .collect();
+        let moved_slots = state
+            .concrete_slot_symbols
+            .keys()
+            .filter(|(address, _)| *address == representative)
+            .copied()
+            .collect::<Vec<_>>();
+        for (address, slot) in moved_slots {
+            let symbol = state.concrete_slot_symbols.remove(&(address, slot));
+            if let (Some(to), Some(symbol)) = (to, symbol) {
+                state.concrete_slot_symbols.entry((to, slot)).or_insert(symbol);
+            }
+        }
         if let Some(to) = to {
             for slot in state.replay_storage_slots.values_mut().flatten() {
                 if slot.address == representative {
@@ -3021,15 +3069,14 @@ impl SymbolicWorld {
     /// Restores the world state of snapshot `id` and returns its block environment and gas price.
     pub(crate) fn restore_snapshot(&mut self, id: U256) -> Option<(SymbolicBlock, SymExpr)> {
         let snapshot = self.snapshots.get(&id)?;
+        let current = std::mem::replace(&mut self.state, Arc::clone(&snapshot.state));
+        let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
         // Reverting state does not undo what the run observed.
-        let current = Arc::make_mut(&mut self.state);
-        let reads = std::mem::take(&mut current.state_reads);
-        let code_writes = std::mem::take(&mut current.code_write_history);
-        self.state = Arc::clone(&snapshot.state);
+        self.keep_concrete_slot_symbols_from(&current);
         let state = Arc::make_mut(&mut self.state);
-        state.state_reads.extend(reads);
-        state.code_write_history.extend(code_writes);
-        Some((snapshot.block.clone(), snapshot.gas_price.clone()))
+        state.state_reads.extend(&current.state_reads);
+        state.code_write_history.extend(&current.code_write_history);
+        Some(restored)
     }
 
     pub(crate) fn delete_snapshot(&mut self, id: U256) -> bool {
@@ -3083,7 +3130,7 @@ impl SymbolicWorld {
             let mut value = if self.zero_init_symbolic_storage {
                 SymExpr::zero(cx)
             } else {
-                let name = symbolic_storage_symbol(cx, address, key);
+                let name = symbolic_storage_symbol(cx, address, key, false);
                 SymExpr::get_var(cx, name)
             };
             for (slot, slot_value) in executor.backend.storage_slots(address) {
@@ -3150,12 +3197,53 @@ impl SymbolicWorld {
         } else {
             copied_source?
         };
-        let symbol = symbolic_storage_symbol(cx, symbol_address, key);
+        let mut symbol = symbolic_storage_symbol(cx, symbol_address, key, false);
         if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
-            if self.arbitrary_storage_all || has_arbitrary_storage {
+            let stored = |address| {
+                self.stored_slots.contains(&(address, Some(slot)))
+                    || self.stored_slots.contains(&(address, None))
+            };
+            let mut replayed = true;
+            if stored(address) || stored(symbol_address) {
+                // Reads of a slot `vm.store` wrote keep their own symbols, as before the first
+                // reads, unless links of reverted code tied them to reads that no longer apply.
+                // Forge draws no value for such a read, so it seeds no replay value either.
+                if self.reverted_linked_symbols.contains(&symbol)
+                    || self.unsaved_first_symbols.contains(&symbol)
+                {
+                    symbol = symbolic_storage_symbol(cx, symbol_address, key, true);
+                    replayed = false;
+                }
+            } else {
+                // Other reads of this key term, such as one made before the path fixed it, drew
+                // its own value, so keep it and equate it with the slot's first value.
+                let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
+                if self.unsaved_first_symbols.contains(&first) {
+                    Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
+                }
+                // This read saves that value again, so a later `vm.store` mark reads it too. Copies
+                // share their source's symbols but save per account, so they keep the marks.
+                if (self.reverted_linked_symbols.contains(&first)
+                    || self.reverted_linked_symbols.contains(&symbol))
+                    && copied_source.is_none()
+                    && !self.arbitrary_storage_copies.values().any(|source| *source == address)
+                {
+                    let state = Arc::make_mut(&mut self.state);
+                    state.reverted_linked_symbols.remove(&first);
+                    state.reverted_linked_symbols.remove(&symbol);
+                }
+                if first != symbol {
+                    let own = SymExpr::get_var(cx, symbol);
+                    let first_value = SymExpr::get_var(cx, first);
+                    self.slot_symbol_links.push(SymBoolExpr::eq(cx, own, first_value));
+                    let state = Arc::make_mut(&mut self.state);
+                    state.linked_symbols.extend([symbol, first]);
+                }
+            }
+            if replayed && (self.arbitrary_storage_all || has_arbitrary_storage) {
                 self.record_replay_storage_slot(symbol, address, slot);
             }
-            if let Some(source) = copied_source {
+            if let Some(source) = copied_source.filter(|_| replayed) {
                 self.record_replay_storage_slot(symbol, source, slot);
                 self.record_replay_storage_slot(symbol, address, slot);
             }
@@ -3170,6 +3258,68 @@ impl SymbolicWorld {
             self.sstore(source, key.clone(), value.clone());
         }
         Some(value)
+    }
+
+    /// Returns the symbol of the first read of `slot` of `address` at a concrete key, and records
+    /// `symbol` as that symbol if this is the first read.
+    fn concrete_slot_symbol(&mut self, address: Address, slot: U256, symbol: Symbol) -> Symbol {
+        if let Some(first) = self.concrete_slot_symbols.get(&(address, slot)) {
+            return *first;
+        }
+        Arc::make_mut(&mut self.state).concrete_slot_symbols.insert((address, slot), symbol);
+        symbol
+    }
+
+    /// Returns the equalities that reads at fixed symbolic keys made since the last call.
+    pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
+        std::mem::take(&mut self.slot_symbol_links)
+    }
+
+    /// Marks `slot` of `address`, or every slot of it without `slot`, as written by `vm.store`.
+    pub(crate) fn mark_cheatcode_stored_slot(&mut self, address: Address, slot: Option<U256>) {
+        if !self.stored_slots.contains(&(address, slot)) {
+            Arc::make_mut(&mut self.state).stored_slots.insert((address, slot));
+        }
+    }
+
+    /// Keeps the first concrete slot reads, `vm.store` marks, and links of reverted code
+    /// `other`. A revert does not change the storage those reads drew from, unless `vm.store`
+    /// wrote it.
+    fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
+        // A settled alias moves or drops slots, so an equal count does not mean the same slots.
+        if other
+            .concrete_slot_symbols
+            .keys()
+            .all(|slot| self.concrete_slot_symbols.contains_key(slot))
+            && other.stored_slots.is_subset(&self.stored_slots)
+            && other.linked_symbols.is_subset(&self.linked_symbols)
+            && other.reverted_linked_symbols.is_subset(&self.reverted_linked_symbols)
+        {
+            return;
+        }
+        // A first read this world saved still holds after the revert, so its links hold here,
+        // until this world reverts too.
+        let saved = self
+            .concrete_slot_symbols
+            .values()
+            .filter(|symbol| !self.unsaved_first_symbols.contains(symbol))
+            .collect::<HashSet<_>>();
+        let (held, mut reverted) = other
+            .linked_symbols
+            .difference(&self.linked_symbols)
+            .copied()
+            .partition::<Vec<_>, _>(|symbol| saved.contains(symbol));
+        reverted.extend(&other.reverted_linked_symbols);
+        let state = Arc::make_mut(&mut self.state);
+        state.linked_symbols.extend(held);
+        for (slot, symbol) in &other.concrete_slot_symbols {
+            if !state.concrete_slot_symbols.contains_key(slot) {
+                state.concrete_slot_symbols.insert(*slot, *symbol);
+                state.unsaved_first_symbols.insert(*symbol);
+            }
+        }
+        state.stored_slots.extend(other.stored_slots.iter().copied());
+        state.reverted_linked_symbols.extend(reverted);
     }
 
     fn record_replay_storage_slot(&mut self, symbol: Symbol, address: Address, slot: U256) {
@@ -3214,6 +3364,7 @@ impl SymbolicWorld {
                 self.record_replay_symbolic_storage_key(*symbol, *address, key);
             }
         }
+        self.keep_concrete_slot_symbols_from(&other.state);
         let state = Arc::make_mut(&mut self.state);
         state.state_reads.extend(&other.state_reads);
         state.code_write_history.extend(&other.code_write_history);
@@ -3687,6 +3838,20 @@ impl SymbolicWorld {
         addresses
     }
 
+    /// Accounts where a guarded storage write alone cannot model `vm.store`: precompiles
+    /// revert, and arbitrary storage also records the actual slot as explicitly written.
+    pub(crate) fn arbitrary_store_candidates(&self, executor: &ExecutorView<'_>) -> Vec<Address> {
+        if self.arbitrary_storage_all {
+            return self.concrete_alias_candidates_with_precompiles(executor);
+        }
+        let mut candidates = active_precompile_addresses(executor.spec_id);
+        candidates.extend(self.arbitrary_storage_accounts.keys().copied());
+        candidates.extend(self.arbitrary_storage_copies.keys().copied());
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+    }
+
     /// Returns the accounts a symbolic address may alias, in address order.
     ///
     /// Includes accounts that exist only in the backend, such as contracts deployed in `setUp`,
@@ -3718,10 +3883,17 @@ impl SymbolicWorld {
     }
 }
 
-fn symbolic_storage_symbol(cx: &mut SymCx, address: Address, key: &SymExpr) -> Symbol {
+/// Names the arbitrary value at `key` of `address`, or its value at a stored slot after the
+/// links of reverted code tied the plain name to reads that no longer apply.
+fn symbolic_storage_symbol(
+    cx: &mut SymCx,
+    address: Address,
+    key: &SymExpr,
+    stored: bool,
+) -> Symbol {
     stable_symbol(
         cx,
-        "storage",
+        if stored { "stored storage" } else { "storage" },
         format!("{address:?}:{:?}", ExpressionDigests::identity([key])).as_bytes(),
     )
 }
