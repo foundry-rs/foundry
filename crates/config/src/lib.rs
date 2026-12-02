@@ -7753,9 +7753,14 @@ mod tests {
             assert_eq!(config.symbolic.max_paths, 64);
             assert!(config.symbolic.dump_smt);
 
-            // Case variants of the variable merge their tables field by field.
-            jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\"}");
-            jail.set_env("FOUNDRY_ETHERSCAN_api_key", "{chain=10}");
+            // Case variants of the variable merge their tables field by field. Windows treats
+            // them as one variable, so it sets the whole table at once.
+            if cfg!(windows) {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\",chain=10}");
+            } else {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\"}");
+                jail.set_env("FOUNDRY_ETHERSCAN_api_key", "{chain=10}");
+            }
             let config = Config::load().unwrap();
             assert_eq!(config.etherscan_api_key, None);
             assert_eq!(config.etherscan["api_key"].key, EtherscanApiKey::Key("T".to_string()));
