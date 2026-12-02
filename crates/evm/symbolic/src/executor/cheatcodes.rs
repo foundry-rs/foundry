@@ -1932,14 +1932,17 @@ impl SymbolicExecutor {
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
                 self.resolve_folded_slot(&state.world, None, &slot);
+                let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
                 {
                     if !is_precompile_for_spec(address, executor.spec_id) {
+                        state.world.mark_cheatcode_stored_slot(address, concrete_slot);
                         state.world.guarded_sstore(address, slot.clone(), value.clone(), condition);
                     }
                 }
+                state.world.mark_cheatcode_stored_slot(target, concrete_slot);
                 state.world.sstore(target, slot, value);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }

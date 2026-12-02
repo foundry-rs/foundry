@@ -2460,6 +2460,8 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // `msg.sender`. Both must read the same arbitrary value, also after a reverted call or
 // `vm.revertToState`, also when an address alias settled in between, and so must a read made
 // before the path fixed the key, while a wrong balance claim still replays as a counterexample.
+// A slot that `vm.store` wrote stays explicit across the revert and no longer reads the value
+// drawn before, so a claim that it does still fails.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_arbitrary_storage_fixed_keys_read_one_slot");
@@ -2475,6 +2477,7 @@ interface Vm {
     function revokePersistent(address account) external;
     function setArbitraryStorage(address target) external;
     function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
     function revertToState(uint256 id) external returns (bool);
 }
 
@@ -2494,6 +2497,12 @@ contract Balances {
             mstore(0, account)
             mstore(0x20, 0)
             value := sload(keccak256(0, 0x40))
+        }
+    }
+
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
         }
     }
 
@@ -2571,6 +2580,33 @@ contract SymbolicFixedKeys {
         assert(balances.balanceOf(address(uint160(account))) == seen);
     }
 
+    function readStoreRevert(uint256 key) external {
+        uint256 value = balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkFixedKeyAfterStoreInRevertedCall(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen;
+        try this.readStoreRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        assert(seen == balances.readWord(5));
+    }
+
+    function checkFixedKeyAfterStoreAndRevertToState(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 id = vm.snapshotState();
+        uint256 seen = balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(seen == balances.readWord(5));
+    }
+
     function checkReadBeforeFixedKey(uint256 account) public view {
         uint256 before = balances.balanceOfWord(account);
         fixAccount(account);
@@ -2586,14 +2622,16 @@ contract SymbolicFixedKeys {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 6 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
+Ran 8 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
 [PASS] checkFixedKeyAfterRevertToState(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterRevertedCall(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterSettledRevertToState(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkFixedKeyAfterStoreAndRevertToState(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedKeyAfterStoreInRevertedCall(uint256) ([METRICS])
 [PASS] checkFixedSenderKey(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedSenderKeyWrong(uint256,uint256) ([METRICS])
 [PASS] checkReadBeforeFixedKey(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -2399,6 +2399,10 @@ pub(crate) struct SymbolicWorldState {
     /// the path constraints fix reads at a concrete key too, so key terms that differ but name
     /// the same slot, such as an address word with and without its cleanup mask, read one value.
     concrete_slot_symbols: HashMap<(Address, U256), Symbol>,
+    /// Slots that `vm.store` wrote, or every slot of an account for a slot the path does not fix.
+    /// Like Forge's explicit slots, they stay marked across reverts, where a slot no longer reads
+    /// the value drawn before the write, so their first reads are not kept.
+    cheatcode_stored_slots: HashSet<(Address, Option<U256>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -2892,6 +2896,14 @@ impl SymbolicWorld {
                 (true, None) => None,
             })
             .collect();
+        state.cheatcode_stored_slots = std::mem::take(&mut state.cheatcode_stored_slots)
+            .into_iter()
+            .filter_map(|(address, slot)| match (address == representative, to) {
+                (false, _) => Some((address, slot)),
+                (true, Some(to)) => Some((to, slot)),
+                (true, None) => None,
+            })
+            .collect();
         let moved_slots = state
             .concrete_slot_symbols
             .keys()
@@ -3182,20 +3194,34 @@ impl SymbolicWorld {
         std::mem::take(&mut self.slot_symbol_links)
     }
 
+    /// Marks `slot` of `address`, or every slot of it without `slot`, as written by `vm.store`.
+    pub(crate) fn mark_cheatcode_stored_slot(&mut self, address: Address, slot: Option<U256>) {
+        if !self.cheatcode_stored_slots.contains(&(address, slot)) {
+            Arc::make_mut(&mut self.state).cheatcode_stored_slots.insert((address, slot));
+        }
+    }
+
     /// Adds the first concrete slot reads of `other` that this state lacks. A revert does not
-    /// change the storage they read, so a slot read again after it keeps its symbol.
+    /// change the storage they read, so a slot read again after it keeps its symbol, unless
+    /// `vm.store` wrote it.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
         // A settled alias moves or drops slots, so an equal count does not mean the same slots.
         if other
             .concrete_slot_symbols
             .keys()
             .all(|slot| self.concrete_slot_symbols.contains_key(slot))
+            && other.cheatcode_stored_slots.is_subset(&self.cheatcode_stored_slots)
         {
             return;
         }
         let state = Arc::make_mut(&mut self.state);
-        for (slot, symbol) in &other.concrete_slot_symbols {
-            state.concrete_slot_symbols.entry(*slot).or_insert(*symbol);
+        state.cheatcode_stored_slots.extend(other.cheatcode_stored_slots.iter().copied());
+        for (&(address, slot), symbol) in &other.concrete_slot_symbols {
+            if !state.cheatcode_stored_slots.contains(&(address, Some(slot)))
+                && !state.cheatcode_stored_slots.contains(&(address, None))
+            {
+                state.concrete_slot_symbols.entry((address, slot)).or_insert(*symbol);
+            }
         }
     }
 
