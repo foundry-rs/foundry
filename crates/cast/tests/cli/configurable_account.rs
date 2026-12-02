@@ -1174,6 +1174,22 @@ linked (Local)
     assert_data_eq!(call(&rpc, &["--eoa"]), format!("{owner}\n"));
     assert_data_eq!(call(&t13.http_endpoint(), &[]), format!("{owner}\n"));
 
+    // As `send` does, `call` rejects a `--tempo.configurable-account` other than `--from`.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &rpc]).args(keystore);
+    cmd.args(["--from", &owner_arg, "--tempo.configurable-account", &account.to_string()]);
+    cmd.assert_failure().stderr_eq(format!(
+        "Error: --tempo.configurable-account {account} does not match the sender {owner}\n"
+    ));
+
+    // Other networks never read the keystore's link, even an unreadable one.
+    let (eth_api, eth) = anvil::spawn(NodeConfig::test()).await;
+    eth_api.anvil_set_code(echo.parse().unwrap(), code.into()).await.unwrap();
+    std::fs::write(home.join(".foundry/keystores/linked.tempo-account"), "not json").unwrap();
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &eth.http_endpoint()]);
+    cmd.args(keystore).assert_success().stdout_eq(format!("{owner}\n"));
+
     // An unsigned transaction cannot be built for a configurable account, which needs its owners'
     // signatures, instead of silently leaving the sender out.
     cmd.cast_fuse()

@@ -342,6 +342,21 @@ pub(crate) fn ensure_no_configurable_account(tempo: &TempoOpts, signer: &str) ->
     Ok(())
 }
 
+/// Fails when `--tempo.configurable-account` names another sender than `--from`, as `cast send`
+/// does.
+pub(crate) fn ensure_configurable_account_is_from(
+    tempo: &TempoOpts,
+    from: Option<Address>,
+) -> Result<()> {
+    if let (Some(account), Some(from)) = (tempo.configurable_account, from) {
+        eyre::ensure!(
+            account == from,
+            "--tempo.configurable-account {account} does not match the sender {from}"
+        );
+    }
+    Ok(())
+}
+
 /// Returns whether Tempo configurable account senders can be detected: on a Tempo network, and
 /// not in `--curl` mode, whose transport answers with placeholders. Fails when configurable
 /// account options are given where they cannot be.
@@ -468,6 +483,11 @@ where
 {
     if is_browser {
         ensure_no_configurable_account(tempo, "--browser")?;
+        return Ok(sender);
+    }
+    ensure_configurable_account_is_from(tempo, wallet.from)?;
+    // Other networks have no configurable accounts, so they never read the keystore's link.
+    if !configurable_accounts_supported::<N>(tempo, config)? {
         return Ok(sender);
     }
     // Only these change the sender, so other senders cost no lookup.
