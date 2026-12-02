@@ -2600,6 +2600,23 @@ contract SymbolicFixedKeys {
         assert(seen == balances.readWord(5));
     }
 
+    function checkGuardedStoreOtherAccount(address target, uint256 key) public {
+        vm.assume(target == address(balances) || target == address(this));
+        vm.store(target, bytes32(uint256(5)), bytes32(uint256(1)));
+        if (target == address(balances)) return;
+        vm.assume(key == 5);
+        assert(balances.readWord(key) == balances.readWord(5));
+    }
+
+    function checkSameKeyAfterRevertedStore() public {
+        uint256 seen;
+        try this.readStoreRevert(5) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        vm.assume(seen != 0);
+        assert(seen == balances.readWord(5));
+    }
+
     function checkLinkedKeyAfterStoreAndRevertToState(uint256 key) public {
         vm.assume(key == 5);
         uint256 id = vm.snapshotState();
@@ -2695,21 +2712,23 @@ contract SymbolicFixedKeys {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 13 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
+Ran 15 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
 [PASS] checkFixedKeyAfterRevertToState(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterRevertedCall(uint256) ([METRICS])
 [PASS] checkFixedKeyAfterSettledRevertToState(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedKeyAfterStoreInRevertedCall(uint256) ([METRICS])
 [PASS] checkFixedSenderKey(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedSenderKeyWrong(uint256,uint256) ([METRICS])
+[PASS] checkGuardedStoreOtherAccount(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLinkedKeyAfterStoreAndRevertToState(uint256) ([METRICS])
 [PASS] checkReadBeforeFixedKey(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadInRevertedCallBeforeStore(uint256) ([METRICS])
 [PASS] checkResavedKeyReadAfterRevertedLink(uint256) ([METRICS])
 [PASS] checkResavedReadAfterRevertedLink(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSameKeyAfterRevertedStore() ([METRICS])
 [PASS] checkSavedReadAfterLinkAndRevertToState(uint256) ([METRICS])
 [PASS] checkSavedReadAfterLinkInRevertedCall(uint256) ([METRICS])
-Suite result: FAILED. 9 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -3206,7 +3206,9 @@ impl SymbolicWorld {
                 // Reads of a slot `vm.store` wrote keep their own symbols, as before the first
                 // reads, unless links of reverted code tied them to reads that no longer apply.
                 // Forge draws no value for such a read, so it seeds no replay value either.
-                if self.reverted_linked_symbols.contains(&symbol) {
+                if self.reverted_linked_symbols.contains(&symbol)
+                    || self.unsaved_first_symbols.contains(&symbol)
+                {
                     symbol = symbolic_storage_symbol(cx, symbol_address, key, true);
                     replayed = false;
                 }
@@ -3832,6 +3834,20 @@ impl SymbolicWorld {
         addresses.sort_unstable();
         addresses.dedup();
         addresses
+    }
+
+    /// Accounts where a guarded storage write alone cannot model `vm.store`: precompiles
+    /// revert, and arbitrary storage also records the actual slot as explicitly written.
+    pub(crate) fn arbitrary_store_candidates(&self, executor: &ExecutorView<'_>) -> Vec<Address> {
+        if self.arbitrary_storage_all {
+            return self.concrete_alias_candidates_with_precompiles(executor);
+        }
+        let mut candidates = active_precompile_addresses(executor.spec_id);
+        candidates.extend(self.arbitrary_storage_accounts.keys().copied());
+        candidates.extend(self.arbitrary_storage_copies.keys().copied());
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
     }
 
     /// Returns the accounts a symbolic address may alias, in address order.

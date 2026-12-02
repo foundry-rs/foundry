@@ -701,8 +701,9 @@ impl SymbolicExecutor {
     /// with the known accounts to fork it over.
     ///
     /// `vm.etch` and the nonce cheatcodes through a free address fork over every known account
-    /// and precompile, since they need concrete code and nonces, and `vm.store` over the
-    /// precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and
+    /// and precompile, since they need concrete code and nonces. `vm.store` also decides arbitrary
+    /// storage targets, where its explicit-slot mark survives a revert, and precompiles, where
+    /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
     /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
@@ -804,12 +805,12 @@ impl SymbolicExecutor {
             }
             let store = selector == storeCall::SELECTOR;
             if store {
-                // `vm.store` writes the target under guards, except on the precompiles, where it
-                // reverts; the other arguments may still be guarded words.
+                // The explicit-slot mark on an arbitrary account survives a revert. Decide
+                // which of those accounts receives it before dispatching the write.
                 first_scanned = 1;
                 let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
                 if state.constrained_word(&mut self.cx, &word).is_none() {
-                    words.push((word, active_precompile_addresses(executor.spec_id)));
+                    words.push((word, state.world.arbitrary_store_candidates(executor)));
                 }
             }
             if [
@@ -1938,7 +1939,6 @@ impl SymbolicExecutor {
                     state.guard_free_address_write(&mut self.cx, executor, &word)
                 {
                     if !is_precompile_for_spec(address, executor.spec_id) {
-                        state.world.mark_cheatcode_stored_slot(address, concrete_slot);
                         state.world.guarded_sstore(address, slot.clone(), value.clone(), condition);
                     }
                 }
