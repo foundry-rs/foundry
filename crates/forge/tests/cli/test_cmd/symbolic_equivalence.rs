@@ -472,6 +472,26 @@ contract Silent {
         .get_output()
         .stdout_lossy();
     assert!(out.contains("Not equivalent"), "{out}");
+
+    // A fixes the caller to the default sender, whose balance the call value already changed,
+    // and stops either way.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x33731804c8ab1f12e6bbf3894d4083f33e07309d1f3814601b57005b00",
+            "--code-b",
+            "0x00",
+            "--calldata-lengths",
+            "0",
+            "--value",
+            "1",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,

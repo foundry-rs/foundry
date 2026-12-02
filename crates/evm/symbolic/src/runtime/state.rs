@@ -1060,6 +1060,12 @@ impl PathState {
                 ));
             }
             let account = word_to_address(value);
+            // The word names its own representative, a real account such as the default sender,
+            // so the state written on it is already where it belongs.
+            if account == representative {
+                self.world.settle_symbolic_address(&word, representative, Some(representative));
+                continue;
+            }
             let persistent = self.persistent_accounts.contains(&representative);
             let to = if !persistent && !self.world.alias_holds_state(&word) {
                 None
