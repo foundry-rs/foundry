@@ -1,7 +1,7 @@
 //! CLI tests for call commands.
 
 use super::*;
-use alloy_primitives::bytes;
+use alloy_primitives::{bytes, fixed_bytes};
 
 #[forgetest_init]
 async fn cast_call_custom_override(prj: _, cmd: _) {
@@ -879,27 +879,127 @@ Context:
         ])
         .assert_failure()
         .stdout_eq(str![[r#"
-{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"cast.error","message":"execution reverted: RequestLimitExceeded(5, 3)"},{"level":"error","code":"cast.error.context","message":"server returned an error response:[..]"}],"warnings":[]}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"cast.revert","message":"execution reverted: RequestLimitExceeded(5, 3)","details":{"data":"0x[..]","reason":"RequestLimitExceeded(5, 3)"}},{"level":"error","code":"cast.error.context","message":"server returned an error response:[..]"}],"warnings":[]}
 
 "#]])
         .stderr_eq(str![""]);
 }
 
+// <https://github.com/foundry-rs/foundry/issues/18003>
+#[casttest]
+async fn cast_json_failure_codes(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+
+    // Runtime bytecode that reverts with `Error("nope")`.
+    let revert_data = [&hex!("08c379a0")[..], &"nope".abi_encode()].concat();
+    let payload_len = u8::try_from(revert_data.len()).unwrap();
+    let mut runtime =
+        vec![0x60, payload_len, 0x60, 0x0a, 0x5f, 0x39, 0x60, payload_len, 0x5f, 0xfd];
+    runtime.extend(&revert_data);
+    let target = "0x000000000000000000000000000000000000dead";
+    api.anvil_set_code(target.parse().unwrap(), runtime.into()).await.unwrap();
+    let revert = json!({"data": hex::encode_prefixed(&revert_data), "reason": "nope"});
+
+    cmd.args(["call", target, "--rpc-url", &endpoint, "--json"]).assert_json_stdout_with_status(
+        false,
+        json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+            {"level": "error", "code": "cast.revert", "message": "execution reverted: nope", "details": revert},
+            {"level": "error", "code": "cast.error.context", "message": "server returned an error response: [..]"},
+        ]}).to_string(),
+    );
+
+    cmd.cast_fuse().args(["estimate", target, "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "server returned an error response: [..]", "details": revert},
+            ]}).to_string(),
+        );
+
+    cmd.cast_fuse()
+        .args(["send", target, "--rpc-url", &endpoint, "--json"])
+        .args(["--private-key", "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "Failed to estimate gas: [..]", "details": revert},
+                {"level": "error", "code": "cast.error.context", "message": "server returned an error response: [..]"},
+            ]}).to_string(),
+        );
+
+    // Typed contract calls wrap the transport error in a contract error.
+    cmd.cast_fuse().args(["erc20", "name", target, "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "server returned an error response: [..]", "details": revert},
+            ]}).to_string(),
+        );
+
+    cmd.cast_fuse().args(["rpc", "eth_doesNotExist", "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "rpc.error", "message": "server returned an error response: error code -32601: [..]", "details": {"code": -32601}},
+            ]}).to_string(),
+        );
+
+    cmd.cast_fuse().args(["call", target, "--rpc-url", "http://127.0.0.1:1", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "rpc.transport", "message": "failed to retrieve chain ID from fork endpoint", "details": {}},
+                {"level": "error", "code": "cast.error.context", "message": "MPP HTTP request to http://127.0.0.1:1/ failed: [..]"},
+                {"level": "error", "code": "cast.error.context", "message": "MPP HTTP request to http://127.0.0.1:1/ failed: [..]"},
+            ]}).to_string(),
+        );
+}
+
 // <https://github.com/foundry-rs/foundry/issues/10705>
 #[casttest]
-fn cast_call_return_array_of_tuples(cmd: _) {
-    cmd.args([
-        "call",
-        "0x198FC70Dfe05E755C81e54bd67Bff3F729344B9b",
-        "facets() returns ((address,bytes4[])[])",
-        "--rpc-url",
-        "https://rpc.viction.xyz",
-    ])
-    .assert_success()
-    .stdout_eq(str![[r#"
-[[..]]
+async fn cast_call_return_array_of_tuples(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let (endpoint, calls) =
+        spawn_rpc_proxy_recording_method(handle.http_endpoint(), "eth_call").await;
+
+    // Diamond loupe `facets()` output: a cut facet and a loupe facet with their selectors.
+    let facets = vec![
+        (Address::with_last_byte(1), vec![fixed_bytes!("0x1f931c1c")]),
+        (
+            Address::with_last_byte(2),
+            vec![
+                fixed_bytes!("0x7a0ed627"),
+                fixed_bytes!("0xadfca15e"),
+                fixed_bytes!("0x52ef6b2c"),
+                fixed_bytes!("0xcdffacc6"),
+            ],
+        ),
+    ];
+    let output = (facets,).abi_encode_params();
+
+    // runtime: PUSH2 len PUSH1 0x0c PUSH0 CODECOPY PUSH2 len PUSH0 RETURN, followed by the output.
+    let [len_hi, len_lo] = u16::try_from(output.len()).unwrap().to_be_bytes();
+    let mut runtime =
+        vec![0x61, len_hi, len_lo, 0x60, 0x0c, 0x5f, 0x39, 0x61, len_hi, len_lo, 0x5f, 0xf3];
+    runtime.extend(output);
+    let diamond = "0x00000000000000000000000000000000000000d1";
+    api.anvil_set_code(diamond.parse().unwrap(), runtime.into()).await.unwrap();
+
+    cmd.args(["call", diamond, "facets() returns ((address,bytes4[])[])", "--rpc-url", &endpoint])
+        .assert_success()
+        .stdout_eq(str![[r#"
+[(0x0000000000000000000000000000000000000001, [0x1f931c1c]), (0x0000000000000000000000000000000000000002, [0x7a0ed627, 0xadfca15e, 0x52ef6b2c, 0xcdffacc6])]
 
 "#]]);
+
+    // Without override flags `eth_call` must not send a state override param: some nodes reject
+    // a third param with "too many arguments, want at most 2".
+    let calls = calls.lock().unwrap();
+    assert!(
+        !calls.is_empty() && calls.iter().all(|params| params.as_array().unwrap().len() == 2),
+        "{calls:?}"
+    );
 }
 
 // <https://github.com/foundry-rs/foundry/issues/7541>
@@ -1135,6 +1235,25 @@ fn curl_call(cmd: _) {
     assert!(output.contains("curl -X POST"));
     assert!(output.contains("eth_call"));
     assert!(output.contains(rpc));
+
+    // State and block overrides are forwarded as the third and fourth `eth_call` params.
+    cmd.cast_fuse()
+        .args([
+            "call",
+            to,
+            "--rpc-url",
+            rpc,
+            "--override-state",
+            &format!("{to}:0x0:0x1234"),
+            "--block.number",
+            "1234",
+            "--curl",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+curl -X POST -H 'Content-Type: application/json' --data-raw '{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0xdead000000000000000000000000000000000000","data":"0x"},"latest",{"0xdead000000000000000000000000000000000000":{"state":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000001234"}}},{"number":"0x4d2"}],"id":1}' 'https://eth.example.com'
+
+"#]]);
 }
 
 #[casttest]

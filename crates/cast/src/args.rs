@@ -15,21 +15,26 @@ use alloy_consensus::{
 use alloy_dyn_abi::{DynSolType, DynSolValue, ErrorExt, EventExt, Specifier};
 use alloy_eips::{Encodable2718, eip7702::SignedAuthorization};
 use alloy_ens::{NameOrAddress, ProviderEnsExt, namehash};
+use alloy_json_rpc::Response;
 use alloy_network::{BlockResponse, Ethereum, Network, eip2718::Decodable2718};
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, LogData, Selector, TxHash, U64, U256,
     eip191_hash_message, hex, keccak256,
-    utils::{ParseUnits, Unit},
+    utils::{ParseUnits, Unit, UnitsError},
 };
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::BlockId;
+use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::Client;
+use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
-    json::{print_json_object, print_json_value_or_scalar, print_list, print_scalar, print_tokens},
+    json::{
+        JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
+        print_scalar, print_tokens,
+    },
     opts::RpcOpts,
     utils::{self, LoadConfig},
 };
@@ -44,16 +49,17 @@ use foundry_common::{
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
-    provider::{ProviderBuilder, RetryProvider},
+    provider::{ProviderBuilder, RetryProvider, rpc_failure},
     selectors::{
         ParsedSignatures, SelectorImportData, SelectorKind, decode_calldata, decode_event_topic,
         decode_function_selector, decode_selectors, import_selectors, parse_signatures,
         pretty_calldata,
     },
     shell, stdin,
-    tempo::classify_payment_lane,
+    tempo::{NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, classify_payment_lane},
 };
 use foundry_config::Chain;
+use foundry_evm::backend::rpc_failure_in;
 use foundry_evm_networks::NetworkVariant;
 use foundry_primitives::{FoundryNetwork, FoundryTxEnvelope};
 use rayon::prelude::*;
@@ -120,7 +126,14 @@ pub fn run() -> Result<()> {
     for warning in warnings {
         let _ = foundry_common::sh_warn!("{warning}");
     }
-    args.global.tokio_runtime().block_on(run_command(args))
+    args.global.tokio_runtime().block_on(async {
+        match run_command(args).await {
+            Err(err) if shell::is_json() && err.downcast_ref::<JsonError>().is_none() => {
+                Err(json_failure(err).await.into())
+            }
+            result => result,
+        }
+    })
 }
 
 /// Setup the global logger and other utilities.
@@ -166,7 +179,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
-            print_scalar(ParseUnits::parse_units(&value, Unit::from_str(&decimals)?)?.to_string())?;
+            print_scalar(parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
@@ -198,6 +211,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 itertools::Either::Right(data.iter().map(String::as_str))
             };
             let out = values.map(strip_0x).collect::<String>();
+            eyre::ensure!(hex::check_raw(&out), "invalid hex data: {out}");
             print_scalar(format!("0x{out}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromBin) => {
@@ -210,6 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
                 s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
             };
+            eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
@@ -236,28 +251,26 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 .as_uint()
                 .wrap_err("Could not convert to uint")?
                 .0;
-            let unit = unit.parse().wrap_err("could not parse units")?;
-            print_scalar(format_unit_as_string(ParseUnits::U256(value), unit))?;
+            let unit = parse_unit(&unit).wrap_err("could not parse units")?;
+            print_scalar(trim_empty_fraction(ParseUnits::U256(value).format_units(unit)))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ParseUnits { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
             let unit = Unit::new(unit).ok_or_else(|| eyre::eyre!("invalid unit"))?;
 
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FormatUnits { value, unit }) => {
             print_scalar(format_units(&stdin::unwrap_line(value)?, unit)?)?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromWei { value, unit }) => {
-            print_scalar(
-                signed_parse_units(&NumberWithBase::parse_int(&stdin::unwrap_line(value)?, None)?)?
-                    .format_units(unit.parse()?),
-            )?;
+            let value = NumberWithBase::parse_int(&stdin::unwrap_line(value)?, None)?;
+            print_scalar(format_signed_units(value, parse_unit(&unit)?))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToWei { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
-            let unit = unit.parse().wrap_err("could not parse units")?;
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            let unit = parse_unit(&unit).wrap_err("could not parse units")?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromRlp { value, as_int }) => {
             let bytes = hex::decode(stdin::unwrap_line(value)?).wrap_err("Could not decode hex")?;
@@ -616,6 +629,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                         .get_balance(account_addr)
                         .block_id(block.unwrap_or_default())
                         .await?;
+                    if value == NATIVE_BALANCE_PLACEHOLDER {
+                        sh_warn!(
+                            "Tempo has no native token, so this balance is a placeholder; use \
+                             `cast erc20 balance <TOKEN> {account_addr}` for a TIP-20 balance, \
+                             such as PathUSD ({PATH_USD_ADDRESS}) or OUSD ({OUSD_ADDRESS})"
+                        )?;
+                    }
                     let out = if ether {
                         ParseUnits::U256(value).format_units(Unit::ETHER)
                     } else {
@@ -1351,6 +1371,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Source {
             address,
             directory,
+            overwrite,
             explorer_api_url,
             explorer_url,
             etherscan,
@@ -1363,7 +1384,18 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let metadata = client.contract_source_code(address.parse()?).await?;
             match (directory, flatten) {
                 (Some(dir), false) => {
-                    metadata.source_tree()?.write_to(&dir)?;
+                    let sources = metadata.source_tree()?;
+                    if overwrite {
+                        sources.export_in_place(&dir)?;
+                    } else {
+                        sources.export_missing(&dir).map_err(|err| match err {
+                            ExportError::AlreadyExists(path) => eyre::eyre!(
+                                "{} differs from the verified source; pass --overwrite to replace it",
+                                path.display()
+                            ),
+                            err => err.into(),
+                        })?;
+                    }
                 }
                 (None, false) => sh_println!("{}", metadata.source_code())?,
                 (dir, true) => {
@@ -1461,7 +1493,7 @@ async fn resolve_or(
 /// Validates that `encoded` is a supported EIP-2718 transaction and renders its Tempo T5 payment
 /// lane classification.
 fn format_lane_classification(encoded: &[u8], decode_context: &'static str) -> Result<String> {
-    FoundryTxEnvelope::decode_2718(&mut &encoded[..]).wrap_err(decode_context)?;
+    FoundryTxEnvelope::decode_2718_exact(encoded).wrap_err(decode_context)?;
     let classification = classify_payment_lane(encoded);
     if shell::is_json() {
         Ok(serde_json::to_string_pretty(&classification)?)
@@ -1568,32 +1600,46 @@ fn int_bound(s: &str, max: bool) -> Result<String> {
     }
 }
 
-/// Converts a parsed, possibly-negative [`NumberWithBase`] into a [`ParseUnits`], preserving
-/// its sign.
-///
-/// `NumberWithBase::number()` returns the two's-complement bits of a negative value modulo
-/// 2^256, which is a wider range than [`I256`] can represent (magnitudes up to 2^255 only).
-/// A magnitude beyond that range would silently reinterpret as a small *positive* [`I256`]
-/// if constructed unconditionally via [`I256::from_raw`] -- reject it instead.
-fn signed_parse_units(value: &NumberWithBase) -> Result<ParseUnits> {
-    if value.is_nonnegative() {
-        return Ok(ParseUnits::U256(value.number()));
+/// Formats the unsigned magnitude because the divisor for 77 decimals exceeds `I256::MAX`.
+fn format_signed_units(value: NumberWithBase, unit: Unit) -> String {
+    if value.is_nonnegative() || value.number().is_zero() {
+        return ParseUnits::U256(value.number()).format_units(unit);
     }
-    let signed = I256::from_raw(value.number());
-    if !signed.is_negative() {
-        eyre::bail!("value out of range for a signed 256-bit integer");
-    }
-    Ok(ParseUnits::I256(signed))
+    let magnitude = I256::from_raw(value.number()).unsigned_abs();
+    format!("-{}", ParseUnits::U256(magnitude).format_units(unit))
 }
 
-fn format_unit_as_string(value: ParseUnits, unit: Unit) -> String {
-    let mut formatted = value.format_units(unit);
-    // Trim empty fractional part.
-    if let Some(dot) = formatted.find('.') {
-        let fractional = &formatted[dot + 1..];
-        if fractional.chars().all(|c: char| c == '0') {
-            formatted = formatted[..dot].to_string();
-        }
+/// Parses a unit name or a number of decimals.
+///
+/// [`Unit`]'s `FromStr` reads a number without digits, such as `""`, `0x` or `_`, as 0 decimals.
+fn parse_unit(unit: &str) -> Result<Unit> {
+    if utils::is_empty_number(unit) {
+        return Err(UnitsError::InvalidUnit(unit.to_string()).into());
+    }
+    Ok(unit.parse()?)
+}
+
+/// Parses a decimal amount in `unit`.
+///
+/// [`ParseUnits::parse_units`] reads input without digits, such as `""`, `.` or `-`, as zero, and
+/// drops fraction digits beyond `unit` before validating them, so `1.x` with 0 decimals reads as 1
+/// and `1.é` with 1 decimal panics. It also counts `_` as a fraction digit, so `1.5_` with 2
+/// decimals reads as 15 instead of 150. Underscores are therefore removed first.
+fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
+    let value = value.replace('_', "");
+    let digits = value.strip_prefix('-').unwrap_or(&value).replacen('.', "", 1);
+    if let Some(c) = digits.chars().find(|c| !c.is_ascii_digit()) {
+        eyre::bail!("invalid digit: {c}");
+    }
+    eyre::ensure!(!digits.is_empty(), "cannot parse integer from empty string");
+    Ok(ParseUnits::parse_units(&value, unit)?)
+}
+
+fn trim_empty_fraction(mut formatted: String) -> String {
+    if let Some(dot) = formatted.find('.')
+        && formatted[dot + 1..].bytes().all(|digit| digit == b'0')
+    {
+        formatted.truncate(dot);
     }
     formatted
 }
@@ -1601,8 +1647,7 @@ fn format_unit_as_string(value: ParseUnits, unit: Unit) -> String {
 pub(super) fn format_units(value: &str, unit: u8) -> Result<String> {
     let value = NumberWithBase::parse_int(value, None)?;
     let unit = Unit::new(unit).ok_or_else(|| eyre::eyre!("invalid unit"))?;
-    let parsed = signed_parse_units(&value)?;
-    Ok(format_unit_as_string(parsed, unit))
+    Ok(trim_empty_fraction(format_signed_units(value, unit)))
 }
 
 fn to_base(value: &str, base_in: Option<&str>, base_out: &str) -> Result<String> {
@@ -1661,7 +1706,7 @@ fn decode_raw_transaction<N: Network<TxEnvelope: SignerRecoverable + Serialize>>
     tx: &str,
 ) -> Result<serde_json::Value> {
     let tx_hex = hex::decode(tx)?;
-    let tx: N::TxEnvelope = Decodable2718::decode_2718(&mut tx_hex.as_slice())?;
+    let tx: N::TxEnvelope = Decodable2718::decode_2718_exact(&tx_hex)?;
     let mut decoded = if let Ok(signer) = tx.recover_signer() {
         serde_json::to_value(Recovered::new_unchecked(tx, signer))?
     } else {
@@ -1675,14 +1720,14 @@ fn get_selector(signature: &str, optimize: usize) -> Result<(String, String)> {
     if optimize > 4 {
         eyre::bail!("number of leading zeroes must not be greater than 4");
     }
+    let func = get_func(signature)?;
     if optimize == 0 {
-        let selector = get_func(signature)?.selector();
+        let selector = func.selector();
         return Ok((selector.to_string(), String::from(signature)));
     }
-    let Some((name, params)) = signature.split_once('(') else {
-        eyre::bail!("invalid function signature");
-    };
 
+    let signature = func.signature();
+    let (name, params) = signature.split_at(func.name.len());
     find_optimized_selector(name, params, optimize, 0)
 }
 
@@ -1703,7 +1748,7 @@ fn find_optimized_selector(
         .find_map_any(|offset| {
             let mut nonce = first_nonce.checked_add(offset)?;
             while nonce < u32::MAX && !found.load(Ordering::Relaxed) {
-                let input = format!("{name}{nonce}({params}");
+                let input = format!("{name}{nonce}{params}");
                 let selector = &keccak256(input.as_bytes())[..4];
                 if selector.iter().take_while(|&&byte| byte == 0).count() == optimize {
                     found.store(true, Ordering::Relaxed);
@@ -1798,10 +1843,123 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
     }
 }
 
+/// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a
+/// revert, `rpc.error` or `rpc.transport` when another RPC request failed, and `cast.error`
+/// otherwise, followed by its causes as `cast.error.context`.
+async fn json_failure(err: eyre::Report) -> JsonError {
+    let mut errors = err
+        .chain()
+        .map(|e| JsonMessage::error("cast.error.context", e.to_string()))
+        .collect::<Vec<_>>();
+    let transport = transport_error(&err);
+    let (code, details) = match transport.and_then(rpc_revert_data) {
+        Some(data) => {
+            let mut details = serde_json::json!({});
+            if let Some(data) = data {
+                details["data"] = serde_json::json!(data);
+                // Offline, this finds the custom errors that `cast` decoded for this command.
+                if let Some(reason) = crate::tx::decode_revert(&data, true).await {
+                    details["reason"] = reason.into();
+                }
+            }
+            ("cast.revert", Some(details))
+        }
+        None => match rpc_failure_in(err.as_ref()).or_else(|| rpc_failure(transport?)) {
+            Some(rpc) => (rpc.kind(), Some(serde_json::json!(rpc))),
+            None => ("cast.error", None),
+        },
+    };
+    errors[0].code = code.to_string();
+    errors[0].details = details;
+    JsonError { data: serde_json::Value::Null, errors }
+}
+
+/// Returns the innermost transport error in `err`'s chain, which is the cause, as in `rpc_failure`.
+fn transport_error(err: &eyre::Report) -> Option<&TransportError> {
+    err.chain()
+        .filter_map(|e| match (e.downcast_ref(), e.downcast_ref()) {
+            // These wrappers are transparent, so the source chain skips the transport error.
+            (Some(alloy_contract::Error::TransportError(error)), _)
+            | (_, Some(PendingTransactionError::TransportError(error))) => Some(error),
+            _ => e.downcast_ref::<TransportError>(),
+        })
+        .last()
+}
+
+/// Returns whether a node reported a revert in answer to an RPC request, with its revert data
+/// when known.
+fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
+    // An HTTP error response can still carry the JSON-RPC error.
+    let response;
+    let payload = match error.as_error_resp() {
+        Some(payload) => payload,
+        None => {
+            let body = &error.as_transport_err()?.as_http_error()?.body;
+            response =
+                serde_json::Deserializer::from_str(body).into_iter::<Response>().next()?.ok()?;
+            response.payload.as_error()?
+        }
+    };
+    // A request error means the call never ran, even when it echoes a method like `evm_revert`.
+    if matches!(payload.code, -32700 | -32600 | -32601 | -32602)
+        || (payload.code != 3 && !payload.message.to_lowercase().contains("revert"))
+    {
+        return None;
+    }
+    // `as_revert_data` needs "revert" in the message, which a code 3 error may not have.
+    let data = payload
+        .as_revert_data()
+        .or_else(|| serde_json::from_str(payload.data.as_ref()?.get()).ok());
+    // Ganache reports a sent transaction's hash where the revert data would be.
+    let hash = payload
+        .try_data_as::<serde_json::Value>()
+        .and_then(Result::ok)
+        .and_then(|data| data.get("hash")?.as_str()?.parse::<Bytes>().ok());
+    Some(data.filter(|data| Some(data) != hash.as_ref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_json_rpc::ErrorPayload;
     use alloy_sol_types::{EventTopic, sol_data};
+    use alloy_transport::TransportErrorKind;
+
+    #[test]
+    fn rpc_revert_data_skips_request_errors_and_reads_http_bodies() {
+        // Geth echoes an unsupported method's name, which can mention a revert.
+        let not_found = serde_json::from_str::<ErrorPayload>(
+            r#"{"code":-32601,"message":"the method evm_revert does not exist/is not available"}"#,
+        )
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(not_found)), None);
+
+        let hash = format!("0x{}", "ab".repeat(32));
+        let ganache = serde_json::from_str::<ErrorPayload>(&format!(
+            r#"{{"code":-32000,"message":"VM Exception while processing transaction: revert nope","data":{{"hash":"{hash}","result":"{hash}","reason":"nope"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(rpc_revert_data(&TransportError::err_resp(ganache)), Some(None));
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x1234"}}"#;
+        let http = TransportErrorKind::http_error(500, body.to_string());
+        assert_eq!(rpc_revert_data(&http), Some(Some(Bytes::from_static(&[0x12, 0x34]))));
+    }
+
+    #[test]
+    fn parse_unit_rejects_empty_digits() {
+        for s in ["", "0x", "_"] {
+            assert_eq!(
+                parse_unit(s).unwrap_err().to_string(),
+                format!("{s:?} is not a valid unit")
+            );
+        }
+        for (s, decimals) in
+            [("0", 0), ("18", 18), ("0x12", 18), ("1_8", 18), ("gwei", 9), ("ETH", 18)]
+        {
+            assert_eq!(parse_unit(s).unwrap().get(), decimals, "{s:?}");
+        }
+    }
 
     #[test]
     fn optimized_selector_search_terminates_without_a_match() {
@@ -1809,9 +1967,19 @@ mod tests {
         // report that instead of wrapping the nonce around and starting over.
         // Use two threads so one lane overflows instead of reaching u32::MAX exactly.
         let err = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
-            find_optimized_selector("transfer", "address,uint256)", 4, u32::MAX - 1000).unwrap_err()
+            find_optimized_selector("transfer", "(address,uint256)", 4, u32::MAX - 1000)
+                .unwrap_err()
         });
         assert_eq!(err.to_string(), "No selector found");
+    }
+
+    #[test]
+    fn optimized_selector_round_trips() {
+        for signature in ["quote(uint)", "quote(uint256 amount)"] {
+            let (selector, optimized) = get_selector(signature, 1).unwrap();
+            assert_eq!(get_selector(&optimized, 0).unwrap().0, selector, "{optimized}");
+            assert!(selector.starts_with("0x00"));
+        }
     }
 
     /// Compares [`super::encode_event_topic`] against alloy's static [`EventTopic`]
@@ -1909,5 +2077,63 @@ mod tests {
         // Too few arguments never mention flags, even when one starts with `--`.
         assert_eq!(hint(2, &["--packed"]), "encode length mismatch");
         assert_eq!(hint(1, &[]), "encode length mismatch");
+    }
+
+    #[test]
+    fn parse_units_rejects_empty_digits() {
+        for s in ["", ".", "_", "-", "-_", ".x"] {
+            assert!(parse_units(s, Unit::new(0).unwrap()).is_err(), "{s:?}");
+        }
+        for (s, decimals, c) in
+            [("1.x", 0, 'x'), ("1.0000001x", 6, 'x'), ("1.2.3", 0, '.'), ("1.é", 1, 'é')]
+        {
+            assert_eq!(
+                parse_units(s, Unit::new(decimals).unwrap()).unwrap_err().to_string(),
+                format!("invalid digit: {c}"),
+                "{s:?}"
+            );
+        }
+        assert_eq!(parse_units("-1.5", Unit::new(1).unwrap()).unwrap().to_string(), "-15");
+        assert_eq!(parse_units("1.99", Unit::new(1).unwrap()).unwrap().to_string(), "19");
+        assert_eq!(parse_units("abc", Unit::ETHER).unwrap_err().to_string(), "invalid digit: a");
+        assert_eq!(parse_units(".5", Unit::new(1).unwrap()).unwrap().to_string(), "5");
+        assert_eq!(parse_units("1_000", Unit::new(0).unwrap()).unwrap().to_string(), "1000");
+        assert_eq!(parse_units("1.5_", Unit::new(2).unwrap()).unwrap().to_string(), "150");
+        assert_eq!(parse_units("1._5", Unit::new(1).unwrap()).unwrap().to_string(), "15");
+    }
+
+    #[ephyra::test(tests = 256)]
+    fn ephyra_format_units_round_trip(
+        limbs: [u64; 4],
+        signed: bool,
+        #[ephyra(gen = ephyra::gens::int(0..=Unit::MAX.get()))] decimals: u8,
+    ) {
+        let raw = U256::from_limbs(limbs);
+        let amount = if signed { I256::from_raw(raw).to_string() } else { raw.to_string() };
+        let formatted = format_units(&amount, decimals).unwrap();
+        let parsed = ParseUnits::parse_units(&formatted, Unit::new(decimals).unwrap()).unwrap();
+        assert_eq!(parsed.to_string(), amount, "{formatted} at {decimals} decimals");
+    }
+
+    #[test]
+    fn raw_transaction_decoders_reject_trailing_bytes() {
+        let ethereum_tx = "0x02f8b1018223e48374667184147d0df48301388094dac17f958d2ee523a2206206994597c13d831ec780b844a9059cbb000000000000000000000000594bd0e0c83d619e375459f0f9b85a17cb8391b400000000000000000000000000000000000000000000000000000000295d9980c080a0704a930876b48fc99cbee17597dc6660c82cd4de5d6f4ace58fe0fcf3bbcb942a07c94560ed0850c9b8e9ab5f3c50902113decea95db3a6bac7c76edd11b7138aa";
+        let tempo_tx = "0x76f8cf82a5bf1485059682f018830494e5f85ef85c9420c0000000000000000000007d9cc57068833ea780b84440c10f190000000000000000000000008a871f4189067637cfc4cc1500abd6244bf1df740000000000000000000000000000000000000000000000000000000005f5e100c08082057e80809420c000000000000000000000000000000000000080c0b841eb100c4cbd96903bf9e97968c0982670bb90fc191ee4544c7ff32d44e901dbea3f6fbdd58255051135c2fe1aa81583a270d96009cbe375f4605ef15971273a4f1b";
+
+        assert!(decode_raw_transaction::<FoundryNetwork>(ethereum_tx).is_ok());
+        assert!(decode_raw_transaction::<Ethereum>(ethereum_tx).is_ok());
+        assert!(decode_raw_transaction::<TempoNetwork>(tempo_tx).is_ok());
+
+        let ethereum_trailing = format!("{ethereum_tx}ff");
+        let tempo_trailing = format!("{tempo_tx}ff");
+        assert!(decode_raw_transaction::<FoundryNetwork>(&ethereum_trailing).is_err());
+        assert!(decode_raw_transaction::<Ethereum>(&ethereum_trailing).is_err());
+        assert!(decode_raw_transaction::<FoundryNetwork>(&tempo_trailing).is_err());
+        assert!(decode_raw_transaction::<TempoNetwork>(&tempo_trailing).is_err());
+
+        let mut encoded = hex::decode(ethereum_tx).unwrap();
+        assert!(format_lane_classification(&encoded, "failed to decode raw transaction").is_ok());
+        encoded.push(0xff);
+        assert!(format_lane_classification(&encoded, "failed to decode raw transaction").is_err());
     }
 }

@@ -1,9 +1,13 @@
 use super::*;
+use std::cell::RefCell;
 
 type LessThanFacts<'a> = HashSet<(&'a SymExpr, &'a SymExpr)>;
 type LessOrEqualFacts<'a> = HashSet<(&'a SymExpr, &'a SymExpr)>;
 type PositiveFacts<'a> = HashSet<&'a SymExpr>;
 type ZeroFacts<'a> = HashSet<&'a SymExpr>;
+
+/// The power of two `1 << n` for each shift amount `n` of a query, keyed by the amount.
+type ShiftPowers = HashMap<SymExpr, SymExpr>;
 
 #[derive(Default)]
 struct OrderFacts<'a> {
@@ -11,12 +15,31 @@ struct OrderFacts<'a> {
     less_or_equal: LessOrEqualFacts<'a>,
     positive: PositiveFacts<'a>,
     zero: ZeroFacts<'a>,
+    powers: Option<&'a ShiftPowers>,
+    /// `expr_less_or_equal` results under these facts and the bounds of the same constraints.
+    /// Shared subterms would otherwise make the search take exponential time.
+    less_or_equal_results: RefCell<HashMap<(SymExpr, SymExpr), bool>>,
+}
+
+impl<'a> OrderFacts<'a> {
+    /// Returns `1 << n` for the shift amount `n`.
+    fn power(&self, shift: &SymExpr) -> Option<&'a SymExpr> {
+        self.powers?.get(shift)
+    }
 }
 
 /// Returns whether normalized monotonic product facts make constraints unsatisfiable.
-pub(crate) fn product_monotonic_unsat_normalized(constraints: &[SymBoolExpr]) -> bool {
-    let facts = order_facts(constraints.iter());
+pub(crate) fn product_monotonic_unsat_normalized(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+) -> bool {
+    let powers = shift_powers(cx, constraints);
+    let mut facts = order_facts(constraints.iter());
+    facts.powers = Some(&powers);
     let bounds = ConstraintContext::new(constraints);
+    if crossed_quotients(&facts, &bounds) {
+        return true;
+    }
 
     constraints.iter().any(|constraint| {
         reversed_strict_comparison(constraint)
@@ -24,6 +47,10 @@ pub(crate) fn product_monotonic_unsat_normalized(constraints: &[SymBoolExpr]) ->
             || wide_term_lower_bound(constraint, constraints, &bounds).is_some_and(
                 |(large, lower)| wide_term_below(large, lower, constraints, &facts, &bounds),
             )
+            || less_or_equal_comparison(constraint).is_some_and(|(left, right)| {
+                successor_product_exceeds(left, right, &facts, &bounds)
+                    || quotient_below(right, left, &facts, &bounds)
+            })
             || disequality(constraint).is_some_and(|(left, right)| {
                 expr_less_or_equal(left, right, &facts, &bounds)
                     && expr_less_or_equal(right, left, &facts, &bounds)
@@ -154,6 +181,26 @@ fn collect_order_facts<'a>(expr: &'a SymBoolExpr, facts: &mut OrderFacts<'a>) {
     }
 }
 
+/// Returns `1 << n` for each shift amount `n` of the constraints.
+fn shift_powers(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> ShiftPowers {
+    let mut shifts = HashSet::<SymExpr>::default();
+    for constraint in constraints {
+        let _ = constraint.visit_exprs::<()>(&mut |expr| {
+            if let SymExprKind::BinOp(SymBinOp::Shl | SymBinOp::Shr, _, shift) = expr.kind() {
+                shifts.insert(shift.clone());
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    shifts
+        .into_iter()
+        .map(|shift| {
+            let power = shift_power(cx, &shift);
+            (shift, power)
+        })
+        .collect()
+}
+
 /// Returns a strict comparison that contradicts `right <= left`.
 fn reversed_strict_comparison(expr: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr)> {
     match expr.kind() {
@@ -280,47 +327,180 @@ fn expr_less_or_equal<'a>(
     if left == right || facts.less_or_equal.contains(&(left, right)) {
         return true;
     }
+    let key = (left.clone(), right.clone());
+    if let Some(&result) = facts.less_or_equal_results.borrow().get(&key) {
+        return result;
+    }
+    // A pair still being searched counts as unproven, which only declines.
+    facts.less_or_equal_results.borrow_mut().insert(key.clone(), false);
+    let result = expr_less_or_equal_uncached(left, right, facts, bounds);
+    facts.less_or_equal_results.borrow_mut().insert(key, result);
+    result
+}
+
+fn expr_less_or_equal_uncached<'a>(
+    left: &'a SymExpr,
+    right: &'a SymExpr,
+    facts: &OrderFacts<'a>,
+    bounds: &ConstraintContext,
+) -> bool {
+    if let Some((left_a, left_b)) = product_operands(left, facts)
+        && let Some((right_a, right_b)) = product_operands(right, facts)
+    {
+        // A failed bounded proof falls through: later branches can still order non-wrapping
+        // products.
+        if bounds.mul_cannot_overflow_256(left_a, left_b)
+            && bounds.mul_cannot_overflow_256(right_a, right_b)
+            && product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds)
+        {
+            return true;
+        }
+        // Equal high words order the full products by their low words.
+        if facts.less_or_equal.iter().any(|(small, large)| {
+            is_mul_high_of(small, right_a, right_b) && is_mul_high_of(large, left_a, left_b)
+        }) {
+            return wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds);
+        }
+        // Equal full products have equal low words, such as `q * d` and `x * y` for the quotient
+        // `q` of `x * y / d` with no remainder.
+        if is_quotient_product(left_a, left_b, right_a, right_b, facts, bounds)
+            || is_quotient_product(right_a, right_b, left_a, left_b, facts, bounds)
+        {
+            return wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
+                && wide_product_less_or_equal(right_a, right_b, left_a, left_b, facts, bounds);
+        }
+    }
 
     match (left.kind(), right.kind()) {
         (
             SymExprKind::BinOp(SymBinOp::UDiv, left_num, left_den),
             SymExprKind::BinOp(SymBinOp::UDiv, right_num, right_den),
         ) if left_den == right_den => expr_less_or_equal(left_num, right_num, facts, bounds),
-        // A failed bounded proof falls through: later arms can still order non-wrapping products.
+        // `n / d2 <= n / d1` for `0 < d1 <= d2`; a zero `d1` would make `n / d1` zero.
         (
-            SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
-            SymExprKind::BinOp(SymBinOp::Mul, right_a, right_b),
-        ) if bounds.mul_cannot_overflow_256(left_a, left_b)
-            && bounds.mul_cannot_overflow_256(right_a, right_b)
-            && product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds) =>
+            SymExprKind::BinOp(SymBinOp::UDiv, left_num, left_den),
+            SymExprKind::BinOp(SymBinOp::UDiv, right_num, right_den),
+        ) if left_num == right_num
+            && (facts.positive.contains(right_den)
+                || bounds.word_range(right_den).is_some_and(|(min, _)| !min.is_zero()))
+            && expr_less_or_equal(right_den, left_den, facts, bounds) =>
         {
             true
         }
-        // Equal high words order the full products by their low words.
-        (
-            SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
-            SymExprKind::BinOp(SymBinOp::Mul, right_a, right_b),
-        ) if facts.less_or_equal.iter().any(|(small, large)| {
-            is_mul_high_of(small, right_a, right_b) && is_mul_high_of(large, left_a, left_b)
-        }) =>
+        // `left <= a` or `left <= b`, so `left <= a + b` when the sum does not wrap.
+        (_, SymExprKind::BinOp(SymBinOp::Add, a, b))
+            if bounds
+                .word_range(a)
+                .zip(bounds.word_range(b))
+                .is_some_and(|((_, a), (_, b))| a.checked_add(b).is_some())
+                && (expr_less_or_equal(left, a, facts, bounds)
+                    || expr_less_or_equal(left, b, facts, bounds)) =>
         {
-            wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
+            true
         }
-        // Equal full products have equal low words, such as `q * d` and `x * y` for the quotient
-        // `q` of `x * y / d` with no remainder.
-        (
-            SymExprKind::BinOp(SymBinOp::Mul, left_a, left_b),
-            SymExprKind::BinOp(SymBinOp::Mul, right_a, right_b),
-        ) if is_quotient_product(left_a, left_b, right_a, right_b, bounds)
-            || is_quotient_product(right_a, right_b, left_a, left_b, bounds) =>
+        // `c + x <= c + y` for `x <= y` when the larger sum does not wrap: its operands' ranges
+        // fit, or one operand is at most the other's complement, as a checked addition asserts.
+        (SymExprKind::BinOp(SymBinOp::Add, a, b), SymExprKind::BinOp(SymBinOp::Add, c, d))
+            if let Some((x, y)) = [(a, b), (b, a)].into_iter().find_map(|(common, x)| {
+                (common == c).then_some((x, d)).or((common == d).then_some((x, c)))
+            }) && (facts.less_or_equal.iter().any(|(small, large)| {
+                matches!(large.kind(), SymExprKind::Not(inner) if same_factors(small, inner, c, d))
+            }) || bounds
+                .word_range(c)
+                .zip(bounds.word_range(d))
+                .is_some_and(|((_, c), (_, d))| c.checked_add(d).is_some()))
+                && expr_less_or_equal(x, y, facts, bounds) =>
         {
-            wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds)
-                && wide_product_less_or_equal(right_a, right_b, left_a, left_b, facts, bounds)
+            true
+        }
+        // `x - p <= y - p` for `p <= x <= y`, so neither difference wraps.
+        (SymExprKind::BinOp(SymBinOp::Sub, x, p), SymExprKind::BinOp(SymBinOp::Sub, y, q))
+            if p == q
+                && expr_less_or_equal(p, x, facts, bounds)
+                && expr_less_or_equal(x, y, facts, bounds) =>
+        {
+            true
+        }
+        // `e - b <= e - a` for `a <= b <= e`, so neither difference wraps, as for decaying voting
+        // power.
+        (SymExprKind::BinOp(SymBinOp::Sub, e, b), SymExprKind::BinOp(SymBinOp::Sub, f, a))
+            if e == f
+                && expr_less_or_equal(b, e, facts, bounds)
+                && expr_less_or_equal(a, b, facts, bounds) =>
+        {
+            true
+        }
+        // `~x <= ~y` for `y <= x`, as `~x` is `MAX - x`.
+        (SymExprKind::Not(x), SymExprKind::Not(y)) => expr_less_or_equal(y, x, facts, bounds),
+        // `x - e <= right` when `e <= x`, so the difference does not wrap, and either `x <= right`,
+        // as for an accrued index delta, or another constraint asserts `x <= right + e`, as for the
+        // time left in a reward period that ends at most its duration after now. A wrapped
+        // `right + e` would be below `e`, contradicting `e <= x <= right + e`.
+        (SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend), _)
+            if expr_less_or_equal(subtrahend, minuend, facts, bounds)
+                && (expr_less_or_equal(minuend, right, facts, bounds)
+                    || facts.less_or_equal.iter().any(|(small, large)| {
+                        *small == minuend
+                            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                                if (a == subtrahend && b == right)
+                                    || (a == right && b == subtrahend))
+                    })) =>
+        {
+            true
+        }
+        // `q * d <= n` once `q <= n / d`, as when Synthetix's `notifyRewardAmount` checks
+        // `rewardRate <= balance / duration`: `q * d <= (n / d) * d <= n`, so the product cannot
+        // wrap either, and a zero `d` makes it zero.
+        (SymExprKind::BinOp(SymBinOp::Mul, a, b), _)
+            if asserted_below_quotient(a, b, right, facts)
+                || asserted_below_quotient(b, a, right, facts) =>
+        {
+            true
         }
         (
             SymExprKind::BinOp(SymBinOp::MulHigh, left_a, left_b),
             SymExprKind::BinOp(SymBinOp::MulHigh, right_a, right_b),
         ) => wide_product_less_or_equal(left_a, left_b, right_a, right_b, facts, bounds),
+        // `x <= x * y` for `y >= 1` when the product does not wrap, as for Ampleforth's gons or
+        // Uniswap V2's `kLast`; `x << n` is `x * 2**n`.
+        _ if let Some((a, b)) = product_operands(right, facts)
+            && let Some(factor) = (a == left).then_some(b).or((b == left).then_some(a))
+            && (facts.positive.contains(factor)
+                || bounds.word_range(factor).is_some_and(|(min, _)| !min.is_zero()))
+            && bounds.mul_cannot_overflow_256(a, b) =>
+        {
+            true
+        }
+        // `x <= x * a / d` for `0 < d <= a` when `x * a` does not wrap, as for a balance scaled by
+        // a grown index.
+        (_, SymExprKind::BinOp(SymBinOp::UDiv, product, divisor))
+            if let Some((a, b)) = mul_operands(product)
+                && let Some(scale) = (a == left).then_some(b).or((b == left).then_some(a))
+                && (facts.positive.contains(divisor)
+                    || bounds.word_range(divisor).is_some_and(|(min, _)| !min.is_zero()))
+                && bounds.mul_cannot_overflow_256(a, b)
+                && (expr_less_or_equal(divisor, scale, facts, bounds)
+                    || bounds
+                        .word_range(divisor)
+                        .zip(bounds.word_range(scale))
+                        .is_some_and(|((_, divisor), (scale, _))| divisor <= scale)) =>
+        {
+            true
+        }
+        // `(x * a + c) / d <= x` for `0 < d`, `a <= d`, and `c < d`, as for a debt scaled by a
+        // close factor and rounded half up: `x * a + c < (x + 1) * d`, and a wrapped product or sum
+        // only shrinks the dividend.
+        (SymExprKind::BinOp(SymBinOp::UDiv, dividend, divisor), _)
+            if scaled_quotient_at_most(dividend, divisor, right, facts, bounds) =>
+        {
+            true
+        }
+        // `left <= C` when the interval of `left` is at most `C`.
+        (_, SymExprKind::Const(bound))
+            if bounds.word_range(left).is_some_and(|(_, max)| max <= *bound) =>
+        {
+            true
+        }
         // `left <= round(a * b / d) <= round'(a' * b' / d) <= right`.
         _ if let Some(upper) = quotient_upper_bound(left, facts, bounds)
             && let Some(lower) = quotient_lower_bound(right, facts, bounds) =>
@@ -352,7 +532,7 @@ fn quotient_upper_bound<'a>(
     bounds: &ConstraintContext,
 ) -> Option<RoundedQuotient<'a>> {
     // A truncated quotient is still at most `floor(x * y / d)`.
-    if let Some((x, y, denominator)) = quotient_operands(expr, bounds) {
+    if let Some((x, y, denominator)) = quotient_operands(expr, facts, bounds) {
         return Some((x, y, denominator, Rounding::Floor));
     }
     // Wrapping only lowers `q + 1`.
@@ -366,7 +546,7 @@ fn successor_upper_bound<'a>(
     facts: &OrderFacts<'a>,
     bounds: &ConstraintContext,
 ) -> Option<RoundedQuotient<'a>> {
-    let (x, y, denominator) = quotient_operands(quotient, bounds)?;
+    let (x, y, denominator) = quotient_operands(quotient, facts, bounds)?;
     if has_remainder(x, y, denominator, facts) != Some(true) {
         return None;
     }
@@ -422,7 +602,7 @@ fn quotient_lower_bound<'a>(
     bounds: &ConstraintContext,
 ) -> Option<RoundedQuotient<'a>> {
     // A quotient that fits is `floor(x * y / d)`, which is also the ceiling when `r == 0`.
-    if let Some((x, y, denominator)) = quotient_operands(expr, bounds) {
+    if let Some((x, y, denominator)) = quotient_operands(expr, facts, bounds) {
         if !quotient_fits(expr, facts) {
             return None;
         }
@@ -431,7 +611,7 @@ fn quotient_lower_bound<'a>(
     }
     // `q + 1 == floor(x * y / d) + 1 >= ceil(x * y / d)` when the increment does not wrap.
     let quotient = increment_operand(expr)?;
-    let (x, y, denominator) = quotient_operands(quotient, bounds)?;
+    let (x, y, denominator) = quotient_operands(quotient, facts, bounds)?;
     let below_max = bounds.word_range(quotient).is_some_and(|(_, max)| max < U256::MAX)
         // A word division `x * y / d` reaches `MAX` only for `d == 1`, which leaves no remainder.
         || (matches!(quotient.kind(), SymExprKind::BinOp(SymBinOp::UDiv, ..))
@@ -483,7 +663,7 @@ fn wide_product_less_or_equal<'a>(
 ) -> bool {
     product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds)
         // `floor(x * y / d) * d <= x * y`.
-        || is_quotient_product(left_a, left_b, right_a, right_b, bounds)
+        || is_quotient_product(left_a, left_b, right_a, right_b, facts, bounds)
         || [(right_a, right_b), (right_b, right_a)].into_iter().any(|(quotient, divisor)| {
             // `x * y <= ceil(x * y / d) * d` for `d != 0`.
             quotient_lower_bound(quotient, facts, bounds).is_some_and(
@@ -500,18 +680,21 @@ fn wide_product_less_or_equal<'a>(
 /// Returns `(x, y, d)` when `expr` is `floor(x * y / d)` truncated to a word, or zero for `d == 0`.
 fn quotient_operands<'a>(
     expr: &'a SymExpr,
+    facts: &OrderFacts<'a>,
     bounds: &ConstraintContext,
 ) -> Option<(&'a SymExpr, &'a SymExpr, &'a SymExpr)> {
-    match expr.kind() {
+    let (product, denominator) = match expr.kind() {
         SymExprKind::TernOp(SymTernOp::MulDiv, left, right, denominator) => {
-            Some((left, right, denominator))
+            return Some((left, right, denominator));
         }
-        SymExprKind::BinOp(SymBinOp::UDiv, product, denominator) => {
-            let (left, right) = mul_operands(product)?;
-            bounds.mul_cannot_overflow_256(left, right).then_some((left, right, denominator))
-        }
-        _ => None,
-    }
+        SymExprKind::BinOp(SymBinOp::UDiv, product, denominator) => (product, denominator),
+        // `P >> n` is `floor(P / 2**n)`. For `n >= 256` it is zero and so is `1 << n`, which the
+        // `Rounding` convention reads as a zero quotient.
+        SymExprKind::BinOp(SymBinOp::Shr, product, shift) => (product, facts.power(shift)?),
+        _ => return None,
+    };
+    let (left, right) = mul_operands(product)?;
+    bounds.mul_cannot_overflow_256(left, right).then_some((left, right, denominator))
 }
 
 /// Returns whether a quotient is known not to be truncated to a word.
@@ -534,6 +717,20 @@ fn product_quotient_fits(
     facts.less_than.iter().any(|(high, bound)| *bound == denominator && is_mul_high_of(high, x, y))
 }
 
+/// Returns whether the facts assert `x <= numerator / y`.
+fn asserted_below_quotient(
+    x: &SymExpr,
+    y: &SymExpr,
+    numerator: &SymExpr,
+    facts: &OrderFacts<'_>,
+) -> bool {
+    facts.less_or_equal.iter().any(|(small, large)| {
+        *small == x
+            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::UDiv, n, d)
+                if n == numerator && d == y)
+    })
+}
+
 /// Returns whether `a * b` is `q * d` for a quotient `q` of `x * y / d`, where `(x, y)` are the
 /// factors of the other product.
 fn is_quotient_product(
@@ -541,10 +738,11 @@ fn is_quotient_product(
     b: &SymExpr,
     x: &SymExpr,
     y: &SymExpr,
+    facts: &OrderFacts<'_>,
     bounds: &ConstraintContext,
 ) -> bool {
     [(a, b), (b, a)].into_iter().any(|(quotient, divisor)| {
-        quotient_operands(quotient, bounds).is_some_and(|(left, right, denominator)| {
+        quotient_operands(quotient, facts, bounds).is_some_and(|(left, right, denominator)| {
             denominator == divisor && same_factors(left, right, x, y)
         })
     })
@@ -654,4 +852,125 @@ fn mul_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
         SymExprKind::BinOp(SymBinOp::Mul, left, right) => Some((left, right)),
         _ => None,
     }
+}
+
+/// Returns the factors of a low word: of `a * b`, and of `x << n`, which is `x * 2**n`.
+fn product_operands<'a>(
+    expr: &'a SymExpr,
+    facts: &OrderFacts<'a>,
+) -> Option<(&'a SymExpr, &'a SymExpr)> {
+    match expr.kind() {
+        SymExprKind::BinOp(SymBinOp::Mul, left, right) => Some((left, right)),
+        _ => {
+            let (value, shift) = shifted_operands(expr)?;
+            Some((value, facts.power(shift)?))
+        }
+    }
+}
+
+/// Returns whether `x * y < (u + 1) * c`, refuting `(u + 1) * c <= x * y`, which is how a strict
+/// `u < x * y / c` normalizes. `x * y <= u * c < u * c + c` once `c` is nonzero and neither
+/// `u + 1` nor the larger product wraps, so `x * y` cannot wrap either.
+fn successor_product_exceeds(
+    successor_product: &SymExpr,
+    product: &SymExpr,
+    facts: &OrderFacts<'_>,
+    bounds: &ConstraintContext,
+) -> bool {
+    let (Some((successor, c)), Some((x, y))) =
+        (mul_operands(successor_product), mul_operands(product))
+    else {
+        return false;
+    };
+    c.as_const().is_some_and(|c| !c.is_zero())
+        && increment_operand(successor).is_some_and(|u| {
+            bounds.word_range(u).is_some_and(|(_, max)| max < U256::MAX)
+                && bounds.mul_cannot_overflow_256(successor, c)
+                && product_less_or_equal_known(x, y, u, c, facts, bounds)
+        })
+}
+
+/// Returns whether `quotient = x * scale / d` is below `bound` because `x < d` and
+/// `0 < scale <= bound`, refuting `bound <= quotient` as in a collateral ratio of at least 100%
+/// with collateral below debt. The wrapped product is at most `x * scale < d * scale`, and `d > x`
+/// makes `d` nonzero.
+fn quotient_below(
+    quotient: &SymExpr,
+    bound: &SymExpr,
+    facts: &OrderFacts<'_>,
+    bounds: &ConstraintContext,
+) -> bool {
+    let SymExprKind::BinOp(SymBinOp::UDiv, product, divisor) = quotient.kind() else {
+        return false;
+    };
+    let Some((a, b)) = mul_operands(product) else { return false };
+    [(a, b), (b, a)].into_iter().any(|(scale, x)| {
+        (facts.positive.contains(scale)
+            || bounds.word_range(scale).is_some_and(|(min, _)| !min.is_zero()))
+            && (expr_less_or_equal(scale, bound, facts, bounds)
+                || bounds
+                    .word_range(scale)
+                    .zip(bounds.word_range(bound))
+                    .is_some_and(|((_, scale), (bound, _))| scale <= bound))
+            && facts.less_than.contains(&(x, divisor))
+    })
+}
+
+/// Returns whether `(x * a + c) / d <= x`, with an optional addend `c`, for a nonzero `d`,
+/// `a <= d`, and `c < d`. `division_order` in `normalize/rounding.rs` decides a direct comparison
+/// with this bound once `x * a` cannot wrap.
+fn scaled_quotient_at_most<'a>(
+    dividend: &'a SymExpr,
+    divisor: &SymExpr,
+    x: &SymExpr,
+    facts: &OrderFacts<'_>,
+    bounds: &ConstraintContext,
+) -> bool {
+    let scale = |product: &'a SymExpr| {
+        let (a, b) = mul_operands(product)?;
+        (a == x).then_some(b).or((b == x).then_some(a))
+    };
+    let (scale, addend) = match dividend.kind() {
+        SymExprKind::BinOp(SymBinOp::Add, a, b) => match (scale(a), scale(b)) {
+            (Some(scale), _) => (scale, Some(b)),
+            (_, Some(scale)) => (scale, Some(a)),
+            _ => return false,
+        },
+        _ => {
+            let Some(scale) = scale(dividend) else { return false };
+            (scale, None)
+        }
+    };
+    // A bare `UDiv` by zero is all ones in SMT; only the EVM's guarded `DIV` yields zero.
+    let divisor_min = match bounds.word_range(divisor) {
+        Some((min, _)) if !min.is_zero() => min,
+        _ if facts.positive.contains(divisor) => U256::ONE,
+        _ => return false,
+    };
+    addend.is_none_or(|addend| bounds.word_range(addend).is_some_and(|(_, max)| max < divisor_min))
+        && (expr_less_or_equal(scale, divisor, facts, bounds)
+            || bounds.word_range(scale).is_some_and(|(_, max)| max <= divisor_min))
+}
+
+/// Returns whether two facts `u < x * y / d` and `v < u * d / e`, with `{v, e} = {x, y}`,
+/// contradict, as when Uniswap V2's `_addLiquidity` quotes the other token after the first quote
+/// exceeded its desired amount. With a nonzero `d`, the first gives
+/// `u * d < (u + 1) * d <= (x * y mod 2**256) <= x * y` over the integers, so `u * d` cannot wrap,
+/// and `x`, `y` and so `e` are nonzero. The second then gives `x * y < u * d`. `x * y` may wrap.
+fn crossed_quotients(facts: &OrderFacts<'_>, bounds: &ConstraintContext) -> bool {
+    facts.less_than.iter().any(|(u, quotient)| {
+        if let SymExprKind::BinOp(SymBinOp::UDiv, product, d) = quotient.kind()
+            && let Some((x, y)) = mul_operands(product)
+            && (facts.positive.contains(d)
+                || bounds.word_range(d).is_some_and(|(min, _)| !min.is_zero()))
+        {
+            facts.less_than.iter().any(|(v, other)| {
+                matches!(other.kind(), SymExprKind::BinOp(SymBinOp::UDiv, p, e)
+                    if same_factors(v, e, x, y)
+                        && mul_operands(p).is_some_and(|(a, b)| same_factors(a, b, u, d)))
+            })
+        } else {
+            false
+        }
+    })
 }

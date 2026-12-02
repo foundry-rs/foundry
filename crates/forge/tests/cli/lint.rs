@@ -10,6 +10,8 @@ use std::fs;
 
 mod geiger;
 
+const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode` and `environment-read-across-mutation`; all other lints are skipped for files under the configured `test` and `script` directories\n";
+
 const CONTRACT: &str = r#"
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
@@ -486,7 +488,7 @@ note[function-init-state]: state variable initializer depends on a non-pure func
   [FILE]:5:5
   │
 5 │     address bob = makeAddr("bob");
-  │     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   │
   ╰ help: https://getfoundry.sh/forge/linting/function-init-state
 
@@ -557,8 +559,7 @@ contract EnvironmentCapture {
 #[forgetest]
 fn block_environment_lints_tests_and_scripts(prj: _, cmd: _) {
     prj.add_test("EnvironmentCapture.t.sol", BLOCK_ENVIRONMENT_CAPTURE);
-    let expected = str![[r#"
-warning[environment-read-across-mutation]: `block.number` may be reused across `vm.roll`
+    let expected = r#"warning[environment-read-across-mutation]: `block.number` may be reused across `vm.roll`
    [FILE]:11:26
    │
 11 │         uint256 height = block.number;
@@ -582,13 +583,16 @@ warning[environment-read-across-mutation]: `block.timestamp` may be reused acros
    ├ help: capture it with `vm.getBlockTimestamp()` instead
    ╰ help: https://getfoundry.sh/forge/linting/environment-read-across-mutation
 
-
-"#]];
-    cmd.arg("lint").assert_success().stderr_eq(expected.clone());
+"#;
+    cmd.arg("lint").assert_success().stderr_eq(expected);
     cmd.forge_fuse().args(["lint", "--deny", "warnings"]).assert_failure();
 
     let script = prj.add_script("EnvironmentCapture.s.sol", BLOCK_ENVIRONMENT_CAPTURE);
-    cmd.forge_fuse().arg("lint").arg(script).assert_success().stderr_eq(expected);
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(script)
+        .assert_success()
+        .stderr_eq(format!("{SKIPPED_LINTS_WARNING}{expected}"));
 
     prj.update_config(|config| {
         config.lint.exclude_lints = vec!["environment-read-across-mutation".into()];
@@ -772,6 +776,49 @@ fn skip_test_and_script_project_lints(prj: _, cmd: _) {
     prj.add_script("Script", "pragma solidity >=0.8.0; contract Script {}");
 
     cmd.args(["lint", "--only-lint", "pragma-inconsistent"]).assert_success().stderr_eq("");
+}
+
+// <https://github.com/foundry-rs/foundry/issues/17992>
+#[forgetest]
+fn warns_when_named_path_is_test_or_script(prj: _, cmd: _) {
+    let test = prj.add_test("ContractWithLints", CONTRACT);
+    let script = prj.add_script("ContractWithLints", CONTRACT);
+    let source = prj.add_source("ContractWithLints", CONTRACT);
+
+    cmd.arg("lint").arg(&test).assert_success().stderr_eq(SKIPPED_LINTS_WARNING);
+    cmd.forge_fuse().arg("lint").arg(&script).assert_success().stderr_eq(SKIPPED_LINTS_WARNING);
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(prj.root().join("script"))
+        .args(["--only-lint", "incorrect-shift"])
+        .assert_success()
+        .stderr_eq(SKIPPED_LINTS_WARNING);
+
+    // Nothing is skipped when only lints that apply to tests and scripts are selected.
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(&script)
+        .args(["--only-lint", "unsafe-cheatcode"])
+        .assert_success()
+        .stderr_eq("");
+
+    // Named sources are linted as usual, without the warning.
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(&source)
+        .args(["--only-lint", "incorrect-shift"])
+        .assert_success()
+        .stderr_eq(str![[r#"
+warning[incorrect-shift]: the order of args in a shift operation is incorrect
+   [FILE]:13:30
+   │
+13 │         assembly { result := shr(result, 8) }
+   │                              ━━━━━━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/incorrect-shift
+
+
+"#]]);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/16662>
@@ -1827,7 +1874,10 @@ contract Broken {
 {
   "$message_type": "diagnostic",
   "message": "unresolved symbol `missing`",
-  "code": null,
+  "code": {
+    "code": "7576",
+    "explanation": null
+  },
   "level": "error",
   "spans": [
     {
@@ -1853,7 +1903,7 @@ contract Broken {
     }
   ],
   "children": [],
-  "rendered": "error: unresolved symbol `missing`\n  ╭▸ src/Broken.sol:6:25\n  │\n6 │         uint256 value = missing;\n  ╰╴                        ━━━━━━━\n\n"
+  "rendered": "error[7576]: unresolved symbol `missing`\n  ╭▸ src/Broken.sol:6:25\n  │\n6 │         uint256 value = missing;\n  ╰╴                        ━━━━━━━\n\n"
 }
 "#]])
         .stderr_eq("");
@@ -1900,7 +1950,7 @@ deny_warnings = true
 "#,
     );
     cmd.forge_fuse().arg("lint").assert_failure().stderr_eq(str![[r#"
-Warning: Key `deny_warnings` is being deprecated in favor of `deny = warnings`. It will be removed in future versions.
+Warning: Key `deny_warnings` is being deprecated in favor of `deny = "warnings"`. It will be removed in future versions.
 ...
 
 "#]]);
@@ -2416,7 +2466,7 @@ contract NoActiveLints {
         "--report-unused-suppressions",
     ])
     .assert_success()
-    .stderr_eq("");
+    .stderr_eq(SKIPPED_LINTS_WARNING);
 }
 
 // Only suppressions for rules active in the current run are assessed, while import diagnostics
@@ -2591,11 +2641,90 @@ warning[uninitialized-state]: state variable is read but never written
   [FILE]:5:5
   │
 5 │     uint256 public reported;
-  │     ━━━━━━━━━━━━━━━━━━━━━━━━
+  │     ━━━━━━━━━━━━━━━━━━━━━━━
   │
   ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
 
 
 "#]]);
     }
+}
+
+// A library reached through an absolute `src/` import becomes an include path, so lint must not
+// load a file from disk where it could match the library's own copy of a shared package.
+#[forgetest]
+fn lint_resolves_nested_library_absolute_imports(prj: _, cmd: _) {
+    for shared in ["lib/shared/src", "lib/dep/lib/shared/src"] {
+        prj.create_file(format!("{shared}/Value.sol"), "pragma solidity ^0.8.0; contract Value {}");
+        // Only imports, so the build writes no artifact for it.
+        prj.create_file(
+            format!("{shared}/Alias.sol"),
+            r#"pragma solidity ^0.8.0; import {Value as Alias} from "./Value.sol";"#,
+        );
+    }
+    prj.create_file("lib/dep/src/Base.sol", "pragma solidity ^0.8.0; contract Base {}");
+    prj.create_file(
+        "lib/dep/src/Dep.sol",
+        r#"pragma solidity ^0.8.0; import "src/Base.sol"; contract Dep is Base {}"#,
+    );
+    prj.add_source(
+        "UsesDep.sol",
+        r#"pragma solidity ^0.8.0; import {Alias} from "shared/Alias.sol"; import {Dep} from "dep/Dep.sol"; contract UsesDep is Dep {}"#,
+    );
+    prj.add_test(
+        "UsesDep.t.sol",
+        r#"pragma solidity ^0.8.0; import "../src/UsesDep.sol"; contract UsesDepTest { function test_dep() public {} }"#,
+    );
+
+    cmd.arg("build").assert_success();
+    cmd.forge_fuse().arg("lint").assert_success();
+    // Lint diagnostics during `forge test` don't fail the run, so check none were printed.
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(str![[""]]);
+}
+
+// Symlinked sources are loaded under their canonical path and must still be linted.
+#[cfg(unix)]
+#[forgetest]
+fn lint_symlinked_source(prj: _, cmd: _) {
+    prj.create_file(
+        "hidden/Entry.sol",
+        "pragma solidity ^0.8.0; contract Entry { function f() public { uint256 BAD_CASE = 1; } }",
+    );
+    std::os::unix::fs::symlink(
+        prj.root().join("hidden/Entry.sol"),
+        prj.root().join("src/Entry.sol"),
+    )
+    .unwrap();
+
+    cmd.args(["lint", "--only-lint", "mixed-case-variable"])
+        .assert_success()
+        .stderr_eq(str![[r#"
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:1:72
+  │
+1 │ pragma solidity ^0.8.0; contract Entry { function f() public { uint256 BAD_CASE = 1; } }
+  │                                                                        ━━━━━━━━ help: consider using: `badCase`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+
+"#]]);
+
+    // A test alias listed first must not hide the source's lints.
+    std::os::unix::fs::symlink(prj.root().join("src/Entry.sol"), prj.root().join("test/Alias.sol"))
+        .unwrap();
+    cmd.forge_fuse()
+        .args(["lint", "test/Alias.sol", "src/Entry.sol", "--only-lint", "mixed-case-variable"])
+        .assert_success()
+        .stderr_eq(str![[r#"
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:1:72
+  │
+1 │ pragma solidity ^0.8.0; contract Entry { function f() public { uint256 BAD_CASE = 1; } }
+  │                                                                        ━━━━━━━━ help: consider using: `badCase`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+
+"#]]);
 }

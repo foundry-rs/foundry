@@ -6,6 +6,7 @@ use crate::{
     utils::http_provider_with_signer,
 };
 use alloy_eips::BlockId;
+use alloy_genesis::Genesis;
 use alloy_network::{AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{
     Address, B256, Bytes, U256, address, bytes,
@@ -41,6 +42,7 @@ use anvil::{
     eth::{EthApi, backend::env::BlobExcessGasAndPrice},
     spawn,
 };
+use axum::{Json, Router, routing::post};
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_primitives::FoundryNetwork;
 use serde_json::{Value, json};
@@ -2706,6 +2708,310 @@ async fn test_trace_filter() {
     assert_eq!(traces.len(), 5);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_trace_filter_block_hash_rpc() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    for nonce in 0..3 {
+        let tx = TransactionRequest::default()
+            .from(accounts[0])
+            .to(accounts[nonce as usize + 1])
+            .nonce(nonce)
+            .gas_limit(21_000);
+        let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    }
+    api.mine_one().await.unwrap();
+    let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let hash = block.header.hash;
+    let expected = provider.trace_block(block.header.number.into()).await.unwrap();
+    assert_eq!(expected.len(), 3);
+
+    // A newer empty head must not replace the selected block, even for an empty result.
+    api.mine_one().await.unwrap();
+    let filter = TraceFilter::default().block_hash(hash);
+    assert_eq!(provider.trace_filter(&filter).await.unwrap(), expected);
+    assert_eq!(
+        provider.trace_filter(&filter.clone().after(1).count(1)).await.unwrap(),
+        expected[1..2]
+    );
+    assert!(provider.trace_filter(&filter.clone().after(3)).await.unwrap().is_empty());
+    assert!(provider.trace_filter(&filter.clone().count(0)).await.unwrap().is_empty());
+    assert_eq!(
+        provider.trace_filter(&filter.clone().to_address(vec![accounts[2]])).await.unwrap(),
+        expected[1..2]
+    );
+    let mismatched = filter.clone().from_address(vec![accounts[4]]).to_address(vec![accounts[2]]);
+    assert!(provider.trace_filter(&mismatched).await.unwrap().is_empty());
+    assert_eq!(
+        provider.trace_filter(&mismatched.mode(TraceFilterMode::Union)).await.unwrap(),
+        expected[1..2]
+    );
+
+    let null_bounds: Vec<LocalizedTransactionTrace> = provider
+        .raw_request(
+            "trace_filter".into(),
+            (json!({"blockHash": hash, "fromBlock": null, "toBlock": null}),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_bounds, expected);
+    let null_hash: Vec<LocalizedTransactionTrace> = provider
+        .raw_request(
+            "trace_filter".into(),
+            (json!({"blockHash": null, "fromBlock": "0x1", "toBlock": "0x1"}),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_hash, expected);
+
+    let genesis = provider.get_block_by_number(0.into()).await.unwrap().unwrap();
+    assert!(
+        provider
+            .trace_filter(&TraceFilter::default().block_hash(genesis.header.hash))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for invalid in [
+        json!({"blockHash": hash, "fromBlock": "0x1"}),
+        json!({"blockHash": hash, "toBlock": "0x1", "count": 0}),
+        json!({"blockHash": "0x1234"}),
+    ] {
+        let err = provider
+            .raw_request::<_, Vec<LocalizedTransactionTrace>>("trace_filter".into(), (invalid,))
+            .await
+            .unwrap_err();
+        assert_eq!(err.as_error_resp().unwrap().code, -32602);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_trace_filter_block_hash_reorg_rpc() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
+    let snapshot = api.evm_snapshot().await.unwrap();
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+        ))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let hash = receipt.block_hash.unwrap();
+    assert_eq!(
+        provider.trace_filter(&TraceFilter::default().block_hash(hash)).await.unwrap().len(),
+        1
+    );
+
+    assert!(api.evm_revert(snapshot).await.unwrap());
+    api.mine_one().await.unwrap();
+    let replacement =
+        provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert_eq!(replacement.header.number, receipt.block_number.unwrap());
+    assert_ne!(replacement.header.hash, hash);
+    assert!(
+        provider
+            .trace_filter(&TraceFilter::default().block_hash(replacement.header.hash))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for hash in [hash, B256::repeat_byte(0xff)] {
+        for count in [None, Some(0)] {
+            let filter = TraceFilter { block_hash: Some(hash), count, ..Default::default() };
+            let err = provider.trace_filter(&filter).await.unwrap_err();
+            assert_eq!(err.as_error_resp().unwrap().code, -32001);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_trace_filter_block_hash_fork_rpc() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let origin = origin_handle.http_provider();
+    let accounts = origin_handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
+    let snapshot = origin_api.evm_snapshot().await.unwrap();
+    let receipt = origin
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+        ))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let hash = receipt.block_hash.unwrap();
+    let expected = origin.trace_block(receipt.block_number.unwrap().into()).await.unwrap();
+    let root_snapshot = origin_api.evm_snapshot().await.unwrap();
+    origin_api.mine_one().await.unwrap();
+    let root = origin.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let (api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+    let provider = handle.http_provider();
+
+    // An upstream head after the fork boundary is not part of the fork's chain.
+    origin_api.mine_one().await.unwrap();
+    let future = origin.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert_eq!(
+        provider.trace_filter(&TraceFilter::default().block_hash(hash)).await.unwrap(),
+        expected
+    );
+    assert!(
+        provider
+            .trace_filter(&TraceFilter::default().block_hash(root.header.hash))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let err = provider
+        .trace_filter(&TraceFilter::default().block_hash(future.header.hash).count(0))
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().code, -32001);
+
+    // A locally mined block remains available without consulting the upstream block at its height.
+    api.evm_set_next_block_timestamp(future.header.timestamp + 1).unwrap();
+    api.mine_one().await.unwrap();
+    let local = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert_ne!(local.header.hash, future.header.hash);
+    assert!(
+        provider
+            .trace_filter(&TraceFilter::default().block_hash(local.header.hash))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A reorg that replaces only the fork root keeps the blocks below it available.
+    assert!(origin_api.evm_revert(root_snapshot).await.unwrap());
+    origin_api.evm_set_next_block_timestamp(root.header.timestamp + 1).unwrap();
+    origin_api.mine_one().await.unwrap();
+    assert_ne!(
+        origin.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.hash,
+        root.header.hash
+    );
+    assert_eq!(
+        provider.trace_filter(&TraceFilter::default().block_hash(hash)).await.unwrap(),
+        expected
+    );
+    let err = provider
+        .trace_filter(&TraceFilter::default().block_hash(root.header.hash))
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().code, -32001);
+
+    // Do not accept blocks on a replacement upstream branch, even below the old fork boundary.
+    assert!(origin_api.evm_revert(snapshot).await.unwrap());
+    origin_api.mine_one().await.unwrap();
+    let replacement = origin.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    origin_api.mine_one().await.unwrap();
+    for invalid in [hash, replacement.header.hash] {
+        let err =
+            provider.trace_filter(&TraceFilter::default().block_hash(invalid)).await.unwrap_err();
+        assert_eq!(err.as_error_resp().unwrap().code, -32001);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_trace_filter_block_hash_fork_rejects_inconsistent_traces() {
+    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let origin = origin_handle.http_provider();
+    let accounts = origin_handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
+    let receipt = origin
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+        ))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let hash = receipt.block_hash.unwrap();
+    let mut wrong_block = origin.trace_block(receipt.block_number.unwrap().into()).await.unwrap();
+    wrong_block[0].block_hash = Some(B256::repeat_byte(0xff));
+
+    // Model a replacement block returned between the upstream header and trace reads.
+    for (traces, code) in [(vec![], -32603), (wrong_block, -32001)] {
+        let endpoint = origin_handle.http_endpoint();
+        let client = reqwest::Client::new();
+        let router = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let endpoint = endpoint.clone();
+                let client = client.clone();
+                let traces = traces.clone();
+                async move {
+                    if request["method"] == "trace_block" {
+                        return Json(
+                            json!({"jsonrpc": "2.0", "id": request["id"], "result": traces}),
+                        );
+                    }
+                    Json(
+                        client
+                            .post(endpoint)
+                            .json(&request)
+                            .send()
+                            .await
+                            .unwrap()
+                            .json::<Value>()
+                            .await
+                            .unwrap(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let proxy = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
+        let err = handle
+            .http_provider()
+            .trace_filter(&TraceFilter::default().block_hash(hash).count(0))
+            .await
+            .unwrap_err();
+        assert_eq!(err.as_error_resp().unwrap().code, code);
+        proxy.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_trace_filter_block_hash_pruned_rpc() {
+    let (api, handle) = spawn(NodeConfig::test().with_transaction_block_keeper(Some(1usize))).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+        ))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    api.mine_one().await.unwrap();
+    api.mine_one().await.unwrap();
+    let err = provider
+        .trace_filter(&TraceFilter::default().block_hash(receipt.block_hash.unwrap()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().code, -32603);
+
+    // A fork of the pruned node gets an empty body with a nonempty transactions root.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    let err = fork_handle
+        .http_provider()
+        .trace_filter(&TraceFilter::default().block_hash(receipt.block_hash.unwrap()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().code, -32603);
+}
+
 #[cfg(feature = "js-tracer")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_call_tracer_debug_trace_call_js_tracer() {
@@ -3460,9 +3766,11 @@ async fn test_debug_trace_block_without_history() {
         "tracer": "callTracer", "tracerConfig": {"withLog": "invalid"},
     }))
     .unwrap();
+    // An empty block has nothing to replay, so its tracer options are not checked.
+    api.mine_one().await.unwrap();
     assert!(
         api.backend
-            .debug_trace_block_by_number(0.into(), invalid.clone())
+            .debug_trace_block_by_number(1.into(), invalid.clone())
             .await
             .unwrap()
             .is_empty()
@@ -3522,6 +3830,163 @@ async fn test_debug_trace_block_without_history() {
             expected,
         );
     }
+}
+
+// Like geth, the genesis block cannot be traced, as it has no parent state to replay from. This
+// holds for a custom genesis number too.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_genesis_block_errors() {
+    for genesis_number in [0u64, 5] {
+        let (api, handle) =
+            spawn(NodeConfig::test().with_genesis_block_number(Some(genesis_number))).await;
+        let provider = handle.http_provider();
+        let genesis = api.backend.get_block(BlockId::number(genesis_number)).unwrap();
+        let mut rlp_block = Vec::new();
+        genesis.encode(&mut rlp_block);
+        for (method, block) in [
+            ("debug_traceBlockByNumber", json!(format!("{genesis_number:#x}"))),
+            ("debug_traceBlockByNumber", json!("earliest")),
+            ("debug_traceBlockByHash", json!(genesis.header.hash_slow())),
+            ("debug_traceBlock", json!(Bytes::from(rlp_block))),
+        ] {
+            let error =
+                provider.raw_request::<_, Value>(method.into(), (block,)).await.unwrap_err();
+            let error = error.as_error_resp().unwrap();
+            assert_eq!(error.code, -32000, "{method}");
+            assert_eq!(error.message, "genesis is not traceable", "{method}");
+        }
+
+        // The next block is empty and traceable.
+        api.mine_one().await.unwrap();
+        assert!(
+            api.backend
+                .debug_trace_block_by_number((genesis_number + 1).into(), Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+// The genesis block is identified from the stored chain, even when the configured genesis number
+// differs from the height in the genesis file.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_init_genesis_with_genesis_number() {
+    let genesis: Genesis = serde_json::from_value(json!({
+        "config": {
+            "chainId": 31337,
+            "homesteadBlock": 0,
+            "eip150Block": 0,
+            "eip155Block": 0,
+            "eip158Block": 0,
+            "byzantiumBlock": 0,
+            "constantinopleBlock": 0,
+            "petersburgBlock": 0,
+            "istanbulBlock": 0,
+            "berlinBlock": 0,
+            "londonBlock": 0,
+        },
+        "gasLimit": "0x1c9c380",
+        "difficulty": "0x0",
+        "alloc": {},
+        "number": "0x0",
+    }))
+    .unwrap();
+    let (api, handle) =
+        spawn(NodeConfig::test().with_genesis(Some(genesis)).with_genesis_block_number(Some(1u64)))
+            .await;
+    let provider = handle.http_provider();
+
+    let genesis = api.backend.get_block(BlockId::number(0)).unwrap();
+    let error = provider
+        .raw_request::<_, Value>("debug_traceBlockByHash".into(), (genesis.header.hash_slow(),))
+        .await
+        .unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "genesis is not traceable");
+
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let from = accounts[0].address();
+    let to = accounts[1].address();
+    let tx = TransactionRequest::default().to(to).value(U256::from(1000)).from(from);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let traces =
+        provider.debug_trace_block_by_hash(receipt.block_hash.unwrap(), Default::default()).await;
+    let traces = traces.unwrap();
+    assert_eq!(traces.len(), 1);
+    assert!(matches!(traces[0], TraceResult::Success { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_loaded_state_with_genesis_number() {
+    let (source_api, source_handle) = spawn(NodeConfig::test()).await;
+    let source_provider = source_handle.http_provider();
+    let accounts = source_handle.dev_wallets().collect::<Vec<_>>();
+    let tx = TransactionRequest::default()
+        .to(accounts[1].address())
+        .value(U256::from(1000))
+        .from(accounts[0].address());
+    let receipt = source_provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert_eq!(receipt.block_number, Some(1));
+    let state = source_api.anvil_dump_state(None).await.unwrap();
+
+    let (api, handle) = spawn(NodeConfig::test().with_genesis_block_number(Some(1u64))).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    let provider = handle.http_provider();
+
+    let block_hash = receipt.block_hash.unwrap();
+    for traces in [
+        provider.debug_trace_block_by_number(BlockNumberOrTag::Number(1), Default::default()).await,
+        provider.debug_trace_block_by_hash(block_hash, Default::default()).await,
+    ] {
+        let traces = traces.unwrap();
+        assert_eq!(traces.len(), 1);
+        assert!(matches!(traces[0], TraceResult::Success { .. }));
+    }
+
+    let genesis_hash = source_api.backend.get_block(BlockId::number(0)).unwrap().header.hash_slow();
+    let error = provider
+        .raw_request::<_, Value>("debug_traceBlockByHash".into(), (genesis_hash,))
+        .await
+        .unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "genesis is not traceable");
+}
+
+// `pending` builds on top of the head, so it stays traceable on a fresh node whose head is the
+// genesis block.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_pending_block_at_startup() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let traces = provider
+        .raw_request::<_, Value>("debug_traceBlockByNumber".into(), ("pending",))
+        .await
+        .unwrap();
+    assert_eq!(traces, json!([]));
+
+    let error = provider
+        .raw_request::<_, Value>("debug_traceBlockByNumber".into(), ("latest",))
+        .await
+        .unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "genesis is not traceable");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3782,5 +4247,39 @@ async fn test_call_tracer_mined_gas_limits() {
             provider.debug_trace_block_by_hash(block.header.hash, options).await.unwrap(),
             expected,
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_transaction_unsupported_tracer() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let from = handle.dev_wallets().next().unwrap().address();
+    let tx = TransactionRequest::default().from(from).to(from);
+    let provider = handle.http_provider();
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx.clone()))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+
+    for tracer in [
+        GethDebugBuiltInTracerType::FlatCallTracer,
+        GethDebugBuiltInTracerType::MuxTracer,
+        GethDebugBuiltInTracerType::Erc7562Tracer,
+        GethDebugBuiltInTracerType::StateGasTracer,
+    ] {
+        let opts = GethDebugTracingOptions::default().with_tracer(tracer.into());
+        let call_err = api
+            .debug_trace_call(
+                WithOtherFields::new(tx.clone()),
+                None,
+                GethDebugTracingCallOptions::default().with_tracing_options(opts.clone()),
+            )
+            .await
+            .unwrap_err();
+        let tx_err = api.debug_trace_transaction(receipt.transaction_hash, opts).await.unwrap_err();
+        assert_eq!(tx_err.to_string(), call_err.to_string());
     }
 }

@@ -2,7 +2,7 @@
 
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{AnyNetwork, ReceiptResponse, TransactionBuilder};
-use alloy_primitives::{Address, B256, U256, address, hex, keccak256};
+use alloy_primitives::{Address, B256, U256, address, b256, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionRequest;
 use alloy_serde::WithOtherFields;
@@ -11,14 +11,18 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use anvil::NodeConfig;
 use foundry_cli::utils::parse_json;
+use foundry_common::{provider::ProviderBuilder, tempo::NATIVE_BALANCE_PLACEHOLDER};
 use foundry_evm::core::tempo::{ALPHA_USD_ADDRESS, PATH_USD_ADDRESS};
-use foundry_test_utils::util::OutputExt;
+use foundry_test_utils::{
+    rpc::{next_tempo_testnet_rpc_endpoint, spawn_rpc_proxy_recording_method},
+    util::OutputExt,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempo_contracts::precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, CURRENT_COMMITTEE_ADDRESS, IConfigurableAccount,
     ICurrentCommittee, IReceivePolicyGuard, IRolesAuth, ITIP20, ITIP20Factory, ITIP403Registry,
-    NONCE_PRECOMPILE_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS,
-    TIP403_REGISTRY_ADDRESS,
+    NONCE_PRECOMPILE_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
+    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
 use tempo_hardfork::TempoHardfork;
 use tempo_primitives::{
@@ -1877,8 +1881,9 @@ fn abi_owners(
 /// replays the block up to it, and reproduces the status and gas the node charged: the
 /// transaction that registers the account, its `updateConfig`, and a later transaction that the
 /// updated owners authorize. The last two read the configuration commitment, which the account
-/// extension stores, from the fork. No public Tempo network schedules T14 yet, so the node is a
-/// local Anvil T14 node.
+/// extension stores, from the fork. The node is a local Anvil T14 node so the test controls the
+/// account's owners; `tempo_t14_configurable_account_run_moderato_fork_matches_receipt` replays
+/// transactions that Moderato executed.
 #[casttest]
 async fn tempo_t14_configurable_account_run_fork_replay_matches_node(cmd: _) {
     let (api, handle) =
@@ -2019,6 +2024,56 @@ async fn tempo_t14_configurable_account_run_fork_replay_matches_node(cmd: _) {
         let output = cmd
             .args(["run", &hash.to_string(), "--rpc-url", &rpc])
             .assert_success()
+            .stdout_eq(str![[r#"
+...
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+        // The snapshot redacts gas, which must match the node's.
+        let stdout = output.get_output().stdout_lossy();
+        let gas = stdout.lines().find_map(|line| line.strip_prefix("Gas used: ")?.parse().ok());
+        assert_eq!(gas, Some(receipt.gas_used), "replayed {hash}:\n{stdout}");
+    }
+}
+
+/// `cast run` replays `0x05` transactions that Moderato executed under T14 with the status and gas
+/// in their receipts, selecting T14 from the block timestamp. Account
+/// `0x800bc40f66919760de7b61c455ea5fa964fbb893` registers with its first transaction, a TIP-20
+/// transfer, and calls `updateConfig` in the next block. Neither is the first transaction of its
+/// block, so replay runs the transactions before it.
+#[casttest]
+async fn tempo_t14_configurable_account_run_moderato_fork_matches_receipt(cmd: _) {
+    let rpc = next_tempo_testnet_rpc_endpoint();
+    let provider = ProviderBuilder::<AnyNetwork>::new(&rpc).build().unwrap();
+    let account = address!("0x800bc40f66919760de7b61c455ea5fa964fbb893");
+    for (hash, nonce) in [
+        (b256!("0x0e72123fb7034cab90afdf5a3e68ed0c10910eb0d5c416156aa254d9706486da"), 0),
+        (b256!("0x9d27c73c01412c1f0619c5389ad5257bdeccaeb2d8219d262bb84e5ab2866061"), 1),
+    ] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status(), "{receipt:?}");
+        assert_eq!(receipt.from, account);
+        assert_ne!(receipt.transaction_index, Some(0));
+        let raw = provider.get_raw_transaction_by_hash(hash).await.unwrap().unwrap();
+        let TempoTxEnvelope::AA(signed) = TempoTxEnvelope::decode_2718_exact(&raw).unwrap() else {
+            panic!("expected a Tempo transaction");
+        };
+        assert!(signed.signature().is_configurable_account());
+        assert_eq!(signed.tx().nonce, nonce);
+
+        // Moderato returns block access lists, from which replay would read the prestate
+        // instead of running the transactions before this one; `--no-bal` makes it run them.
+        cmd.cast_fuse();
+        let output = cmd
+            .args(["run", &hash.to_string(), "--rpc-url", &rpc, "--no-bal"])
+            .assert_success()
+            .stderr_eq(str![[r#"
+...
+Executing previous transactions from the block.
+...
+
+"#]])
             .stdout_eq(str![[r#"
 ...
 Transaction successfully executed.
@@ -2216,6 +2271,77 @@ async fn tempo_t0_expiring_nonce_key_uses_lane_nonce(cmd: _) {
         .assert_success()
         .stdout_eq(str![[r#"
 2
+
+"#]]);
+}
+
+/// `cast send` on a Tempo chain reads the chain ID once, to select the network, and the sender's
+/// fee token at most once, while filling the nonce and fees, whether or not the sender stored one.
+#[casttest]
+async fn tempo_send_reads_chain_id_and_fee_token_once(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test_tempo().with_chain_id(Some(4217u64))).await;
+    let node = handle.http_endpoint();
+    let (rpc, chain_ids) = spawn_rpc_proxy_recording_method(node.clone(), "eth_chainId").await;
+    let (rpc, calls) = spawn_rpc_proxy_recording_method(rpc, "eth_call").await;
+
+    // A new sender has not stored a fee token yet. Anvil caps its gas estimates by the native
+    // balance.
+    let (_, funder) = dev_account(&handle, 0);
+    let sender = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x61)).unwrap();
+    api.anvil_set_balance(sender.address(), U256::from(10).pow(U256::from(18))).await.unwrap();
+    for token in [PATH_USD_ADDRESS, ALPHA_USD_ADDRESS] {
+        cmd.cast_fuse()
+            .args(["send", &token.to_string(), "transfer(address,uint256)"])
+            .args([&sender.address().to_string(), "1000000000", "--private-key", &funder])
+            .args(["--rpc-url", &node])
+            .assert_success();
+    }
+    let key = hex::encode_prefixed(sender.to_bytes());
+    let (target, fee_manager) = (Address::repeat_byte(0x73), TIP_FEE_MANAGER_ADDRESS);
+    let set_user_token = ["setUserToken(address)".to_string(), PATH_USD_ADDRESS.to_string()];
+
+    // Setting the fee token needs no lookup, since the call names it, and the last transaction
+    // pays with the stored fee token.
+    for (to, args, lookups) in
+        [(target, &[][..], 1), (fee_manager, &set_user_token[..], 0), (target, &[], 1)]
+    {
+        chain_ids.lock().unwrap().clear();
+        calls.lock().unwrap().clear();
+
+        cmd.cast_fuse()
+            .args(["send", &to.to_string()])
+            .args(args)
+            .args(["--private-key", &key, "--rpc-url", &rpc])
+            .assert_success();
+
+        assert_eq!(chain_ids.lock().unwrap().len(), 1, "{args:?}");
+        let fee_token_lookups = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|params| {
+                serde_json::from_value::<Address>(params[0]["to"].clone()).ok() == Some(fee_manager)
+            })
+            .count();
+        assert_eq!(fee_token_lookups, lookups, "{args:?}");
+    }
+}
+
+// Tempo has no native token, so its nodes answer `eth_getBalance` with a placeholder.
+#[casttest]
+async fn balance_warns_about_tempo_placeholder(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let account = Address::repeat_byte(0x42);
+    api.anvil_set_balance(account, NATIVE_BALANCE_PLACEHOLDER).await.unwrap();
+
+    cmd.args(["balance", &account.to_string(), "--rpc-url", &handle.http_endpoint()])
+        .assert_success()
+        .stdout_eq(str![[r#"
+4242424242424242424242424242424242424242424242424242424242424242424242424242
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Tempo has no native token, so this balance is a placeholder; use `cast erc20 balance <TOKEN> 0x4242424242424242424242424242424242424242` for a TIP-20 balance, such as PathUSD (0x20C0000000000000000000000000000000000000) or OUSD (0x20c0000000000000000000006a37DA5C996874BE)
 
 "#]]);
 }

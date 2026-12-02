@@ -55,28 +55,15 @@ impl Printer {
     }
 
     pub fn last_token_is_neverbreak(&self) -> bool {
-        if let Some(token) = self.last_token() {
-            return token.is_neverbreak();
-        }
-
-        false
+        self.last_token().is_some_and(Token::is_neverbreak)
     }
 
     pub fn last_token_is_break(&self) -> bool {
-        if let Some(token) = self.last_token() {
-            return matches!(token, Token::Break(_));
-        }
-        false
+        self.last_token().is_some_and(|token| matches!(token, Token::Break(_)))
     }
 
     pub fn last_token_is_space(&self) -> bool {
-        if let Some(token) = self.last_token()
-            && token.is_space()
-        {
-            return true;
-        }
-
-        self.out.ends_with(' ')
+        self.last_token().is_some_and(Token::is_space) || self.out.ends_with(' ')
     }
 
     pub fn is_beginning_of_line(&self) -> bool {
@@ -114,6 +101,23 @@ impl Printer {
             if let Some(pos) = self.out.rfind('\n') { &self.out[pos + 1..] } else { &self.out[..] };
 
         last_line.trim().is_empty()
+    }
+
+    /// Removes a trailing space from the last word, skipping box boundaries, so that a line
+    /// break printed next does not leave trailing whitespace.
+    pub fn trim_trailing_space(&mut self) {
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                Token::Begin(_) | Token::End => continue,
+                Token::String(s) if s.ends_with(' ') => {
+                    self.buf[i].token = Token::String(s.trim_end_matches(' ').to_string().into());
+                }
+                _ => {}
+            }
+            return;
+        }
+        let len = self.out.trim_end_matches(' ').len();
+        self.out.truncate(len);
     }
 
     fn token_has_non_whitespace_content(token: &Token) -> bool {

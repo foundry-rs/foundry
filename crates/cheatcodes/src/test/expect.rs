@@ -8,7 +8,7 @@ use alloy_primitives::{
     map::{HashMap, hash_map::Entry},
 };
 use alloy_sol_types::{SolCall, SolValue};
-use evm2::interpreter::MessageKind;
+use evm2::interpreter::{MessageKind, gas::CALL_STIPEND};
 use foundry_evm_core::evm::FoundryEvmNetwork;
 use itertools::Itertools;
 use tempo_contracts::precompiles::ISignatureVerifier;
@@ -275,6 +275,19 @@ impl Cheatcode for expectDelegateCallCall {
     }
 }
 
+impl Cheatcode for expectCall_6Call {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        let Self { kind, callee, data } = self;
+        let scheme = match kind {
+            CallKind::Call => ExpectedCallScheme::Call,
+            CallKind::DelegateCall => ExpectedCallScheme::DelegateCall,
+            CallKind::StaticCall => ExpectedCallScheme::StaticCall,
+            _ => bail!("invalid call kind"),
+        };
+        expect_call(state, callee, data, Some(scheme), ExpectedCallData::default())
+    }
+}
+
 impl Cheatcode for expectCallMinGas_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { callee, msgValue, minGas, data } = self;
@@ -518,6 +531,7 @@ fn expect_logo_uri_updated<FEN: FoundryEvmNetwork>(
         anonymous: false,
         found: false,
         count: 1,
+        matched_logs: 0,
         mismatch_error: None,
     };
     ccx.state.expected_emits.push_back((expected_emit, Default::default()));
@@ -772,13 +786,13 @@ fn expect_call(
         && value > U256::ZERO
     {
         // If the value of the transaction is non-zero, the EVM adds a call stipend of 2300 gas
-        // to ensure that the basic fallback function can be called.
-        let positive_value_cost_stipend = 2300;
+        // to ensure that the basic fallback function can be called. Saturate like the EVM does
+        // when it adds the stipend, so that gas near `u64::MAX` does not overflow.
         if let Some(gas) = &mut expected.gas {
-            *gas += positive_value_cost_stipend;
+            *gas = gas.saturating_add(CALL_STIPEND.into());
         }
         if let Some(min_gas) = &mut expected.min_gas {
-            *min_gas += positive_value_cost_stipend;
+            *min_gas = min_gas.saturating_add(CALL_STIPEND.into());
         }
     }
 
@@ -906,6 +920,7 @@ fn expect_emit<FEN: FoundryEvmNetwork>(
         log: None,
         anonymous,
         count,
+        matched_logs: 0,
         mismatch_error: None,
     };
     if let Some(found_emit_pos) = state.expected_emits.iter().position(|(emit, _)| emit.found) {
@@ -1155,6 +1170,50 @@ mod tests {
             ExpectedCallScheme::DelegateCall,
         );
         assert_eq!(seen(&t, &calldata, Some(ExpectedCallScheme::DelegateCall)), 1);
+
+        let mut t = tracker(
+            calldata.clone(),
+            Some(ExpectedCallScheme::StaticCall),
+            expected(None, None, None, 1, ExpectedCallType::NonCount),
+        );
+
+        observe_call(t.get_mut(&TARGET).unwrap(), &calldata, None, 0, ExpectedCallScheme::Call);
+        observe_call(
+            t.get_mut(&TARGET).unwrap(),
+            &calldata,
+            None,
+            0,
+            ExpectedCallScheme::DelegateCall,
+        );
+        assert_eq!(seen(&t, &calldata, Some(ExpectedCallScheme::StaticCall)), 0);
+
+        observe_call(
+            t.get_mut(&TARGET).unwrap(),
+            &calldata,
+            None,
+            0,
+            ExpectedCallScheme::StaticCall,
+        );
+        assert_eq!(seen(&t, &calldata, Some(ExpectedCallScheme::StaticCall)), 1);
+
+        let mut t = tracker(
+            calldata.clone(),
+            Some(ExpectedCallScheme::Call),
+            expected(None, None, None, 1, ExpectedCallType::NonCount),
+        );
+
+        observe_call(t.get_mut(&TARGET).unwrap(), &calldata, None, 0, ExpectedCallScheme::CallCode);
+        observe_call(
+            t.get_mut(&TARGET).unwrap(),
+            &calldata,
+            None,
+            0,
+            ExpectedCallScheme::StaticCall,
+        );
+        assert_eq!(seen(&t, &calldata, Some(ExpectedCallScheme::Call)), 0);
+
+        observe_call(t.get_mut(&TARGET).unwrap(), &calldata, None, 0, ExpectedCallScheme::Call);
+        assert_eq!(seen(&t, &calldata, Some(ExpectedCallScheme::Call)), 1);
     }
 
     #[test]
@@ -1256,6 +1315,32 @@ mod tests {
             "expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x771602f7 \
              to be called 1 time, but was called 0 times"
         );
+    }
+
+    #[test]
+    fn expect_call_adds_the_value_stipend_saturating() {
+        let calldata = bytes!("771602f7");
+        let key = (calldata.clone(), None);
+        let mut state = CheatcodesCore::default();
+        let mut register = |value, gas| {
+            state.expected_calls.clear();
+            let data = expected(value, gas, gas, 1, ExpectedCallType::Count);
+            expect_call(&mut state, &TARGET, &calldata, None, data).unwrap();
+            let (data, _) = &state.expected_calls[&TARGET][&key];
+            assert_eq!(data.gas, data.min_gas);
+            data.gas
+        };
+
+        let one = Some(U256::from(1));
+        assert_eq!(register(one, Some(25_000)), Some(27_300));
+        assert_eq!(register(one, Some(u64::MAX - 2300)), Some(u64::MAX));
+        assert_eq!(register(one, Some(u64::MAX - 2299)), Some(u64::MAX));
+        assert_eq!(register(one, Some(u64::MAX)), Some(u64::MAX));
+        assert_eq!(register(one, None), None);
+
+        // Calls without a positive transfer value get no stipend.
+        assert_eq!(register(Some(U256::ZERO), Some(25_000)), Some(25_000));
+        assert_eq!(register(None, Some(25_000)), Some(25_000));
     }
 
     #[test]

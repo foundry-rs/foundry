@@ -666,7 +666,12 @@ pub enum EthRequest {
     SetCoinbase(Address),
 
     /// Sets the `prevrandao` value of the next block
-    #[serde(rename = "anvil_setNextBlockPrevRandao", with = "sequence")]
+    #[serde(
+        rename = "anvil_setNextBlockPrevRandao",
+        alias = "hardhat_setPrevRandao",
+        alias = "anvil_setPrevRandao",
+        with = "sequence"
+    )]
     SetNextBlockPrevRandao(B256),
 
     /// Sets the parent beacon block root of the next block
@@ -965,6 +970,22 @@ pub enum EthRequest {
     /// Creates a native TIP-20 token at a chosen address (Tempo-only).
     #[serde(rename = "anvil_tempoCreateToken", with = "sequence")]
     TempoCreateToken(TempoCreateTokenRequest),
+
+    /// Returns the Tempo fork schedule and the active fork, like a Tempo node (Tempo-only).
+    #[serde(rename = "tempo_forkSchedule", with = "empty_params")]
+    TempoForkSchedule(()),
+
+    /// Mints Tempo's fee tokens to an address, like the testnet faucet (Tempo-only).
+    #[serde(rename = "tempo_fundAddress", with = "sequence")]
+    TempoFundAddress(Address),
+
+    /// Simulates like `eth_simulateV1` and adds the metadata of the TIP-20 tokens involved
+    /// (Tempo-only).
+    #[serde(rename = "tempo_simulateV1")]
+    TempoSimulateV1(
+        SimulatePayload<WithOtherFields<TransactionRequest>>,
+        #[serde(default)] Option<BlockId>,
+    ),
 }
 
 /// Native Tempo consensus selector: `"latest"` or `{"height": N}` with a numeric height.
@@ -1614,6 +1635,17 @@ mod tests {
         let s = r#"{"method": "anvil_setNextBlockPrevRandao", "params": ["0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+    }
+
+    #[test]
+    fn test_serde_custom_set_prev_randao_aliases() {
+        let s = r#"{"method": "hardhat_setPrevRandao", "params": ["0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
+        let req = serde_json::from_str::<EthRequest>(s).unwrap();
+        assert!(matches!(req, EthRequest::SetNextBlockPrevRandao(_)));
+
+        let s = r#"{"method": "anvil_setPrevRandao", "params": ["1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
+        let req = serde_json::from_str::<EthRequest>(s).unwrap();
+        assert!(matches!(req, EthRequest::SetNextBlockPrevRandao(_)));
     }
 
     #[test]

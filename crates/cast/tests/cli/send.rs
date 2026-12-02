@@ -249,6 +249,34 @@ Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
 }
 
 #[casttest]
+async fn batch_send_print_sponsor_hash_does_not_broadcast(cmd: _) {
+    let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let wallet = handle.dev_wallets().next().unwrap();
+    let pk = hex::encode_prefixed(wallet.credential().to_bytes());
+    let nonce = provider.get_transaction_count(wallet.address()).await.unwrap();
+
+    cmd.args([
+        "batch-send",
+        "--call",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--private-key",
+        &pk,
+        "--tempo.print-sponsor-hash",
+        "--rpc-url",
+        &handle.http_endpoint(),
+    ])
+    .assert_failure()
+    .stdout_eq(str![""])
+    .stderr_eq(str![[r#"
+Error: sponsored batch transactions are not supported by cast batch-send; remove the Tempo sponsor options
+
+"#]]);
+
+    assert_eq!(provider.get_transaction_count(wallet.address()).await.unwrap(), nonce);
+}
+
+#[casttest]
 async fn send_eip7702_multiple_auth(cmd: _) {
     let (_api, handle) =
         anvil::spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))).await;

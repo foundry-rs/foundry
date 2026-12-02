@@ -1,5 +1,5 @@
 use crate::executors::{Executor, ExecutorBuilder};
-use alloy_primitives::{Address, ChainId, U256, map::HashMap};
+use alloy_primitives::{Address, B256, ChainId, U256, map::HashMap};
 use alloy_rpc_types::state::StateOverride;
 use evm2::bytecode::Bytecode;
 use eyre::{Context, ContextCompat};
@@ -35,6 +35,11 @@ pub struct TracingFork<FEN: FoundryEvmNetwork> {
 impl<FEN: FoundryEvmNetwork> TracingFork<FEN> {
     pub const fn context(&self) -> TraceContext {
         self.context
+    }
+
+    /// Returns the hash of the remote block the fork is pinned to.
+    pub fn block_hash(&self) -> Option<B256> {
+        self.fork.fork().map(|fork| fork.hash())
     }
 
     /// Resolves the execution spec and carries it into the trace decoding context.

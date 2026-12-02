@@ -20,6 +20,7 @@ use crate::{
 };
 use alloy_consensus::{Eip658Value, Receipt, Transaction, TransactionEnvelope};
 use alloy_eips::{
+    eip2935::HISTORY_SERVE_WINDOW,
     eip6110::DEPOSIT_REQUEST_TYPE,
     eip7002::WITHDRAWAL_REQUEST_TYPE,
     eip7251::CONSOLIDATION_REQUEST_TYPE,
@@ -74,7 +75,57 @@ pub(crate) struct EthereumBlockTransitions {
     pub(crate) hardfork: EthereumHardfork,
     pub(crate) deposit_contract_address: Address,
     pub(crate) parent_beacon_block_root: Option<B256>,
+    /// Whether Cancun and later blocks call the EIP-4788 beacon roots contract. Chains without a
+    /// beacon chain, such as Scroll, never do.
+    pub(crate) eip4788: bool,
     pub(crate) execution_kind: BlockExecutionKind,
+}
+
+/// Length of the EIP-4788 beacon roots ring buffer.
+///
+/// See <https://eips.ethereum.org/EIPS/eip-4788>.
+const BEACON_ROOTS_HISTORY_BUFFER_LENGTH: u64 = 8191;
+
+/// Returns the accounts and storage slots the system calls of a block at `number` and `timestamp`
+/// read, so that a fork can fetch them at once instead of one round trip per read.
+///
+/// The EIP-2935 call stores the parent hash in slot `(number - 1) % 8191`, the EIP-4788 call
+/// stores the timestamp and the root in slots `timestamp % 8191` and `timestamp % 8191 + 8191`,
+/// and the EIP-7002/7251 calls read their excess, count, queue head and queue tail (slots 0 to 3)
+/// after the transactions.
+pub(crate) fn system_call_prefetch_keys(
+    transitions: &EthereumBlockTransitions,
+    number: u64,
+    timestamp: u64,
+) -> (Vec<Address>, Vec<(Address, U256)>) {
+    let mut accounts = Vec::new();
+    let mut slots = Vec::new();
+    if number == 0 {
+        return (accounts, slots);
+    }
+    if transitions.hardfork >= EthereumHardfork::Prague {
+        let slot = (number - 1) % HISTORY_SERVE_WINDOW as u64;
+        accounts.push(HISTORY_STORAGE_ADDRESS);
+        slots.push((HISTORY_STORAGE_ADDRESS, U256::from(slot)));
+    }
+    if transitions.hardfork >= EthereumHardfork::Cancun
+        && transitions.eip4788
+        && transitions.parent_beacon_block_root.is_some()
+    {
+        let slot = timestamp % BEACON_ROOTS_HISTORY_BUFFER_LENGTH;
+        accounts.push(BEACON_ROOTS_ADDRESS);
+        slots.push((BEACON_ROOTS_ADDRESS, U256::from(slot)));
+        slots.push((BEACON_ROOTS_ADDRESS, U256::from(slot + BEACON_ROOTS_HISTORY_BUFFER_LENGTH)));
+    }
+    if transitions.hardfork >= EthereumHardfork::Prague
+        && transitions.execution_kind == BlockExecutionKind::Complete
+    {
+        for address in [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS] {
+            accounts.push(address);
+            slots.extend((0..4u64).map(|slot| (address, U256::from(slot))));
+        }
+    }
+    (accounts, slots)
 }
 
 /// Outputs of a complete block execution.
@@ -343,7 +394,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             let _ =
                 self.unchecked_system_call(HISTORY_STORAGE_ADDRESS, Bytes::from(self.parent_hash))?;
         }
-        if transitions.hardfork >= EthereumHardfork::Cancun {
+        if transitions.eip4788 && transitions.hardfork >= EthereumHardfork::Cancun {
             let root = transitions.parent_beacon_block_root.ok_or_else(|| {
                 BlockchainError::Message("missing parent beacon block root".to_string())
             })?;
@@ -357,6 +408,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         &mut self,
         tx: &FoundryTxEnvelope,
         sender: Address,
+        impersonated: bool,
         context: &TxContext,
         inspector_config: &InspectorTxConfig,
     ) -> Result<CommittedTx, BlockchainError> {
@@ -393,7 +445,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             return Err(BlockchainError::Message("block blob gas limit exceeded".to_string()));
         }
 
-        let evm_tx = evm_tx::<N>(tx, sender, TxPayload::Signed, self.cheats.as_ref())?;
+        let payload = if impersonated { TxPayload::Impersonated } else { TxPayload::Signed };
+        let evm_tx = evm_tx::<N>(tx, sender, payload, self.cheats.as_ref())?;
         N::set_tx_context(&mut self.evm, &evm_tx, context);
         if self.bal {
             // EIP-7928 block access index 0 holds the pre-block system writes, transaction `i` is
@@ -408,7 +461,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 exec_result::<N>(result)
             }
             Err(err) => {
-                self.inspector.discard_transaction(inspector_config);
+                self.inspector.discard_transaction();
                 return Err(err.into());
             }
         };
@@ -653,7 +706,13 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             let nonce = account.nonce;
             trace!(target: "backend", "[{:?}] executing", pool_tx.hash());
             let tx_context = context(pool_tx);
-            match self.execute_transaction(transaction, sender, &tx_context, inspector_config) {
+            match self.execute_transaction(
+                transaction,
+                sender,
+                pending.transaction.is_impersonated(),
+                &tx_context,
+                inspector_config,
+            ) {
                 Ok(CommittedTx { result, traces }) => {
                     if gas_config.is_cancun {
                         blob_gas_used = blob_gas_used.saturating_add(declared_blob_gas);
@@ -784,7 +843,104 @@ fn halt_reason_debug(stop: InstrStop) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eth::backend::{
+        db::{DatabaseRef, Db},
+        env::{BlockEnv, CfgEnv, EvmEnv, SpecId},
+        evm::{EthEvmNetwork, EvmOptions, build_evm},
+        mem::in_memory_db::MemDb,
+    };
+    use alloy_consensus::{Signed, TxLegacy};
     use alloy_eips::eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS;
+    use alloy_primitives::{Signature, TxKind};
+
+    #[derive(Clone, Debug, ephyra::Arbitrary)]
+    struct Transfer {
+        from_second_account: bool,
+        self_transfer: bool,
+        amount: u8,
+        future_nonce: bool,
+    }
+
+    #[ephyra::test(tests = 256)]
+    fn transfers_match_account_model(capacity: u8, transfers: Vec<Transfer>) {
+        const GAS: u64 = 21_000;
+        let capacity = u64::from(capacity % 8) + 1;
+        let env = EvmEnv {
+            cfg_env: CfgEnv { spec: SpecId::PRAGUE, ..Default::default() },
+            block_env: BlockEnv { gas_limit: GAS * capacity, basefee: 0, ..Default::default() },
+        };
+        let opts = EvmOptions {
+            hardfork: FoundryHardfork::Ethereum(EthereumHardfork::Prague),
+            ..Default::default()
+        };
+        let addresses = [Address::repeat_byte(0xaa), Address::repeat_byte(0xbb)];
+        let initial = U256::from(128);
+        let mut balances = [initial; 2];
+        let mut nonces = [0u64; 2];
+        let mut db = MemDb::default();
+        for address in addresses {
+            db.insert_account(address, AccountInfo { balance: initial, ..Default::default() });
+        }
+        let evm = build_evm::<EthEvmNetwork>(&db, &env, &opts).unwrap();
+        let mut executor = AnvilBlockExecutor::<EthEvmNetwork>::new(
+            evm,
+            Default::default(),
+            B256::ZERO,
+            true,
+            None,
+        );
+        let inspector = InspectorTxConfig {
+            print_logs: false,
+            print_traces: false,
+            call_trace_decoder: Default::default(),
+        };
+        let mut included = 0;
+        for Transfer { from_second_account, self_transfer, amount, future_nonce } in transfers {
+            let from = usize::from(from_second_account);
+            let to = if self_transfer { from } else { 1 - from };
+            let value = U256::from(amount);
+            let tx = TxLegacy {
+                chain_id: Some(1),
+                nonce: nonces[from] + u64::from(future_nonce),
+                gas_limit: GAS,
+                to: TxKind::Call(addresses[to]),
+                value,
+                ..Default::default()
+            };
+            let tx =
+                FoundryTxEnvelope::Legacy(Signed::new_unhashed(tx, Signature::test_signature()));
+            let result = executor.execute_transaction(
+                &tx,
+                addresses[from],
+                false,
+                &TxContext::default(),
+                &inspector,
+            );
+            let accepted = !future_nonce && included < capacity && balances[from] >= value;
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                assert!(result.unwrap().result.status);
+                balances[from] -= value;
+                balances[to] += value;
+                nonces[from] += 1;
+                included += 1;
+                assert_eq!(executor.receipts.last().unwrap().cumulative_gas_used(), included * GAS);
+            }
+            assert_eq!(executor.gas_used, included * GAS);
+            assert_eq!(executor.receipts.len() as u64, included);
+            for (i, address) in addresses.iter().enumerate() {
+                let account = executor.account(*address).unwrap();
+                assert_eq!((account.balance, account.nonce), (balances[i], nonces[i]));
+            }
+        }
+        let (block, changes, _) = executor.finish().unwrap();
+        assert_eq!(block.gas_used, included * GAS);
+        db.commit(&changes);
+        for (i, address) in addresses.iter().enumerate() {
+            let account = db.basic_ref(*address).unwrap().unwrap();
+            assert_eq!((account.balance, account.nonce), (balances[i], nonces[i]));
+        }
+    }
 
     fn deposit_log(address: Address) -> Log {
         let event = DepositEvent {
@@ -839,5 +995,65 @@ mod tests {
         let request = requests.first().expect("configured deposit should be collected");
         assert_eq!(request[0], DEPOSIT_REQUEST_TYPE);
         assert_eq!(request.len(), 1 + 48 + 32 + 8 + 96 + 8);
+    }
+
+    #[test]
+    fn system_call_prefetch_keys_follow_the_system_contracts() {
+        let transitions = |hardfork, execution_kind| EthereumBlockTransitions {
+            hardfork,
+            deposit_contract_address: Address::ZERO,
+            parent_beacon_block_root: Some(B256::ZERO),
+            eip4788: true,
+            execution_kind,
+        };
+
+        let (accounts, slots) = system_call_prefetch_keys(
+            &transitions(EthereumHardfork::Prague, BlockExecutionKind::Complete),
+            100,
+            8191 * 2 + 5,
+        );
+        assert_eq!(
+            accounts,
+            [
+                HISTORY_STORAGE_ADDRESS,
+                BEACON_ROOTS_ADDRESS,
+                WITHDRAWAL_REQUEST_ADDRESS,
+                CONSOLIDATION_REQUEST_ADDRESS,
+            ]
+        );
+        let mut expected = vec![
+            (HISTORY_STORAGE_ADDRESS, U256::from(99)),
+            (BEACON_ROOTS_ADDRESS, U256::from(5)),
+            (BEACON_ROOTS_ADDRESS, U256::from(5 + 8191)),
+        ];
+        for address in [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS] {
+            expected.extend((0..4u64).map(|slot| (address, U256::from(slot))));
+        }
+        assert_eq!(slots, expected);
+
+        // A transaction prefix does not drain the request queues.
+        let (_, slots) = system_call_prefetch_keys(
+            &transitions(EthereumHardfork::Prague, BlockExecutionKind::TransactionPrefix),
+            100,
+            5,
+        );
+        assert_eq!(slots.len(), 3);
+
+        // Before Prague there is no block hash history nor request queues.
+        let (accounts, slots) = system_call_prefetch_keys(
+            &transitions(EthereumHardfork::Cancun, BlockExecutionKind::Complete),
+            100,
+            5,
+        );
+        assert_eq!(accounts, [BEACON_ROOTS_ADDRESS]);
+        assert_eq!(slots.len(), 2);
+
+        // The genesis block runs no system calls.
+        let (accounts, slots) = system_call_prefetch_keys(
+            &transitions(EthereumHardfork::Prague, BlockExecutionKind::Complete),
+            0,
+            5,
+        );
+        assert!(accounts.is_empty() && slots.is_empty());
     }
 }

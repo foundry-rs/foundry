@@ -15,7 +15,11 @@ use crate::{
 };
 use alloy_chains::{Chain, NamedChain};
 use alloy_network::{Network, TransactionBuilder};
-use alloy_primitives::{Address, U256, map::HashMap, utils::format_units};
+use alloy_primitives::{
+    Address, U256,
+    map::{AddressHashMap, HashMap},
+    utils::format_units,
+};
 use alloy_provider::Provider;
 use dialoguer::Confirm;
 use eyre::{Context, Result};
@@ -28,6 +32,7 @@ use foundry_common::{
 };
 use foundry_evm::{
     core::evm::FoundryEvmNetwork,
+    hardforks::ExecutionSpec,
     traces::{
         CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena, prune_trace_depth,
         render_trace_arena_inner,
@@ -136,7 +141,7 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
     ///
     /// Panics if any transaction has no `rpc` field. Monad simulation has a concrete owner and
     /// must not use this entry point.
-    pub(crate) async fn fill_ordinary_metadata(self) -> Result<FilledTransactionsState<FEN>> {
+    pub(crate) async fn fill_ordinary_metadata(mut self) -> Result<FilledTransactionsState<FEN>> {
         if self.args.skip_simulation {
             return self.fill_without_simulation().await;
         }
@@ -153,7 +158,9 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
         let decoders = self.build_rpc_decoders().await?;
         let transactions =
             self.transaction_metadata(|rpc| decoders.get(rpc).expect("invalid rpc url"))?;
-        sh_println!("\nSKIPPING ON CHAIN SIMULATION.")?;
+        if !shell::is_json() {
+            sh_println!("\nSKIPPING ON CHAIN SIMULATION.")?;
+        }
         Ok(self.into_filled(transactions))
     }
 
@@ -201,22 +208,11 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
 
     fn into_filled(
         self,
-        mut transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
+        transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
     ) -> FilledTransactionsState<FEN> {
-        // Use the final script labels, including labels set after a deployment. Additional
-        // contracts are only known after transaction simulation.
-        let labels = &self.execution_result.labeled_addresses;
-        for transaction in &mut transactions {
-            if transaction.call_kind.is_any_create() {
-                transaction.label =
-                    transaction.contract_address.and_then(|address| labels.get(&address)).cloned();
-            }
-            for contract in &mut transaction.additional_contracts {
-                contract.label = labels.get(&contract.address).cloned();
-            }
-        }
-
         FilledTransactionsState {
+            labels: self.execution_result.labeled_addresses,
+            chain_labels: self.execution_result.chain_labels,
             args: self.args,
             script_config: self.script_config,
             script_wallets: self.script_wallets,
@@ -273,6 +269,8 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                     .with_execution_result(
                         &result,
                         self.args.gas_estimate_multiplier,
+                        self.execution_artifacts.rpc_data.chain_ids.get(&rpc).copied(),
+                        self.execution_artifacts.rpc_data.hardforks.get(&rpc).copied(),
                         &self.build_data,
                     )?
                     .build();
@@ -378,9 +376,10 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
             .collect()
     }
 
-    /// Build [ScriptRunner] forking given RPC for each RPC used in the script.
+    /// Build [ScriptRunner] forking given RPC for each RPC used in the script, and records the
+    /// hardfork each one simulates under.
     async fn build_runners(
-        &self,
+        &mut self,
     ) -> Result<Vec<(String, RpcSimulationContext<ScriptRunner<FEN>>)>> {
         let rpcs = &self.execution_artifacts.rpc_data.total_rpcs;
 
@@ -405,6 +404,11 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                 )
                 .await?,
             );
+        }
+        for (rpc, context) in &contexts {
+            if let Some(hardfork) = context.runner.executor.spec_id().reported_hardfork() {
+                self.execution_artifacts.rpc_data.hardforks.insert(rpc.clone(), hardfork);
+            }
         }
         Ok(contexts)
     }
@@ -680,6 +684,10 @@ pub struct FilledTransactionsState<FEN: FoundryEvmNetwork> {
     pub build_data: LinkedBuildData,
     pub execution_artifacts: ExecutionArtifacts,
     pub transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
+    /// The script's final address labels, including configured ones.
+    pub labels: AddressHashMap<String>,
+    /// The script's labels by the chain ID active when they were set.
+    pub chain_labels: HashMap<(u64, Address), String>,
 }
 
 impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
@@ -723,13 +731,31 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                 tx.set_chain_id(provider_info.chain);
             }
 
+            // Record the final label set on this chain, including labels set after a deployment,
+            // so an address deployed on several chains keeps each chain's label. Otherwise use
+            // the script's last label for the address. Additional contracts are only known after
+            // transaction simulation.
+            let label = |address| {
+                self.chain_labels
+                    .get(&(provider_info.chain, address))
+                    .or_else(|| self.labels.get(&address))
+                    .cloned()
+            };
+            if tx.call_kind.is_any_create() {
+                tx.label = tx.contract_address.and_then(label);
+            }
+            for contract in &mut tx.additional_contracts {
+                contract.label = label(contract.address);
+            }
+
             if !self.args.skip_simulation {
                 let is_fixed_gas_limit = tx.is_fixed_gas_limit;
                 let tx = tx.tx_mut();
 
+                // Forge simulates Tempo transactions with Tempo's gas schedule.
                 if !is_fixed_gas_limit
-                    && (has_different_gas_calc(provider_info.chain)
-                        || self.script_config.evm_opts.networks.is_tempo())
+                    && !self.script_config.evm_opts.networks.is_tempo()
+                    && has_different_gas_calc(provider_info.chain)
                 {
                     // only estimate gas for unsigned transactions
                     if let Some(tx) = tx.as_unsigned_mut() {
@@ -751,6 +777,7 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                             tx,
                             &provider_info.provider,
                             self.args.gas_estimate_multiplier,
+                            self.execution_artifacts.rpc_data.hardforks.get(&tx_rpc).copied(),
                             false,
                             self.script_config.tempo.is_sponsored(),
                         )

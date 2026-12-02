@@ -5,7 +5,7 @@ pub mod configurable_account;
 
 use crate::FoundryTransactionBuilder;
 use alloy_network::{Network, TransactionBuilder};
-use alloy_primitives::{Address, B256, Signature, TxKind, address};
+use alloy_primitives::{Address, B256, Signature, TxKind, U256, address, uint};
 use alloy_provider::Provider;
 use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
@@ -69,6 +69,10 @@ pub const ALPHA_USD_ADDRESS: Address = address!("0x20C00000000000000000000000000
 pub const BETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000002");
 pub const THETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000003");
 pub const OUSD_ADDRESS: Address = address!("0x20c0000000000000000000006a37DA5C996874BE");
+
+/// The balance a Tempo node answers `eth_getBalance` with, since Tempo has no native token.
+pub const NATIVE_BALANCE_PLACEHOLDER: U256 =
+    uint!(4242424242424242424242424242424242424242424242424242424242424242424242424242_U256);
 
 /// Gas sponsor configuration for Tempo fee-payer signatures.
 #[derive(Clone, Debug)]
@@ -208,8 +212,14 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
             if value.is_empty() {
                 eyre::bail!("env:// sponsor signer requires an environment variable name");
             }
-            let private_key = std::env::var(value)
-                .wrap_err_with(|| format!("{value} environment variable is required"))?;
+            let private_key = std::env::var(value).map_err(|err| match err {
+                std::env::VarError::NotPresent => {
+                    eyre::eyre!("environment variable named by env:// is not set")
+                }
+                std::env::VarError::NotUnicode(_) => {
+                    eyre::eyre!("environment variable named by env:// is not valid Unicode")
+                }
+            })?;
             foundry_wallets::utils::create_private_key_signer(&private_key)
         }
         "private-key" => {
@@ -257,8 +267,14 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
             );
         }
         _ => {
+            // Only name the scheme; the value itself may be a key.
+            let scheme = if spec.contains("://") {
+                format!("scheme `{scheme}://`")
+            } else {
+                "value without a scheme".to_string()
+            };
             eyre::bail!(
-                "unsupported Tempo sponsor signer `{spec}`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo sponsor signer {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
             );
         }
     }
@@ -363,6 +379,15 @@ fn infer_fee_token_from_tip20_calls(
         return None;
     }
     target.is_tip20().then_some(target)
+}
+
+/// Returns whether `calls` set their sender's fee token preference in the FeeManager, which the
+/// fee token of the sender's later transactions is resolved from.
+pub fn sets_user_fee_token(calls: &[(TxKind, &[u8])]) -> bool {
+    calls.iter().any(|(to, input)| {
+        *to == TxKind::Call(TIP_FEE_MANAGER_ADDRESS)
+            && input.starts_with(&IFeeManager::setUserTokenCall::SELECTOR)
+    })
 }
 
 fn infer_fee_token_from_set_user_token_call(

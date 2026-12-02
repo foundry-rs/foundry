@@ -371,6 +371,7 @@ impl CoverageArgs {
             project.paths.slash_paths();
         }
 
+        let solar = config.is_solar();
         if settings.instrumented {
             let is_solar = matches!(
                 config.solc_compiler()?,
@@ -393,12 +394,14 @@ impl CoverageArgs {
                 {
                     profile.solc.settings.push_output_selection(selection);
                 }
-                let solar = profile.solc.settings.solar.get_or_insert_default();
-                solar.unstable.push("instrument-coverage".into());
+                let flags = profile.solc.settings.solar.get_or_insert_default();
+                flags.unstable.push("instrument-coverage".into());
                 if settings.mcdc {
-                    solar.unstable.push("coverage-mcdc".into());
+                    flags.unstable.push("coverage-mcdc".into());
                 }
             }
+        } else if settings.ir_minimum && solar {
+            sh_warn!("`--ir-minimum` has no effect with Solar, so coverage runs unoptimized.")?;
         } else if settings.ir_minimum {
             sh_warn!(
                 "`--ir-minimum` enables `viaIR` with minimum optimization, \
@@ -422,7 +425,7 @@ impl CoverageArgs {
         }
 
         if !settings.instrumented && !settings.keep_optimizer {
-            config.disable_optimizations(&mut project, settings.ir_minimum);
+            config.disable_optimizations(&mut project, settings.ir_minimum && !solar);
         }
 
         let files = (filter.args().path_pattern.is_some()
