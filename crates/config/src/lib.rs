@@ -4299,24 +4299,14 @@ impl Config {
     }
 
     fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
+        let merge = |figment, env, path| {
+            let provider = TomlFileProvider::new(env, path, profile.clone());
+            Self::merge_toml_provider(figment, provider, profile.clone(), use_env)
+        };
         if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
-            figment = Self::merge_toml_provider(
-                figment,
-                TomlFileProvider::new(None, global_toml, profile.clone()),
-                profile.clone(),
-                use_env,
-            );
+            figment = merge(figment, None, global_toml);
         }
-        Self::merge_toml_provider(
-            figment,
-            TomlFileProvider::new(
-                use_env.then_some("FOUNDRY_CONFIG"),
-                self.get_config_path(),
-                profile.clone(),
-            ),
-            profile.clone(),
-            use_env,
-        )
+        merge(figment, use_env.then_some("FOUNDRY_CONFIG"), self.get_config_path())
     }
 
     /// Merges `toml_provider` for `profile` into `figment`.

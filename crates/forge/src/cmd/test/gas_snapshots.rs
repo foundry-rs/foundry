@@ -77,22 +77,16 @@ fn snapshot_differences(dir: &Path, groups: &BTreeMap<String, Snapshots>) -> Res
         if path.try_exists()? {
             let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
                 .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
-            let mut differences = snapshots
-                .iter()
-                .filter_map(|(key, value)| {
-                    let old = previous.get(key)?;
-                    (old != value).then_some((key, old, value))
-                })
-                .peekable();
-            if differences.peek().is_some() {
-                writeln!(
-                    output,
-                    "{}",
-                    format!("\n[{group}] Failed to match snapshots:").red().bold()
-                )?;
-                for (key, old, value) in differences {
-                    writeln!(output, "{}", format!("- [{key}] {old} → {value}").red())?;
+            let differences = snapshots.iter().filter_map(|(key, value)| {
+                let old = previous.get(key)?;
+                (old != value).then_some((key, old, value))
+            });
+            for (index, (key, old, value)) in differences.enumerate() {
+                if index == 0 {
+                    let title = format_args!("\n[{group}] Failed to match snapshots:");
+                    writeln!(output, "{}", title.red().bold())?;
                 }
+                writeln!(output, "{}", format_args!("- [{key}] {old} → {value}").red())?;
             }
         }
     }
