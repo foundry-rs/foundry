@@ -708,6 +708,8 @@ impl SymExpr {
                     // `const / const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 / a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a / 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a / 1 => a`.
@@ -738,6 +740,8 @@ impl SymExpr {
                     // `const % const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 % a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a % 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a % 1 => 0`.

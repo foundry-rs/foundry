@@ -14758,6 +14758,105 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Each config word packs a pinned address beside a field the quote reads. A local witness for a
+// checked product's branch must keep the pinned address while it varies the rest of the word, or
+// the branch goes to a solver that times out on 256-bit products. A zero
+// amount quotes `0 / 10 ** decimals * factorBps / 10_000`, which must fold to zero without a
+// query: the power of ten is never zero and `0 / x` is zero.
+#[forgetest_init]
+fn symbolic_finds_witnesses_beside_pinned_packed_fields(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_finds_witnesses_beside_pinned_packed_fields");
+
+    prj.add_test(
+        "SymbolicPinnedPackedFields.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PackedQuoter {
+    struct Asset {
+        address token;
+        uint8 decimals;
+    }
+
+    struct Terms {
+        address feed;
+        bool active;
+    }
+
+    Asset public asset;
+    Terms public terms;
+    uint256 public price;
+    uint256 public factorBps;
+    bool public stale;
+
+    function quote(uint256 amount) external view returns (uint256 value, bool isStale) {
+        require(terms.active, "inactive");
+        uint256 decimals = asset.decimals;
+        require(decimals <= 77, "decimals");
+        uint256 unit;
+        unchecked {
+            unit = 10 ** decimals;
+        }
+        value = amount * price / unit;
+        value = value * factorBps / 10_000;
+        isStale = stale;
+    }
+}
+
+contract SymbolicPinnedPackedFields is Test {
+    PackedQuoter internal quoter;
+
+    function setUp() public {
+        quoter = new PackedQuoter();
+        vm.setArbitraryStorage(address(quoter));
+    }
+
+    function _quote(uint256 amount) internal view returns (uint256 value, bool isStale) {
+        (address token,) = quoter.asset();
+        (address feed,) = quoter.terms();
+        vm.assume(token == address(0x1111) && feed == address(0x2222));
+        (bool ok, bytes memory data) =
+            address(quoter).staticcall(abi.encodeCall(quoter.quote, (amount)));
+        vm.assume(ok);
+        (value, isStale) = abi.decode(data, (uint256, bool));
+    }
+
+    function checkReportsStaleness(uint256 amount) external view {
+        (, bool isStale) = _quote(amount);
+        assert(isStale == quoter.stale());
+    }
+
+    function checkNeverStale(uint256 amount) external view {
+        (, bool isStale) = _quote(amount);
+        assert(!isStale);
+    }
+
+    function checkZeroAmountQuotesZero() external view {
+        (uint256 value,) = _quote(0);
+        assert(value == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicPinnedPackedFields"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let staleness = json_test_result(&output, "checkReportsStaleness(uint256)");
+    assert_eq!(staleness["symbolic"]["status"], "pass");
+
+    let never_stale = json_test_result(&output, "checkNeverStale(uint256)");
+    assert_eq!(never_stale["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(never_stale["symbolic"]["replay"]["status"], "confirmed");
+
+    let zero = json_test_result(&output, "checkZeroAmountQuotesZero()");
+    assert_eq!(zero["symbolic"]["status"], "pass");
+    assert_eq!(zero["symbolic"]["solver"]["stats"]["smt_queries"], 0);
+}
+
 #[forgetest_init]
 fn symbolic_preserves_whole_query_witnesses(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_preserves_whole_query_witnesses");
