@@ -9064,11 +9064,82 @@ async fn tempo_script_uses_nonce_lane_nonces(prj: _, cmd: _) {
         }
         assert_eq!(sent, lane_nonces.map(|nonce| (Value::from("0x2a"), Value::from(nonce))));
     }
-    assert_eq!(
-        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
-        4
+    let lane_and_protocol_nonces = async || {
+        (
+            foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+            provider.get_transaction_count(sender).await.unwrap(),
+        )
+    };
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+
+    // A presigned transaction at the lane's next nonce, after a transfer that is assigned the same
+    // nonce, is rejected before either is sent.
+    let mut transfer = keccak256("transfer(address,uint256)")[..4].to_vec();
+    transfer.extend(
+        DynSolValue::Tuple(vec![
+            DynSolValue::Address(address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")),
+            DynSolValue::Uint(U256::from(1), 256),
+        ])
+        .abi_encode_params(),
     );
-    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 0);
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x4",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                "maxPriorityFeePerGas": "0x3b9aca00",
+                "calls": [{
+                    "to": "0x20C0000000000000000000000000000000000000",
+                    "value": "0x0",
+                    "input": Bytes::from(transfer),
+                }],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "LaneReuse.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract LaneReuse is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.forge_fuse().arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: transaction 1 reuses nonce 4 of Tempo nonce key 42 from 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266, which an earlier transaction of this script already uses
+
+"#]]);
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
 }
 
 // A lane transaction signed but not sent before `--resume` keeps its lane nonce, so the

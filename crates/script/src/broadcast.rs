@@ -58,7 +58,7 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, reaches_threshold,
         },
-        lane_nonce, mark_sponsored_gas_estimation, maybe_print_fee_token,
+        is_lane_nonce_key, lane_nonce, mark_sponsored_gas_estimation, maybe_print_fee_token,
         resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
@@ -143,10 +143,10 @@ where
 
             let tx_nonce = tx.nonce().expect("no nonce");
             for attempt in 0..5 {
-                let nonce = if nonce_key.is_zero() {
-                    provider.get_transaction_count(from).await?
-                } else {
+                let nonce = if is_lane_nonce_key(nonce_key) {
                     lane_nonce(provider, from, nonce_key).await?
+                } else {
+                    provider.get_transaction_count(from).await?
                 };
                 match nonce.cmp(&tx_nonce) {
                     Ordering::Greater => {
@@ -862,8 +862,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
     /// Broadcasts transactions from all sequences.
     pub async fn broadcast(mut self) -> Result<BroadcastedState<FEN>> {
         let tempo = &self.script_config.tempo;
-        let lane = !tempo.expiring_nonce
-            && tempo.nonce_key.is_some_and(|key| !key.is_zero() && key != TEMPO_EXPIRING_NONCE_KEY);
+        let lane = !tempo.expiring_nonce && tempo.nonce_key.is_some_and(is_lane_nonce_key);
         if tempo.expiring_nonce || lane {
             reject_expiring_call_before_create(
                 self.sequence.sequences(),
@@ -1330,8 +1329,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     <FEN::Network as Network>::TxEnvelope,
                                 >>::from(signed)
                             && let Some(key) = request.nonce_key()
-                            && !key.is_zero()
-                            && key != TEMPO_EXPIRING_NONCE_KEY
+                            && is_lane_nonce_key(key)
                         {
                             let nonce = request.nonce().unwrap_or_default();
                             if !used_lane_nonces.insert((from, key, nonce)) {
@@ -1386,8 +1384,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                         .then_some((sequence_offset + index) as u64),
                                 );
                                 if let Some(key) = tx.nonce_key()
-                                    && !key.is_zero()
-                                    && key != TEMPO_EXPIRING_NONCE_KEY
+                                    && is_lane_nonce_key(key)
                                 {
                                     let next = match lane_nonces.entry((from, key)) {
                                         Entry::Occupied(entry) => entry.into_mut(),
@@ -2178,8 +2175,7 @@ impl BundledState<TempoEvmNetwork> {
         };
         self.script_config.tempo.apply::<TempoNetwork>(&mut batch_tx, None);
         if let Some(key) = batch_tx.nonce_key
-            && !key.is_zero()
-            && key != TEMPO_EXPIRING_NONCE_KEY
+            && is_lane_nonce_key(key)
         {
             batch_tx.set_nonce(lane_nonce(provider.as_ref(), sender, key).await?);
         }
@@ -2503,8 +2499,7 @@ where
 /// Collection increments the sender's protocol nonce for CALLs, but expiring and 2D nonce lane
 /// CALLs do not. Reject a subsequent CREATE before submitting anything, since its simulated
 /// address is stale. Called only when expiring nonce mode or a nonce `lane` is selected; with a
-/// lane, only the operations `unsent` by an earlier run take this run's lane, and a CREATE after a
-/// lane CALL sent earlier is caught by the CREATE address check before it is sent.
+/// lane, only the operations `unsent` by an earlier run take this run's lane.
 fn reject_expiring_call_before_create<N: Network>(
     sequences: &[ScriptSequence<N>],
     lane: bool,
