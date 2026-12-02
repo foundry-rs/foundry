@@ -3,8 +3,6 @@ import * as chains from "viem/chains";
 
 import type { ApiErr, ApiOk } from "./types";
 
-export const ENDPOINT = "http://127.0.0.1:9545";
-
 export const ALL_CHAINS: readonly Chain[] = Object.freeze(Object.values(chains) as Chain[]);
 
 export const getChainById = (id: number) => ALL_CHAINS.find((c) => c.id === id);
@@ -89,7 +87,8 @@ export const api = async <T = unknown>(
     headers["X-Session-Token"] = token;
   }
 
-  const res = await fetch(`${ENDPOINT}${path}`, {
+  // Same-origin: the API server also serves this page, on whichever port it bound.
+  const res = await fetch(path, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
