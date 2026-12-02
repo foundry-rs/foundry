@@ -867,6 +867,10 @@ impl CallArgs {
         if has_tempo_session {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --curl");
         }
+        tempo::ensure_no_configurable_account(
+            &self.tx.tempo,
+            "--browser, --curl or a Tempo access key",
+        )?;
         let url = config.get_rpc_url_or_localhost_http()?;
         let jwt = config.get_rpc_jwt_secret()?;
 

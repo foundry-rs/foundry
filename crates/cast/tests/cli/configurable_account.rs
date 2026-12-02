@@ -1187,6 +1187,7 @@ linked (Local)
     let account_arg = account.to_string();
     for (command, args) in [
         ("call", &["--tempo.access-key", &key, "--tempo.root-account", &owner_arg][..]),
+        ("call", &["--curl", "--from", &account_arg]),
         ("access-list", &["--curl", "--from", &account_arg]),
     ] {
         cmd.cast_fuse().env("FOUNDRY_CHAIN_ID", &chain);
