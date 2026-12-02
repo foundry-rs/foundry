@@ -840,6 +840,12 @@ contract SymbolicEqualKeys {
         assert(x == y);
     }
 
+    // Each refinement round is a solver query: the proof needs two, so a budget of four stops it.
+    /// forge-config: default.symbolic.max_solver_queries = 4
+    function checkIndirectEqualKeysQueryBudget(uint256 a, uint256 b) public view {
+        checkIndirectEqualKeys(a, b);
+    }
+
     /// forge-config: default.symbolic.storage_layout = "generic"
     function checkSenderKeyGeneric(uint256 account, uint256 value) public {
         (uint256 before, uint256 afterSub) = subtract(generic, account, value);
@@ -868,17 +874,18 @@ contract SymbolicEqualKeys {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicEqualKeys.t.sol:SymbolicEqualKeys
+Ran 10 tests for test/SymbolicEqualKeys.t.sol:SymbolicEqualKeys
 [PASS] checkConstantVsSymbolicKey(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkDistinctKeysReplay(uint256,uint256) ([METRICS])
 [PASS] checkIndirectEqualKeys(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (4)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertToState(uint256,uint256) ([METRICS])
 [PASS] checkKeyAfterRevertedCall(uint256,uint256) ([METRICS])
 [PASS] checkSenderKey(uint256,uint256) ([METRICS])
 [PASS] checkSenderKeyGeneric(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSenderKeyGenericWrong(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSenderKeyWrong(uint256,uint256) ([METRICS])
-Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 6 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 

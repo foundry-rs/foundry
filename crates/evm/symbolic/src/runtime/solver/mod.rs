@@ -488,7 +488,12 @@ impl SmtLibSubprocessSolver {
         }
 
         let mut added_pairs = HashSet::<(Symbol, Symbol)>::default();
-        for _ in 0..=MAX_STORAGE_CEGAR_ROUNDS {
+        for round in 0..=MAX_STORAGE_CEGAR_ROUNDS {
+            // Each refinement round is another solver query against the per-test budget.
+            if round > 0 {
+                self.reserve_query()?;
+                self.queries += 1;
+            }
             let output = self.query_normalized(cx, &working_smt, true, None)?;
             match output.lines().next().unwrap_or_default().trim() {
                 "sat" => {
@@ -807,7 +812,12 @@ impl SmtLibSubprocessSolver {
         }
 
         let mut added_pairs = HashSet::<(Symbol, Symbol)>::default();
-        for _ in 0..=MAX_STORAGE_CEGAR_ROUNDS {
+        for round in 0..=MAX_STORAGE_CEGAR_ROUNDS {
+            // Each refinement round is another solver query against the per-test budget.
+            if round > 0 {
+                self.reserve_query()?;
+                self.queries += 1;
+            }
             let output = self.query_normalized(cx, &working_smt, true, None)?;
             match output.lines().next().unwrap_or_default().trim() {
                 "sat" => {
