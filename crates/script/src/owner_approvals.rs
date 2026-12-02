@@ -537,11 +537,11 @@ where
         .min(cap))
 }
 
-/// Adds the approvals of the local owner keys among `wallets` and `tempo`'s owners, and the owner
-/// approvals in `signatures`, to the transactions awaiting their owners, and checks that every one
-/// of them that was not sent yet reaches its threshold and can still be sent. The
-/// broadcast then sends them in order, signed with the approvals, recording each as a submission
-/// attempt only then.
+/// Adds the owner approvals in `signatures`, then those of the local owner keys among `wallets`
+/// and `tempo`'s owners where they are still needed, to the transactions awaiting their owners,
+/// and checks that every one of them that was not sent yet reaches its threshold and can still be
+/// sent. The broadcast then sends them in order, signed with the approvals, recording each as a
+/// submission attempt only then.
 ///
 /// The valid approvals are saved first, so that they can be collected over several runs, and the
 /// same signatures can be given again. Fails before anything is sent when a signature approves
@@ -573,9 +573,6 @@ where
                 .wrap_err_with(|| format!("invalid --tempo.owner-signature {}", position + 1))
         })
         .collect::<Result<Vec<_>>>()?;
-    if awaits_approvals(sequence) {
-        approve_with_local_owners(sequence, wallets, tempo).await?;
-    }
 
     let mut used = vec![false; signatures.len()];
     for deployment in sequence.sequences_mut() {
@@ -600,6 +597,12 @@ where
             position + 1,
             describe(sequence)?
         );
+    }
+    // Local owner keys are opened only for transactions that the signatures leave short of their
+    // threshold, so that a resume that the signatures complete does not need them.
+    if awaits_approvals(sequence) {
+        approve_with_local_owners(sequence, wallets, tempo).await?;
+        sequence.save(true, false)?;
     }
 
     // Every transaction left to send is checked, as its account may have sent others since. One

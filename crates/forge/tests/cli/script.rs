@@ -10995,6 +10995,49 @@ contract CaLocalOwnerScript is Script {
         cmd.args(local_owner).assert_success();
         assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64 + 1);
     }
+
+    // Signatures that complete the approvals are applied before the local owner keys, which are
+    // not opened then: here `--tempo.owner` names an unset environment variable.
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--sender",
+        &account_arg,
+        "--broadcast",
+        "--network",
+        "tempo",
+        "--tempo.fee-token",
+        &fee_token,
+        "--tempo.config",
+        &config,
+        "--private-key",
+        &keys[0],
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let digest = sequence["awaiting_owners"][0]["digest"].as_str().unwrap().to_string();
+    let approval = cmd
+        .cast_fuse()
+        .args(["wallet", "sign", "--no-hash", &digest, "--private-key", &keys[1]])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--resume",
+        "--network",
+        "tempo",
+        "--tempo.owner-signature",
+        &approval,
+        "--tempo.owner",
+        "env://CA_UNSET_OWNER_KEY",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), 3);
 }
 
 /// `--resume` runs the script again when the owner keys that the wallet options provide do not
