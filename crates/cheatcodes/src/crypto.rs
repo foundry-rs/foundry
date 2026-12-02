@@ -506,7 +506,7 @@ fn tempo_account_config(config: &ConfigurableAccountConfig) -> TempoAccountConfi
 }
 
 /// Signs `inner` as the configurable account `account` with the fewest of `keys` that form a
-/// quorum the node accepts: at most 8 approvals, sorted by owner, the last of which reaches the
+/// quorum the node accepts: at most 8 approvals, sorted by owner, each needed to reach the
 /// threshold.
 fn sign_configurable_account(
     keys: &[OwnerKey],
