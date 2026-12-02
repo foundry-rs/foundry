@@ -3243,9 +3243,15 @@ impl EthApi<FoundryNetwork> {
             self.backend.prove_account_at(address, slots, Some(block_request)).await?
         };
 
-        // Return each storage key in the form it was requested.
-        for (storage_proof, key) in proof.storage_proof.iter_mut().zip(keys) {
-            storage_proof.key = key;
+        // Return each storage key in the form it was requested. A fork upstream can deduplicate
+        // repeated keys, so fall back to matching by slot when positions no longer line up.
+        for (i, storage_proof) in proof.storage_proof.iter_mut().enumerate() {
+            let slot = storage_proof.key.as_b256();
+            let same_slot = |key: &&JsonStorageKey| key.as_b256() == slot;
+            if let Some(key) = keys.get(i).filter(same_slot).or_else(|| keys.iter().find(same_slot))
+            {
+                storage_proof.key = *key;
+            }
         }
         Ok(proof)
     }

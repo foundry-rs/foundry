@@ -11,8 +11,10 @@ use alloy_rpc_types::{
 use alloy_serde::WithOtherFields;
 use alloy_trie::{Nibbles, proof::verify_proof};
 use anvil::{NodeConfig, eth::EthApi, spawn};
+use axum::{Json, Router, routing::post};
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_primitives::FoundryNetwork;
+use serde_json::Value;
 use std::{collections::BTreeMap, str::FromStr};
 
 async fn verify_account_proof(
@@ -246,4 +248,58 @@ async fn can_get_proof_with_quantity_keys() {
     assert_eq!(full.key, JsonStorageKey::Hash(hash));
     assert_eq!(quantity.value, U256::from(7));
     assert_eq!((&quantity.value, &quantity.proof), (&full.value, &full.proof));
+}
+
+// A fork upstream can return one proof per distinct slot, so proofs are matched to keys by slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_proof_from_deduplicating_fork() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_storage_at(address, U256::ONE, B256::with_last_byte(7)).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::from(2), B256::with_last_byte(9)).await.unwrap();
+
+    // Forward requests to the origin, deduplicating storage keys like Nethermind does.
+    let origin = origin_handle.http_endpoint();
+    let client = reqwest::Client::new();
+    let router = Router::new().route(
+        "/",
+        post(move |Json(mut request): Json<Value>| {
+            let origin = origin.clone();
+            let client = client.clone();
+            async move {
+                if request["method"] == "eth_getProof" {
+                    let keys = request["params"][1].as_array().unwrap();
+                    let mut unique = Vec::new();
+                    for key in keys {
+                        if !unique.contains(key) {
+                            unique.push(key.clone());
+                        }
+                    }
+                    request["params"][1] = unique.into();
+                }
+                let response = client.post(origin).json(&request).send().await.unwrap();
+                Json(response.json::<Value>().await.unwrap())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
+    let proof: EIP1186AccountProofResponse = handle
+        .http_provider()
+        .raw_request("eth_getProof".into(), (address, ("0x1", "0x1", "0x2"), "latest"))
+        .await
+        .unwrap();
+    let pairs =
+        proof.storage_proof.iter().map(|proof| (proof.key, proof.value)).collect::<Vec<_>>();
+    assert_eq!(
+        pairs,
+        [
+            (JsonStorageKey::Number(U256::ONE), U256::from(7)),
+            (JsonStorageKey::Number(U256::from(2)), U256::from(9)),
+        ]
+    );
+    proxy.abort();
 }
