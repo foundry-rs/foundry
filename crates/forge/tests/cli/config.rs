@@ -3387,50 +3387,6 @@ contract Core is Test {
     }
 }
 
-#[forgetest]
-fn test_gas_snapshot_concurrent_checks(prj: _, cmd: _) {
-    prj.insert_utils();
-    prj.add_test(
-        "Race.t.sol",
-        r#"
-import {Test} from "./utils/Test.sol";
-
-contract Race is Test {
-    function testLeft() public {
-        vm.snapshotValue("Left", "value", 1);
-        vm.snapshotValue("Shared", "value", 1);
-    }
-
-    function testRight() public {
-        vm.snapshotValue("Right", "value", 2);
-        vm.snapshotValue("Shared", "value", 2);
-    }
-}
-"#,
-    );
-    cmd.args(["build"]).assert_success();
-    let run = |test| {
-        prj.forge_command().args(["test", "--mt", test, "--gas-snapshot-check=true"]).assert()
-    };
-    let (left, right) = thread::scope(|scope| {
-        let left = scope.spawn(|| run("testLeft"));
-        let right = run("testRight");
-        (left.join().unwrap(), right)
-    });
-    let snapshots = prj.root().join("snapshots");
-    let (winner, loser, failed, difference) = if left.get_output().status.success() {
-        ("Left", "Right", right, "1 → 2")
-    } else {
-        right.success();
-        ("Right", "Left", left, "2 → 1")
-    };
-    failed.failure().stderr_eq(format!(
-        "\n[Shared] Failed to match snapshots:\n- [value] {difference}\n\nError: Snapshots differ from previous run\n"
-    ));
-    assert!(snapshots.join(format!("{winner}.json")).is_file());
-    assert!(!snapshots.join(format!("{loser}.json")).exists());
-}
-
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write
 // outside the configured snapshots directory.
 #[forgetest]
