@@ -93,7 +93,7 @@ use std::{
     sync::{Arc, Mutex, mpsc::channel},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
+use tempfile::{TempDir, TempPath};
 use yansi::Paint;
 
 #[cfg(feature = "base")]
@@ -3580,16 +3580,18 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
             let id = if tail.as_os_str().is_empty() {
                 id
             } else {
-                // Mirror missing paths in one private directory per existing parent. The filesystem
-                // gives equivalent spellings the same file ID before any baseline is written.
+                // Probe on the destination filesystem before writing any baseline.
                 let probe = match probes.entry(id) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(TempDir::new_in(prefix)?),
+                    Entry::Vacant(entry) => entry.insert(match TempDir::new_in(&prefix) {
+                        Ok(dir) => SnapshotProbe::Directory(dir),
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            SnapshotProbe::Files(Vec::new())
+                        }
+                        Err(err) => return Err(err.into()),
+                    }),
                 };
-                let marker = probe.path().join(tail);
-                fs::create_dir_all(marker.parent().unwrap())?;
-                fs::write(&marker, [])?;
-                get_file_id(marker)?
+                probe.file_id(&prefix, &tail)?
             };
             let (first_group, writer, records) = groups.entry(id).or_insert_with(|| {
                 (group.clone(), None, Vec::<(usize, BTreeMap<String, String>)>::new())
@@ -3636,6 +3638,44 @@ fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Re
         );
     }
     Ok(snapshots)
+}
+
+/// Temporary counterparts for missing snapshot paths beneath one existing directory.
+enum SnapshotProbe {
+    Directory(TempDir),
+    Files(Vec<(TempPath, FileId)>),
+}
+
+impl SnapshotProbe {
+    fn file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
+        match self {
+            Self::Directory(probe) => {
+                let marker = probe.path().join(tail);
+                fs::create_dir_all(marker.parent().unwrap())?;
+                fs::write(&marker, [])?;
+                Ok(get_file_id(marker)?)
+            }
+            Self::Files(files) => {
+                // An existing parent may allow creating files but deny creating subdirectories.
+                // Use a random extension per probe so the actual snapshot names stay untouched.
+                if tail.parent() != Some(Path::new("")) {
+                    bail!("cannot create snapshot subdirectories in {}", dir.display());
+                }
+                for (probe, id) in files.iter() {
+                    let candidate = dir.join(tail).with_added_extension(probe.extension().unwrap());
+                    if candidate.try_exists()? && get_file_id(candidate)? == *id {
+                        return Ok(*id);
+                    }
+                }
+                let mut prefix = tail.file_name().unwrap().to_owned();
+                prefix.push(".");
+                let file = tempfile::Builder::new().prefix(&prefix).tempfile_in(dir)?;
+                let id = get_file_id(file.path())?;
+                files.push((file.into_temp_path(), id));
+                Ok(id)
+            }
+        }
+    }
 }
 
 /// The existing file or directory anchoring a snapshot and its missing path components.

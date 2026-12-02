@@ -3260,7 +3260,18 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
         cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure();
         assert!(!external.exists());
     }
+    // Flat groups only need permission to create files, including on their first write.
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::process::Command::new("chmod")
+            .args(["+a", "everyone deny add_subdirectory"])
+            .arg(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
     for (first, second) in [
+        ("Eth", "Tempo"),
         ("Shared", "shared"),
         ("Café", "Cafe\u{301}"),
         // HFS+ ignores the zero-width non-joiner when comparing filenames.
