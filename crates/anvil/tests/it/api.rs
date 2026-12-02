@@ -31,6 +31,7 @@ use alloy_rpc_types_eth::{Bundle, EthCallResponse};
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
+use alloy_trie::root::storage_root_unhashed;
 use anvil::{CHAIN_ID, EthereumHardfork, NodeConfig, eth::api::CLIENT_VERSION, spawn};
 use futures::join;
 use std::time::Duration;
@@ -381,6 +382,27 @@ async fn can_get_pending_account() {
     let account = provider.get_account(untouched).await.unwrap();
     assert_eq!(provider.get_account(untouched).pending().await.unwrap(), account);
     assert_eq!(provider.get_account(recipient).pending().await.unwrap().balance, U256::from(100));
+}
+
+// While forking, the pending block's own accounts are served and others need the unavailable
+// upstream state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_created_account_on_fork() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let (api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    // The constructor runs `SSTORE(0, 7)`.
+    let nonce = provider.get_transaction_count(sender).await.unwrap();
+    let tx = TransactionRequest::default().from(sender).with_deploy_code(bytes!("6007600055"));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let account = provider.get_account(sender.create(nonce)).pending().await.unwrap();
+    assert_eq!(account.storage_root, storage_root_unhashed([(B256::ZERO, U256::from(7))]));
+    assert!(provider.get_account(sender).pending().await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

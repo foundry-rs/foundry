@@ -321,6 +321,10 @@ impl<N: Network> MaybeFullDatabase for ForkedDatabase<N> {
         None
     }
 
+    fn maybe_full_account(&self, _address: Address) -> Option<DbAccount> {
+        None
+    }
+
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
         let db = self.inner().db();
         let state_snapshot = remote_state_snapshot(db, &self.cache_db.db.code);
