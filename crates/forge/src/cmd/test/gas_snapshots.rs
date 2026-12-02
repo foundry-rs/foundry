@@ -3,13 +3,14 @@
 use super::{ProjectPathsAwareFilter, TestArgs};
 use eyre::{Context, Result, bail};
 use foundry_common::fs;
-use foundry_config::{Config, figment::providers::Env};
+use foundry_config::Config;
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
     path::Path,
 };
+use tempfile::NamedTempFile;
 use yansi::Paint;
 
 #[cfg(unix)]
@@ -47,15 +48,10 @@ impl TestArgs {
         }
 
         if emit {
-            // A skip supplied for this invocation narrows the project's usual test suite.
-            let env_skip = !config.skip.is_empty()
-                && ["FOUNDRY_SKIP", "DAPP_TEST_SKIP", "DAPP_SKIP"]
-                    .iter()
-                    .any(|key| Env::var(key).is_some_and(|value| !value.is_empty()));
             let filtered = !filter.is_empty()
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
-                || env_skip;
+                || filter.has_env_skip;
             for (group, snapshots) in groups {
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
@@ -123,11 +119,18 @@ fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<
             builder.permissions(Permissions::from_mode(0o666));
             let mut temp = builder.tempfile_in(parent)?;
             temp.write_all(&serde_json::to_vec_pretty(&snapshots)?)?;
-            match temp.persist_noclobber(path) {
-                Ok(_) => return Ok(()),
-                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => options.open(path)?,
+            let published = match temp.persist_noclobber(path) {
+                Err(err) if err.error.kind() == ErrorKind::Unsupported => {
+                    persist_with_lock(err.file, path)?
+                }
+                Ok(_) => true,
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => false,
                 Err(err) => return Err(err.error.into()),
+            };
+            if published {
+                return Ok(());
             }
+            options.open(path)?
         }
         Err(err) => return Err(err.into()),
     };
@@ -147,4 +150,36 @@ fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<
     file.write_all(&bytes)?;
     file.set_len(bytes.len() as u64)?;
     Ok(())
+}
+
+/// Serializes first publication on filesystems without no-replace rename or hard links.
+fn persist_with_lock(temp: NamedTempFile, path: &Path) -> Result<bool> {
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(temp.path().with_file_name(".gas-snapshot-create.lock"))?;
+    lock.lock()?;
+    if path.try_exists()? {
+        return Ok(false);
+    }
+    temp.persist(path)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_snapshot_wins_without_noreplace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Core.json");
+        for (value, published) in [("first", true), ("second", false)] {
+            let mut temp = NamedTempFile::new_in(dir.path()).unwrap();
+            temp.write_all(value.as_bytes()).unwrap();
+            assert_eq!(persist_with_lock(temp, &path).unwrap(), published);
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), "first");
+    }
 }

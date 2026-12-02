@@ -3146,7 +3146,10 @@ fn test_gas_snapshot_filtered_run(prj: _, cmd: _) {
 import {Test} from "./utils/Test.sol";
 
 contract Core is Test {
-    function testDeposit() public { vm.snapshotValue("Core", "deposit", 2); }
+    function testDeposit() public {
+        vm.setEnv("FOUNDRY_SKIP", "");
+        vm.snapshotValue("Core", "deposit", 2);
+    }
 }
 "#,
     );
