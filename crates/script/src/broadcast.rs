@@ -263,8 +263,7 @@ where
         })
     }
 
-    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator or a
-    /// 2D nonce lane's nonce.
+    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator.
     async fn validate_expiring_create_nonce(
         &self,
         provider: &RootProvider<N>,
@@ -288,7 +287,7 @@ where
             )
             .nonce_key(),
         };
-        if nonce_key.is_some_and(|key| !key.is_zero()) {
+        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY) {
             let sender = planned.tx().from().context("CREATE is missing its planned sender")?;
             let expected = match planned.tx() {
                 TransactionMaybeSigned::Signed { .. } => {
@@ -1308,8 +1307,10 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     let sequence_chain = sequence.chain;
                     // The planned nonces count the protocol nonce, which a 2D nonce lane does not
                     // use: each sender's lane nonce is read once and assigned in order, after the
-                    // lane nonces of transactions signed earlier that may not have landed yet.
+                    // lane nonces of transactions signed earlier that may not have landed yet. A
+                    // lane nonce used twice is rejected before anything is sent.
                     let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
+                    let mut used_lane_nonces = HashSet::<(Address, U256, u64)>::default();
                     let mut transactions = Vec::with_capacity(remaining_indices.len());
                     for index in remaining_indices {
                         let tx_with_metadata = &sequence.transactions[index];
@@ -1332,7 +1333,13 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             && !key.is_zero()
                             && key != TEMPO_EXPIRING_NONCE_KEY
                         {
-                            let next = request.nonce().unwrap_or_default() + 1;
+                            let nonce = request.nonce().unwrap_or_default();
+                            if !used_lane_nonces.insert((from, key, nonce)) {
+                                bail!(
+                                    "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
+                                );
+                            }
+                            let next = nonce + 1;
                             lane_nonces
                                 .entry((from, key))
                                 .and_modify(|nonce| *nonce = (*nonce).max(next))
@@ -1389,6 +1396,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                         ),
                                     };
                                     tx.set_nonce(*next);
+                                    used_lane_nonces.insert((from, key, *next));
                                     *next += 1;
                                 }
 
