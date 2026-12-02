@@ -1464,7 +1464,7 @@ fn tempo_import_access_key_rejects_malformed_key_without_echoing_it(prj: _, cmd:
         .args(["--access-key", malformed, "--authorization", "0x"])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: invalid access key: expected a hex-encoded secp256k1 private key
+Error: Failed to decode private key
 
 "#]]);
 }

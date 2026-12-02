@@ -1,8 +1,8 @@
 use alloy_primitives::Address;
-use alloy_signer_local::PrivateKeySigner;
 use clap::Parser;
-use eyre::{Result, eyre};
+use eyre::Result;
 use foundry_common::tempo::{EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key};
+use foundry_wallets::utils::create_local_signer;
 use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_primitives::transaction::SignedKeyAuthorization;
 
@@ -83,9 +83,7 @@ impl TempoSubcommand {
                 Ok(())
             }
             Self::ImportAccessKey { account, access_key, authorization } => {
-                let access_key = access_key.parse::<PrivateKeySigner>().map_err(|_| {
-                    eyre!("invalid access key: expected a hex-encoded secp256k1 private key")
-                })?;
+                let access_key = create_local_signer(&access_key)?;
                 let authorization =
                     decode_key_authorization::<SignedKeyAuthorization>(&authorization)?;
                 let chain_id = authorization.chain_id;
