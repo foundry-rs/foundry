@@ -43,6 +43,24 @@ pub const MONAD_SYSTEM_ADDRESS: Address = address!("0x6f49a8F621353f12378d0046E7
 /// as a regular transaction fails base fee validation and aborts the whole block replay.
 pub const HYPERLIQUID_SYSTEM_ADDRESS: Address = Address::repeat_byte(0x22);
 
+/// First byte of the HyperEVM system address of a linked HyperCore spot token.
+///
+/// Every other token than HYPE has the system address `0x20` followed by zeros and the token
+/// index in big-endian, e.g. `0x20000000000000000000000000000000000000c8` for token 200. Like
+/// [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, it sends the `gasPrice = 0` system transactions that
+/// credit HyperCore -> HyperEVM transfers of that token.
+///
+/// See: <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/hypercore-less-than-greater-than-hyperevm-transfers>
+pub const HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX: u8 = 0x20;
+
+/// Returns whether `address` is the HyperEVM system address of a linked HyperCore spot token,
+/// see [HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX].
+pub fn is_hyperliquid_token_system_address(address: Address) -> bool {
+    // Token indices are `uint64` (as in the CoreWriter actions), so only the last 8 bytes may be
+    // non-zero.
+    address[0] == HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX && address[1..12].iter().all(|&b| b == 0)
+}
+
 /// MegaETH system address for `Set Slots` in the MegaETH oracle.
 ///
 /// Transactions from this sender are submitted with gas price 0.
@@ -64,7 +82,8 @@ pub const TYPE_BINDING_PREFIX: &str = "string constant schema_";
 /// Transactions from these senders usually don't have a any fee information OR set absurdly high fees that exceed the gas limit (See: <https://github.com/foundry-rs/foundry/pull/10608>)
 ///
 /// See: [ARBITRUM_SENDER], [OPTIMISM_SYSTEM_ADDRESS], [MONAD_SYSTEM_ADDRESS],
-/// [MEGA_SYSTEM_ADDRESS], [HYPERLIQUID_SYSTEM_ADDRESS] and [Address::ZERO]
+/// [MEGA_SYSTEM_ADDRESS], [HYPERLIQUID_SYSTEM_ADDRESS], the HyperEVM token system addresses (see
+/// [is_hyperliquid_token_system_address]) and [Address::ZERO]
 pub fn is_known_system_sender(sender: Address) -> bool {
     [
         ARBITRUM_SENDER,
@@ -75,6 +94,7 @@ pub fn is_known_system_sender(sender: Address) -> bool {
         Address::ZERO,
     ]
     .contains(&sender)
+        || is_hyperliquid_token_system_address(sender)
 }
 
 /// EIP-1967 proxy implementation slot:
@@ -100,5 +120,31 @@ mod tests {
         assert_eq!(arb, ARBITRUM_SENDER);
         let base = address!("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001");
         assert_eq!(base, OPTIMISM_SYSTEM_ADDRESS);
+    }
+
+    #[test]
+    fn test_hyperliquid_system_senders() {
+        // HYPE.
+        assert!(is_known_system_sender(address!("0x2222222222222222222222222222222222222222")));
+        // Spot tokens: `0x20`, zeros, then the big-endian token index.
+        for token in [
+            address!("0x2000000000000000000000000000000000000000"),
+            address!("0x20000000000000000000000000000000000000c8"),
+            address!("0x200000000000000000000000000000000000010c"),
+            address!("0x20000000000000000000000000000000ffffffff"),
+            address!("0x200000000000000000000000ffffffffffffffff"),
+        ] {
+            assert!(is_hyperliquid_token_system_address(token), "{token}");
+            assert!(is_known_system_sender(token), "{token}");
+        }
+        for other in [
+            address!("0x2100000000000000000000000000000000000001"),
+            address!("0x2000000000000000000000010000000000000001"),
+            address!("0x0000000000000000000000000000000000000020"),
+            address!("0x20deaddeaddeaddeaddeaddeaddeaddeaddead01"),
+        ] {
+            assert!(!is_hyperliquid_token_system_address(other), "{other}");
+            assert!(!is_known_system_sender(other), "{other}");
+        }
     }
 }
