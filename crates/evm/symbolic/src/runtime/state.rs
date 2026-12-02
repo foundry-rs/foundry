@@ -2369,6 +2369,9 @@ pub(crate) struct SymbolicWorldState {
     /// `EXTCODEHASH` read showed, all of which state written later through an alias of the
     /// account would change.
     state_reads: HashSet<Address>,
+    /// Accounts whose code was ever written during the run, which a snapshot restore does not
+    /// clear, since a read made while the code was in place may still be held in a local.
+    code_write_history: HashSet<Address>,
     existing_accounts: HashSet<Address>,
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
@@ -2852,7 +2855,7 @@ impl SymbolicWorld {
             && !executor.account_addresses.contains(&address)
             && address != CHEATCODE_ADDRESS
         {
-            return self.written_code.contains(&representative);
+            return self.code_write_history.contains(&representative);
         }
         self.concrete_alias_candidates(executor).contains(&address)
     }
@@ -3019,9 +3022,13 @@ impl SymbolicWorld {
     pub(crate) fn restore_snapshot(&mut self, id: U256) -> Option<(SymbolicBlock, SymExpr)> {
         let snapshot = self.snapshots.get(&id)?;
         // Reverting state does not undo what the run observed.
-        let reads = std::mem::take(&mut Arc::make_mut(&mut self.state).state_reads);
+        let current = Arc::make_mut(&mut self.state);
+        let reads = std::mem::take(&mut current.state_reads);
+        let code_writes = std::mem::take(&mut current.code_write_history);
         self.state = Arc::clone(&snapshot.state);
-        Arc::make_mut(&mut self.state).state_reads.extend(reads);
+        let state = Arc::make_mut(&mut self.state);
+        state.state_reads.extend(reads);
+        state.code_write_history.extend(code_writes);
         Some((snapshot.block.clone(), snapshot.gas_price.clone()))
     }
 
@@ -3209,6 +3216,7 @@ impl SymbolicWorld {
         }
         let state = Arc::make_mut(&mut self.state);
         state.state_reads.extend(&other.state_reads);
+        state.code_write_history.extend(&other.code_write_history);
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);
         }
@@ -3376,6 +3384,7 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.code_cache.insert(address, code);
         state.written_code.insert(address);
+        state.code_write_history.insert(address);
         state.existing_accounts.insert(address);
         state.destroyed_accounts.remove(&address);
     }

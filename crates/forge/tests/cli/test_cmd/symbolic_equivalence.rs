@@ -435,6 +435,43 @@ contract Silent {
         .get_output()
         .stdout_lossy();
     assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+
+    // Only A succeeds, self-destructing to 0xB0B when it holds a balance and is the caller, so
+    // replay must keep 0xB0B's modeled balance.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b31151533610b0b1416323314166016575f5ffd5b610b0bff",
+            "--code-b",
+            "0x5f5ffd",
+            "--calldata-lengths",
+            "0",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+
+    // A reads 0xB0B's balance, then returns 0x01 when 0xB0B is the caller; B returns nothing.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b315033610b0b14600e57005b60015f5360015ff3",
+            "--code-b",
+            "0x00",
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,

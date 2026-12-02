@@ -230,7 +230,19 @@ impl SymbolicExecutor {
                     // extend A's, to compare the same accounts. Only successful paths compare
                     // accounts.
                     let mut state_a = state_a.clone();
-                    if end_a.success && end_b.success {
+                    let settled = end_a.success && end_b.success;
+                    if settled {
+                        // Different success or return data needs no account comparison, and
+                        // settling may stop the check, so it is decided first.
+                        if let Some(found) = self.equivalence_output_mismatch(
+                            input,
+                            &env,
+                            &calldata,
+                            (&state_a, &state_b),
+                            (&end_a, &end_b),
+                        )? {
+                            return Ok(Some(found));
+                        }
                         state_b.settle_fixed_addresses(&mut self.cx, &input.executor)?;
                         let constraints_a = std::mem::replace(
                             &mut state_a.constraints,
@@ -268,6 +280,7 @@ impl SymbolicExecutor {
                                     (&state_a, &state_b),
                                     &constraints,
                                     unknown_calls,
+                                    settled,
                                 )
                                 .map(Some);
                         }
@@ -279,6 +292,54 @@ impl SymbolicExecutor {
             }
         }
         Ok(None)
+    }
+
+    /// Returns a counterexample where two successful paths return different data, checked before
+    /// settlement since it compares no accounts.
+    fn equivalence_output_mismatch(
+        &mut self,
+        input: &SymbolicEquivalenceInput<'_>,
+        env: &EquivalenceEnv,
+        calldata: &SymbolicCalldata,
+        (state_a, state_b): (&PathState, &PathState),
+        (end_a, end_b): (&EquivalenceEnd, &EquivalenceEnd),
+    ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
+        let mismatch = bytes_mismatch(
+            &mut self.cx,
+            (&end_a.return_data.len_word, &end_a.return_data.bytes),
+            (&end_b.return_data.len_word, &end_b.return_data.bytes),
+        );
+        if mismatch.as_const() == Some(false) {
+            return Ok(None);
+        }
+        let mut constraints = state_b.constraints.clone();
+        constraints.extend(self.unknown_call_axioms(
+            &input.executor,
+            &state_a.unknown_calls,
+            &state_b.unknown_calls,
+        )?);
+        constraints.push(mismatch);
+        match self.is_sat_with_state(state_b, &constraints) {
+            Ok(true) => {
+                let unknown_calls = state_a.unknown_calls.len() + state_b.unknown_calls.len();
+                self.materialize_equivalence(
+                    input,
+                    env,
+                    calldata,
+                    (state_a, state_b),
+                    &constraints,
+                    unknown_calls,
+                    false,
+                )
+                .map(Some)
+            }
+            Ok(false) => Ok(None),
+            Err(SymbolicError::SolverUnknown) => {
+                self.defer_solver_unknown();
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn equivalence_root(
@@ -638,6 +699,7 @@ impl SymbolicExecutor {
         Ok(SymBoolExpr::and(&mut self.cx, same))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn materialize_equivalence(
         &mut self,
         input: &SymbolicEquivalenceInput<'_>,
@@ -646,6 +708,7 @@ impl SymbolicExecutor {
         (state_a, state_b): (&PathState, &PathState),
         constraints: &[SymBoolExpr],
         unknown_calls: usize,
+        settled: bool,
     ) -> Result<SymbolicEquivalenceCounterexample, SymbolicError> {
         let replayable_storage = state_b.world.replay_storage_symbols();
         let model = self.solver.model_with_replayable_storage(
@@ -672,7 +735,7 @@ impl SymbolicExecutor {
         ) {
             // Replay runs the sender at the caller, so a settled caller account holds the
             // sender's modeled balance, not its own.
-            if account == caller && account != input.sender {
+            if settled && account == caller && account != input.sender {
                 continue;
             }
             let balance = SymExpr::var(&mut self.cx, &format!("balance_{account:?}"));
