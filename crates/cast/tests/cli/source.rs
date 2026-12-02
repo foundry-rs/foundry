@@ -1,10 +1,13 @@
 //! CLI tests for source commands.
 
 use super::*;
-use alloy_primitives::map::HashMap;
+use alloy_primitives::{bytes, map::HashMap};
 use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
-use foundry_test_utils::TestCommand;
+use foundry_test_utils::{
+    TestCommand,
+    rpc::{spawn_rpc_proxy_canned_method, spawn_rpc_proxy_method_error},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -236,6 +239,140 @@ interface WETH9 {
 }
 
 "#]]);
+}
+
+#[casttest]
+async fn creation_code_selects_contract_from_deployment(prj: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let sender = handle.dev_accounts().next().unwrap();
+    api.anvil_set_nonce(sender, U256::ONE).await.unwrap();
+    // The child returns a single STOP byte. The parent stores the child's four init code
+    // bytes at the end of a word, then executes CREATE(0, 28, 4).
+    let child_init = bytes!("60015ff3");
+    let parent_init = bytes!("6360015ff35f526004601c5ff000");
+    let receipt = handle
+        .http_provider()
+        .send_transaction(
+            TransactionRequest::default()
+                .from(sender)
+                .with_deploy_code(parent_init.clone())
+                .gas_limit(1_000_000)
+                .into(),
+        )
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let parent = receipt.contract_address().unwrap();
+    let child = parent.create(1);
+    assert_eq!(handle.http_provider().get_code_at(child).await.unwrap(), bytes!("00"));
+    let tx_hash = receipt.transaction_hash();
+
+    // The explorer returns the same deployment transaction for both addresses.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let indexed =
+        HashMap::<_, _>::from_iter([(parent, parent_init.clone()), (child, child_init.clone())]);
+    let app = Router::new().route(
+        "/api",
+        get(move |Query(query): Query<HashMap<String, String>>| {
+            assert_eq!(query["action"], "getcontractcreation");
+            assert_eq!(query["module"], "contract");
+            let address = query["contractaddresses"].parse::<Address>().unwrap();
+            let mut record = json!({
+                "contractAddress": address, "contractCreator": sender, "txHash": tx_hash,
+            });
+            if query.contains_key("indexed") {
+                record["creationBytecode"] = json!(indexed[&address]);
+            } else if address == child {
+                record["creationBytecode"] = json!("0x");
+            }
+            async move { Json(json!({ "status": "1", "message": "OK", "result": [record] })) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::write(
+        prj.config(),
+        format!("[etherscan]\nlocal = {{ key = 'test', chain = 31337, url = '{url}' }}\n"),
+    )
+    .unwrap();
+
+    let endpoint = handle.http_endpoint();
+    // A deposit to a factory skips the receipt. A creation deposit can fall back to its trace.
+    let receipt_method = "eth_getTransactionReceipt";
+    let no_receipt = spawn_rpc_proxy_method_error(
+        endpoint.clone(),
+        receipt_method,
+        -32000,
+        "receipt unavailable",
+    )
+    .await;
+    let mut deposit = json!({
+        "type": "0x7e", "sourceHash": B256::ZERO, "hash": tx_hash, "from": sender,
+        "to": null, "nonce": "0x1", "input": parent_init,
+    });
+    for (to, expected_receipts) in [(Some(parent), 0), (None, 1)] {
+        let mut tx = deposit.clone();
+        tx["to"] = json!(to);
+        let (rpc, _) =
+            spawn_rpc_proxy_canned_method(no_receipt.clone(), "eth_getTransactionByHash", tx).await;
+        let (rpc, receipts) = spawn_rpc_proxy_recording_method(rpc, receipt_method).await;
+        prj.cast_command()
+            .args(["creation-code", &child.to_string(), "--rpc-url", &rpc])
+            .assert_success()
+            .stdout_eq(format!("{child_init}\n"));
+        assert_eq!(receipts.lock().unwrap().len(), expected_receipts);
+    }
+
+    let (pruned, _) =
+        spawn_rpc_proxy_canned_method(endpoint.clone(), "eth_getTransactionReceipt", json!(null))
+            .await;
+    let untraced =
+        spawn_rpc_proxy_method_not_found_before(pruned, "trace_transaction", usize::MAX).await;
+    let (direct_deposit, _) = spawn_rpc_proxy_canned_method(
+        untraced.clone(),
+        "eth_getTransactionByHash",
+        deposit.clone(),
+    )
+    .await;
+    // Without the stored receipt op-geth reports zero and omits depositReceiptVersion.
+    deposit["nonce"] = json!("0x0");
+    let (pruned_deposit, _) =
+        spawn_rpc_proxy_canned_method(untraced.clone(), "eth_getTransactionByHash", deposit).await;
+    for (address, init, rpc) in [
+        (parent, &parent_init, direct_deposit),
+        (parent, &parent_init, untraced),
+        (child, &child_init, endpoint),
+    ] {
+        prj.cast_command()
+            .args(["creation-code", &address.to_string(), "--rpc-url", &rpc])
+            .assert_success()
+            .stdout_eq(format!("{init}\n"));
+    }
+    // With no address-specific bytecode or trace, the parent input cannot identify the child.
+    prj.cast_command()
+        .args(["creation-code", &child.to_string(), "--rpc-url", &pruned_deposit])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(format!(
+            "Error: Could not fetch traces for transaction {tx_hash}: server returned an error response: error code -32601: method not found\n"
+        ));
+
+    fs::write(
+        prj.config(),
+        format!(
+            "[etherscan]\nlocal = {{ key = 'test', chain = 31337, url = '{url}?indexed=1' }}\n"
+        ),
+    )
+    .unwrap();
+    for (address, init) in [(parent, parent_init), (child, child_init)] {
+        prj.cast_command()
+            .args(["creation-code", &address.to_string(), "--rpc-url", &pruned_deposit])
+            .assert_success()
+            .stdout_eq(format!("{init}\n"));
+    }
+    server.abort();
 }
 
 // tests that fetches a sample contract creation code

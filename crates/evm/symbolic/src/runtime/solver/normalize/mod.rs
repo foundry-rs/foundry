@@ -903,6 +903,7 @@ impl ConstraintContext {
                 }
                 SymCmpOp::Ult | SymCmpOp::Ule => {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
+                        || Self::addend_difference_shape(left, right)
                 }
                 SymCmpOp::Slt | SymCmpOp::Sgt => true,
                 SymCmpOp::Ugt | SymCmpOp::Uge => false,
@@ -910,6 +911,11 @@ impl ConstraintContext {
             SymBoolExprKind::Not(value) => match value.kind() {
                 SymBoolExprKind::Cmp(op, left, right)
                     if Self::udiv_comparison_operands(*op, left, right).is_some() =>
+                {
+                    true
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right)
+                    if Self::addend_difference_shape(right, left) =>
                 {
                     true
                 }
@@ -928,6 +934,15 @@ impl ConstraintContext {
                     SymExprKind::Ite(_, _, _) | SymExprKind::BinOp(SymBinOp::URem, _, _)
                 )
             })
+    }
+
+    /// Returns whether `large` is `(a + b) - part` and `small` is `a` or `b`. Such a comparison is
+    /// decided from the sum not wrapping, which a bound recorded from the comparison itself could
+    /// otherwise supply.
+    fn addend_difference_shape(small: &SymExpr, large: &SymExpr) -> bool {
+        matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Sub, sum, _)
+            if matches!(sum.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                if a == small || b == small))
     }
 
     fn normalize_bool(

@@ -169,6 +169,8 @@ impl ConstraintContext {
     /// The next multiple of a nonzero `d` after `n` is above `n` once `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
     /// `a <= c`.
+    /// A sum minus part of one addend, `(c + y) - p`, is at least `y` once `p <= c` and `c + y`
+    /// cannot wrap.
     pub(super) fn division_comparison_value(&self, expr: &SymBoolExpr) -> Option<bool> {
         if let SymBoolExprKind::Not(inner) = expr.kind() {
             return self.division_comparison_value(inner).map(|value| !value);
@@ -382,6 +384,14 @@ impl ConstraintContext {
                             }))
                 }
             }
+        {
+            return Some(false);
+        }
+        // A sum minus at most one of its addends is at least the other addend.
+        if let SymExprKind::BinOp(SymBinOp::Sub, sum, part) = large.kind()
+            && self
+                .addends_within_difference(sum, part, intervals, remaining)
+                .contains(&Some(small))
         {
             return Some(false);
         }
@@ -799,9 +809,11 @@ impl ConstraintContext {
             || complement(b, a)
     }
 
-    /// Returns the addends `y` of `sum = c + y` that `sum - part` cannot fall below: once another
-    /// conjunct asserts `part <= c` and `c + y` cannot wrap, `(c + y) - part = y + (c - part)`.
-    /// Both addends qualify once `part` is asserted at most each of them.
+    /// Returns the addends `y` of `sum = c + y` that `sum - part` cannot fall below: once
+    /// `part <= c` and `c + y` cannot wrap, `(c + y) - part = y + (c - part)`. Another conjunct may
+    /// assert `part <= c`, or the division rules may prove it, as for a fee that Morpho Blue takes
+    /// out of the interest it just added to the total supply. Both addends qualify once `part` is
+    /// at most each of them.
     pub(super) fn addends_within_difference<'a>(
         &self,
         sum: &'a SymExpr,
@@ -811,8 +823,12 @@ impl ConstraintContext {
     ) -> [Option<&'a SymExpr>; 2] {
         let SymExprKind::BinOp(SymBinOp::Add, a, b) = sum.kind() else { return [None; 2] };
         [(a, b), (b, a)].map(|(c, y)| {
-            (self.asserted_upper_bounds(part).contains(c)
-                && self.sum_cannot_wrap(c, y, intervals, remaining))
+            (self.sum_cannot_wrap(c, y, intervals, remaining)
+                && (self.asserted_upper_bounds(part).contains(c)
+                    || remaining.checked_sub(1).is_some_and(|left| {
+                        *remaining = left;
+                        self.division_order(part, c, intervals, remaining).is_some()
+                    })))
             .then_some(y)
         })
     }
