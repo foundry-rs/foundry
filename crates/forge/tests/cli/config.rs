@@ -3198,6 +3198,8 @@ test = "test/unit"
         (&[], Some(("FOUNDRY_SKIP", r#"["Withdraw.t.sol"]"#))),
         (&["--profile", "unit"], None),
         (&[], Some(("FOUNDRY_TEST", "test/unit"))),
+        (&[], Some(("DAPP_TEST", "test/unit"))),
+        (&[], Some(("DAPP_TEST_TEST", "test/unit"))),
     ] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
         let cmd = cmd.forge_fuse().arg("test").args(args);

@@ -4264,7 +4264,11 @@ impl Config {
         {
             return true;
         }
-        if self.profile == Self::DEFAULT_PROFILE && Env::var("FOUNDRY_TEST").is_none() {
+        if self.profile == Self::DEFAULT_PROFILE
+            && ["FOUNDRY_TEST", "DAPP_TEST_TEST", "DAPP_TEST"]
+                .iter()
+                .all(|key| Env::var(key).is_none())
+        {
             return false;
         }
 
