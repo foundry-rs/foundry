@@ -538,6 +538,7 @@
       "table": false,
       "default": null,
       "env": [
+        "FOUNDRY_ETHERSCAN_API_KEY",
         "DAPP_ETHERSCAN_API_KEY",
         "DAPP_TEST_ETHERSCAN_API_KEY",
         "ETHERSCAN_API_KEY"
@@ -729,6 +730,7 @@
       "table": false,
       "default": "\"cache/mutation\"",
       "env": [
+        "FOUNDRY_MUTATION_DIR",
         "DAPP_MUTATION_DIR",
         "DAPP_TEST_MUTATION_DIR"
       ],
