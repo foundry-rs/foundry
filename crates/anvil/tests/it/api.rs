@@ -365,6 +365,24 @@ async fn can_get_pending_block() {
     assert_eq!(receipts[0].block_hash(), Some(block.header.hash));
 }
 
+// Accounts that the pending block does not touch keep their head state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_account() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut accounts = handle.dev_accounts();
+    let (sender, untouched) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let recipient = Address::random();
+    let tx = TransactionRequest::default().from(sender).to(recipient).value(U256::from(100));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let account = provider.get_account(untouched).await.unwrap();
+    assert_eq!(provider.get_account(untouched).pending().await.unwrap(), account);
+    assert_eq!(provider.get_account(recipient).pending().await.unwrap().balance, U256::from(100));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_estimate_gas_with_undersized_max_fee_per_gas() {
     let (api, handle) = spawn(NodeConfig::test()).await;
