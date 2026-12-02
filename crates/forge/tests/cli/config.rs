@@ -3193,50 +3193,62 @@ Error: Snapshots differ from previous run
     // Both passes record the same new key before a baseline exists.
     fs::remove_file(&path).unwrap();
     let shared_key = source.replace(r#""eth", 1"#, r#""tempo", 1"#);
-    prj.add_test("Snapshot.t.sol", &shared_key);
-    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![
-        [r#"
+    // A later spelling in the Tempo pass must not hide its first value from Ethereum.
+    let two_spellings = shared_key.replace(
+        r#"vm.snapshotValue("Shared", "tempo", 2);"#,
+        r#"vm.snapshotValue("Shared", "tempo", 2); vm.snapshotValue("shared", "tempo", 1);"#,
+    );
+    for source in [&shared_key, &two_spellings] {
+        prj.add_test("Snapshot.t.sol", source);
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(
+            str![[r#"
 Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
 
-"#]
-    ]);
-    assert!(!path.exists());
+"#]],
+        );
+        assert!(!path.exists());
+    }
 
     prj.add_test("Snapshot.t.sol", &shared_key.replace(r#""tempo", 2"#, r#""tempo", 1"#));
     cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
 
     // The snapshot directory decides whether the two group names share a file.
-    let other_path = path.with_file_name("shared.json");
-    let shares_file = other_path.exists();
-    fs::remove_file(&path).unwrap();
-    let case_variant = shared_key.replace(r#""Shared", "tempo", 2"#, r#""shared", "tempo", 2"#);
-    prj.add_test("Snapshot.t.sol", &case_variant);
-    let run = cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]);
-    if shares_file {
-        run.assert_failure().stderr_eq(str![[r#"
-Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
+    for (first, second) in [("Shared", "shared"), ("Café", "Cafe\u{301}")] {
+        let path = path.with_file_name(format!("{first}.json"));
+        let other_path = path.with_file_name(format!("{second}.json"));
+        fs::write(&path, "{}").unwrap();
+        let shares_file = other_path.exists();
+        fs::remove_file(&path).unwrap();
 
-"#]]);
-        assert!(!path.exists());
+        let different_keys = source
+            .replace(r#""Shared", "eth""#, &format!(r#"unicode"{first}", "eth""#))
+            .replace(r#""Shared", "tempo""#, &format!(r#"unicode"{second}", "tempo""#));
+        prj.add_test("Snapshot.t.sol", &different_keys.replace(r#""eth", 1"#, r#""tempo", 1"#));
+        let run = cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]);
+        if shares_file {
+            run.assert_failure().stderr_eq(format!(
+                "Error: conflicting gas snapshot [{first}][tempo] across networks: 1 and 2\n"
+            ));
+            assert!(!path.exists());
 
-        let different_keys = source.replace(r#""Shared", "tempo""#, r#""shared", "tempo""#);
-        prj.add_test("Snapshot.t.sol", &different_keys);
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
-        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-    } else {
-        run.assert_success();
-        assert_data_eq!(
-            fs::read_to_string(&path).unwrap(),
-            str![[r#"{
+            prj.add_test("Snapshot.t.sol", &different_keys);
+            cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
+            assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+        } else {
+            run.assert_success();
+            assert_data_eq!(
+                fs::read_to_string(&path).unwrap(),
+                str![[r#"{
   "tempo": "1"
 }"#]]
-        );
-        assert_data_eq!(
-            fs::read_to_string(&other_path).unwrap(),
-            str![[r#"{
+            );
+            assert_data_eq!(
+                fs::read_to_string(&other_path).unwrap(),
+                str![[r#"{
   "tempo": "2"
 }"#]]
-        );
+            );
+        }
     }
 }
 

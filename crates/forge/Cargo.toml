@@ -109,6 +109,7 @@ quick-junit = "0.7.0"
 same-file = "1"
 tempfile.workspace = true
 unicase = "2"
+unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

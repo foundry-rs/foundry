@@ -94,6 +94,7 @@ use std::{
 };
 use tempfile::TempDir;
 use unicase::UniCase;
+use unicode_normalization::UnicodeNormalization;
 use yansi::Paint;
 
 #[cfg(feature = "base")]
@@ -3580,12 +3581,12 @@ fn merge_gas_snapshots(
     check: bool,
     emit: bool,
 ) -> Result<GasSnapshots> {
-    let mut collected = GasSnapshots::new();
+    let mut groups = BTreeMap::<_, Vec<(usize, BTreeMap<String, String>)>>::new();
     let mut spellings = BTreeMap::<UniCase<String>, Vec<String>>::new();
-    for pass in passes {
-        let mut pass_groups = GasSnapshots::new();
+    for (pass_index, pass) in passes.into_iter().enumerate() {
         for (group, snapshots) in pass {
-            let candidates = spellings.entry(UniCase::new(group.clone())).or_default();
+            // Canonically equivalent spellings can also name the same file.
+            let candidates = spellings.entry(UniCase::new(group.nfd().collect())).or_default();
             let group = 'resolve: {
                 for candidate in candidates.iter() {
                     if candidate == &group
@@ -3597,24 +3598,30 @@ fn merge_gas_snapshots(
                 candidates.push(group.clone());
                 group
             };
-            pass_groups.entry(group).or_default().extend(snapshots);
-        }
-        for (group, snapshots) in pass_groups {
-            let entries = collected.entry(group.clone()).or_default();
-            for (name, value) in snapshots {
-                if check
-                    && let Some(previous) = entries.get(&name)
-                    && previous != &value
-                {
-                    bail!(
-                        "conflicting gas snapshot [{group}][{name}] across networks: {previous} and {value}"
-                    );
+            let records = groups.entry(group.clone()).or_default();
+            if check {
+                // Compare every spelling from earlier passes before any value is overwritten.
+                for (_, previous) in records.iter().take_while(|(index, _)| *index != pass_index) {
+                    for (name, value) in &snapshots {
+                        if let Some(old) = previous.get(name)
+                            && old != value
+                        {
+                            bail!(
+                                "conflicting gas snapshot [{group}][{name}] across networks: {old} and {value}"
+                            );
+                        }
+                    }
                 }
-                entries.insert(name, value);
             }
+            records.push((pass_index, snapshots));
         }
     }
-    Ok(collected)
+    Ok(groups
+        .into_iter()
+        .map(|(group, records)| {
+            (group, records.into_iter().flat_map(|(_, snapshots)| snapshots).collect())
+        })
+        .collect())
 }
 
 /// Compares two possible spellings using the filesystem that will store the snapshots.
