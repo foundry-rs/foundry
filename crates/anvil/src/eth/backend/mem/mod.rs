@@ -21,9 +21,9 @@ use crate::{
                 apply_chain_specific_tx_replay_env_changes_for_chain, block_env_from_header,
             },
             evm::{
-                AnvilEvmNetwork, AnyInspector, EthEvmNetwork, EvmOptions, Executed, PreparedTx,
-                TempoEvmNetwork, TempoSimulation, TxContext, TxPayload, bsc_p256, build_evm,
-                with_evm_network,
+                AnvilEvmNetwork, AnyInspector, EthEvmNetwork, EvmOptions, Executed,
+                PrecompileOverrides, PreparedTx, TempoEvmNetwork, TempoSimulation, TxContext,
+                TxPayload, bsc_p256, build_evm, with_evm_network,
             },
             executor::{
                 AnvilBlockExecutor, BlockExecutionKind, BlockExecutionResult,
@@ -56,7 +56,7 @@ use crate::{
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
     mem::{
-        inspector::{AnvilInspector, FrameGuard, InspectorTxConfig},
+        inspector::{AnvilInspector, InspectorTxConfig},
         storage::{BlockchainStorage, InMemoryBlockStates, MinedBlockOutcome},
     },
 };
@@ -789,6 +789,7 @@ struct TypedCallOverrides {
     access_list: Option<AccessList>,
     disable_fee_charge: bool,
     console_logs: ConsoleLogs,
+    precompile_overrides: PrecompileOverrides,
 }
 
 /// When a call prints the `console.log` output it collected.
@@ -809,6 +810,7 @@ pub(crate) struct GasEstimateCallOptions {
     disable_fee_charge: bool,
     monad_context: Option<MonadReplayContext>,
     console_logs: ConsoleLogs,
+    precompile_overrides: PrecompileOverrides,
 }
 
 impl GasEstimateCallOptions {
@@ -817,8 +819,9 @@ impl GasEstimateCallOptions {
         disable_fee_charge: bool,
         monad_context: Option<MonadReplayContext>,
         console_logs: ConsoleLogs,
+        precompile_overrides: PrecompileOverrides,
     ) -> Self {
-        Self { gas_limit, disable_fee_charge, monad_context, console_logs }
+        Self { gas_limit, disable_fee_charge, monad_context, console_logs, precompile_overrides }
     }
 }
 
@@ -1180,11 +1183,6 @@ fn ensure_mined_trace_block(block: BlockNumber) -> Result<(), BlockchainError> {
         )));
     }
     Ok(())
-}
-
-#[derive(Clone, Debug, Default)]
-struct SimulationPrecompileOverrides {
-    moves: Vec<(Address, Address)>,
 }
 
 /// A block request, which includes the Pool Transactions if it's Pending
@@ -1669,7 +1667,8 @@ impl<N: Network> Backend<N> {
     #[cfg(not(feature = "monad"))]
     fn active_monad_context_before_mined_transaction(
         &self,
-        _block: &Block,
+        _parent_hash: B256,
+        _transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
         _current_tx_index: usize,
     ) -> Result<Option<MonadReplayContext>, BlockchainError> {
         Ok(None)
@@ -2912,7 +2911,7 @@ impl<N: Network> Backend<N> {
             cheats: Some(self.cheats.clone()),
             arbitrum_block_number: self.arbitrum_block_number(evm_env),
             bsc_p256: bsc_p256(self.protocol_chain_id(), timestamp),
-            precompile_moves: Vec::new(),
+            precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: self.get_fork().map(|fork| fork.chain_id()),
             base_activation_admin,
         }
@@ -2943,11 +2942,13 @@ impl<N: Network> Backend<N> {
         })
     }
 
-    fn simulation_precompile_overrides(
+    /// Returns the precompile changes of `state_overrides` in `evm_env`: precompile moves, and
+    /// precompiles replaced by code overrides. Other networks keep their precompiles.
+    fn precompile_overrides(
         &self,
         state_overrides: Option<&StateOverride>,
         evm_env: &EvmEnv,
-    ) -> Result<SimulationPrecompileOverrides, BlockchainError> {
+    ) -> Result<PrecompileOverrides, BlockchainError> {
         let mut moves = state_overrides
             .into_iter()
             .flatten()
@@ -2956,14 +2957,22 @@ impl<N: Network> Backend<N> {
             })
             .collect::<Vec<_>>();
         moves.sort_unstable();
-        if moves.is_empty() {
-            return Ok(SimulationPrecompileOverrides::default());
-        }
         if !self.networks.execution_network().is_ethereum() {
+            if moves.is_empty() {
+                return Ok(PrecompileOverrides::default());
+            }
             return Err(simulate_rpc_error(
                 -32000,
                 "precompile moves are not supported on this network",
             ));
+        }
+        let code = state_overrides
+            .into_iter()
+            .flatten()
+            .filter_map(|(address, account)| account.code.is_some().then_some(*address))
+            .collect();
+        if moves.is_empty() {
+            return Ok(PrecompileOverrides { moves, code });
         }
 
         let precompile_addresses =
@@ -2997,8 +3006,27 @@ impl<N: Network> Backend<N> {
             }
             destinations.push(*destination);
         }
+        // As in geth, a precompile cannot move to an address that has its own override.
+        if let Some(destination) = destinations.iter().find(|destination| {
+            state_overrides.is_some_and(|overrides| overrides.contains_key(*destination))
+        }) {
+            return Err(simulate_rpc_error(
+                -32000,
+                format!("account {destination} is already overridden"),
+            ));
+        }
 
-        Ok(SimulationPrecompileOverrides { moves })
+        Ok(PrecompileOverrides { moves, code })
+    }
+
+    /// Returns the precompile changes of a call's `state_overrides` on `block_env`.
+    pub(crate) fn call_precompile_overrides(
+        &self,
+        state_overrides: Option<&StateOverride>,
+        block_env: &BlockEnv,
+    ) -> Result<PrecompileOverrides, BlockchainError> {
+        let evm_env = EvmEnv::new(self.evm_env.read().cfg_env.clone(), block_env.clone());
+        self.precompile_overrides(state_overrides, &evm_env)
     }
 
     /// Returns the network context of executing `tx` as the next transaction of `context`.
@@ -3181,10 +3209,12 @@ impl<N: Network> Backend<N> {
         &self,
         db: &mut CacheDB<DB>,
         evm_env: &EvmEnv,
+        precompile_overrides: &PrecompileOverrides,
         parent_hash: B256,
         transitions: EthereumBlockTransitions,
     ) -> Result<BalContext, BlockchainError> {
-        let opts = self.evm_options(evm_env);
+        let mut opts = self.evm_options(evm_env);
+        opts.precompile_overrides = precompile_overrides.clone();
         let (state, bal) = {
             let mut executor = self.block_executor::<EthEvmNetwork>(
                 &*db as &dyn DatabaseRef,
@@ -3208,11 +3238,13 @@ impl<N: Network> Backend<N> {
         &self,
         db: &mut CacheDB<DB>,
         evm_env: &EvmEnv,
+        precompile_overrides: &PrecompileOverrides,
         transitions: EthereumBlockTransitions,
         receipts: &[FoundryReceiptEnvelope],
         bal: BalContext,
     ) -> Result<(alloy_eips::eip7685::Requests, Option<BlockAccessList>), BlockchainError> {
-        let opts = self.evm_options(evm_env);
+        let mut opts = self.evm_options(evm_env);
+        opts.precompile_overrides = precompile_overrides.clone();
         let (result, state, bal) = {
             let mut executor = self.block_executor::<EthEvmNetwork>(
                 &*db as &dyn DatabaseRef,
@@ -3815,10 +3847,12 @@ impl<N: Network> Backend<N> {
             tx,
             monad_context,
             self.hardfork(),
+            &PrecompileOverrides::default(),
         )
     }
 
-    /// Executes a prepared call with `inspector` at `hardfork`.
+    /// Executes a prepared call with `inspector` at `hardfork`, with `precompile_overrides`.
+    #[allow(clippy::too_many_arguments)]
     fn transact_call_with_inspector_ref_at_hardfork<I: AnyInspector>(
         &self,
         db: &dyn DatabaseRef,
@@ -3827,8 +3861,10 @@ impl<N: Network> Backend<N> {
         tx: &PreparedTx,
         monad_context: Option<MonadExecutionContext<'_>>,
         hardfork: FoundryHardfork,
+        precompile_overrides: &PrecompileOverrides,
     ) -> Result<Executed, BlockchainError> {
-        let opts = self.evm_options_at(evm_env, hardfork);
+        let mut opts = self.evm_options_at(evm_env, hardfork);
+        opts.precompile_overrides = precompile_overrides.clone();
         let context = self.tx_context(monad_context, tx, false);
         self.execute_tx(db, evm_env, &opts, tx, &context, inspector)
     }
@@ -3840,6 +3876,7 @@ impl<N: Network> Backend<N> {
         fee_details: FeeDetails,
         block_env: BlockEnv,
         mut monad_context: Option<MonadReplayContext>,
+        precompile_overrides: &PrecompileOverrides,
     ) -> Result<CallOutcome, BlockchainError>
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
@@ -3847,12 +3884,14 @@ impl<N: Network> Backend<N> {
         let mut inspector = self.build_inspector();
         let PreparedCall { evm_env, tx, .. } =
             self.prepare_call_env(state, request, fee_details, block_env)?;
-        let executed = self.transact_call_with_inspector_ref(
+        let executed = self.transact_call_with_inspector_ref_at_hardfork(
             state,
             &evm_env,
             &mut inspector,
             &tx,
             monad_context.as_mut().map(next_monad_context),
+            self.hardfork(),
+            precompile_overrides,
         )?;
         inspector.print_logs();
         if self.print_traces {
@@ -3872,8 +3911,13 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let GasEstimateCallOptions { gas_limit, disable_fee_charge, monad_context, console_logs } =
-            options;
+        let GasEstimateCallOptions {
+            gas_limit,
+            disable_fee_charge,
+            monad_context,
+            console_logs,
+            precompile_overrides,
+        } = options;
         self.call_with_state_typed_inner(
             state,
             request,
@@ -3883,6 +3927,7 @@ impl<N: Network> Backend<N> {
                 gas_limit: Some(gas_limit),
                 disable_fee_charge,
                 console_logs,
+                precompile_overrides,
                 ..Default::default()
             },
             monad_context,
@@ -3939,12 +3984,14 @@ impl<N: Network> Backend<N> {
             Self::use_block_fees(&mut evm_env, &mut tx, block_fees);
             tx.tx = with_access_list(tx.tx, access_list)?;
         }
-        let executed = self.transact_call_with_inspector_ref(
+        let executed = self.transact_call_with_inspector_ref_at_hardfork(
             state,
             &evm_env,
             &mut inspector,
             &tx,
             monad_context.as_mut().map(next_monad_context),
+            self.hardfork(),
+            &overrides.precompile_overrides,
         )?;
         let print_logs = match overrides.console_logs {
             ConsoleLogs::Always => true,
@@ -4518,7 +4565,7 @@ impl<N: Network> Backend<N> {
             let executed = self.replay_envelope_with_inspector_ref_and_context(
                 &cache_db,
                 &evm_env,
-                &mut FrameGuard::new(&mut inspector),
+                &mut inspector,
                 &target_tx,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
@@ -6634,26 +6681,46 @@ where
         parent_beacon_block_root: Option<B256>,
         block_access_list: Option<&BlockAccessList>,
     ) -> BlockInfo<N> {
+        let header = self.executed_block_header(
+            evm_env,
+            parent_hash,
+            number,
+            &block_result,
+            parent_beacon_block_root,
+            block_access_list,
+        );
+        self.finish_block_info(
+            header,
+            state_root,
+            block_result.receipts,
+            transactions,
+            transaction_infos,
+        )
+    }
+
+    /// Builds the header fields known after execution, before computing the trie roots.
+    fn executed_block_header(
+        &self,
+        evm_env: &EvmEnv,
+        parent_hash: B256,
+        number: u64,
+        block_result: &BlockExecutionResult,
+        parent_beacon_block_root: Option<B256>,
+        block_access_list: Option<&BlockAccessList>,
+    ) -> Header {
         let spec_id = *evm_env.spec_id();
         let is_shanghai = spec_id >= SpecId::SHANGHAI;
         let is_cancun = spec_id >= SpecId::CANCUN;
         let is_prague = spec_id >= SpecId::PRAGUE;
 
-        let receipts_root = calculate_receipt_root(&block_result.receipts);
-        let cumulative_blob_gas_used = is_cancun.then_some(block_result.blob_gas_used);
-        let bloom = block_result.receipts.iter().fold(Bloom::default(), |mut b, r| {
-            b.accrue_bloom(r.logs_bloom());
-            b
-        });
-
-        let header = Header {
+        Header {
             parent_hash,
             ommers_hash: Default::default(),
             beneficiary: evm_env.block_env.beneficiary,
-            state_root,
+            state_root: Default::default(),
             transactions_root: Default::default(),
-            receipts_root,
-            logs_bloom: bloom,
+            receipts_root: Default::default(),
+            logs_bloom: Default::default(),
             difficulty: evm_env.block_env.difficulty,
             number,
             gas_limit: evm_env.block_env.gas_limit,
@@ -6665,17 +6732,33 @@ where
             base_fee_per_gas: (spec_id >= SpecId::LONDON).then_some(evm_env.block_env.basefee),
             parent_beacon_block_root: is_cancun
                 .then(|| parent_beacon_block_root.unwrap_or_default()),
-            blob_gas_used: cumulative_blob_gas_used,
+            blob_gas_used: is_cancun.then_some(block_result.blob_gas_used),
             excess_blob_gas: if is_cancun { evm_env.block_env.blob_excess_gas() } else { None },
             withdrawals_root: is_shanghai.then_some(EMPTY_WITHDRAWALS),
             requests_hash: is_prague.then(|| block_result.requests.requests_hash()),
             block_access_list_hash: block_access_list
                 .map(|bal| compute_block_access_list_hash(bal.as_slice())),
             slot_number: None,
-        };
+        }
+    }
+
+    /// Computes the roots and logs bloom for a block that will be returned or published.
+    fn finish_block_info(
+        &self,
+        mut header: Header,
+        state_root: B256,
+        receipts: Vec<FoundryReceiptEnvelope>,
+        transactions: Vec<MaybeImpersonatedTransaction<FoundryTxEnvelope>>,
+        transaction_infos: Vec<TransactionInfo>,
+    ) -> BlockInfo<N> {
+        header.state_root = state_root;
+        header.receipts_root = calculate_receipt_root(&receipts);
+        for receipt in &receipts {
+            header.logs_bloom.accrue_bloom(receipt.logs_bloom());
+        }
 
         let block = create_block(foundry_header(self.fees.tempo_hardfork(), header), transactions);
-        BlockInfo { block, transactions: transaction_infos, receipts: block_result.receipts }
+        BlockInfo { block, transactions: transaction_infos, receipts }
     }
 
     async fn do_mine_block(
@@ -7150,6 +7233,29 @@ where
     where
         F: FnOnce(Box<dyn MaybeFullDatabase + '_>, BlockInfo<N>) -> T,
     {
+        self.with_pending_execution(pool_transactions, |state, header, pool, receipts| {
+            let root = state.maybe_state_root().unwrap_or_default();
+            let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+            f(Box::new(state), block)
+        })
+        .await
+    }
+
+    /// Executes and commits the pending transactions to a disposable overlay. State reads only
+    /// need its environment; consumers returning a block also compute its commitments.
+    async fn with_pending_execution<F, T>(
+        &self,
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            CacheDB<&dyn Db>,
+            Header,
+            ExecutedPoolTransactions<FoundryTxEnvelope>,
+            Vec<FoundryReceiptEnvelope>,
+        ) -> T,
+    {
         let db = self.db.read().await;
         let evm_env = self.next_evm_env(&**db)?;
 
@@ -7213,20 +7319,15 @@ where
 
         cache_db.commit(&state);
 
-        let state_root = cache_db.maybe_state_root().unwrap_or_default();
-        let block_info = self.build_block_info(
+        let header = self.executed_block_header(
             &evm_env,
             parent_hash,
             block_number,
-            state_root,
-            block_result,
-            pool_result.txs,
-            pool_result.tx_info,
+            &block_result,
             parent_beacon_block_root,
             None,
         );
-
-        Ok(f(Box::new(cache_db), block_info))
+        Ok(f(cache_db, header, pool_result, block_result.receipts))
     }
 
     /// Returns the account used to sponsor Tempo fee-payer requests handled by this node.
@@ -7322,11 +7423,13 @@ where
             let block_number = block.number;
             let outcome = {
                 let mut cache_db = CacheDB::new(state);
-                if let Some(state_overrides) = overrides.state {
-                    apply_state_overrides(state_overrides, &mut cache_db)?;
-                }
                 if let Some(block_overrides) = overrides.block {
                     apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
+                }
+                let precompile_overrides =
+                    self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
+                if let Some(state_overrides) = overrides.state {
+                    apply_state_overrides(state_overrides, &mut cache_db)?;
                 }
                 self.call_with_state_and_context(
                     &cache_db,
@@ -7334,6 +7437,7 @@ where
                     fee_details,
                     block,
                     monad_context,
+                    &precompile_overrides,
                 )
             }?;
             trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
@@ -7478,7 +7582,11 @@ where
                 tracing_options,
                 state_overrides,
                 block_overrides,
-                self.active_monad_context_before_mined_transaction(block, tx_index)?,
+                self.active_monad_context_before_mined_transaction(
+                    block.header.parent_hash,
+                    &block.body.transactions,
+                    tx_index,
+                )?,
                 Some((evm_env, hardfork)),
             )
         };
@@ -7516,11 +7624,13 @@ where
             .map(|(_, hardfork)| *hardfork)
             .unwrap_or_else(|| self.hardfork());
 
-        if let Some(state_overrides) = state_overrides {
-            apply_state_overrides(state_overrides, &mut cache_db)?;
-        }
         if let Some(block_overrides) = block_overrides {
             apply_block_overrides(block_overrides, &mut cache_db, &mut block);
+        }
+        let precompile_overrides =
+            self.call_precompile_overrides(state_overrides.as_ref(), &block)?;
+        if let Some(state_overrides) = state_overrides {
+            apply_state_overrides(state_overrides, &mut cache_db)?;
         }
 
         if let Some(tracer) = tracer {
@@ -7548,6 +7658,7 @@ where
                             &tx,
                             monad_context.as_mut().map(next_monad_context),
                             hardfork,
+                            &precompile_overrides,
                         )?;
 
                         inspector.print_logs();
@@ -7586,6 +7697,7 @@ where
                             &tx,
                             monad_context.as_mut().map(next_monad_context),
                             hardfork,
+                            &precompile_overrides,
                         )?;
 
                         Ok(geth_prestate_traces(
@@ -7626,6 +7738,7 @@ where
                         &tx,
                         monad_context.as_mut().map(next_monad_context),
                         hardfork,
+                        &precompile_overrides,
                     )?;
                     with_evm_network!(self.networks.execution_network(), E => {
                         js_trace_result::<E>(&mut inspector, executed, &tx, &evm_env, &cache_db)
@@ -7648,6 +7761,7 @@ where
             &tx,
             monad_context.as_mut().map(next_monad_context),
             hardfork,
+            &precompile_overrides,
         )?;
 
         let tracing_inspector = inspector.tracer.expect("tracer disappeared");
@@ -7681,9 +7795,8 @@ where
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 let result = self
-                    .with_pending_block(pool_transactions, |state, block| {
-                        let block = block.block;
-                        f(state, self.block_env_from_header(&block.header))
+                    .with_pending_execution(pool_transactions, |state, header, _, _| {
+                        f(Box::new(state), self.block_env_from_header(&header))
                     })
                     .await?;
                 return Ok(result);
@@ -7772,13 +7885,13 @@ where
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 return self
-                    .with_pending_block(pool_transactions, |state, block_info| {
+                    .with_pending_execution(pool_transactions, |state, header, pool, _| {
                         let context = self.active_monad_context_before_mined_transaction(
-                            &block_info.block,
-                            block_info.block.body.transactions.len(),
+                            header.parent_hash,
+                            &pool.txs,
+                            pool.txs.len(),
                         )?;
-                        let block_env = self.block_env_from_header(&block_info.block.header);
-                        f(state, block_env, context)
+                        f(Box::new(state), self.block_env_from_header(&header), context)
                     })
                     .await?;
             }
@@ -8509,7 +8622,7 @@ where
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         if let Some(block) = self.blockchain.get_block_by_hash(&block_hash) {
-            return Ok(self.debug_trace_mined_block(&block, opts).await);
+            return self.debug_trace_mined_block(&block, opts).await;
         }
 
         if let Some(fork) = self.get_fork() {
@@ -8525,10 +8638,18 @@ where
         block_number: BlockNumber,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
+        // `pending` resolves to the head, which on a fresh node is the untraceable genesis block.
+        // The pending block builds on top of it, so keep returning the empty genesis traces.
+        if block_number.is_pending()
+            && let Some(head) = self.get_block_by_hash(self.best_hash())
+            && self.is_local_genesis(&head)
+        {
+            return Ok(Vec::new());
+        }
         let number = self.convert_block_number(Some(block_number));
 
         if let Some(block) = self.get_block(BlockId::number(number)) {
-            return Ok(self.debug_trace_mined_block(&block, opts).await);
+            return self.debug_trace_mined_block(&block, opts).await;
         }
 
         if let Some(fork) = self.get_fork() {
@@ -8542,9 +8663,17 @@ where
         &self,
         block: &Block,
         opts: GethDebugTracingOptions,
-    ) -> Vec<TraceResult> {
+    ) -> Result<Vec<TraceResult>, BlockchainError> {
+        // Like geth, the genesis block cannot be traced, as it has no parent state to replay from.
+        if self.is_local_genesis(block) {
+            return Err(BlockchainError::RpcError(RpcError {
+                code: ErrorCode::ServerError(-32000),
+                message: "genesis is not traceable".into(),
+                data: None,
+            }));
+        }
         if block.body.transactions.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         // A single transaction has no prefix replay to share.
@@ -8574,7 +8703,7 @@ where
                 _ => None,
             };
             if let Some(Ok(traces)) = traces {
-                return traces;
+                return Ok(traces);
             }
         }
 
@@ -8589,7 +8718,17 @@ where
                 }
             });
         }
-        traces
+        Ok(traces)
+    }
+
+    /// Returns whether `block` is the earliest block of a local chain, whose parent is not stored.
+    ///
+    /// Checks the parent instead of the configured genesis number or hash, which can point at a
+    /// block with a known parent after `--init` or `anvil_loadState`. Forked chains are excluded,
+    /// as their local blocks build on fork blocks that are not stored locally.
+    fn is_local_genesis(&self, block: &Block) -> bool {
+        !self.is_fork()
+            && !self.blockchain.storage.read().blocks.contains_key(&block.header.parent_hash)
     }
 
     /// Replays a local block once, keeping each transaction's committed state for the next call.
@@ -8638,7 +8777,7 @@ where
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
                     &evm_env,
-                    &mut FrameGuard::new(&mut inspector),
+                    &mut inspector,
                     &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
@@ -8731,13 +8870,18 @@ where
                             Err(e) => Err(RpcError::invalid_params(e.to_string()).into()),
                         };
                     }
-                    GethDebugBuiltInTracerType::NoopTracer
-                    | GethDebugBuiltInTracerType::MuxTracer
+                    GethDebugBuiltInTracerType::NoopTracer => {}
+                    GethDebugBuiltInTracerType::MuxTracer
                     | GethDebugBuiltInTracerType::Erc7562Tracer
                     | GethDebugBuiltInTracerType::FlatCallTracer
-                    | GethDebugBuiltInTracerType::StateGasTracer => {}
+                    | GethDebugBuiltInTracerType::StateGasTracer => {
+                        return Err(RpcError::invalid_params("unsupported tracer type").into());
+                    }
                 },
-                GethDebugTracerType::JsTracer(_code) => {}
+                #[cfg(not(feature = "js-tracer"))]
+                GethDebugTracerType::JsTracer(_) => return Err(js_tracer_unsupported()),
+                #[cfg(feature = "js-tracer")]
+                GethDebugTracerType::JsTracer(_) => {}
             }
 
             return Ok(NoopFrame::default().into());
@@ -9813,10 +9957,8 @@ impl Backend<FoundryNetwork> {
                             .then_some(overridden_beacon_root.unwrap_or_default());
                         transitions
                     });
-                let precompile_overrides = self.simulation_precompile_overrides(
-                    state_overrides.as_ref(),
-                    &simulation_evm_env,
-                )?;
+                let precompile_overrides =
+                    self.precompile_overrides(state_overrides.as_ref(), &simulation_evm_env)?;
 
                 // Apply state overrides after validating precompile moves against this block's
                 // active precompile set.
@@ -9844,6 +9986,7 @@ impl Backend<FoundryNetwork> {
                     self.apply_simulation_pre_execution_changes(
                         &mut cache_db,
                         &simulation_evm_env,
+                        &precompile_overrides,
                         parent_hash,
                         transitions,
                     )?
@@ -10038,7 +10181,7 @@ impl Backend<FoundryNetwork> {
                     inspector = inspector.with_simulation_logs(trace_transfers);
                     trace!(target: "backend", env=?evm_env, spec=?evm_env.spec_id(),"simulate evm env");
                     let mut opts = self.evm_options(&evm_env);
-                    opts.precompile_moves = precompile_overrides.moves.clone();
+                    opts.precompile_overrides = precompile_overrides.clone();
                     let context =
                         self.tx_context(monad_context.as_mut().map(next_monad_context), &tx, false);
                     let execution_result =
@@ -10243,6 +10386,7 @@ impl Backend<FoundryNetwork> {
                     self.apply_simulation_post_execution_changes(
                         &mut cache_db,
                         &simulation_evm_env,
+                        &precompile_overrides,
                         transitions,
                         &receipts,
                         block_access_list,
@@ -10412,7 +10556,8 @@ impl Backend<FoundryNetwork> {
                     let optimism_jovian =
                         self.is_optimism_jovian_at_header(header, parent_fees.optimism_jovian);
                     let monad_context = self.active_monad_context_before_mined_transaction(
-                        &block.block,
+                        block.block.header.parent_hash,
+                        &block.block.body.transactions,
                         block.block.body.transactions.len(),
                     )?;
                     #[cfg(feature = "monad")]
@@ -11473,9 +11618,6 @@ pub fn prove_storage(
 
 /// Builds an account and storage proof from one fixed local account set.
 fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) -> AccountProof {
-    let default = DbAccount::default();
-    let account = db.get(&address).unwrap_or(&default);
-
     let mut builder = HashBuilder::default()
         .with_proof_retainer(ProofRetainer::new(vec![Nibbles::unpack(keccak256(address))]));
 
@@ -11487,6 +11629,23 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
 
     let proof =
         builder.take_proof_nodes().into_nodes_sorted().into_iter().map(|(_, v)| v).collect();
+
+    // An account that is not in the state trie has zero code and storage hashes, and its storage
+    // entries have empty proofs.
+    let Some(account) =
+        db.get(&address).filter(|account| account.account_state != AccountState::NotExisting)
+    else {
+        return AccountProof {
+            address,
+            account_proof: proof,
+            storage_proof: keys
+                .iter()
+                .map(|&key| StorageProof { key: JsonStorageKey::Hash(key), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+    };
+
     let (storage_hash, storage_proofs) = prove_storage(&account.storage, keys);
 
     AccountProof {
@@ -11790,11 +11949,11 @@ mod tests {
     use crate::{
         NodeConfig,
         config::ForkTransactionReplay,
-        eth::backend::db::{BlockchainDb, BlockchainDbMeta, DatabaseError},
+        eth::backend::db::{BlockchainDb, BlockchainDbMeta, DatabaseError, DbAccount},
         spawn,
     };
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
-    use alloy_primitives::{Address, B256, Bytes, U256};
+    use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
     use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
     use alloy_serde::WithOtherFields;
@@ -12613,5 +12772,25 @@ mod tests {
             panic!("expected the original AnyRequest error");
         };
         assert!(Arc::ptr_eq(&source, &error));
+    }
+
+    // A cached account that is known not to exist is absent from the trie, so it gets the same
+    // exclusion proof as an uncached one and zero hashes.
+    #[test]
+    fn prove_account_treats_not_existing_as_absent() {
+        let address = Address::random();
+        let mut db = AddressMap::default();
+        db.insert(Address::random(), DbAccount::default());
+        let uncached = super::prove_account(&db, address, &[B256::ZERO]);
+
+        let mut not_existing = DbAccount::new_not_existing();
+        not_existing.storage.insert(U256::ZERO, U256::ONE);
+        db.insert(address, not_existing);
+        let proof = super::prove_account(&db, address, &[B256::ZERO]);
+
+        assert_eq!(proof, uncached);
+        assert_eq!((proof.code_hash, proof.storage_hash), (B256::ZERO, B256::ZERO));
+        assert_eq!(proof.storage_proof[0].value, U256::ZERO);
+        assert!(proof.storage_proof[0].proof.is_empty());
     }
 }

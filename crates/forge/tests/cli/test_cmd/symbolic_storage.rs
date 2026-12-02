@@ -1000,6 +1000,110 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Every call through an EIP-1967 proxy reads the implementation slot, and a UUPS implementation
+// pushes it, so the slot is a large constant of a contract with a nested mapping. It is
+// `keccak256(label) - 1`, never a folded nested mapping entry, so it skips the search. With many
+// source literals, the search would exhaust its budget and leave every run incomplete.
+#[forgetest_init]
+fn symbolic_eip1967_slot_skips_folded_mapping_search(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_eip1967_slot_skips_folded_mapping_search");
+
+    let literals = (1..=600u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "Literals.sol",
+        &r#"
+contract Literals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_test(
+        "SymbolicProxiedToken.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+// bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)
+bytes32 constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+
+contract UupsToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function proxiableUUID() external pure returns (bytes32) {
+        return IMPLEMENTATION_SLOT;
+    }
+
+    function transfer(address to, uint256 value) external {
+        uint256 fromBalance = balanceOf[msg.sender];
+        require(fromBalance >= value);
+        unchecked {
+            balanceOf[msg.sender] = fromBalance - value;
+            balanceOf[to] += value;
+        }
+    }
+}
+
+contract Proxy {
+    constructor(address implementation) {
+        assembly {
+            sstore(IMPLEMENTATION_SLOT, implementation)
+        }
+    }
+
+    fallback() external {
+        assembly {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), sload(IMPLEMENTATION_SLOT), 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(ok) { revert(0, returndatasize()) }
+            return(0, returndatasize())
+        }
+    }
+}
+
+contract SymbolicProxiedToken is Test {
+    UupsToken token;
+
+    function setUp() public {
+        address proxy = address(new Proxy(address(new UupsToken())));
+        bytes32 implementation = vm.load(proxy, IMPLEMENTATION_SLOT);
+        vm.setArbitraryStorage(proxy);
+        vm.store(proxy, IMPLEMENTATION_SLOT, implementation);
+        token = UupsToken(proxy);
+    }
+
+    function checkTransferKeepsOthers(address from, address to, address other, uint256 value) public {
+        require(from != to && other != from && other != to);
+        uint256 fromBalance = token.balanceOf(from);
+        uint256 toBalance = token.balanceOf(to);
+        uint256 otherBalance = token.balanceOf(other);
+        require(value <= fromBalance && toBalance <= type(uint256).max - value);
+        vm.prank(from);
+        token.transfer(to, value);
+        assertEq(token.balanceOf(from), fromBalance - value);
+        assertEq(token.balanceOf(to), toBalance + value);
+        assertEq(token.balanceOf(other), otherBalance);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicProxiedToken"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicProxiedToken.t.sol:SymbolicProxiedToken
+[PASS] checkTransferKeepsOthers(address,address,address,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // Each solver model takes the `assert(false)` branch with a nonzero unwritten balance, but the
 // concrete replay reads zero and runs out of gas in a loop, at the SSTORE sentry, or while
 // expanding memory. The engine does not model gas, so those halts do not confirm the model and
@@ -1893,6 +1997,460 @@ contract SymbolicFoldedNestedRoot {
 Ran 1 test for test/SymbolicFoldedNestedRoot.t.sol:SymbolicFoldedNestedRoot
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkStructMemberEntryAliases(uint256,uint256,uint256,uint256,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// With the optimizer on, solc folds `values[7][9]` in a 3-level mapping into a constant slot base
+// inside `keccak(id, C)`. Resolving that folded root when the entry is accessed lets a symbolic
+// write alias the folded entry and proves disjointness for symbolic, concrete, struct-member, and
+// `vm.load` accesses.
+#[forgetest_init]
+fn symbolic_folded_nested_mapping_aliases_symbolic_write(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_folded_nested_mapping_aliases_symbolic_write");
+
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "SymbolicFoldedNestedMapping.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+struct Entry {
+    uint256 a;
+    uint256 b;
+}
+
+contract Store {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => Entry))) entries;
+
+    function setConst(uint256 id, uint256 value) external {
+        values[7][9][id] = value;
+    }
+
+    function getConst(uint256 id) external view returns (uint256) {
+        return values[7][9][id];
+    }
+
+    function constEntrySlot(uint256 id) external view returns (bytes32 slot) {
+        mapping(uint256 => uint256) storage inner = values[7][9];
+        assembly {
+            mstore(0x00, id)
+            mstore(0x20, inner.slot)
+            slot := keccak256(0x00, 0x40)
+        }
+    }
+
+    function set(uint256 k1, uint256 k2, uint256 id, uint256 value) external {
+        values[k1][k2][id] = value;
+    }
+
+    function setEntryConstB(uint256 id, uint256 value) external {
+        entries[7][9][id].b = value;
+    }
+
+    function getEntryConstB(uint256 id) external view returns (uint256) {
+        return entries[7][9][id].b;
+    }
+
+    function setEntryB(uint256 k1, uint256 k2, uint256 id, uint256 value) external {
+        entries[k1][k2][id].b = value;
+    }
+}
+
+contract SymbolicFoldedNestedMapping is Test {
+    Store store = new Store();
+
+    function checkAlias(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        store.setConst(id, a);
+        store.set(k1, k2, id, b);
+        assert(store.getConst(id) == a);
+    }
+
+    function checkReadBeforeWrite(uint256 k1, uint256 k2, uint256 id, uint256 value) public {
+        require(value != 0);
+        uint256 before = store.getConst(id);
+        store.set(k1, k2, id, value);
+        assert(store.getConst(id) == before);
+    }
+
+    function checkOtherKeyKeepsValue(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        require(k1 != 7 || k2 != 9);
+        store.setConst(id, a);
+        store.set(k1, k2, id, b);
+        assert(store.getConst(id) == a);
+    }
+
+    function checkConcreteOuterKeyDisjoint(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        require(k1 != 7 || k2 != 9);
+        store.setConst(42, a);
+        store.set(k1, k2, id, b);
+        assert(store.getConst(42) == a);
+    }
+
+    function checkConcreteOuterKeyAliases(uint256 k1, uint256 k2, uint256 a, uint256 b) public {
+        store.setConst(42, a);
+        store.set(k1, k2, 42, b);
+        assert(store.getConst(42) == a);
+    }
+
+    function checkCheatcodeLoadAliases(uint256 k1, uint256 k2, uint256 id, uint256 b) public {
+        require(b != 0);
+        bytes32 slot = store.constEntrySlot(id);
+        uint256 before = uint256(vm.load(address(store), slot));
+        store.set(k1, k2, id, b);
+        assert(uint256(vm.load(address(store), slot)) == before);
+    }
+
+    function checkCheatcodeLoadDisjoint(uint256 k1, uint256 k2, uint256 id, uint256 b) public {
+        require(k1 != 7 || k2 != 9);
+        bytes32 slot = store.constEntrySlot(id);
+        uint256 before = uint256(vm.load(address(store), slot));
+        store.set(k1, k2, id, b);
+        assert(uint256(vm.load(address(store), slot)) == before);
+    }
+
+    function checkStructMemberDisjoint(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        require(k1 != 7 || k2 != 9);
+        store.setEntryConstB(id, a);
+        store.setEntryB(k1, k2, id, b);
+        assert(store.getEntryConstB(id) == a);
+    }
+
+    function checkStructMemberAliases(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        store.setEntryConstB(id, a);
+        store.setEntryB(k1, k2, id, b);
+        assert(store.getEntryConstB(id) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicFoldedNestedMapping",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicFoldedNestedMapping.t.sol:SymbolicFoldedNestedMapping
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkAlias(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkCheatcodeLoadAliases(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkCheatcodeLoadDisjoint(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkConcreteOuterKeyAliases(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkConcreteOuterKeyDisjoint(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkOtherKeyKeepsValue(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkReadBeforeWrite(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkStructMemberAliases(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkStructMemberDisjoint(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A constant mapping root is only searched when it is compared with a written key under another
+// root, only in variables that nest a mapping three levels deep, and ERC-7201 namespace roots are
+// skipped, so high pushed bases in contracts with two-level mappings, namespaces, or unused
+// three-level mappings do not exhaust the nested folded-slot budget even with many project
+// literals. A folded root that the search does not reach within its own budget, such as
+// `values[62837400007][62837400009]` behind every pair of the many candidate keys, reports
+// incomplete instead of a fixed slot that a write through `values[k1][k2]` never reaches.
+#[forgetest_init]
+fn symbolic_mapping_root_resolution_skips_non_matching_layouts(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_mapping_root_resolution_skips_non_matching_layouts");
+
+    let literals = (1..=800u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "ManyLiterals.sol",
+        &r#"
+contract ManyLiterals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_test(
+        "SymbolicBudgetSafeMappingRoots.t.sol",
+        r#"
+contract TwoLevelAndDiamond {
+    mapping(uint256 => mapping(uint256 => uint256)) allowances;
+    bytes32 private constant DIAMOND_SLOT =
+        0x4444444444444444444444444444444444444444444444444444444444444444;
+
+    function setDiamond(uint256 k, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getDiamond(uint256 k) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function setThreeLevelRaw(uint256 k1, uint256 k2, uint256 id, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(id, keccak256(abi.encode(k2, keccak256(abi.encode(k1, uint256(0)))))));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+}
+
+contract ThreeLevelWithNamespace {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+
+    /// @custom:storage-location erc7201:example.storage.ERC20
+    struct OuterStorage {
+        InnerStorage inner;
+    }
+
+    struct InnerStorage {
+        mapping(uint256 => uint256) balances;
+    }
+
+    bytes32 private constant ERC20_SLOT =
+        0x792b309ed1024743406dc085f9859a5c6895fd893b6d7dafa1a05c10ff9c8f00;
+
+    function _outer() private pure returns (OuterStorage storage $) {
+        assembly {
+            $.slot := ERC20_SLOT
+        }
+    }
+
+    function setNamespaced(uint256 k, uint256 v) external {
+        _outer().inner.balances[k] = v;
+    }
+
+    function getNamespaced(uint256 k) external view returns (uint256) {
+        return _outer().inner.balances[k];
+    }
+
+    function set(uint256 k1, uint256 k2, uint256 id, uint256 v) external {
+        values[k1][k2][id] = v;
+    }
+}
+
+contract UnusedThreeLevelAndDiamond {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    mapping(uint256 => uint256) other;
+    bytes32 private constant DIAMOND_SLOT =
+        0x5555555555555555555555555555555555555555555555555555555555555555;
+
+    function setDiamond(uint256 k, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function setOther(uint256 k, uint256 v) external {
+        other[k] = v;
+    }
+
+    function getDiamond(uint256 k) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+}
+
+contract FarFoldedRoot {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    uint256 private constant OUTER = 62837400007;
+    uint256 private constant INNER = 62837400009;
+    // `values[OUTER][INNER]`, as the optimizer folds it.
+    bytes32 private constant FOLDED_SLOT =
+        0xadc12205bda06b57eb79e07b4ca24497e4f2ea89117360420a28a86f09243cf7;
+
+    function setFoldedEntry(uint256 id, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getFoldedEntry(uint256 id) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function set(uint256 k1, uint256 k2, uint256 id, uint256 v) external {
+        values[k1][k2][id] = v;
+    }
+}
+
+contract SymbolicBudgetSafeMappingRoots {
+    TwoLevelAndDiamond twoLevel = new TwoLevelAndDiamond();
+    ThreeLevelWithNamespace namespaced = new ThreeLevelWithNamespace();
+    UnusedThreeLevelAndDiamond unusedThreeLevel = new UnusedThreeLevelAndDiamond();
+    FarFoldedRoot farFolded = new FarFoldedRoot();
+
+    function checkDiamondAgainstThreeLevelInTwoLevelContract(
+        uint256 k,
+        uint256 k1,
+        uint256 k2,
+        uint256 id,
+        uint256 a,
+        uint256 b
+    ) public {
+        twoLevel.setDiamond(k, a);
+        twoLevel.setThreeLevelRaw(k1, k2, id, b);
+        assert(twoLevel.getDiamond(k) == a);
+    }
+
+    function checkNestedErc7201AgainstThreeLevelWithManyLiterals(
+        uint256 k,
+        uint256 k1,
+        uint256 k2,
+        uint256 id,
+        uint256 a,
+        uint256 b
+    ) public {
+        namespaced.setNamespaced(k, a);
+        namespaced.set(k1, k2, id, b);
+        assert(namespaced.getNamespaced(k) == a);
+    }
+
+    function checkDiamondNextToUnusedThreeLevel(uint256 k, uint256 a, uint256 b) public {
+        unusedThreeLevel.setDiamond(k, a);
+        unusedThreeLevel.setOther(k, b);
+        assert(unusedThreeLevel.getDiamond(k) == a);
+    }
+
+    function checkFoldedRootPastBudget(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        farFolded.setFoldedEntry(id, a);
+        farFolded.set(k1, k2, id, b);
+        assert(farFolded.getFoldedEntry(id) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicBudgetSafeMappingRoots",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicBudgetSafeMappingRoots.t.sol:SymbolicBudgetSafeMappingRoots
+[PASS] checkDiamondAgainstThreeLevelInTwoLevelContract(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkDiamondNextToUnusedThreeLevel(uint256,uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkFoldedRootPastBudget(uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkNestedErc7201AgainstThreeLevelWithManyLiterals(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A diamond-style root compared with a written three-level mapping is searched against every pair
+// of candidate keys. With a few hundred keys, as an unoptimized ERC721 has, that search completes
+// within the root budget, kept apart from the budget of constant slots, so the diamond entry
+// proves disjoint and the folded `values[7][9]` still aliases a write through `values[k1][k2]`.
+#[forgetest_init]
+fn symbolic_folded_root_search_covers_hundreds_of_keys(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_folded_root_search_covers_hundreds_of_keys");
+
+    let literals = (1..=300u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "ManyLiterals.sol",
+        &r#"
+contract ManyLiterals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_test(
+        "SymbolicRootSearchBudget.t.sol",
+        r#"
+contract ThreeLevelAndDiamond {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    bytes32 private constant DIAMOND_SLOT = keccak256("diamond.standard.diamond.storage");
+    uint256 private constant OUTER = 7;
+    uint256 private constant INNER = 9;
+    // `values[OUTER][INNER]`, as the optimizer folds it.
+    bytes32 private constant FOLDED_SLOT =
+        0x2d390500d99c0cb105fe18b4a7720295aed43a41f81c807ea7d6911c81d571c5;
+
+    function setDiamond(uint256 k, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getDiamond(uint256 k) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function setFoldedEntry(uint256 id, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getFoldedEntry(uint256 id) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function set(uint256 k1, uint256 k2, uint256 id, uint256 v) external {
+        values[k1][k2][id] = v;
+    }
+}
+
+contract SymbolicRootSearchBudget {
+    ThreeLevelAndDiamond store = new ThreeLevelAndDiamond();
+
+    function checkDiamondAgainstWrittenThreeLevel(uint256 k, uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        store.setDiamond(k, a);
+        store.set(k1, k2, id, b);
+        assert(store.getDiamond(k) == a);
+    }
+
+    function checkFoldedEntryAliasesAfterDiamond(uint256 k, uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        store.setDiamond(k, a);
+        store.setFoldedEntry(id, a);
+        store.set(k1, k2, id, b);
+        assert(store.getFoldedEntry(id) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicRootSearchBudget"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicRootSearchBudget.t.sol:SymbolicRootSearchBudget
+[PASS] checkDiamondAgainstWrittenThreeLevel(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkFoldedEntryAliasesAfterDiamond(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

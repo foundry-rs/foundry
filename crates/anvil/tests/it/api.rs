@@ -18,8 +18,14 @@ use alloy_primitives::{
 };
 use alloy_provider::{PendingTransactionConfig, Provider};
 use alloy_rpc_types::{
-    BlockId, BlockNumberOrTag, BlockOverrides, BlockTransactions, debug::ExecutionWitness,
-    erc4337::TransactionConditional, request::TransactionRequest, state::AccountOverride,
+    BlockId, BlockNumberOrTag, BlockOverrides, BlockTransactions,
+    debug::ExecutionWitness,
+    erc4337::TransactionConditional,
+    request::TransactionRequest,
+    state::AccountOverride,
+    trace::geth::{
+        GethDebugBuiltInTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions,
+    },
 };
 use alloy_rpc_types_eth::{Bundle, EthCallResponse};
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
@@ -334,7 +340,11 @@ async fn can_get_pending_block() {
 
     let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(100));
 
+    let balance = provider.get_balance(to).await.unwrap();
     let pending = provider.send_transaction(tx.clone()).await.unwrap().register().await.unwrap();
+
+    assert_eq!(provider.get_balance(to).pending().await.unwrap(), balance + U256::from(100));
+    assert_eq!(provider.get_balance(to).await.unwrap(), balance);
 
     let num = provider.get_block_number().await.unwrap();
     assert_eq!(num, 0);
@@ -605,6 +615,72 @@ async fn can_call_with_state_override() {
     assert_eq!(value, "");
 }
 
+// As in eth_simulateV1, state overrides change the precompiles of eth_call, eth_estimateGas and
+// debug_traceCall: a precompile can be moved, and a code override replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_call_with_precompile_overrides() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let ecrecover = Address::with_last_byte(1);
+    let identity = Address::with_last_byte(4);
+    let destination = Address::repeat_byte(0xc2);
+    let call = |to: Address| {
+        WithOtherFields::new(TransactionRequest::default().to(to).input(bytes!("1234").into()))
+    };
+    let account_override = |address, code: Option<Bytes>, move_precompile_to| {
+        AddressHashMap::from_iter([(
+            address,
+            AccountOverride { code, move_precompile_to, ..Default::default() },
+        )])
+    };
+    let moved = account_override(identity, None, Some(destination));
+    // Returns 42.
+    let replaced = account_override(identity, Some(bytes!("602a60005260206000f3")), None);
+
+    for (to, overrides, expected) in [
+        (identity, &moved, Bytes::new()),
+        (destination, &moved, bytes!("1234")),
+        (identity, &replaced, B256::with_last_byte(42).into()),
+    ] {
+        let output = provider.call(call(to)).overrides(overrides.clone()).await.unwrap();
+        assert_eq!(output, expected);
+
+        let options = GethDebugTracingCallOptions::default()
+            .with_tracing_options(
+                GethDebugTracingOptions::default()
+                    .with_tracer(GethDebugBuiltInTracerType::CallTracer.into()),
+            )
+            .with_state_overrides(overrides.clone());
+        let trace = api.debug_trace_call(call(to), None, options).await.unwrap();
+        assert_eq!(trace.try_into_call_frame().unwrap().output.unwrap_or_default(), expected);
+    }
+
+    // ecrecover charges 3,000 gas at its new address.
+    let request = WithOtherFields::new(TransactionRequest::default().to(destination));
+    let moved = account_override(ecrecover, None, Some(destination));
+    assert_eq!(provider.estimate_gas(request).overrides(moved).await.unwrap(), 24_000);
+    let request = WithOtherFields::new(TransactionRequest::default().to(identity));
+    let reverts = account_override(identity, Some(bytes!("5f5ffd")), None);
+    let error = provider.estimate_gas(request).overrides(reverts).await.unwrap_err();
+    assert!(error.to_string().contains("execution reverted"), "{error}");
+
+    // Only a precompile can move, and not to an address with its own override.
+    let mut overridden = account_override(destination, Some(bytes!("00")), None);
+    overridden.extend(account_override(identity, None, Some(destination)));
+    for (overrides, message) in [
+        (
+            account_override(destination, None, Some(identity)),
+            format!("account {destination} is not a precompile"),
+        ),
+        (overridden, format!("account {destination} is already overridden")),
+    ] {
+        let error = provider.call(call(identity)).overrides(overrides).await.unwrap_err();
+        let error = error.as_error_resp().unwrap();
+        assert_eq!(error.code, -32000);
+        assert_eq!(error.message, message);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn can_call_many() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
@@ -849,6 +925,10 @@ async fn can_send_raw_tx_sync() {
     let tx = tx.into_signed(signature);
     let mut encoded = Vec::new();
     tx.eip2718_encode(&mut encoded);
+
+    let trailing = [encoded.as_slice(), &[0xff]].concat();
+    let err = api.send_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
 
     let receipt = api.send_raw_transaction_sync(encoded.into(), None).await.unwrap();
     assert_eq!(receipt.from(), wallets[1].address());
