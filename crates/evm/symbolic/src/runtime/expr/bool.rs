@@ -548,7 +548,7 @@ impl SymBoolExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| expr.contains_udiv())
+        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
     }
 
     pub(crate) fn implies_unsigned_less_or_equal(
