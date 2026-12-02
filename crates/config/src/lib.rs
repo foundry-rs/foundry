@@ -4255,7 +4255,7 @@ impl Config {
         }
     }
 
-    /// Returns whether config overrides skip files or narrow the project's test directory.
+    /// Returns whether config overrides can exclude tests from the default suite.
     pub fn has_test_selection_override(&self) -> bool {
         if !self.skip.is_empty()
             && ["FOUNDRY_SKIP", "DAPP_TEST_SKIP", "DAPP_SKIP"]
@@ -4284,18 +4284,7 @@ impl Config {
             defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
         let default_test = canonic(self.root.join(default_test));
         let test = canonic(self.root.join(&self.test));
-        if default_test.starts_with(&test) {
-            return false;
-        }
-        // Test discovery follows directory symlinks, including those that lead outside the root.
-        test.starts_with(&default_test)
-            || walkdir::WalkDir::new(default_test).follow_links(true).into_iter().flatten().any(
-                |entry| {
-                    entry.path_is_symlink()
-                        && entry.file_type().is_dir()
-                        && canonicalize(entry.path()).is_ok_and(|dir| test.starts_with(dir))
-                },
-            )
+        !default_test.starts_with(test)
     }
 
     fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {

@@ -3241,6 +3241,46 @@ Error: Snapshots differ from previous run
 }
 
 #[forgetest]
+fn test_gas_snapshot_sibling_test_dirs(prj: _, cmd: _) {
+    prj.insert_utils();
+    for suite in ["unit", "integration"] {
+        prj.add_test(
+            &format!("{suite}/Core.t.sol"),
+            &format!(
+                r#"
+import {{Test}} from "test/utils/Test.sol";
+
+contract Core is Test {{
+    function testSnapshot() public {{ vm.snapshotValue("Core", "{suite}", 1); }}
+}}
+"#
+            ),
+        );
+    }
+    prj.create_file(
+        Config::FILE_NAME,
+        &format!(
+            r#"[profile.default]
+solc = "{SOLC_VERSION}"
+test = "test/unit"
+
+[profile.integration]
+test = "test/integration"
+"#
+        ),
+    );
+    cmd.args(["test"]).assert_success();
+    cmd.forge_fuse().args(["test", "--profile", "integration"]).assert_success();
+    assert_data_eq!(
+        fs::read_to_string(prj.root().join("snapshots/Core.json")).unwrap(),
+        str![[r#"{
+  "integration": "1",
+  "unit": "1"
+}"#]]
+    );
+}
+
+#[forgetest]
 fn test_gas_snapshot_across_networks(prj: _, cmd: _) {
     prj.insert_utils();
     prj.add_test(
