@@ -964,9 +964,16 @@ fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
 pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
     let mut vars = SymbolicVars::default();
     let mut constants = HashSet::<U256>::default();
+    let mut nodes = 0usize;
     for constraint in constraints {
         constraint.collect_vars(&mut vars);
-        collect_bool_constants(constraint, &mut constants);
+        let _ = constraint.visit_exprs::<()>(&mut |expr| {
+            nodes += 1;
+            if let SymExprKind::Const(value) = expr.kind() {
+                constants.insert(*value);
+            }
+            ControlFlow::Continue(())
+        });
     }
     let mut constants = constants.into_iter().collect::<Vec<_>>();
     constants.sort_unstable();
@@ -1017,9 +1024,10 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
         }
     }
 
+    let max_candidates = FALLBACK_SINGLE_VAR_MAX_NODE_EVALS / nodes;
     let mut candidates = candidates.into_iter().collect::<Vec<_>>();
     candidates.sort_unstable();
-    for candidate in candidates {
+    for candidate in candidates.into_iter().take(max_candidates) {
         let mut model = SymbolicModel::default();
         model.insert(var, candidate);
         if eval_model_constraints(constraints, &model) {
