@@ -3141,9 +3141,9 @@ Error: Snapshots differ from previous run
 fn test_gas_snapshot_filtered_run(prj: _, cmd: _) {
     prj.insert_utils();
     prj.add_test(
-        "Core.t.sol",
+        "unit/Core.t.sol",
         r#"
-import {Test} from "./utils/Test.sol";
+import {Test} from "../utils/Test.sol";
 
 contract Core is Test {
     function testDeposit() public {
@@ -3183,23 +3183,26 @@ skip = ["Withdraw.t.sol"]
 [profile.inherited]
 extends = "fast.toml"
 
+[profile.unit]
+test = "test/unit"
+
 [profile.full]
 "#
         ),
     );
-    for selection in [
-        Some(["--match-test", "testDeposit"]),
-        Some(["--skip", "Withdraw.t.sol"]),
-        Some(["--profile", "fast"]),
-        Some(["--profile", "inherited"]),
-        None,
+    for (args, env) in [
+        (["--match-test", "testDeposit"].as_slice(), None),
+        (&["--skip", "Withdraw.t.sol"], None),
+        (&["--profile", "fast"], None),
+        (&["--profile", "inherited"], None),
+        (&[], Some(("FOUNDRY_SKIP", r#"["Withdraw.t.sol"]"#))),
+        (&["--profile", "unit"], None),
+        (&[], Some(("FOUNDRY_TEST", "test/unit"))),
     ] {
         prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
-        let cmd = cmd.forge_fuse().arg("test");
-        if let Some(args) = selection {
-            cmd.args(args);
-        } else {
-            cmd.env("FOUNDRY_SKIP", r#"["Withdraw.t.sol"]"#);
+        let cmd = cmd.forge_fuse().arg("test").args(args);
+        if let Some((key, value)) = env {
+            cmd.env(key, value);
         }
         cmd.assert_success();
         assert_data_eq!(

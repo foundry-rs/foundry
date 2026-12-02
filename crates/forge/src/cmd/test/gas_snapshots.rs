@@ -58,7 +58,7 @@ impl TestArgs {
             let filtered = !filter.is_empty()
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
-                || filter.has_skip_override;
+                || filter.has_selection_override;
             for (group, snapshots) in groups {
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;

@@ -2093,6 +2093,7 @@ impl Config {
     pub const FILE_NAME: &'static str = "foundry.toml";
 
     const DEFAULT_SRC: &'static str = "src";
+    const DEFAULT_TEST: &'static str = "test";
 
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";
@@ -4254,16 +4255,32 @@ impl Config {
         }
     }
 
-    /// Returns whether the selected profile adds skip patterns to the project-wide exclusions.
-    pub fn has_profile_skip_override(&self) -> bool {
-        if self.profile == Self::DEFAULT_PROFILE || self.skip.is_empty() {
+    /// Returns whether config overrides skip files or narrow the project's test directory.
+    pub fn has_test_selection_override(&self) -> bool {
+        if !self.skip.is_empty()
+            && ["FOUNDRY_SKIP", "DAPP_TEST_SKIP", "DAPP_SKIP"]
+                .iter()
+                .any(|key| Env::var(key).is_some_and(|value| !value.is_empty()))
+        {
+            return true;
+        }
+        if self.profile == Self::DEFAULT_PROFILE && Env::var("FOUNDRY_TEST").is_none() {
             return false;
         }
-        let defaults = self
-            .merge_toml_files(Figment::new(), &Self::DEFAULT_PROFILE, true)
-            .extract_inner::<Vec<GlobMatcher>>("skip")
-            .unwrap_or_default();
-        self.skip.iter().any(|pattern| !defaults.contains(pattern))
+
+        let defaults = self.merge_toml_files(Figment::new(), &Self::DEFAULT_PROFILE, true);
+        if self.profile != Self::DEFAULT_PROFILE && !self.skip.is_empty() {
+            let default_skip =
+                defaults.extract_inner::<Vec<GlobMatcher>>("skip").unwrap_or_default();
+            if self.skip.iter().any(|pattern| !default_skip.contains(pattern)) {
+                return true;
+            }
+        }
+        let default_test =
+            defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
+        let default_test = canonic(self.root.join(default_test));
+        let test = canonic(self.root.join(&self.test));
+        test != default_test && test.starts_with(default_test)
     }
 
     fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
@@ -4582,7 +4599,7 @@ impl Default for Config {
             root: root_default(),
             extends: None,
             src: Self::DEFAULT_SRC.into(),
-            test: "test".into(),
+            test: Self::DEFAULT_TEST.into(),
             script: "script".into(),
             out: "out".into(),
             libs: vec!["lib".into()],
