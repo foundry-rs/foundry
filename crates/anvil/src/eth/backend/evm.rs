@@ -22,6 +22,7 @@ use alloy_primitives::{
     Address, B256, Bytes, U256,
     map::{AddressMap, AddressSet},
 };
+use anvil_core::eth::transaction::PendingTransaction;
 use evm2::{
     Evm, EvmFeatures, EvmTypesHost, Inspector, PrecompileError,
     env::BlockEnv as NetBlockEnv,
@@ -40,7 +41,6 @@ use foundry_evm_networks::{
 };
 use foundry_primitives::FoundryTxEnvelope;
 use std::{fmt, sync::Arc};
-use tempo_primitives::transaction::PrimitiveSignature;
 
 pub use evm2::evm::precompile::PrecompileOutput;
 pub use foundry_evm_core::evm::{
@@ -133,9 +133,18 @@ pub struct PreparedTx {
 }
 
 impl PreparedTx {
-    /// Prepares a signed or impersonated transaction.
+    /// Prepares a signed transaction.
     pub const fn signed(tx: FoundryTxEnvelope, sender: Address) -> Self {
         Self { tx, sender, payload: TxPayload::Signed, tempo: None, eip8130_sender_actor_id: None }
+    }
+
+    /// Prepares a pending transaction, signed or impersonated.
+    pub fn pending(pending: &PendingTransaction<FoundryTxEnvelope>) -> Self {
+        let mut tx = Self::signed(pending.transaction.as_ref().clone(), *pending.sender());
+        if pending.transaction.is_impersonated() {
+            tx.payload = TxPayload::Impersonated;
+        }
+        tx
     }
 
     /// Prepares a simulated request.
@@ -191,8 +200,8 @@ pub trait AnvilEvmNetwork: FoundryEvmNetwork {
     /// Replaces EIP-7702 authorities by authorization index, see [`authority_overrides`].
     fn apply_authority_overrides(_tx: &mut TxFor<Self>, _overrides: &[(usize, Address)]) {}
 
-    /// Prepares a signed transaction that carries a placeholder signature of an impersonated
-    /// sender which signed execution would reject.
+    /// Prepares a transaction from an impersonated sender, whose placeholder signature signed
+    /// execution would reject.
     fn apply_impersonation(_tx: &mut TxFor<Self>) {}
 
     /// Applies per-transaction context to `evm`.
@@ -407,19 +416,9 @@ impl AnvilEvmNetwork for TempoEvmNetwork {
     }
 
     fn apply_impersonation(tx: &mut tempo_evm::TempoTxEnv) {
-        // Anvil signs for an impersonated configurable account with zero secp256k1 owner
-        // approvals, which no owner key produces and only a simulation accepts. Simulation skips
-        // the quorum recovery and keeps every other check of the signed transaction.
-        let placeholder_quorum = tx
-            .as_aa()
-            .and_then(|aa| aa.signature().as_configurable_account())
-            .is_some_and(|signature| {
-                signature.signatures().iter().all(|approval| {
-                    matches!(approval, PrimitiveSignature::Secp256k1(approval)
-                        if approval.r().is_zero() && approval.s().is_zero())
-                })
-            });
-        if placeholder_quorum {
+        // Placeholder owner approvals only pass as a simulation, which skips the quorum recovery
+        // and keeps every other check of the signed transaction.
+        if tx.as_aa().is_some_and(|aa| aa.signature().as_configurable_account().is_some()) {
             *tx = tx.clone().with_simulation_overrides(tx.unique_tx_identifier(), None, None);
         }
     }
@@ -618,7 +617,7 @@ pub fn evm_tx<N: AnvilEvmNetwork>(
     let envelope = N::transaction_envelope(tx)?;
     let mut evm_tx = TypesFor::<N>::evm_tx(envelope, sender, payload)
         .map_err(|err| BlockchainError::Message(err.to_string()))?;
-    if !payload.is_simulated() {
+    if payload == TxPayload::Impersonated {
         N::apply_impersonation(evm_tx.inner_mut());
     }
     if let Some(cheats) = cheats {
