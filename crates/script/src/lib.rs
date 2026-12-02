@@ -32,7 +32,7 @@ use forge_verify::{RetryArgs, VerifierArgs};
 use foundry_cli::{
     json::{JsonEnvelope, JsonError, JsonMessage, print_json},
     opts::{BuildOpts, EvmArgs, GlobalArgs, TempoOpts, TracingArgs},
-    utils::LoadConfig,
+    utils::{LoadConfig, resolve_lane},
 };
 use foundry_common::{
     ContractsByArtifact, FoundryTransactionBuilder, SELECTOR_LEN, TransactionMaybeSigned,
@@ -485,6 +485,7 @@ impl ScriptArgs {
         }
 
         tempo.resolve_expires();
+        resolve_lane(&mut tempo, &config.root)?;
         config.tracing = args.tracing.resolve(&config.tracing, evm_opts.verbosity);
         // `--json` keeps stdout for the result, so logs are captured into it.
         if shell::is_json() {

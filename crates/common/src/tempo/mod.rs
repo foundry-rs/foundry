@@ -19,7 +19,8 @@ use tempo_alloy::{
     TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
-        IFeeManager, IStablecoinDEX, ITIP20, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        IFeeManager, INonce, IStablecoinDEX, ITIP20, NONCE_PRECOMPILE_ADDRESS,
+        STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
 };
 use tempo_primitives::{
@@ -580,4 +581,20 @@ fn verify_browser_key_authorization(
          account is {root_account}"
     );
     Ok(signed)
+}
+
+/// Returns the next nonce of `account` on the Tempo 2D nonce lane `nonce_key`, which the Nonce
+/// Manager precompile counts apart from the protocol nonce. `nonce_key` must be neither the
+/// protocol key `0` nor, from T1, the expiring nonce key, which have no lane counter.
+pub async fn lane_nonce<N: Network, P: Provider<N>>(
+    provider: &P,
+    account: Address,
+    nonce_key: U256,
+) -> Result<u64> {
+    let call = INonce::getNonceCall { account, nonceKey: nonce_key };
+    let request = N::TransactionRequest::default()
+        .with_to(NONCE_PRECOMPILE_ADDRESS)
+        .with_input(call.abi_encode());
+    let output = provider.call(request).await?;
+    Ok(INonce::getNonceCall::abi_decode_returns(&output)?)
 }
