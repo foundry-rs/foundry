@@ -128,8 +128,8 @@ pub(crate) struct SmtLibSubprocessSolver {
     replayable_storage: SymbolicVars,
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
-    /// Normalized conjunctions that a branch check deferred because no local witness was found,
-    /// so a repeated check defers again without repeating the search.
+    /// Groups of split conjunctions that a branch check deferred because no local witness was
+    /// found, so a repeated check defers again without repeating the search.
     deferred_groups: HashSet<Vec<SymBoolExpr>>,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     sat_queries: usize,
@@ -551,10 +551,6 @@ impl SmtLibSubprocessSolver {
         // deferral, which only skips the witness search.
         self.reserve_query()?;
         self.queries += 1;
-        if defer_hard_arith_without_witness && self.deferred_groups.contains(&cache_key) {
-            trace!("is_sat: deferring a conjunction deferred before");
-            return Ok(BranchFeasibility::NeedsSolver);
-        }
         let _span = trace_span!(
             "solver_query",
             query_id = self.queries,
@@ -611,6 +607,16 @@ impl SmtLibSubprocessSolver {
             return Ok(BranchFeasibility::Sat);
         }
         if let Some(vars) = hard_arith_fallback_first_vars(cx, smt_constraints) {
+            // A group of a split conjunction is its own original conjunction, so the search below
+            // depends only on its key. A whole conjunction is validated against original
+            // constraints that normalization may have dropped, so it is not recorded.
+            let record_deferral = !try_groups
+                && defer_hard_arith_without_witness
+                && vars <= HARD_ARITH_DEFER_MAX_VARS;
+            if record_deferral && self.deferred_groups.contains(&cache_key) {
+                trace!("is_sat: deferring a group deferred before");
+                return Ok(BranchFeasibility::NeedsSolver);
+            }
             if validated_hard_arith_fallback_model(cx, smt_constraints, constraints).is_some() {
                 self.heuristic_witnesses += 1;
                 trace!("is_sat: validated hard arithmetic fallback model before solver");
@@ -622,7 +628,9 @@ impl SmtLibSubprocessSolver {
             // would leave a nested call incomplete.
             if defer_hard_arith_without_witness && vars <= HARD_ARITH_DEFER_MAX_VARS {
                 trace!("is_sat: deferring hard arithmetic branch without local witness");
-                self.deferred_groups.insert(cache_key);
+                if record_deferral {
+                    self.deferred_groups.insert(cache_key);
+                }
                 return Ok(BranchFeasibility::NeedsSolver);
             }
         }
