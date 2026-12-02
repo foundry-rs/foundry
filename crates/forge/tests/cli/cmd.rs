@@ -1805,6 +1805,38 @@ contract InvariantSnapshotTest {
     assert!(snapshot.contains("InvariantSnapshotTest:invariant_count_is_not_max()"));
 }
 
+#[forgetest]
+fn snapshot_reads_optimization_invariants(prj: _, cmd: _) {
+    prj.add_test(
+        "Optimize.t.sol",
+        r#"
+contract Handler {
+    function step() external {}
+}
+
+contract OptimizeTest {
+    function setUp() public { new Handler(); }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 2
+    function invariant_score() public pure returns (int256) { return -2; }
+
+    function test_unit() public pure {}
+}
+"#,
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"OptimizeTest:invariant_score() (best: -2, runs: 1, calls: 2)
+OptimizeTest:test_unit() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse().args(["snapshot", "--diff"]).assert_success();
+    cmd.forge_fuse().args(["snapshot", "--check", "--match-test", "test_unit"]).assert_success();
+}
+
 // tests that `forge snapshot --diff` keeps per-test diff rows on stdout but moves summary to stderr
 #[forgetest]
 fn snapshot_diff_summary_on_stderr(prj: _, cmd: _) {
