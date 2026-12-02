@@ -628,7 +628,9 @@ impl SmtLibSubprocessSolver {
             // would leave a nested call incomplete.
             if defer_hard_arith_without_witness && vars <= HARD_ARITH_DEFER_MAX_VARS {
                 trace!("is_sat: deferring hard arithmetic branch without local witness");
-                if record_deferral {
+                if record_deferral
+                    && self.deferred_groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES
+                {
                     self.deferred_groups.insert(cache_key);
                 }
                 return Ok(BranchFeasibility::NeedsSolver);
