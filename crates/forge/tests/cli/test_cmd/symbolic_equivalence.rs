@@ -492,6 +492,26 @@ contract Silent {
         .get_output()
         .stdout_lossy();
     assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+
+    // Both succeed without a call value; only A self-destructs to 0xB0B when it is the caller
+    // and holds a balance, so replay must keep 0xB0B's modeled balance.
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x610b0b31151533610b0b141632331416601457005b610b0bff",
+            "--code-b",
+            "0x00",
+            "--calldata-lengths",
+            "0",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,

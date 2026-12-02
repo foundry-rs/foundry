@@ -230,8 +230,13 @@ impl SymbolicExecutor {
                     // extend A's, to compare the same accounts. Only successful paths compare
                     // accounts.
                     let mut state_a = state_a.clone();
-                    let settled = end_a.success && end_b.success;
-                    if settled {
+                    let both_succeeded = end_a.success && end_b.success;
+                    // Settlement moves the sender's balance onto the caller only where a value
+                    // transfer wrote it.
+                    let settled = both_succeeded
+                        && (state_a.world.balance_addresses().contains(&input.sender)
+                            || state_b.world.balance_addresses().contains(&input.sender));
+                    if both_succeeded {
                         // Different success or return data needs no account comparison, and
                         // settling may stop the check, so it is decided first.
                         if let Some(found) = self.equivalence_output_mismatch(

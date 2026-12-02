@@ -407,6 +407,7 @@ impl SymbolicExecutor {
         }
         let initcode = SymCode::concrete(&mut self.cx, initcode);
 
+        state.world.record_state_read(creator);
         let nonce = state.world.nonce(executor, creator)?;
         // EIP-2681: the create fails at a `u64::MAX` creator nonce, so the cheatcode reverts.
         if nonce == u64::MAX {
@@ -2085,6 +2086,9 @@ impl SymbolicExecutor {
                 let Ok(nonce) = u64::try_from(nonce) else {
                     return Err(SymbolicError::Unsupported("symbolic vm.setNonce nonce"));
                 };
+                if selector == setNonceCall::SELECTOR {
+                    state.world.record_state_read(target);
+                }
                 if selector == setNonceCall::SELECTOR
                     && nonce < state.world.nonce(executor, target)?
                 {

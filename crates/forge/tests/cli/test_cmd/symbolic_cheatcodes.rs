@@ -4053,6 +4053,35 @@ contract SymbolicSettleAfterRead is Test {
         }
     }
 
+    // The failed `vm.setNonce` saw nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceGuard(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        (bool ok,) = address(vm).call(abi.encodeCall(vm.setNonce, (b, 1)));
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(ok);
+        }
+    }
+
+    // The create derived its address from nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkCreateNonce(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.prank(b);
+        address created = address(new Child());
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(created != vm.computeCreateAddress(b, 5));
+        }
+    }
+
     // The code read saw no code where `who == 0xB0B` holds the etched code.
     function checkCodeReadAfterEtch(address who) public {
         vm.assume(uint160(who) > 0x200);
@@ -4069,20 +4098,22 @@ contract SymbolicSettleAfterRead is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 12 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
+Ran 14 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodehashRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCreateNonce(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedCreatePay(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedPay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
-Suite result: FAILED. 0 passed; 12 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 14 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
