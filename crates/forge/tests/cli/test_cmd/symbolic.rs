@@ -14649,6 +14649,55 @@ contract SymbolicFallbackBackjump {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Once both subtrahends are at most the minuend, `a - b >= c` and `a - c < b` contradict each
+// other, so the proof needs no solver, while the strict mirror still fails at `a - b == c`.
+#[forgetest_init]
+fn symbolic_orders_guarded_difference_comparisons(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_orders_guarded_difference_comparisons");
+
+    prj.add_test(
+        "SymbolicGuardedDifference.t.sol",
+        r#"
+contract SymbolicGuardedDifference {
+    function checkMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 left = a - b;
+        uint256 right = a - c;
+        if (left >= c) assert(right >= b);
+    }
+
+    function checkStrictMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 left = a - b;
+        uint256 right = a - c;
+        if (left >= c) assert(right > b);
+    }
+}
+"#,
+    );
+
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicGuardedDifference"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        let result = json_test_result(&output, "checkMirroredDifference(uint256,uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}"
+        );
+
+        let result =
+            json_test_result(&output, "checkStrictMirroredDifference(uint256,uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
 // Wrapping addition and subtraction cancel, so these identities need no solver.
 #[forgetest_init]
 fn symbolic_cancels_wrapping_add_and_sub(prj: _, cmd: _) {
@@ -14756,55 +14805,6 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed");
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
-}
-
-// Once both subtrahends are at most the minuend, `a - b >= c` and `a - c < b` contradict each
-// other, so the proof needs no solver, while the strict mirror still fails at `a - b == c`.
-#[forgetest_init]
-fn symbolic_orders_guarded_difference_comparisons(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_orders_guarded_difference_comparisons");
-
-    prj.add_test(
-        "SymbolicGuardedDifference.t.sol",
-        r#"
-contract SymbolicGuardedDifference {
-    function checkMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
-        uint256 left = a - b;
-        uint256 right = a - c;
-        if (left >= c) assert(right >= b);
-    }
-
-    function checkStrictMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
-        uint256 left = a - b;
-        uint256 right = a - c;
-        if (left >= c) assert(right > b);
-    }
-}
-"#,
-    );
-
-    for optimized in [false, true] {
-        prj.update_config(|config| config.optimizer = Some(optimized));
-        let output = cmd
-            .forge_fuse()
-            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicGuardedDifference"])
-            .assert_failure()
-            .get_output()
-            .stdout
-            .clone();
-
-        let result = json_test_result(&output, "checkMirroredDifference(uint256,uint256,uint256)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}"
-        );
-
-        let result =
-            json_test_result(&output, "checkStrictMirroredDifference(uint256,uint256,uint256)");
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
-    }
 }
 
 #[forgetest_init]
