@@ -17,6 +17,12 @@ use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
 };
 
+#[cfg(unix)]
+use std::{
+    os::unix::fs::PermissionsExt,
+    time::{Duration, Instant},
+};
+
 fn z3_available() -> bool {
     Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
 }
@@ -9512,6 +9518,177 @@ contract SymbolicTwapCeiling {
         );
         assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
     }
+}
+
+// Scaling by a symbolic power of ten, as ERC-4626 decimal offsets and price feeds do, makes each
+// quote a selection among many constants, so every branch condition over a quote is a large
+// expression. One local witness search over such conditions must stay bounded by the work it
+// spends evaluating them, not only by its number of candidate assignments. A nested call also
+// repeats its branch conditions on every caller path, so a search that found nothing must not run
+// again. The solver answers `unknown`, so all time is spent before it and both tests end
+// incomplete.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_hard_arith_witness_search(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicFallbackBudget.t.sol",
+        r#"
+contract ScaledQuoter {
+    function remaining(uint256 a, uint256 b, uint256 price, uint8 decimals, uint256 limit)
+        external
+        pure
+        returns (uint256)
+    {
+        require(decimals <= 77);
+        uint256 quoteA = a * price / 10 ** decimals;
+        uint256 quoteB = b * price / 10 ** decimals;
+        require(quoteA + quoteB <= limit);
+        if (quoteA > limit) {
+            return type(uint256).max;
+        }
+        return limit - quoteA;
+    }
+}
+
+contract SymbolicFallbackRepeatedMiss {
+    ScaledQuoter quoter;
+
+    function setUp() public {
+        quoter = new ScaledQuoter();
+    }
+
+    function checkRemaining(
+        uint256 a,
+        uint256 b,
+        uint256 price,
+        uint8 decimals,
+        uint256 limit,
+        bool f0,
+        bool f1,
+        bool f2,
+        bool f3,
+        bool f4
+    ) public view {
+        uint256 fee = 1;
+        if (f0) fee += 1;
+        if (f1) fee += 2;
+        if (f2) fee += 4;
+        if (f3) fee += 8;
+        if (f4) fee += 16;
+        uint256 room = quoter.remaining(a, b, price, decimals, limit);
+        assert(room <= limit && fee != 0);
+    }
+}
+
+contract SymbolicFallbackLargeMiss {
+    function checkThreeQuotes(
+        uint256 a,
+        uint256 b,
+        uint256 c,
+        uint256 price,
+        uint8 decimalsA,
+        uint8 decimalsB,
+        uint256 limit
+    ) public pure {
+        uint256 quoteA = a * price / 10 ** decimalsA;
+        uint256 quoteB = b * price / 10 ** decimalsB;
+        uint256 quoteC = c * price / 10 ** decimalsA;
+        require(quoteA + quoteB + quoteC <= limit);
+        assert(quoteA <= limit);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicFallback"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "hard-arithmetic witness search exceeded its budget: {elapsed:?}"
+    );
+    for signature in [
+        "checkRemaining(uint256,uint256,uint256,uint8,uint256,bool,bool,bool,bool,bool)",
+        "checkThreeQuotes(uint256,uint256,uint256,uint256,uint8,uint8,uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["status"], "Failure", "{result}");
+        assert_eq!(
+            result["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+            "{result}"
+        );
+        assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+        assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    }
+}
+
+// The local witness search finds no factor pair for the nested product branch, which repeats on
+// every caller path. Remembering that miss only skips the search: the branch still reaches the
+// solver, which finds the pair, so the remembered miss never turns into a pass.
+#[forgetest_init]
+fn symbolic_repeated_hard_arith_miss_reaches_solver(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_repeated_hard_arith_miss_reaches_solver");
+    prj.add_test(
+        "SymbolicRepeatedMiss.t.sol",
+        r#"
+contract FactorOracle {
+    function isFactorPair(uint256 x, uint256 y) external pure returns (bool) {
+        if (x <= 1000 || y <= 1000 || x >= 65536 || y >= 65536) {
+            return false;
+        }
+        return x * y == 1009 * 1013;
+    }
+}
+
+contract SymbolicRepeatedMiss {
+    FactorOracle oracle;
+
+    function setUp() public {
+        oracle = new FactorOracle();
+    }
+
+    function checkNoFactorPair(uint256 x, uint256 y, bool f0, bool f1) public view {
+        uint256 fee = 1;
+        if (f0) fee += 1;
+        if (f1) fee += 2;
+        assert(!oracle.isFactorPair(x, y) && fee != 0);
+    }
+}
+"#,
+    );
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicRepeatedMiss"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkNoFactorPair(uint256,uint256,bool,bool)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
 // An EMA or weighted average `(p * u + q * v) / k` with `u + v <= k` stays at most a bound on
