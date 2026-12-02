@@ -6,9 +6,9 @@
 //! operations before the account's first transaction, approves the account's remaining
 //! transactions with the local owners and saves them as [`AwaitingOwners`] in the sequence
 //! instead of sending them. The other owners sign the printed digests elsewhere. `--resume` adds
-//! the approvals given with `--tempo.owner-signature` and, once every saved transaction reaches
-//! the threshold, the broadcast sends them in order with `0x05` signatures built from the
-//! approvals.
+//! the approvals of the local owner keys it is given and those given with
+//! `--tempo.owner-signature` and, once every saved transaction reaches the threshold, the
+//! broadcast sends them in order with `0x05` signatures built from the approvals.
 
 use crate::{
     broadcast::{
@@ -28,7 +28,8 @@ use alloy_rpc_types::simulate::{SimBlock, SimCallResult, SimulatePayload, Simula
 use alloy_signer::Signature;
 use eyre::{Context, ContextCompat, Result, bail};
 use forge_script_sequence::{AwaitingOwners, ScriptSequence};
-use foundry_cli::utils::apply_gas_estimate_multiplier;
+use foundry_cheatcodes::Wallets;
+use foundry_cli::{opts::TempoOpts, utils::apply_gas_estimate_multiplier};
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::ProviderBuilder,
@@ -37,16 +38,20 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountOwnerKey, combine_approvals, decode_unsigned_tx, has_config,
             parse_owner_signature, prepare_request, reaches_threshold, simulation_spec,
-            updates_config,
+            stored_owner_keys, updates_config,
         },
         resolve_and_set_fee_token,
     },
 };
 use foundry_config::Config;
 use foundry_evm::hardforks::FoundryHardfork;
+use foundry_wallets::wallet_multi::MultiWallet;
 use itertools::Itertools;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tempo_alloy::TempoNetwork;
 use tempo_primitives::{
     TempoTxEnvelope,
@@ -532,8 +537,9 @@ where
         .min(cap))
 }
 
-/// Adds the owner approvals in `signatures` to the transactions awaiting their owners, and checks
-/// that every one of them that was not sent yet reaches its threshold and can still be sent. The
+/// Adds the approvals of the local owner keys among `wallets` and `tempo`'s owners, and the owner
+/// approvals in `signatures`, to the transactions awaiting their owners, and checks that every one
+/// of them that was not sent yet reaches its threshold and can still be sent. The
 /// broadcast then sends them in order, signed with the approvals, recording each as a submission
 /// attempt only then.
 ///
@@ -546,6 +552,8 @@ where
 pub(crate) async fn assemble<N: Network>(
     sequence: &mut ScriptSequenceKind<N>,
     signatures: &[String],
+    wallets: &Wallets,
+    tempo: &TempoOpts,
     config: &Config,
 ) -> Result<()>
 where
@@ -565,6 +573,9 @@ where
                 .wrap_err_with(|| format!("invalid --tempo.owner-signature {}", position + 1))
         })
         .collect::<Result<Vec<_>>>()?;
+    if awaits_approvals(sequence) {
+        approve_with_local_owners(sequence, wallets, tempo).await?;
+    }
 
     let mut used = vec![false; signatures.len()];
     for deployment in sequence.sequences_mut() {
@@ -665,6 +676,61 @@ where
             describe(sequence)?
         );
     }
+    Ok(())
+}
+
+/// Approves the saved transactions that do not reach their threshold yet with the local keys of
+/// their owners: the wallets, `--tempo.owner` and the Tempo Accounts store, as the broadcast that
+/// saved them did. An owner who resumes with their own key thus approves without signing the
+/// digests separately.
+async fn approve_with_local_owners<N: Network>(
+    sequence: &mut ScriptSequenceKind<N>,
+    wallets: &Wallets,
+    tempo: &TempoOpts,
+) -> Result<()>
+where
+    N::TxEnvelope: for<'de> serde::Deserialize<'de> + serde::Serialize,
+{
+    // The wallets' signers are taken out to approve, and put back for the broadcast.
+    let signers = std::mem::take(&mut wallets.inner.lock().multi_wallet)
+        .into_signers()?
+        .into_values()
+        .map(Arc::new)
+        .collect::<Vec<_>>();
+    let keys = signers
+        .iter()
+        .cloned()
+        .chain(tempo.owner_signers().await?.into_iter().map(Arc::new))
+        .map(ConfigurableAccountOwnerKey::Wallet)
+        .collect::<Vec<_>>();
+    for deployment in sequence.sequences_mut() {
+        let chain = deployment.chain;
+        for entry in &mut deployment.awaiting_owners {
+            let (_, config, digest, mut approvals) = decode_entry(entry)?;
+            for key in keys.iter().cloned().chain(stored_owner_keys(chain, &config)) {
+                let owner = key.address();
+                if reaches_threshold(&config, &approvals.keys().copied().collect::<Vec<_>>()) {
+                    break;
+                }
+                if config.owner_weight(owner).is_none() || approvals.contains_key(&owner) {
+                    continue;
+                }
+                let approval = key.sign(&digest).await.wrap_err_with(|| {
+                    format!("owner {owner} failed to approve transaction {}", entry.index)
+                })?;
+                approvals.insert(owner, approval);
+            }
+            entry.approvals = approvals.values().map(PrimitiveSignature::to_bytes).collect();
+        }
+    }
+    drop(keys);
+    wallets.inner.lock().multi_wallet = MultiWallet::new(
+        Vec::new(),
+        signers
+            .into_iter()
+            .map(|signer| Arc::into_inner(signer).expect("the owner keys are dropped"))
+            .collect(),
+    );
     Ok(())
 }
 
@@ -828,8 +894,10 @@ where
          P-256 owner), or with a passkey: a WebAuthn assertion whose challenge is the digest, \
          saved as JSON with the credential's public key. Then send \
          the transactions by running the same command with `--resume` instead of `--broadcast`, \
-         adding `--tempo.owner-signature <SIGNATURE>` for each approval. Approvals are kept once \
-         given, so they can be collected over several runs."
+         adding `--tempo.owner-signature <SIGNATURE>` for each approval. An owner can also \
+         resume with their own key, given with `--tempo.owner`, `--private-key` or a keystore, \
+         which approves the transactions directly. Approvals are kept once given, so they can be \
+         collected over several runs."
             .to_string(),
     );
     Ok(lines.join("\n"))
