@@ -263,10 +263,12 @@ fn build_command_markdown(
     }
 
     // Arguments (positional)
-    if command.get_positionals().next().is_some() {
+    let positionals: Vec<_> = command.get_positionals().filter(|arg| !arg.is_hide_set()).collect();
+
+    if !positionals.is_empty() {
         writeln!(buffer, "###### **Arguments:**\n")?;
 
-        for pos_arg in command.get_positionals() {
+        for pos_arg in positionals {
             write_arg_markdown(buffer, pos_arg)?;
         }
 
@@ -555,6 +557,19 @@ mod tests {
             "Should have General Options heading"
         );
         assert!(markdown.contains("###### **Options:**"), "Should have default Options heading");
+    }
+
+    #[test]
+    fn test_hidden_positional_is_skipped() {
+        let app = Command::new("hidden-pos")
+            .arg(Arg::new("target").help("Shown target"))
+            .arg(Arg::new("secret").help("Hidden positional").hide(true));
+
+        let markdown =
+            help_markdown_command_custom(&app, &MarkdownOptions::new().show_footer(false));
+
+        assert!(markdown.contains("`<TARGET>`"), "Should show visible positional");
+        assert!(!markdown.contains("SECRET"), "Should skip hidden positional. Output: {markdown}");
     }
 
     #[test]
