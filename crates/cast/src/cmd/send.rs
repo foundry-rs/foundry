@@ -415,7 +415,11 @@ impl SendTxArgs {
                 (tx, signer.address())
             };
             let hash = tempo::sponsor_hash(fee_provider, &mut tx, from, sponsor_fee_payer).await?;
-            sh_println!("{hash:?}")?;
+            if foundry_common::shell::is_json() {
+                sh_println!("{}", serde_json::json!({ "sponsor_hash": format!("{hash:?}") }))?;
+            } else {
+                sh_println!("{hash:?}")?;
+            }
             return Ok(());
         }
 

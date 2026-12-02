@@ -22,7 +22,7 @@ use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
 use chrono::DateTime;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::{
     json::{print_json_object, print_json_success},
     opts::{RpcOpts, TempoOpts, TransactionOpts},
@@ -3214,10 +3214,19 @@ pub(crate) async fn send_keychain_tx(
         )
         .await?
         {
-            if !explicit {
+            let sender = ensure_keychain_sender(account.sender(), send_tx, expected_from);
+            if explicit {
+                sender?;
+            } else {
                 ensure_owners_sign()?;
+                sender.wrap_err_with(|| {
+                    format!(
+                        "the keystore sends from its linked configurable account {}; pass --eoa \
+                         to send from its key",
+                        account.sender()
+                    )
+                })?;
             }
-            ensure_keychain_sender(account.sender(), send_tx, expected_from)?;
             return SendTxArgs::send_as_configurable_account(
                 ACCOUNT_KEYCHAIN_ADDRESS,
                 hex::encode_prefixed(calldata),

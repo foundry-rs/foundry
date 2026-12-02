@@ -789,4 +789,16 @@ async fn tempo_t14_configurable_account_revokes_access_keys(prj: _, cmd: _) {
         keychain(&mut cmd, "revoke");
         assert!(is_revoked(&mut cmd, account, key), "{key} of {account} is not revoked");
     }
+
+    // `--json --tempo.print-sponsor-hash` keeps printing the keychain JSON object.
+    cmd.cast_fuse().env("HOME", home);
+    let printed = cmd
+        .args(["--json", "keychain", "authorize", &Address::repeat_byte(0x43).to_string()])
+        .args(&linked_args)
+        .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token, "--tempo.print-sponsor-hash"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let printed = parse_json::<serde_json::Value>(printed.trim()).unwrap();
+    assert!(printed["sponsor_hash"].as_str().is_some_and(|hash| hash.len() == 66), "{printed}");
 }
