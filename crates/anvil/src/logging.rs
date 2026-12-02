@@ -22,6 +22,10 @@ pub(crate) const NODE_RPC_LOG_TARGET: &str = "node::rpc";
 /// The minimum verbosity (`-v` count) at which RPC method names are logged.
 pub const RPC_LOG_MIN_VERBOSITY: u8 = 1;
 
+/// The minimum verbosity (`-v` count) at which execution traces are printed, as if
+/// `--print-traces` was set.
+pub const TRACE_PRINT_MIN_VERBOSITY: u8 = 2;
+
 /// A logger that listens for node related events and displays them.
 ///
 /// This layer is intended to be used as filter for `NODE_USER_LOG_TARGET` events that will
