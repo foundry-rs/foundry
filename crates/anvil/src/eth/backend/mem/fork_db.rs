@@ -321,8 +321,8 @@ impl<N: Network> MaybeFullDatabase for ForkedDatabase<N> {
         None
     }
 
-    fn maybe_full_account(&self, _address: Address) -> Option<DbAccount> {
-        None
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.cache_db.maybe_full_account(address)
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
