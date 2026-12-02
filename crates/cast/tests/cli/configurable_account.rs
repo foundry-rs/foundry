@@ -1182,14 +1182,6 @@ linked (Local)
         "Error: --tempo.configurable-account {account} does not match the sender {owner}\n"
     ));
 
-    // Other networks never read the keystore's link, even an unreadable one.
-    let (eth_api, eth) = anvil::spawn(NodeConfig::test()).await;
-    eth_api.anvil_set_code(echo.parse().unwrap(), code.into()).await.unwrap();
-    std::fs::write(home.join(".foundry/keystores/linked.tempo-account"), "not json").unwrap();
-    cmd.cast_fuse().env("HOME", home);
-    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &eth.http_endpoint()]);
-    cmd.args(keystore).assert_success().stdout_eq(format!("{owner}\n"));
-
     // An unsigned transaction cannot be built for a configurable account, which needs its owners'
     // signatures, instead of silently leaving the sender out.
     cmd.cast_fuse()

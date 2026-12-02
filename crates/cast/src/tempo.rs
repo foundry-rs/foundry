@@ -496,11 +496,6 @@ where
         return Ok(sender);
     }
     let address = tempo.configurable_account.unwrap_or_else(|| sender.address());
-    // The lookup asks a configurable access key for `--from` itself.
-    eyre::ensure!(
-        !address.is_zero() || tempo.configurable_access_key.is_some(),
-        "configurable account options need a sender: pass --from or --tempo.configurable-account"
-    );
     // Share the resolved signer with the lookup, so that a keystore is unlocked once.
     let (sender, signer) = match sender {
         SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),

@@ -229,8 +229,8 @@ impl MakeTxArgs {
             (pre_resolved_signer, None)
         };
         // A configurable account sender is signed by its local owners. Unsigned and externally
-        // signed transactions take the sender as given, and `--tempo.digest` resolves the owner
-        // quorum of `--from`, reading only `--tempo.config`.
+        // signed transactions take the sender as given, and `--tempo.digest` resolves its owner
+        // quorum.
         let configurable_account = if access_key.is_some()
             || raw_unsigned
             || ethsign
