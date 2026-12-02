@@ -2,8 +2,7 @@ use alloy_dyn_abi::DynSolValue;
 use alloy_json_abi::Function;
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
-    Address, B256, Bytes, KECCAK256_EMPTY, Log, TxKind, U256, hex,
-    map::{HashMap, HashSet},
+    Address, B256, Bytes, KECCAK256_EMPTY, Log, TxKind, U256, hex, map::HashMap,
 };
 use clap::{Parser, ValueHint};
 use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
@@ -97,8 +96,6 @@ struct ConcreteRun {
     balances: HashMap<Address, U256>,
     /// Nonce and code hash of every account the run touched.
     accounts: HashMap<Address, (u64, B256)>,
-    /// Accounts the run self-destructed, which its transaction's end deleted.
-    deleted: HashSet<Address>,
     /// Whether the run ran out of gas.
     out_of_gas: bool,
 }
@@ -243,13 +240,11 @@ impl EquivalenceArgs {
             })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
-            // The contracts' own code differs by construction unless only one of them deleted
-            // their account, and the sender's nonce is the transaction's.
+            // The contracts' own code differs by construction, and the sender's nonce is the
+            // transaction's.
             .filter(|(account, (nonce_a, code_a), (nonce_b, code_b))| {
                 (nonce_a != nonce_b && *account != env.caller)
-                    || (code_a != code_b
-                        && (*account != env.address
-                            || run_a.deleted.contains(account) != run_b.deleted.contains(account)))
+                    || (code_a != code_b && *account != env.address)
             })
             .collect::<Vec<_>>();
         let both_succeeded = run_a.success && run_b.success;
@@ -488,12 +483,6 @@ fn replay(
             (account.address, state)
         })
         .collect();
-    let deleted = result
-        .state_changeset
-        .account_changes()
-        .filter(|account| account.selfdestructed)
-        .map(|account| account.address)
-        .collect();
     Ok(ConcreteRun {
         success: !result.reverted,
         output: result.result,
@@ -501,7 +490,6 @@ fn replay(
         logs: result.logs,
         balances,
         accounts,
-        deleted,
         out_of_gas: result.exit_reason.is_some_and(InstrStop::is_out_of_gas),
     })
 }

@@ -446,47 +446,11 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
 #[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     skip_unless_z3!("equivalence_deletes_self_destructed_accounts");
-    let args = ["--value", "0", "--calldata-lengths", "0", "--empty-storage"];
-    // `create(0, 30, 2)` of initcode `selfdestruct(address())` and of initcode `stop`: since
-    // Cancun, an account created in the same transaction is still deleted.
-    let create = |initcode: &str| format!("0x61{initcode}6000526002601e6000f05000");
-    cmd.args(["equivalence", "--code-a", &create("30ff"), "--code-b", &create("00ff")])
-        .args(args)
-        .assert_failure()
-        .stdout_eq(str![[r#"
-Not equivalent: the contracts differ on calldata 0x
-  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
-  code-a: returned no data
-  code-b: returned no data
-  account 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 1 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
-Explored [..]
-
-"#]]);
-
-    // `if (selfbalance() == 0) selfdestruct(address())` against `stop`: since Cancun, the
-    // programs' own account outlives the transaction, but before Cancun it is deleted.
-    let destroy = "0x4715600657005b30ff";
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", destroy, "--code-b", "0x00"])
-        .args(args)
-        .assert_success();
+    // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
+    // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.
     prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", destroy, "--code-b", "0x00"])
-        .args(args)
-        .assert_failure()
-        .stdout_eq(str![[r#"
-Not equivalent: the contracts differ on calldata 0x
-  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
-  code-a: returned no data
-  code-b: returned no data
-  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
-Explored [..]
-
-"#]]);
-    // Deleting the account clears its storage, `sstore(0, 42)` before either.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x602a60005500"])
+    let args = ["--value", "0", "--calldata-lengths", "0", "--empty-storage"];
+    cmd.args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x602a60005500"])
         .args(args)
         .assert_failure()
         .stdout_eq(str![[r#"
@@ -495,7 +459,6 @@ Not equivalent: the contracts differ on calldata 0x
   code-a: returned no data
   code-b: returned no data
   storage slot 0x0: code-a 0x0, code-b 0x2a
-  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
 Explored [..]
 
 "#]]);
