@@ -12,6 +12,7 @@ use foundry_cli::{
 };
 use foundry_common::{
     compile::{ContractSizeLimits, ProjectCompiler},
+    fs::canonicalize_path,
     shell,
 };
 use foundry_compilers::{
@@ -35,7 +36,10 @@ use solar::{
     sema::Compiler,
 };
 use soldeer_core::install::DependencyStatus;
-use std::{fmt::Write, path::PathBuf};
+use std::{
+    fmt::Write,
+    path::{Component, PathBuf},
+};
 
 foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 
@@ -194,17 +198,18 @@ impl BuildArgs {
             // Expand ignore globs and canonicalize from the get go
             let ignored = expand_globs(&config.root, config.lint.ignore.iter())?
                 .iter()
-                .flat_map(foundry_common::fs::canonicalize_path)
+                .flat_map(canonicalize_path)
                 .collect::<Vec<_>>();
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
             let input_files = if self.paths.is_some() {
-                let files = files
+                let mut files = files
                     .into_iter()
-                    .map(|p| curr_dir.join(p))
-                    .filter(|p| p.is_sol() && skip.is_match(p))
-                    .collect::<Vec<_>>();
+                    .filter(|p| p.is_sol())
+                    .map(|p| lint_target_path(curr_dir.join(p)))
+                    .collect::<Result<Vec<_>>>()?;
+                files.retain(|p| skip.is_match(p));
                 // An empty target list would load the entire compilation graph.
                 if files.is_empty() {
                     return Ok(());
@@ -353,6 +358,26 @@ fn emit_lint_failure_notice() {
         return;
     }
     let _ = sh_eprintln!("\n{LINT_FAILURE_NOTICE}");
+}
+
+/// Resolves parent components while preserving symlink aliases used by lint policy.
+fn lint_target_path(path: PathBuf) -> Result<PathBuf> {
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return Ok(path);
+    }
+    let mut target = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir if target.is_symlink() => {
+                target = canonicalize_path(target.join(".."))?;
+            }
+            Component::ParentDir => {
+                target.pop();
+            }
+            _ => target.push(component),
+        }
+    }
+    Ok(target)
 }
 
 // Make this args a `figment::Provider` so that it can be merged into the `Config`

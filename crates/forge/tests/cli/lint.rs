@@ -1686,9 +1686,14 @@ Context:
 
 "#]];
     let yul = prj.create_file("src/counters/Y.yul", r#"object "Y" { code { sstore(0, 1) } }"#);
-    for target in ["src/counters", "src/counters/CounterBWithLints.sol"] {
+    let outside = prj.root().parent().unwrap();
+    for (cwd, target) in [
+        (outside, "src/counters"),
+        (outside, "src/counters/CounterBWithLints.sol"),
+        (&prj.paths().tests, "../src/counters"),
+    ] {
         cmd.forge_fuse()
-            .current_dir(prj.root().parent().unwrap())
+            .current_dir(cwd)
             .args(["build", "--root"])
             .arg(prj.root())
             .args(["-D", "notes", target])
