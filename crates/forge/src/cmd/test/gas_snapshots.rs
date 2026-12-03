@@ -68,8 +68,7 @@ impl TestArgs {
             for (group, snapshots) in passes.flatten() {
                 let entries = groups.entry(group.clone()).or_default();
                 for (name, value) in snapshots {
-                    if check
-                        && let Some(old) = entries.get(&name)
+                    if let Some(old) = entries.get(&name)
                         && old != &value
                     {
                         bail!(

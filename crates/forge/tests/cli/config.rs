@@ -3309,17 +3309,15 @@ Error: Snapshots differ from previous run
 
 "#]]);
     assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    let conflict = "Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2\n";
+    cmd.forge_fuse().arg("test").assert_failure().stderr_eq(conflict);
+    assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
     cmd.forge_fuse()
         .args(["test", "--match-test", "testTempo", "--gas-snapshot-check=true"])
         .assert_success();
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
         json!({"default":"1","tempo":"2","removed":"1"})
-    );
-    cmd.forge_fuse().arg("test").assert_success();
-    assert_eq!(
-        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"default":"1","tempo":"2"})
     );
 
     fs::remove_file(&path).unwrap();
@@ -3329,7 +3327,7 @@ Error: Snapshots differ from previous run
     cmd.forge_fuse()
         .args(["test", "--gas-snapshot-check=true"])
         .assert_failure()
-        .stderr_eq("Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2\n");
+        .stderr_eq(conflict);
     assert!(!path.exists());
 }
 
