@@ -38,7 +38,7 @@ use alloy_rpc_types_eth::AccountInfo;
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::{SolCall, SolValue, sol};
 use anvil::{
-    NodeConfig, NodeHandle,
+    CHAIN_ID, NodeConfig, NodeHandle,
     eth::{EthApi, backend::env::BlobExcessGasAndPrice},
     spawn,
 };
@@ -1705,6 +1705,37 @@ async fn test_debug_trace_transaction_struct_logs() {
             ]
         );
     }
+}
+
+// Replays use the chain ID that the block was mined with.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_transaction_after_chain_id_change() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // `SSTORE(0, CHAINID)`.
+    let contract = Address::random();
+    api.anvil_set_code(contract, bytes!("4660005500")).await.unwrap();
+    let tx = TransactionRequest::default().from(from).to(contract);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let block_number = receipt.block_number.unwrap().into();
+    let opts = GethDebugTracingOptions::default();
+    let trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
+    let block = provider.debug_trace_block_by_number(block_number, opts.clone()).await.unwrap();
+
+    api.anvil_set_chain_id(CHAIN_ID + 1).await.unwrap();
+    assert_eq!(
+        provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap(),
+        trace
+    );
+    assert_eq!(provider.debug_trace_block_by_number(block_number, opts).await.unwrap(), block);
 }
 
 #[tokio::test(flavor = "multi_thread")]

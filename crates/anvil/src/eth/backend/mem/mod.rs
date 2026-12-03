@@ -2236,6 +2236,11 @@ impl<N: Network> Backend<N> {
     fn tx_replay_evm_env(&self, block: &Block) -> (EvmEnv, FoundryHardfork) {
         let mut evm_env = self.evm_env.read().clone();
         evm_env.block_env = self.block_env_from_header(&block.header);
+        // `anvil_setChainId` may have changed the chain ID since the block was mined, and its
+        // transactions that have a chain ID were mined with it.
+        if let Some(chain_id) = block.body.transactions.iter().find_map(|tx| tx.chain_id()) {
+            evm_env.cfg_env.chain_id = chain_id;
+        }
         let hardfork = self.hardfork();
         #[cfg(feature = "monad")]
         let hardfork = if self.is_monad() {
