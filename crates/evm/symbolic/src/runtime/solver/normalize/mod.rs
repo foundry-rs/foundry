@@ -2167,21 +2167,27 @@ impl ConstraintContext {
         if let Some(interval) = signed.get(expr) {
             return *interval;
         }
-        let structural = match remaining.checked_sub(1) {
+        let interval = match remaining.checked_sub(1) {
             Some(left) => {
                 *remaining = left;
                 self.structural_signed_interval(expr, signed, intervals, remaining)
             }
             None => None,
         };
-        // Both ranges hold, so their intersection does, as for a span `end - now` that the
-        // structural rules leave unbounded but a conjunct caps.
-        let unsigned = self
-            .interval_cached(expr, intervals, remaining)
-            .and_then(SignedInterval::from_unsigned);
-        let interval = match (structural, unsigned) {
-            (Some(a), Some(b)) => SignedInterval::new(a.min.max(b.min), a.max.min(b.max)),
-            (a, b) => a.or(b),
+        let interval = match interval {
+            // Bounds a conjunct asserts on the word itself also hold, so they narrow the
+            // structural range, as for a capped span `end - now`.
+            Some(interval) => WordInterval::new(
+                self.lower_bounds.get(expr).copied().unwrap_or(U256::ZERO),
+                self.upper_bounds.get(expr).copied().unwrap_or(U256::MAX),
+            )
+            .and_then(SignedInterval::from_unsigned)
+            .map_or(Some(interval), |explicit| {
+                SignedInterval::new(interval.min.max(explicit.min), interval.max.min(explicit.max))
+            }),
+            None => self
+                .interval_cached(expr, intervals, remaining)
+                .and_then(SignedInterval::from_unsigned),
         };
         signed.insert(expr.clone(), interval);
         interval
