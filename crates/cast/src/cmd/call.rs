@@ -455,7 +455,8 @@ impl CallArgs {
             &wallet,
             sender,
             browser.browser,
-            block.unwrap_or_default(),
+            // Without `--block`, a trace forks at the configured `fork_block_number`.
+            block.or_else(|| trace.then_some(config.fork_block_number?.into())).unwrap_or_default(),
         )
         .await?;
         let from = sender.address();

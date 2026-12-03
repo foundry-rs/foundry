@@ -1132,6 +1132,9 @@ linked (Local)
     let password = password.to_str().unwrap();
     let keystore = ["--account", "linked", "--password-file", password];
 
+    // The account registers its configuration with its first transaction, after this block.
+    let unregistered = provider.get_block_number().await.unwrap().to_string();
+
     // On T14 the keystore sends from its account, and the gas estimate is exact.
     let paying = format!("Paying gas in AlphaUSD ({ALPHA_USD_ADDRESS})\n");
     assert_data_eq!(
@@ -1182,8 +1185,25 @@ linked (Local)
         "Error: --tempo.configurable-account {account} does not match the sender {owner}\n"
     ));
 
-    // Neither an access key nor `--curl`, which stops at the account lookup, can run as it.
+    // A trace looks the account up at the block it forks, chosen with `--block` or
+    // `fork_block_number`, where the account has no registered configuration yet.
     let account_arg = account.to_string();
+    for (env, block) in
+        [(None, &["--block", unregistered.as_str()][..]), (Some(&unregistered), &[])]
+    {
+        cmd.cast_fuse();
+        if let Some(number) = env {
+            cmd.env("FOUNDRY_FORK_BLOCK_NUMBER", number);
+        }
+        cmd.args(["call", &echo, "--trace", "--rpc-url", &rpc]).args(block);
+        cmd.args(["--tempo.configurable-account", &account_arg]).assert_failure().stderr_eq(format!(
+            "Error: {account} is not a configurable account: it has no registered configuration, \
+             and no local owner key derives it. Pass its configuration with --tempo.config if it \
+             has not sent its first transaction yet\n"
+        ));
+    }
+
+    // Neither an access key nor `--curl`, which stops at the account lookup, can run as it.
     for (command, args) in [
         ("call", &["--tempo.access-key", &key, "--tempo.root-account", &owner_arg][..]),
         ("call", &["--curl", "--from", &account_arg]),
