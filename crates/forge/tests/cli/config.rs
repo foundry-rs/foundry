@@ -3304,15 +3304,21 @@ contract Networks is Test {
     );
     let baseline = r#"{"default":"1","tempo":"2","removed":"1"}"#;
     let path = prj.create_file("snapshots/Core.json", baseline);
-    cmd.args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![[r#"
+    prj.create_file("snapshots/Other.json", r#"{"default":"0"}"#);
+    for emit in ["--gas-snapshot-emit=true", "--gas-snapshot-emit=false"] {
+        cmd.forge_fuse()
+            .args(["test", "--gas-snapshot-check=true", emit])
+            .assert_failure()
+            .stderr_eq(str![[r#"
 
-[Core] Failed to match snapshots:
-- [tempo] 2 → 1
+[Other] Failed to match snapshots:
+- [default] 0 → 3
 
-Error: Snapshots differ from previous run
+Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2
 
 "#]]);
-    assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    }
     let warning = "Warning: conflicting gas snapshot [Core][tempo] across networks: 1 and 2. Skipping this key.\n";
     let read_core = || foundry_common::fs::read_json_file::<Value>(&path).unwrap();
     fs::write(&path, r#"{"default":"0","tempo":"9","removed":"1"}"#).unwrap();

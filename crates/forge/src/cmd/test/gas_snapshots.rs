@@ -5,7 +5,7 @@ use eyre::{Context, Result, bail};
 use foundry_common::fs;
 use foundry_config::Config;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
@@ -45,16 +45,12 @@ impl TestArgs {
         let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
         let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
         if check {
-            // Check the same baseline that creation will reach through paths like
-            // missing/../snapshots.
+            // With missing/../snapshots, lookup misses the baseline until the writer creates
+            // missing/. Make the prefix traversable before checking the file we would overwrite.
             if emit && let Some(prefix) = config.snapshots.ancestors().find(|p| p.ends_with("..")) {
                 fs::create_dir_all(prefix)?;
             }
-            let differences = snapshot_differences(&config.snapshots, passes.iter().flatten())?;
-            if !differences.is_empty() {
-                sh_eprintln!("{differences}")?;
-                bail!("Snapshots differ from previous run");
-            }
+            check_gas_snapshots(&config.snapshots, passes.iter().flatten())?;
         }
 
         if emit {
@@ -72,9 +68,7 @@ impl TestArgs {
                     if let Some(old) = entries.get(&name)
                         && old != &value
                     {
-                        let conflict = format_args!(
-                            "conflicting gas snapshot [{group}][{name}] across networks: {old} and {value}"
-                        );
+                        let conflict = snapshot_conflict(&group, &name, old, &value);
                         if check {
                             bail!("{conflict}");
                         }
@@ -104,45 +98,54 @@ impl TestArgs {
     }
 }
 
-fn snapshot_differences<'a>(
+fn check_gas_snapshots<'a>(
     dir: &Path,
     groups: impl Iterator<Item = (&'a String, &'a Snapshots)>,
-) -> Result<String> {
-    let mut output = String::new();
-    let mut baselines = BTreeMap::new();
+) -> Result<()> {
+    let mut passes_by_group = BTreeMap::<_, Vec<_>>::new();
     for (group, snapshots) in groups {
-        let previous = match baselines.entry(group) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let path = dir.join(format!("{group}.json"));
-                let baseline = if path.try_exists()? {
-                    Some(
-                        serde_json::from_slice::<Snapshots>(&fs::locked_read(&path)?)
-                            .wrap_err_with(|| {
-                                format!("failed to parse snapshot {}", path.display())
-                            })?,
-                    )
-                } else {
-                    None
-                };
-                entry.insert(baseline)
-            }
-        };
-        if let Some(previous) = previous {
-            let differences = snapshots.iter().filter_map(|(key, value)| {
-                let old = previous.get(key)?;
-                (old != value).then_some((key, old, value))
-            });
-            for (index, (key, old, value)) in differences.enumerate() {
-                if index == 0 {
+        passes_by_group.entry(group).or_default().push(snapshots);
+    }
+
+    let mut differences = String::new();
+    let mut conflicts = Vec::new();
+    for (group, passes) in passes_by_group {
+        let path = dir.join(format!("{group}.json"));
+        if !path.try_exists()? {
+            continue;
+        }
+        let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
+            .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
+        let mut show_title = true;
+        for (key, old) in previous {
+            let mut values = passes.iter().filter_map(|pass| pass.get(&key));
+            let Some(first) = values.next() else { continue };
+            if let Some(other) = values.find(|value| *value != first) {
+                conflicts.push(snapshot_conflict(group, &key, first, other));
+            } else if first != &old {
+                if show_title {
                     let title = format_args!("\n[{group}] Failed to match snapshots:");
-                    writeln!(output, "{}", title.red().bold())?;
+                    writeln!(differences, "{}", title.red().bold())?;
+                    show_title = false;
                 }
-                writeln!(output, "{}", format_args!("- [{key}] {old} → {value}").red())?;
+                writeln!(differences, "{}", format_args!("- [{key}] {old} → {first}").red())?;
             }
         }
     }
-    Ok(output)
+    if !differences.is_empty() {
+        sh_eprintln!("{differences}")?;
+    }
+    if !conflicts.is_empty() {
+        bail!("{}", conflicts.join("\n"));
+    }
+    if !differences.is_empty() {
+        bail!("Snapshots differ from previous run");
+    }
+    Ok(())
+}
+
+fn snapshot_conflict(group: &str, key: &str, first: &str, other: &str) -> String {
+    format!("conflicting gas snapshot [{group}][{key}] across networks: {first} and {other}")
 }
 
 fn write_group(
@@ -224,6 +227,6 @@ mod tests {
             fs::write(&path, r#"{"eth":"0","tempo":"2"}"#).unwrap();
             (&group, &tempo)
         }));
-        assert!(!snapshot_differences(dir.path(), groups).unwrap().is_empty());
+        assert!(check_gas_snapshots(dir.path(), groups).is_err());
     }
 }
