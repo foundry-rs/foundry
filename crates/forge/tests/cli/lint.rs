@@ -2750,6 +2750,12 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
         prj.update_config(|config| config.lint.ignore = vec![ignored.into()]);
         cmd.forge_fuse().args(["build", "examples", "-D", "notes"]).assert_success().stderr_eq("");
     }
+
+    std::os::unix::fs::symlink("examples", prj.root().join("suite")).unwrap();
+    prj.update_config(|config| config.lint.ignore = vec!["suite/**".into()]);
+    for dir in ["suite", "examples"] {
+        cmd.forge_fuse().args(["build", dir, "-D", "notes"]).assert_success().stderr_eq("");
+    }
 }
 
 // Symlinked sources are loaded under their canonical path and must still be linted.

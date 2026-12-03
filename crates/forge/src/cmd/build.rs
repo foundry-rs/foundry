@@ -194,11 +194,16 @@ impl BuildArgs {
                 })
                 .with_lint_specific(&config.lint.lint_specific);
 
-            // Expand ignore globs and canonicalize from the get go
-            let ignored = expand_globs(&config.root, config.lint.ignore.iter())?
-                .iter()
-                .flat_map(canonicalize_path)
-                .collect::<Vec<_>>();
+            // Directory builds can discover files through either spelling of an ignored symlink.
+            let mut ignored = Vec::new();
+            for path in expand_globs(&config.root, config.lint.ignore.iter())? {
+                if let Ok(resolved) = canonicalize_path(&path)
+                    && resolved != path
+                {
+                    ignored.push(resolved);
+                }
+                ignored.push(path);
+            }
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
