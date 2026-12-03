@@ -645,6 +645,15 @@ impl SymExpr {
                 (_, SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend)) if *minuend == left => {
                     subtrahend.clone()
                 }
+                // `a - (a / d) * d => a % d`, the inverse of the rule below. Both sides are `a`
+                // under SMT `bvudiv` and `bvurem` for a zero `d`, and a bare division only appears
+                // once `d != 0` is known, so concrete evaluation never sees a zero divisor.
+                (_, SymExprKind::BinOp(SymBinOp::Mul, x, y))
+                    if let Some((dividend, divisor)) = rounded_product_operands(x, y)
+                        && *dividend == left =>
+                {
+                    Self::binop(cx, SymBinOp::URem, left, divisor.clone())
+                }
                 // `a - a % d => (a / d) * d`.
                 (_, SymExprKind::BinOp(SymBinOp::URem, dividend, divisor)) if *dividend == left => {
                     let quotient = Self::binop(cx, SymBinOp::UDiv, left, divisor.clone());
@@ -708,6 +717,8 @@ impl SymExpr {
                     // `const / const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 / a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a / 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a / 1 => a`.
@@ -738,6 +749,8 @@ impl SymExpr {
                     // `const % const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 % a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a % 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a % 1 => 0`.
@@ -1143,7 +1156,7 @@ impl SymExpr {
         Self::from_kind(cx, SymExprKind::BinOp(op, left, right))
     }
 
-    pub(in crate::runtime::expr) fn ordered_commutative_operands(
+    pub(in crate::runtime) fn ordered_commutative_operands(
         left: Self,
         right: Self,
     ) -> (Self, Self) {

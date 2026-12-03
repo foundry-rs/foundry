@@ -10932,6 +10932,114 @@ Deployed contracts (chain 31337):
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 1);
 }
 
+/// An owner that resumes the saved transactions of a configurable account with its own key, as a
+/// `--tempo.owner` or a wallet, approves them with it, instead of signing each digest and passing
+/// it with `--tempo.owner-signature`.
+#[forgetest_init]
+async fn tempo_t14_script_resume_approves_with_local_owner_keys(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    let script = prj.add_script(
+        "CaLocalOwner.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+import {Counter} from "../src/Counter.sol";
+
+contract CaLocalOwnerScript is Script {
+    function run() external {
+        vm.startBroadcast();
+        new Counter();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let (account, config, keys) = crate::utils::tempo_two_of_three_account();
+    let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS;
+    api.anvil_deal_tip20(account, fee_token, U256::from(1_000_000_000_000u64)).await.unwrap();
+    let (account_arg, fee_token) = (account.to_string(), fee_token.to_string());
+    let owner = format!("private-key://{}", keys[1]);
+    for (nonce, local_owner) in
+        [["--tempo.owner", owner.as_str()], ["--private-key", &keys[1]]].into_iter().enumerate()
+    {
+        // One local owner does not reach the threshold, so the transaction is saved.
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            rpc.as_str(),
+            "--sender",
+            &account_arg,
+            "--broadcast",
+            "--network",
+            "tempo",
+            "--tempo.fee-token",
+            &fee_token,
+            "--tempo.config",
+            &config,
+            "--private-key",
+            &keys[0],
+        ]);
+        cmd.assert_success();
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64);
+
+        // The second owner resumes on its own machine with its key.
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            rpc.as_str(),
+            "--resume",
+            "--network",
+            "tempo",
+        ]);
+        cmd.args(local_owner).assert_success();
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64 + 1);
+    }
+
+    // Signatures that complete the approvals are applied before the local owner keys, which are
+    // not opened then: here `--tempo.owner` names an unset environment variable.
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--sender",
+        &account_arg,
+        "--broadcast",
+        "--network",
+        "tempo",
+        "--tempo.fee-token",
+        &fee_token,
+        "--tempo.config",
+        &config,
+        "--private-key",
+        &keys[0],
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let digest = sequence["awaiting_owners"][0]["digest"].as_str().unwrap().to_string();
+    let approval = cmd
+        .cast_fuse()
+        .args(["wallet", "sign", "--no-hash", &digest, "--private-key", &keys[1]])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--resume",
+        "--network",
+        "tempo",
+        "--tempo.owner-signature",
+        &approval,
+        "--tempo.owner",
+        "env://CA_UNSET_OWNER_KEY",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), 3);
+}
+
 /// `--resume` runs the script again when the owner keys that the wallet options provide do not
 /// reach a configurable account's threshold, so that the script can provide the others, here with
 /// `vm.rememberKey`.
@@ -11308,8 +11416,10 @@ contract CaOfflineScript is Script {
              (`--p256 --private-key <KEY>` for a raw P-256 owner), or with a passkey: a WebAuthn \
              assertion whose challenge is the digest, saved as JSON with the credential's public \
              key. Then send the transactions by running the same command with `--resume` instead \
-             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. \
-             Approvals are kept once given, so they can be collected over several runs.\n",
+             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
+             owner can also resume with their own key, given with `--tempo.owner`, \
+             `--private-key` or a keystore, which approves the transactions directly. Approvals \
+             are kept once given, so they can be collected over several runs.\n",
             missing[0], missing[1]
         )
     };

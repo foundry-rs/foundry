@@ -1,4 +1,4 @@
-use crate::cmd::{confirm_continue, rpc_provider};
+use crate::cmd::confirm_continue;
 use alloy_chains::Chain;
 use alloy_dyn_abi::TypedData;
 use alloy_primitives::{Address, B256, Bytes, U256, eip191_hash_message, hex};
@@ -14,7 +14,7 @@ use eyre::{Context, Result};
 use foundry_cli::{
     json::{print_json_success, print_scalar},
     opts::{ChainValueParser, RpcOpts},
-    utils::parse_json,
+    utils::{LoadConfig, get_chain, get_provider, parse_json},
 };
 use foundry_common::{
     errors::FsPathError,
@@ -765,11 +765,9 @@ impl WalletSubcommands {
                 }
             }
             Self::SignAuth { rpc, nonce, chain, force, wallet, address, self_broadcast } => {
-                let provider = rpc_provider(&rpc)?;
-                let chain_id = match chain {
-                    Some(chain) => chain.id(),
-                    None => provider.get_chain_id().await?,
-                };
+                let config = rpc.load_config()?;
+                let provider = get_provider(&config)?;
+                let chain_id = get_chain(chain.or(config.chain), &provider).await?.id();
                 if chain_id == 0 && !force {
                     sh_warn!(
                         "Chain ID 0 creates an EIP-7702 authorization that is valid on every chain."
