@@ -485,7 +485,12 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_setNonce`
     pub async fn anvil_set_nonce(&self, address: Address, nonce: U256) -> Result<()> {
         node_info!("anvil_setNonce");
+        let _mining = self.backend.lock_mining().await;
         self.backend.set_nonce(address, nonce).await?;
+        // Queued transactions waiting on the previous nonce can now be mined.
+        if let Some(prev_nonce) = nonce.saturating_to::<u64>().checked_sub(1) {
+            self.pool.prune_markers(self.backend.best_number(), [to_marker(prev_nonce, address)]);
+        }
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
         Ok(())

@@ -171,6 +171,31 @@ async fn mines_successor_after_nonce_fast_forward() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mines_queued_after_nonce_fills_gap() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let sender = accounts[0].address();
+
+    let tx = TransactionRequest::default()
+        .with_to(accounts[1].address())
+        .with_from(sender)
+        .with_nonce(5)
+        .with_gas_limit(21_000);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 1));
+
+    api.anvil_set_nonce(sender, U256::from(5)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status());
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn can_debug_clear_txpool() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
