@@ -12196,7 +12196,7 @@ contract SymbolicSignedPnl {
 // Curve's VotingEscrow takes a lock's bias as the checked `int128` product `slope * (end - now)`.
 // A sign extension of a value that already fits `int128` is that value, so the bias of a positive
 // lock is non-negative, but not for any amount. Narrowing a value above `int128.max`, at
-// `2**127`, or far below `int128.min` still changes it.
+// `2**127`, one below `int128.min`, or far below it still changes it.
 #[forgetest_init]
 fn symbolic_proves_sign_extension_of_fitting_value(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_sign_extension_of_fitting_value");
@@ -12231,6 +12231,14 @@ contract SymbolicSignExtension {
         assert(int128(int256(value)) > 0);
     }
 
+    function checkNarrowedBelowMin(uint8 offset) public pure {
+        int256 value;
+        unchecked {
+            value = int256(uint256(offset)) - 2 ** 127 - 1;
+        }
+        assert(int128(value) < 0);
+    }
+
     function checkNarrowedFarNegative(uint8 offset) public pure {
         int256 value;
         unchecked {
@@ -12260,6 +12268,7 @@ contract SymbolicSignExtension {
             "checkLockBiasOfAnyAmount(int128,uint64,uint64)",
             "checkNarrowedAboveInt128(uint256)",
             "checkNarrowedAtBoundary(uint256)",
+            "checkNarrowedBelowMin(uint8)",
             "checkNarrowedFarNegative(uint8)",
         ] {
             let result = json_test_result(&output, signature);
