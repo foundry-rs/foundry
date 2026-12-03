@@ -3342,8 +3342,15 @@ impl SymbolicWorld {
             if address_stored || source_stored {
                 // Reads of a slot `vm.store` wrote keep their own symbols, as before the first
                 // reads, unless links of reverted code tied them to reads that no longer apply.
-                // Forge draws no value for such a read, so it seeds no replay value either.
-                if self.reverted_linked_symbols.contains(&symbol)
+                // Forge draws no value for such a read, so it seeds no replay value either. A key
+                // term the path fixes reads its own symbol, which a copy read may have linked to
+                // the slot's first value, so an unsaved first value counts too.
+                let first_unsaved = self
+                    .concrete_slot_symbols
+                    .get(&(symbol_address, slot))
+                    .is_some_and(|first| self.unsaved_first_symbols.contains(first));
+                if first_unsaved
+                    || self.reverted_linked_symbols.contains(&symbol)
                     || self.unsaved_first_symbols.contains(&symbol)
                 {
                     symbol = symbolic_storage_symbol(cx, symbol_address, key, true);

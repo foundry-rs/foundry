@@ -841,7 +841,7 @@ Ran 9 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSaves
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadAfterRevertedStore(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertToState(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStore(address) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStoreAtFixedKey(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLoadBeforeRevertedStoreAtFixedKey(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadFirstBeforeRevertedStore(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLoadOfWordsBeforeRevertedStore(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadOtherSlot(address) ([METRICS])
@@ -885,7 +885,8 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 // value, which saves nothing either, so a copy read still writes the source. Under isolation, a
 // copy slot an earlier call wrote to zero is cold again, so a copy read draws and writes the
 // source. Reads of a copy or its source at a key the path does not fix are incomplete, since the
-// world does not record whether they draw.
+// world does not record whether they draw. A copy read through a key the path fixes to the slot
+// saves nothing either.
 #[forgetest_init]
 fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_copy_read_saves_no_drawn_source_slot");
@@ -1057,6 +1058,30 @@ contract SymbolicCopyReads {
         assert(seen == words.readWord(5));
     }
 
+    function checkCopyReadAtFixedKeyBeforeRevertedStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(5);
+        copy.readWord(key);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(key));
+    }
+
+    function checkCopyLoadAtFixedKeyBeforeRevertedStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(5);
+        vm.load(address(copy), bytes32(key));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(key));
+    }
+
+    function checkCopyReadAfterFixedKeyRevertedRead(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(key);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
     function checkCopyReadAfterRevertedShadowedRead() public {
         try this.shadowedReadRevert() {} catch {}
         uint256 copied = copy.readWord(5);
@@ -1148,15 +1173,18 @@ contract SymbolicCopyReadsHook {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 15 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
+Ran 18 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadAtFixedKeyBeforeRevertedStore(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadBeforeRevertedStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterCopyStoreAtOtherSlot(uint256) ([METRICS])
 [PASS] checkCopyReadAfterCopyZeroWrite() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterFixedKeyRevertedRead(uint256) ([METRICS])
 [PASS] checkCopyReadAfterRevertedShadowedRead() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterRevertedStore() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic key reads of copied arbitrary storage] checkCopyReadAfterRevertedSymbolicKeyRead(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterShadowedSourceRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic warmth of copied arbitrary storage] checkCopyReadAfterWarmSourceRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAtFixedKeyBeforeRevertedStore(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadBeforeRevertedStore() ([METRICS])
 [PASS] checkCopyReadFirstWritesSource() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOtherSlot() ([METRICS])
@@ -1164,7 +1192,7 @@ Ran 15 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyValueBeforeRevertedStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoCopyRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkOtherCopyReadAfterRevertedCopyStore(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 11 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 14 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
