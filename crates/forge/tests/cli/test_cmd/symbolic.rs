@@ -15399,7 +15399,12 @@ contract SymbolicLaterVestingClaim {
 // the next period. A period that ends at most `duration` after now leaves at most
 // `duration * rewardRate`, without timing out. A period one second longer, a period measured from
 // another start, a bound on another finish, and a wrapped remaining time all fail, with or without
-// the rate.
+// the rate. An EIP-1559 base fee with elasticity 2 grows by
+// `baseFee * (gasUsed - target) / target / 8` before the 1 wei minimum `max(delta, 1)` applies, and
+// that raw delta is at most `baseFee / 8` once `gasUsed <= 2 * target`: the excess is at most the
+// target, and shifting both sides right by three keeps their order, also without the solver. Gas
+// above twice the target fails, and so do an excess over another floor, a doubled other value, a
+// quadrupled target, and quotients shifted by different amounts.
 #[forgetest_init]
 fn symbolic_proves_reward_period_leftover(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_reward_period_leftover");
@@ -15468,6 +15473,38 @@ contract SymbolicRewardPeriodLeftover {
         }
         assert(remaining * rate <= uint256(duration) * rate);
     }
+
+    function checkBaseFeeStep(uint128 baseFee, uint64 gasUsed, uint64 target) public pure {
+        require(target != 0 && gasUsed > target && gasUsed <= 2 * uint256(target));
+        uint256 delta = uint256(baseFee) * (gasUsed - target) / target / 8;
+        assert(baseFee + delta <= uint256(baseFee) + baseFee / 8);
+    }
+
+    function checkAboveElasticity(uint128 baseFee, uint64 gasUsed, uint64 target) public pure {
+        require(target != 0 && gasUsed > target && gasUsed <= 2 * uint256(target) + 1);
+        uint256 delta = uint256(baseFee) * (gasUsed - target) / target / 8;
+        assert(baseFee + delta <= uint256(baseFee) + baseFee / 8);
+    }
+
+    function checkOtherFloor(uint64 gasUsed, uint64 target, uint64 floor) public pure {
+        require(gasUsed <= 2 * uint256(target) && floor <= gasUsed);
+        assert(gasUsed - floor <= target);
+    }
+
+    function checkOtherDoubled(uint64 gasUsed, uint64 target, uint64 other) public pure {
+        require(gasUsed <= 2 * uint256(other) && target <= gasUsed);
+        assert(gasUsed - target <= target);
+    }
+
+    function checkQuadrupledTarget(uint64 gasUsed, uint64 target) public pure {
+        require(gasUsed <= 4 * uint256(target) && target <= gasUsed);
+        assert(gasUsed - target <= target);
+    }
+
+    function checkMixedShifts(uint64 x, uint64 y) public pure {
+        require(x <= y);
+        assert(x / 2 <= y / 8);
+    }
 }
 "#,
     );
@@ -15488,12 +15525,23 @@ contract SymbolicRewardPeriodLeftover {
             .clone();
         let result = json_test_result(&output, "checkLeftover(uint64,uint64,uint128,uint64)");
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        let result = json_test_result(&output, "checkBaseFeeStep(uint128,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
         for signature in [
             "checkLongerPeriod(uint64,uint64,uint128,uint64)",
             "checkOtherStart(uint64,uint64,uint64,uint128,uint64)",
             "checkOtherFinish(uint64,uint64,uint64,uint128,uint64)",
             "checkWrappedRemaining(uint64,uint64,uint128,uint64)",
             "checkWrappedTime(uint64,uint64,uint64)",
+            "checkAboveElasticity(uint128,uint64,uint64)",
+            "checkOtherFloor(uint64,uint64,uint64)",
+            "checkOtherDoubled(uint64,uint64,uint64)",
+            "checkQuadrupledTarget(uint64,uint64)",
+            "checkMixedShifts(uint64,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(

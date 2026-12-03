@@ -93,7 +93,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use yansi::Paint;
 
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
@@ -106,6 +105,7 @@ use foundry_evm::core::evm::OpEvmNetwork;
 
 mod evm_profile_server;
 mod filter;
+mod gas_snapshots;
 mod summary;
 use filter::RerunFailures;
 use summary::{TestSummaryReport, format_invariant_metrics_table};
@@ -2108,6 +2108,7 @@ impl TestArgs {
                     merge_outcomes(&mut outcome, pass_outcome);
                 }
                 if is_multi_pass {
+                    self.check_and_write_gas_snapshots(&config_for_mutation, &filter, &outcome)?;
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
                 }
@@ -2595,6 +2596,8 @@ impl TestArgs {
             runner.decode_internal = InternalTraceMode::Full;
         }
 
+        let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
+
         // Run tests in a non-streaming fashion and collect results for serialization.
         let serialize_json =
             self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
@@ -2622,25 +2625,16 @@ impl TestArgs {
             };
             sh_println!("{rendered}")?;
 
-            let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
-            for result in results.values().flat_map(|suite| suite.test_results.values()) {
-                for (group, new_snapshots) in &result.gas_snapshots {
-                    gas_snapshots
-                        .entry(group.clone())
-                        .or_default()
-                        .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-            }
-            if !gas_snapshots.is_empty() {
-                self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
-            }
-
-            return Ok(TestOutcome::new(
+            let outcome = TestOutcome::new(
                 Some(runner.known_contracts),
                 results,
                 self.allow_failure,
                 fuzz_seed,
-            ));
+            );
+            if !is_multi_pass {
+                self.check_and_write_gas_snapshots(&config, filter, &outcome)?;
+            }
+            return Ok(outcome);
         }
 
         let remote_chain = runner
@@ -2652,10 +2646,6 @@ impl TestArgs {
         let known_contracts = runner.known_contracts.clone();
         let libraries = runner.libraries.clone();
 
-        // Capture multi-pass state before moving `runner` into the spawn task.
-        // In multi-pass mode the per-pass summary is suppressed; the merged summary is
-        // printed once by the caller after all passes complete.
-        let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
         let resolved_hardfork = runner.tcfg.hardfork;
         let networks = runner.tcfg.evm_opts.networks;
         let extra_cheatcode_addresses = runner.tcfg.executor_builder.extra_cheatcode_addresses();
@@ -2708,8 +2698,6 @@ impl TestArgs {
                 extra_cheatcode_addresses.iter().copied(),
             )
         });
-
-        let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
 
         let mut outcome = TestOutcome::empty(None, self.allow_failure);
         outcome.fuzz_seed = fuzz_seed;
@@ -2908,14 +2896,6 @@ impl TestArgs {
                 }
                 // Clear memory.
                 result.gas_report_traces = Default::default();
-
-                // Collect and merge gas snapshots.
-                for (group, new_snapshots) in &result.gas_snapshots {
-                    gas_snapshots
-                        .entry(group.clone())
-                        .or_default()
-                        .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
             }
 
             // Print suite summary.
@@ -2932,9 +2912,8 @@ impl TestArgs {
             }
         }
 
-        // Check and write snapshots once all suites are in, since a group can span several suites.
-        if !gas_snapshots.is_empty() {
-            self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
+        if !is_multi_pass {
+            self.check_and_write_gas_snapshots(&config, filter, &outcome)?;
         }
 
         let regressions =
@@ -2994,66 +2973,6 @@ impl TestArgs {
         }
 
         Ok(outcome)
-    }
-
-    /// Compares the collected gas snapshots against the ones on disk and writes them back,
-    /// depending on `--gas-snapshot-check` / `--gas-snapshot-emit` and their config defaults.
-    ///
-    /// The CLI flags override the config and environment, so `--gas-snapshot-check=false` disables
-    /// a check enabled in the config. Exits with code 1 if differences are found.
-    fn check_and_write_gas_snapshots(
-        &self,
-        config: &Config,
-        gas_snapshots: &BTreeMap<String, BTreeMap<String, String>>,
-    ) -> Result<()> {
-        if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
-            let mut differences_found = false;
-            for (group, snapshots) in gas_snapshots {
-                let path = config.snapshots.join(format!("{group}.json"));
-                // If the snapshot file doesn't exist, we can't compare so we skip.
-                if !path.exists() {
-                    continue;
-                }
-                let previous_snapshots: BTreeMap<String, String> = fs::read_json_file(&path)?;
-                let diff = snapshots
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        previous_snapshots
-                            .get(k)
-                            .filter(|previous| *previous != v)
-                            .map(|p| (k, p, v))
-                    })
-                    .collect::<Vec<_>>();
-                if diff.is_empty() {
-                    continue;
-                }
-                let _ = sh_eprintln!(
-                    "{}",
-                    format!("\n[{group}] Failed to match snapshots:").red().bold()
-                );
-                for (key, previous_snapshot, snapshot) in diff {
-                    let _ = sh_eprintln!(
-                        "{}",
-                        format!("- [{key}] {previous_snapshot} → {snapshot}").red()
-                    );
-                }
-                differences_found = true;
-            }
-            if differences_found {
-                sh_eprintln!()?;
-                bail!("Snapshots differ from previous run");
-            }
-        }
-
-        if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
-            for (group, snapshots) in gas_snapshots {
-                // Groups may be nested, such as `core/Pool`.
-                let path = config.snapshots.join(format!("{group}.json"));
-                fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-                fs::write_pretty_json_file(&path, &snapshots)?;
-            }
-        }
-        Ok(())
     }
 
     /// Returns the flattened [`FilterArgs`] arguments merged with [`Config`].
