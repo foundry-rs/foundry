@@ -16102,9 +16102,9 @@ contract SymbolicSplitSpan {
 // Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
 // multiplier capped at `lock_max_multiplier`, so the weight is at most `liquidity * 3`, also with
 // the multiplier from its linear lock-time formula and with the default cap of `2e18`, whose
-// `liquidity * 2` is a shift, without the solver. A multiplier above the cap
-// fails, and so do a strict bound, which zero liquidity breaks, a weight of other liquidity, and a
-// cap `x * c` that wraps. The guard comparing the two must not prove itself.
+// `liquidity * 2` is a shift, without the solver. A multiplier above the cap fails, and so do a
+// strict bound, which zero liquidity breaks, a weight of other liquidity, and a cap `x * c` that
+// wraps. The guard comparing the two must not prove itself, also with a shifted cap.
 #[forgetest_init]
 fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_capped_multiple");
@@ -16184,6 +16184,18 @@ contract SymbolicCappedMultiple {
         }
     }
 
+    function checkShiftGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 2 + 1) * 3;
+            require(w <= 6);
+            require(x <= a);
+            require(b <= 10);
+            require(a < b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+
     function checkInclusiveGuard(uint256 x, uint8 w) public pure {
         unchecked {
             uint256 a = x * w;
@@ -16222,7 +16234,11 @@ contract SymbolicCappedMultiple {
                 "{signature} optimized={optimized}: {result}"
             );
         }
-        for signature in ["checkGuard(uint256,uint8)", "checkInclusiveGuard(uint256,uint8)"] {
+        for signature in [
+            "checkGuard(uint256,uint8)",
+            "checkShiftGuard(uint256,uint8)",
+            "checkInclusiveGuard(uint256,uint8)",
+        ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
                 result["symbolic"]["status"], "pass",

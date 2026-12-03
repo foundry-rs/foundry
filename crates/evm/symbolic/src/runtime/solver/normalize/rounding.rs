@@ -825,8 +825,8 @@ impl ConstraintContext {
             && (self
                 .interval_cached(x, intervals, remaining)
                 .is_some_and(|x| x.max.checked_mul(c).is_some())
-                || matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, x, c)
-                    if self.mul_cannot_overflow_256_cached(x, c, intervals, remaining)))
+                || matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, base, factor)
+                    if self.mul_cannot_overflow_256_cached(base, factor, intervals, remaining)))
     }
 
     /// Returns `(x, m, c, c * k)` when `small` is `x * m` and `bound` is `x * c` for constants `c`
