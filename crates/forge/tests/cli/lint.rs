@@ -2751,10 +2751,17 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
         cmd.forge_fuse().args(["build", "examples", "-D", "notes"]).assert_success().stderr_eq("");
     }
 
+    prj.create_file(
+        "shared/Nested.sol",
+        "pragma solidity ^0.8.0; contract Nested { uint256 public Bad_Name; }",
+    );
+    std::os::unix::fs::symlink("../shared", prj.root().join("examples/nested")).unwrap();
     std::os::unix::fs::symlink("examples", prj.root().join("suite")).unwrap();
-    prj.update_config(|config| config.lint.ignore = vec!["suite/**".into()]);
-    for dir in ["suite", "examples"] {
-        cmd.forge_fuse().args(["build", dir, "-D", "notes"]).assert_success().stderr_eq("");
+    for ignored in ["suite/**", "examples/**"] {
+        prj.update_config(|config| config.lint.ignore = vec![ignored.into()]);
+        for dir in ["suite", "examples"] {
+            cmd.forge_fuse().args(["build", dir, "-D", "notes"]).assert_success().stderr_eq("");
+        }
     }
 }
 

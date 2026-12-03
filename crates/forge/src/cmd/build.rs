@@ -36,7 +36,10 @@ use solar::{
     sema::Compiler,
 };
 use soldeer_core::install::DependencyStatus;
-use std::{fmt::Write, path::PathBuf};
+use std::{
+    fmt::Write,
+    path::{Path, PathBuf},
+};
 
 foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 
@@ -220,8 +223,7 @@ impl BuildArgs {
                     let path = curr_dir.join(&file);
                     if !ignored.is_empty()
                         && !selected_paths.contains(&file)
-                        && (is_ignored_path(&path, &ignored, &curr_dir)
-                            || is_ignored_path(&canonicalize_path(&path)?, &ignored, &curr_dir))
+                        && is_ignored_build_entry(&path, &ignored, &curr_dir)?
                     {
                         continue;
                     }
@@ -338,6 +340,24 @@ impl BuildArgs {
         }
         Err(eyre::eyre!(message))
     }
+}
+
+/// A directory entry can pass through an ignored directory before a symlink leads outside it.
+fn is_ignored_build_entry(path: &Path, ignored: &[PathBuf], curr_dir: &Path) -> Result<bool> {
+    if is_ignored_path(path, ignored, curr_dir) {
+        return Ok(true);
+    }
+    for entry in path.ancestors() {
+        let resolved = canonicalize_path(entry)?;
+        if is_ignored_path(&resolved, ignored, curr_dir) {
+            return Ok(true);
+        }
+        // A canonical prefix has no aliases left. A trailing `..` leaves its lexical parent.
+        if resolved == entry || entry.ends_with("..") {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 fn contract_size_limits(config: &Config) -> ContractSizeLimits {
