@@ -108,7 +108,6 @@ mod filter;
 mod gas_snapshots;
 mod summary;
 use filter::RerunFailures;
-use gas_snapshots::GasSnapshots;
 use summary::{TestSummaryReport, format_invariant_metrics_table};
 
 pub use filter::{FilterArgs, ProjectPathsAwareFilter, RerunFailure};
@@ -2100,19 +2099,22 @@ impl TestArgs {
                     )
                     .await?;
                 let libraries = runner.libraries.clone();
-                let (mut outcome, gas_snapshots) = self
+                let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
-                let mut snapshot_passes = vec![gas_snapshots];
+                let mut other_outcomes = Vec::new();
                 for pass in override_passes {
-                    let (pass_outcome, pass_snapshots) =
+                    let pass_outcome =
                         self.run_network_pass(pass, output, &mut filter, execution.clone()).await?;
-                    merge_outcomes(&mut outcome, pass_outcome);
-                    snapshot_passes.push(pass_snapshots);
+                    other_outcomes.push(pass_outcome);
                 }
-                // Every pass must check against the original files before replacing a shared group.
-                self.write_gas_snapshots(&config_for_mutation, &filter, &outcome, snapshot_passes)?;
                 if is_multi_pass {
+                    self.check_and_write_gas_snapshots(
+                        &config_for_mutation, &filter, &outcome, &other_outcomes,
+                    )?;
+                    for pass_outcome in other_outcomes {
+                        merge_outcomes(&mut outcome, pass_outcome);
+                    }
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
                 }
@@ -2387,7 +2389,7 @@ impl TestArgs {
         output: &ProjectCompileOutput,
         filter: &mut ProjectPathsAwareFilter,
         execution: TestExecutionOptions,
-    ) -> Result<(TestOutcome, GasSnapshots)> {
+    ) -> Result<TestOutcome> {
         let NetworkPass { config, evm_opts, multi_network } = pass;
         let execution = TestExecutionOptions { multi_network, ..execution };
         let verbosity = evm_opts.verbosity;
@@ -2452,7 +2454,7 @@ impl TestArgs {
         verbosity: u8,
         filter: &mut ProjectPathsAwareFilter,
         output: &ProjectCompileOutput,
-    ) -> Result<(TestOutcome, GasSnapshots)> {
+    ) -> Result<TestOutcome> {
         let fuzz_seed = config.fuzz.seed;
 
         trace!(target: "forge::test", "running all tests");
@@ -2524,10 +2526,7 @@ impl TestArgs {
             {
                 sh_println!("{}", serde_json::to_string(&BTreeMap::<String, SuiteResult>::new())?)?;
             }
-            return Ok((
-                TestOutcome::empty(Some(runner.known_contracts.clone()), false),
-                GasSnapshots::new(),
-            ));
+            return Ok(TestOutcome::empty(Some(runner.known_contracts.clone()), false));
         }
 
         let debug_selection_term = Term::stderr();
@@ -2638,8 +2637,10 @@ impl TestArgs {
                 self.allow_failure,
                 fuzz_seed,
             );
-            let snapshots = self.collect_gas_snapshots(&config, &outcome, is_multi_pass)?;
-            return Ok((outcome, snapshots));
+            if !is_multi_pass {
+                self.check_and_write_gas_snapshots(&config, filter, &outcome, &[])?;
+            }
+            return Ok(outcome);
         }
 
         let remote_chain = runner
@@ -2917,7 +2918,9 @@ impl TestArgs {
             }
         }
 
-        let snapshots = self.collect_gas_snapshots(&config, &outcome, is_multi_pass)?;
+        if !is_multi_pass {
+            self.check_and_write_gas_snapshots(&config, filter, &outcome, &[])?;
+        }
 
         let regressions =
             self.emit_symbolic_regressions(&config, &known_contracts, &mut outcome.results)?;
@@ -2975,7 +2978,7 @@ impl TestArgs {
             outcome.json_file_results = Some(results);
         }
 
-        Ok((outcome, snapshots))
+        Ok(outcome)
     }
 
     /// Returns the flattened [`FilterArgs`] arguments merged with [`Config`].

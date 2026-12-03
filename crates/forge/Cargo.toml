@@ -105,12 +105,11 @@ opener = "0.8"
 # soldeer
 soldeer-commands.workspace = true
 soldeer-core.workspace = true
-file-id = "0.2"
 quick-junit = "0.7.0"
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 alloy-rpc-types.workspace = true

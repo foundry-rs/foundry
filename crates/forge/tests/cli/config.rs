@@ -3281,283 +3281,56 @@ test = "test/integration"
 }
 
 #[forgetest]
-fn test_gas_snapshot_check_across_networks(prj: _, cmd: _) {
-    let source = r#"
-interface Vm {
-    function snapshotValue(string calldata group, string calldata name, uint256 value) external;
-}
-
-contract SnapshotTest {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function testEth() public {
-        vm.snapshotValue("Shared", "eth", 1);
-    }
-
-    /// forge-config: default.networks.network = "tempo"
-    function testTempo() public {
-        vm.snapshotValue("Shared", "tempo", 2);
-    }
-}
-"#;
-    prj.update_config(|config| config.snapshots = "artifacts/../snapshots".into());
-    prj.add_test("Snapshot.t.sol", source);
-    cmd.args(["test"]).assert_success();
-
-    let path = prj.root().join("snapshots/Shared.json");
-    let baseline = fs::read_to_string(&path).unwrap();
-    assert_data_eq!(
-        baseline.as_str(),
-        str![[r#"{
-  "eth": "1",
-  "tempo": "2"
-}"#]]
-    );
-
-    // A change in the first pass must also fail if the later pass records the old value.
-    for original in [r#""tempo", 2"#, r#""eth", 1"#] {
-        prj.add_test("Snapshot.t.sol", &source.replace(original, r#""tempo", 3"#));
-        for format in [None, Some("--json"), Some("--junit")] {
-            cmd.forge_fuse()
-                .args(["test", "--gas-snapshot-check=true"])
-                .args(format)
-                .assert_failure()
-                .stderr_eq(str![[r#"
-
-[Shared] Failed to match snapshots:
-- [tempo] 2 → 3
-
-Error: Snapshots differ from previous run
-
-"#]]);
-            assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-        }
-    }
-
-    // Both passes record the same new key before a baseline exists.
-    fs::remove_file(&path).unwrap();
-    let shared_key = source.replace(r#""eth", 1"#, r#""tempo", 1"#);
-    prj.add_test("Snapshot.t.sol", &shared_key);
-    cmd.forge_fuse()
-        .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
-        .assert_success();
-    assert!(!path.exists());
-
-    // A later spelling in the Tempo pass must not hide its first value from Ethereum.
-    let two_spellings = shared_key.replace(
-        r#"vm.snapshotValue("Shared", "tempo", 2);"#,
-        r#"vm.snapshotValue("Shared", "tempo", 2); vm.snapshotValue("shared", "tempo", 1);"#,
-    );
-    for source in [&shared_key, &two_spellings] {
-        prj.add_test("Snapshot.t.sol", source);
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(
-            str![[r#"
-Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
-
-"#]],
-        );
-        assert!(!path.exists());
-    }
-
-    prj.add_test("Snapshot.t.sol", &shared_key.replace(r#""tempo", 2"#, r#""tempo", 1"#));
-    cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
-
-    fs::remove_file(&path).unwrap();
-
-    // Links can make unrelated spellings share the same destination.
-    let dir = path.parent().unwrap();
-    fs::write(dir.join("Pool.json"), "{}").unwrap();
-    fs::hard_link(dir.join("Pool.json"), dir.join("Linked.json")).unwrap();
-    #[cfg(unix)]
-    {
-        fs::create_dir(dir.join("core")).unwrap();
-        symlink("core", dir.join("alias")).unwrap();
-        symlink("../new/Initial.json", dir.join("core/Current.json")).unwrap();
-        symlink("new", dir.join("stable")).unwrap();
-        symlink("../stable", dir.join("core/latest")).unwrap();
-        for (first, second) in [
-            ("core/Current", "new/Initial"),
-            ("new/Initial", "stable/Initial"),
-            ("stable/Initial", "new/Initial"),
-            ("core/latest/Initial", "new/Initial"),
-            ("core/Current", "core/latest/Initial"),
-        ] {
-            let different_keys = source.replacen("Shared", first, 1).replace("Shared", second);
-            prj.add_test("Snapshot.t.sol", &different_keys.replace(r#""eth", 1"#, r#""tempo", 1"#));
-            cmd.forge_fuse()
-                .args(["test", "--gas-snapshot-check=true"])
-                .assert_failure()
-                .stderr_eq(format!(
-                    "Error: conflicting gas snapshot [{first}][tempo] across networks: 1 and 2\n"
-                ));
-            assert!(!dir.join("new").exists());
-
-            prj.add_test("Snapshot.t.sol", &different_keys);
-            cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
-            assert_eq!(fs::read_to_string(dir.join("new/Initial.json")).unwrap(), baseline);
-            fs::remove_dir_all(dir.join("new")).unwrap();
-        }
-
-        let external = prj.root().join("external-snapshots");
-        symlink(&external, dir.join("external")).unwrap();
-        prj.add_test("Snapshot.t.sol", &source.replace("Shared", "external/Pool"));
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_failure();
-        assert!(!external.exists());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Inherited ACLs can restrict probe creation or cleanup while allowing the snapshot write.
-        for (permission, name) in [
-            ("list", "Shared"),
-            ("add_file", "Shared"),
-            ("add_subdirectory", "nested/Shared"),
-            ("delete_child", "Shared"),
-            ("delete", "Shared"),
-        ] {
-            let dropbox = dir.join(permission);
-            fs::create_dir(&dropbox).unwrap();
-            let acl = format!("everyone deny {permission},directory_inherit,only_inherit");
-            assert!(
-                std::process::Command::new("chmod")
-                    .args(["+a", &acl])
-                    .arg(&dropbox)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            let group = format!("{permission}/{name}");
-            prj.add_test("Snapshot.t.sol", &source.replace("Shared", &group));
-            cmd.forge_fuse().arg("test").assert_success();
-            assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
-            assert_eq!(fs::read_dir(&dropbox).unwrap().count(), 1);
-        }
-
-        // Leave enough room for the snapshot itself at PATH_MAX, including its terminator.
-        let mut parent = dir.to_path_buf();
-        while 1023 - parent.as_os_str().len() > 255 {
-            parent.push("p".repeat(200));
-        }
-        let group = parent.join("g".repeat(1023 - parent.as_os_str().len() - "/.json".len()));
-        let group = group.strip_prefix(dir).unwrap().to_str().unwrap();
-        prj.add_test("Snapshot.t.sol", &source.replace("Shared", group));
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
-        assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
-
-        // A link's short target fits here even when a four-character probe name would not.
-        let target = dir.join(group).join("p/x");
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        symlink(target.strip_prefix(dir).unwrap(), dir.join("Alias.json")).unwrap();
-        prj.add_test("Snapshot.t.sol", &source.replace("Shared", "Alias"));
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
-        assert_eq!(fs::read_to_string(target).unwrap(), baseline);
-    }
-    // Flat groups only need permission to create files, including on their first write.
-    #[cfg(target_os = "macos")]
-    assert!(
-        std::process::Command::new("chmod")
-            .args(["+a", "everyone deny add_subdirectory"])
-            .arg(dir)
-            .status()
-            .unwrap()
-            .success()
-    );
-    #[cfg(target_os = "macos")]
-    {
-        // With the JSON extension, this filename reaches NAME_MAX.
-        let group = "g".repeat(250);
-        prj.add_test("Snapshot.t.sol", &source.replace("Shared", &group));
-        cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
-        assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
-    }
-    for (first, second) in [
-        ("Eth", "Tempo"),
-        ("Shared", "shared"),
-        ("Café", "Cafe\u{301}"),
-        // HFS+ ignores the zero-width non-joiner when comparing filenames.
-        ("Gas", "Gas\u{200c}"),
-        ("Pool", "Linked"),
-        #[cfg(unix)]
-        ("core/Pool", "alias/Pool"),
-    ] {
-        let path = dir.join(format!("{first}.json"));
-        let other_path = dir.join(format!("{second}.json"));
-        let previous = fs::read(&path).ok();
-        fs::write(&path, "{}").unwrap();
-        let shares_file = other_path.exists();
-        if previous.is_none() {
-            fs::remove_file(&path).unwrap();
-        }
-
-        let different_keys = source
-            .replace(r#""Shared", "eth""#, &format!(r#"unicode"{first}", "eth""#))
-            .replace(r#""Shared", "tempo""#, &format!(r#"unicode"{second}", "tempo""#));
-        prj.add_test("Snapshot.t.sol", &different_keys.replace(r#""eth", 1"#, r#""tempo", 1"#));
-        let run = cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]);
-        if shares_file {
-            run.assert_failure().stderr_eq(format!(
-                "Error: conflicting gas snapshot [{first}][tempo] across networks: 1 and 2\n"
-            ));
-            assert_eq!(fs::read(&path).ok(), previous);
-
-            prj.add_test("Snapshot.t.sol", &different_keys);
-            cmd.forge_fuse().args(["test", "--gas-snapshot-check=true"]).assert_success();
-            assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-        } else {
-            run.assert_success();
-            assert_data_eq!(
-                fs::read_to_string(&path).unwrap(),
-                str![[r#"{
-  "tempo": "1"
-}"#]]
-            );
-            assert_data_eq!(
-                fs::read_to_string(&other_path).unwrap(),
-                str![[r#"{
-  "tempo": "2"
-}"#]]
-            );
-        }
-    }
-}
-
-#[forgetest]
 fn test_gas_snapshot_across_networks(prj: _, cmd: _) {
+    prj.update_config(|config| config.snapshots = "missing/../snapshots".into());
     prj.insert_utils();
     prj.add_test(
         "Networks.t.sol",
         r#"
 import {Test} from "./utils/Test.sol";
 contract Networks is Test {
-    function testDefault() public { vm.snapshotValue("Core", "default", 1); }
+    function testDefault() public {
+        vm.snapshotValue("Core", "default", 1);
+        vm.snapshotValue("Core", "tempo", 1);
+    }
     /// forge-config: default.networks.network = "tempo"
     function testTempo() public { vm.snapshotValue("Core", "tempo", 2); }
 }
 "#,
     );
-    let baseline = r#"{"default":"0","tempo":"1","removed":"1"}"#;
+    let baseline = r#"{"default":"1","tempo":"2","removed":"1"}"#;
     let path = prj.create_file("snapshots/Core.json", baseline);
     cmd.args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![[r#"
 
 [Core] Failed to match snapshots:
-- [default] 0 → 1
-
-[Core] Failed to match snapshots:
-- [tempo] 1 → 2
+- [tempo] 2 → 1
 
 Error: Snapshots differ from previous run
 
 "#]]);
     assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-    cmd.forge_fuse().args(["test", "--match-test", "testTempo"]).assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--match-test", "testTempo", "--gas-snapshot-check=true"])
+        .assert_success();
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"default":"0","tempo":"2","removed":"1"})
+        json!({"default":"1","tempo":"2","removed":"1"})
     );
     cmd.forge_fuse().arg("test").assert_success();
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
         json!({"default":"1","tempo":"2"})
     );
+
+    fs::remove_file(&path).unwrap();
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true"])
+        .assert_failure()
+        .stderr_eq("Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2\n");
+    assert!(!path.exists());
 }
 
 #[forgetest]
