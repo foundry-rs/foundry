@@ -9327,6 +9327,69 @@ contract PresignedExpiringCreate is Script {{
     assert!(provider.get_code_at(sender.create(7)).await.unwrap().is_empty());
 }
 
+// Without `--tempo.nonce-key`, the CREATE address of a presigned lane transaction is not checked
+// against the provider nonce, which does not count the transfer sent before it until it is mined.
+#[forgetest_init]
+async fn tempo_presigned_lane_create_after_pending_transfer(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_blocktime(Some(Duration::from_secs(2)))).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x0",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                // No tip, so the node orders it after the transfer.
+                "maxPriorityFeePerGas": "0x0",
+                "calls": [{"to": null, "value": "0x0", "input": "0x6001600c60003960016000f300"}],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "PresignedLaneCreate.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract PresignedLaneCreate is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_code_at(sender.create(1)).await.unwrap(), bytes!("00"));
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
+}
+
 #[forgetest_init]
 async fn tempo_sponsored_resume_needs_no_credentials(prj: _, cmd: _) {
     let script = prj.add_script(

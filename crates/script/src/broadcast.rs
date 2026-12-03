@@ -263,12 +263,13 @@ where
         })
     }
 
-    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator or
-    /// a 2D nonce lane's nonce.
+    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator or,
+    /// with `lane` (`--tempo.nonce-key`), a 2D nonce lane's nonce.
     async fn validate_expiring_create_nonce(
         &self,
         provider: &RootProvider<N>,
         planned: &TransactionWithMetadata<N>,
+        lane: bool,
     ) -> Result<()> {
         if planned.tx().to().is_some() {
             return Ok(());
@@ -288,7 +289,9 @@ where
             )
             .nonce_key(),
         };
-        if nonce_key.is_some_and(|key| key == TEMPO_EXPIRING_NONCE_KEY || is_lane_nonce_key(key)) {
+        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY)
+            || (lane && nonce_key.is_some_and(is_lane_nonce_key))
+        {
             let sender = planned.tx().from().context("CREATE is missing its planned sender")?;
             let expected = match planned.tx() {
                 TransactionMaybeSigned::Signed { .. } => {
@@ -1487,6 +1490,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 kind.validate_expiring_create_nonce(
                                     &provider,
                                     &self.sequence.sequences()[i].transactions[*index],
+                                    lane,
                                 )
                                 .await?;
                                 let mut kind = kind
@@ -3306,7 +3310,8 @@ mod tests {
                     let provider = alloy_provider::ProviderBuilder::<_, _, TempoNetwork>::default()
                         .connect_mocked_client(asserter.clone());
                     asserter.push_success(&format!("{actual:#x}"));
-                    let result = kind.validate_expiring_create_nonce(&provider, planned).await;
+                    let result =
+                        kind.validate_expiring_create_nonce(&provider, planned, false).await;
                     if actual == 7 {
                         result.unwrap();
                     } else {
@@ -3328,6 +3333,7 @@ mod tests {
             .validate_expiring_create_nonce(
                 &provider,
                 &TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::new(request)),
+                false,
             )
             .await
             .unwrap();
