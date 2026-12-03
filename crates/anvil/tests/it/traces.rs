@@ -1973,6 +1973,25 @@ async fn test_debug_trace_replay_mismatch() {
             (-32000, mismatch(diverged.transaction_hash))
         );
     }
+
+    // Other tracers and whole-block replays execute the same transactions.
+    let call_tracer = GethDebugTracingOptions::default()
+        .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer));
+    let block = BlockId::from(second.block_number.unwrap());
+    for err in [
+        provider.debug_trace_transaction(second.transaction_hash, call_tracer).await.unwrap_err(),
+        provider.trace_replay_block_transactions(block).await.unwrap_err(),
+        provider
+            .raw_request::<_, BlockOpcodeGas>("trace_blockOpcodeGas".into(), (block,))
+            .await
+            .unwrap_err(),
+    ] {
+        let err = err.as_error_resp().unwrap();
+        assert_eq!(
+            (err.code, err.message.to_string()),
+            (-32000, mismatch(second.transaction_hash))
+        );
+    }
     assert_eq!(
         provider
             .debug_trace_block_by_number(alone.block_number.unwrap().into(), opts.clone())

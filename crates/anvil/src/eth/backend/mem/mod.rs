@@ -2343,14 +2343,27 @@ impl<N: Network> Backend<N> {
                 &pending,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
-            // Later transactions would replay on a state that was never mined.
-            let hash = *pending.hash();
-            let mined =
-                self.blockchain.storage.read().transactions.get(&hash).map(|mined| mined.info.exit);
-            if mined.is_some_and(|exit| exit.is_success() != executed.result.stop.is_success()) {
-                return Err(BlockchainError::ReplayMismatch(hash));
-            }
+            self.ensure_replay_matches_mined(*pending.hash(), &executed)?;
             commit_pending(cache_db, &executed.state);
+        }
+        Ok(())
+    }
+
+    /// Returns [`BlockchainError::ReplayMismatch`] if the replayed transaction's success differs
+    /// from its mined result.
+    ///
+    /// State the replay cannot see, such as a changed signature override, can change the outcome.
+    /// The replay then describes an execution that was never mined, and later transactions of the
+    /// block would replay on a state that was never mined.
+    fn ensure_replay_matches_mined(
+        &self,
+        hash: B256,
+        executed: &Executed,
+    ) -> Result<(), BlockchainError> {
+        let mined =
+            self.blockchain.storage.read().transactions.get(&hash).map(|mined| mined.info.exit);
+        if mined.is_some_and(|exit| exit.is_success() != executed.result.stop.is_success()) {
+            return Err(BlockchainError::ReplayMismatch(hash));
         }
         Ok(())
     }
@@ -4516,6 +4529,7 @@ impl<N: Network> Backend<N> {
                 &pending_tx,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
+            self.ensure_replay_matches_mined(tx_hash, &executed)?;
 
             // Build TraceResults from the inspector and execution result
             let full_trace = parity_trace_results(
@@ -4576,6 +4590,7 @@ impl<N: Network> Backend<N> {
                 &target_tx,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
+            self.ensure_replay_matches_mined(hash, &executed)?;
             let prepared = PreparedTx::pending(&target_tx);
 
             Ok(f(executed, &cache_db, inspector, prepared, evm_env))
@@ -8230,6 +8245,7 @@ where
                     &pending_tx,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
+                self.ensure_replay_matches_mined(tx_envelope.hash(), &executed)?;
 
                 transactions.push(TransactionOpcodeGas {
                     transaction_hash: tx_envelope.hash(),
@@ -8910,19 +8926,14 @@ where
         self.replay_tx_with_inspector(
             tx.info.transaction_hash,
             inspector,
-            |executed, _, inspector, _, _| {
-                // State the replay cannot see, such as a changed signature override, can change
-                // the outcome, so the replayed steps would not describe the mined transaction.
-                if executed.result.stop.is_success() != tx.info.exit.is_success() {
-                    return Err(BlockchainError::ReplayMismatch(tx.info.transaction_hash));
-                }
+            |_, _, inspector, _, _| {
                 let tracer = inspector.tracer.expect("the replay inspector traces");
-                Ok(tracer
+                tracer
                     .geth_builder()
                     .geth_traces(tx.info.gas_used, failed, return_value, config)
-                    .into())
+                    .into()
             },
-        )?
+        )
     }
 
     async fn mined_geth_trace_transaction(
