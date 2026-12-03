@@ -9851,28 +9851,33 @@ contract SymbolicWeightedAverage {
         assert((uint256(p) * u + uint256(q) * (k - w)) / k >= q);
     }
 
-    // The sum is checked, so only the products may wrap.
-    function checkFloorWrappingProduct(uint256 p, uint256 q, uint8 u, uint256 b) public pure {
-        require(u <= 2 && b <= p && b <= q);
+    // Values above `2**254` wrap with small factors, so the witness search finds the wrap. The
+    // sum is checked, so only the products may wrap.
+    function checkFloorWrappingProduct(uint8 x, uint8 y, uint8 u, uint8 k, uint8 b) public pure {
+        uint256 p = uint256(x) * (2 ** 254 + 1);
+        uint256 q = uint256(y) * (2 ** 254 + 1);
+        require(k != 0 && u <= k && b <= p && b <= q);
         uint256 first;
         uint256 second;
         unchecked {
             first = p * u;
-            second = q * (2 - u);
+            second = q * (k - u);
         }
-        assert((first + second) / 2 >= b);
+        assert((first + second) / k >= b);
     }
 
     // The products are checked, so only the sum may wrap.
-    function checkFloorWrappingSum(uint256 p, uint256 q, uint8 u, uint128 b) public pure {
-        require(u <= 2 && b <= p && b <= q);
+    function checkFloorWrappingSum(uint8 x, uint8 y, uint8 u, uint8 k, uint8 b) public pure {
+        uint256 p = uint256(x) * (2 ** 254 + 1);
+        uint256 q = uint256(y) * (2 ** 254 + 1);
+        require(k != 0 && u <= k && b <= p && b <= q);
         uint256 first = p * u;
-        uint256 second = q * (2 - u);
+        uint256 second = q * (k - u);
         uint256 total;
         unchecked {
             total = first + second;
         }
-        assert(total / 2 >= b);
+        assert(total / k >= b);
     }
 
     function checkFloorBelowOneEndpoint(uint128 p, uint128 q, uint8 u, uint8 k, uint128 b)
@@ -10279,8 +10284,8 @@ contract SymbolicWeightedAverage {
             "checkFloorOtherTotal(uint8,uint8,uint8,uint8,uint8)",
             "checkFloorShortComplement(uint8,uint8,uint8,uint8,uint8)",
             "checkFloorOtherPart(uint8,uint8,uint8,uint8,uint8)",
-            "checkFloorWrappingProduct(uint256,uint256,uint8,uint256)",
-            "checkFloorWrappingSum(uint256,uint256,uint8,uint128)",
+            "checkFloorWrappingProduct(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorWrappingSum(uint8,uint8,uint8,uint8,uint8)",
             "checkFloorBelowOneEndpoint(uint128,uint128,uint8,uint8,uint128)",
             "checkWeightedScaledWraps(uint128,uint128,uint64,uint256)",
             "checkWeightedZeroWhole(uint128,uint128,uint64,uint64,uint128)",
