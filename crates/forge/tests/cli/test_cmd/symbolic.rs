@@ -9873,7 +9873,17 @@ contract SymbolicRepeatedMiss {
 // one stays at least its end, but not strictly, not past `t1` or another deadline, not before `t0`,
 // and not over a span from another start. A remainder `x % (s + 1)` stays at most `s`, but not
 // strictly, so a value folded into a range, `a + x % (b - a + 1)`, stays at most `b` once `a <= b`,
-// but not strictly, not without the guard, and not modulo a wider span.
+// but not strictly, not without the guard, and not modulo a wider span. Seaport 1.0's reference
+// `AmountDeriver` rounds an ascending consideration amount up as
+// `(s * remaining + e * elapsed + (duration - 1)) / duration`, which stays at most the end amount,
+// written with checked arithmetic throughout, and also when a rounding term `x` with
+// `duration = x + 1` sorts to the left operand. An unchecked `duration - 1` is `sub` without the
+// optimizer and `add(duration, not(0))` with it, and the final addition is then unchecked because
+// intervals do not yet bound the optimized overflow guard on `duration + MAX`. A descending range
+// fails, and so do rounding with the whole duration added, which reaches `e + 1` once both amounts
+// are equal, adding one less than another value, and subtracting two from a duration of one, which
+// wraps. An unrounded weighted sum whose first product is one less than the whole still stays at
+// most the bound.
 #[forgetest_init]
 fn symbolic_proves_weighted_average_bound(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_weighted_average_bound");
@@ -10257,6 +10267,100 @@ contract SymbolicWeightedAverage {
         require(lo <= hi);
         assert(uint256(lo) + x % (uint256(hi) - lo + 2) <= hi);
     }
+
+    function locate(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs, uint256 extra)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 duration = uint256(end) - start;
+        uint256 elapsed = uint256(nowTs) - start;
+        uint256 remaining = duration - elapsed;
+        uint256 totalBeforeDivision = uint256(s) * remaining + uint256(e) * elapsed;
+        unchecked {
+            return (totalBeforeDivision + extra) / duration;
+        }
+    }
+
+    function checkRoundUp(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs) public pure {
+        require(start <= nowTs && nowTs < end && s <= e);
+        uint256 extra;
+        unchecked {
+            extra = uint256(end) - start - 1;
+        }
+        assert(locate(s, e, start, end, nowTs, extra) <= e);
+    }
+
+    function checkRoundUpChecked(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        uint256 duration = uint256(end) - start;
+        uint256 elapsed = uint256(nowTs) - start;
+        uint256 remaining = duration - elapsed;
+        uint256 total = uint256(s) * remaining + uint256(e) * elapsed + (duration - 1);
+        assert(total / duration <= e);
+    }
+
+    function checkRoundUpLeft(uint128 s, uint128 e, uint64 remaining, uint64 elapsed, uint64 extra)
+        public
+        pure
+    {
+        uint256 duration = uint256(extra) + 1;
+        require(uint256(remaining) + elapsed <= duration && s <= e);
+        unchecked {
+            assert((uint256(s) * remaining + uint256(e) * elapsed + extra) / duration <= e);
+        }
+    }
+
+    function checkDescending(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end);
+        assert(locate(s, e, start, end, nowTs, uint256(end) - start - 1) <= e);
+    }
+
+    function checkOtherDecrement(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(locate(s, e, start, end, nowTs, uint256(end) - 1) <= e);
+    }
+
+    function checkLargerDecrement(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        uint256 extra;
+        unchecked {
+            extra = uint256(end) - start - 2;
+        }
+        assert(locate(s, e, start, end, nowTs, extra) <= e);
+    }
+
+    function checkWholeDuration(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(locate(s, e, start, end, nowTs, uint256(end) - start) <= e);
+    }
+
+    function checkWeightedProductBelowWhole(uint64 p, uint64 u, uint64 v, uint256 q, uint256 cap)
+        public
+        pure
+    {
+        uint256 product = uint256(p) * u;
+        uint256 k = product + 1;
+        require(uint256(u) + v <= k && p <= cap && q <= cap);
+        unchecked {
+            assert((product + q * v) / k <= cap);
+        }
+    }
 }
 "#,
     );
@@ -10288,6 +10392,10 @@ contract SymbolicWeightedAverage {
             "checkRampDownAboveEnd(uint128,uint128,uint64,uint64,uint64)",
             "checkBoundIntoRange(uint256,uint128,uint128)",
             "checkRemainderWithinSpan(uint256,uint128)",
+            "checkRoundUp(uint128,uint128,uint64,uint64,uint64)",
+            "checkRoundUpChecked(uint128,uint128,uint64,uint64,uint64)",
+            "checkRoundUpLeft(uint128,uint128,uint64,uint64,uint64)",
+            "checkWeightedProductBelowWhole(uint64,uint64,uint64,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -10325,6 +10433,10 @@ contract SymbolicWeightedAverage {
             "checkBoundStrictlyBelowEnd(uint256,uint128,uint128)",
             "checkBoundIntoUnorderedRange(uint256,uint128,uint128)",
             "checkBoundIntoWiderRange(uint256,uint128,uint128)",
+            "checkDescending(uint128,uint128,uint64,uint64,uint64)",
+            "checkOtherDecrement(uint128,uint128,uint64,uint64,uint64)",
+            "checkLargerDecrement(uint128,uint128,uint64,uint64,uint64)",
+            "checkWholeDuration(uint128,uint128,uint64,uint64,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
