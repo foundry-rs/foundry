@@ -166,6 +166,7 @@ use foundry_primitives::{
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
@@ -8083,7 +8084,8 @@ where
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<AccountProof, BlockchainError> {
         let block_number = block_request.as_ref().map(|r| r.block_number());
-        if !matches!(block_request, Some(BlockRequest::Pending(_))) {
+        let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
+        if !pending {
             let height = self.convert_block_number(block_number);
             if let Some(proof) = self.prove_tempo_account_at(address, &keys, height).await? {
                 return Ok(proof);
@@ -8092,8 +8094,8 @@ where
 
         self.with_database_at(block_request, |block_db, _| {
             trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
-            let db = block_db.maybe_as_full_db().ok_or(BlockchainError::DataUnavailable)?;
-            Ok(prove_account(db, address, &keys))
+            let db = full_accounts(&*block_db, pending)?;
+            Ok(prove_account(&db, address, &keys))
         })
         .await?
     }
@@ -11571,6 +11573,22 @@ pub fn prove_storage(
     }
 
     (root, proofs)
+}
+
+/// Returns every account of a state that [`Backend::with_database_at`] provides.
+///
+/// The pending state only holds the accounts the pending block touched on top of the head state,
+/// so it is merged with the head state.
+fn full_accounts(
+    db: &dyn MaybeFullDatabase,
+    pending: bool,
+) -> Result<Cow<'_, AddressMap<DbAccount>>, BlockchainError> {
+    let accounts = if pending {
+        db.maybe_full_db().map(Cow::Owned)
+    } else {
+        db.maybe_as_full_db().map(Cow::Borrowed)
+    };
+    accounts.ok_or(BlockchainError::DataUnavailable)
 }
 
 /// Builds an account and storage proof from one fixed local account set.
