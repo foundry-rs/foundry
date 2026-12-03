@@ -3295,7 +3295,10 @@ contract Networks is Test {
         vm.snapshotValue("Other", "default", 3);
     }
     /// forge-config: default.networks.network = "tempo"
-    function testTempo() public { vm.snapshotValue("Core", "tempo", 2); }
+    function testTempo() public {
+        vm.snapshotValue("Core", "tempo", 2);
+        vm.snapshotValue("Core", "withdraw", 4);
+    }
 }
 "#,
     );
@@ -3310,25 +3313,30 @@ Error: Snapshots differ from previous run
 
 "#]]);
     assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-    let warning = "Warning: conflicting gas snapshot [Core][tempo] across networks: 1 and 2. Skipping this group.\n";
+    let warning = "Warning: conflicting gas snapshot [Core][tempo] across networks: 1 and 2. Skipping this key.\n";
+    let read_core = || foundry_common::fs::read_json_file::<Value>(&path).unwrap();
+    fs::write(&path, r#"{"default":"0","tempo":"9","removed":"1"}"#).unwrap();
+    let filtered =
+        cmd.forge_fuse().args(["test", "--match-test", "test(Default|Tempo)"]).assert_success();
+    assert_eq!(read_core(), json!({"default":"1","tempo":"9","withdraw":"4","removed":"1"}));
+    filtered.stderr_eq(warning);
     cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
-    assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    assert_eq!(read_core(), json!({"default":"1","tempo":"9","withdraw":"4"}));
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&prj.root().join("snapshots/Other.json"))
             .unwrap(),
         json!({"default":"3"})
     );
+    fs::write(&path, baseline).unwrap();
     cmd.forge_fuse()
         .args(["test", "--match-test", "testTempo", "--gas-snapshot-check=true"])
         .assert_success();
-    assert_eq!(
-        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"default":"1","tempo":"2","removed":"1"})
-    );
+    assert_eq!(read_core(), json!({"default":"1","tempo":"2","withdraw":"4","removed":"1"}));
 
     fs::remove_file(&path).unwrap();
     cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
-    assert!(!path.exists());
+    assert_eq!(read_core(), json!({"default":"1","withdraw":"4"}));
+    fs::remove_file(&path).unwrap();
     cmd.forge_fuse()
         .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
         .assert_success();

@@ -65,7 +65,7 @@ impl TestArgs {
                 || (self.fail_fast && outcomes.any(|outcome| outcome.failures().next().is_some()));
             let mut passes = passes.into_iter();
             let mut groups = passes.next().unwrap_or_default();
-            let mut skipped_groups = BTreeSet::new();
+            let mut conflicts = BTreeMap::<_, BTreeSet<_>>::new();
             for (group, snapshots) in passes.flatten() {
                 let entries = groups.entry(group.clone()).or_default();
                 for (name, value) in snapshots {
@@ -78,21 +78,25 @@ impl TestArgs {
                         if check {
                             bail!("{conflict}");
                         }
-                        if skipped_groups.insert(group.clone()) {
-                            sh_warn!("{conflict}. Skipping this group.")?;
+                        if conflicts.entry(group.clone()).or_default().insert(name.clone()) {
+                            sh_warn!("{conflict}. Skipping this key.")?;
                         }
-                        break;
+                        continue;
                     }
                     entries.insert(name, value);
                 }
             }
-            for group in skipped_groups {
-                groups.remove(&group);
-            }
-            for (group, snapshots) in groups {
+            for (group, mut snapshots) in groups {
+                let skipped = conflicts.remove(&group).unwrap_or_default();
+                for key in &skipped {
+                    snapshots.remove(key);
+                }
+                if snapshots.is_empty() && !skipped.is_empty() {
+                    continue;
+                }
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-                write_group(&path, snapshots, filtered)
+                write_group(&path, snapshots, filtered, &skipped)
                     .wrap_err_with(|| format!("failed to update snapshot {}", path.display()))?;
             }
         }
@@ -123,16 +127,22 @@ fn snapshot_differences(dir: &Path, passes: &[BTreeMap<String, Snapshots>]) -> R
     Ok(output)
 }
 
-fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<()> {
+fn write_group(
+    path: &Path,
+    mut snapshots: Snapshots,
+    filtered: bool,
+    skipped: &BTreeSet<String>,
+) -> Result<()> {
     let parent = path.parent().expect("snapshot file has a parent");
     let mut options = File::options();
-    options.read(filtered).write(true);
+    let read_previous = filtered || !skipped.is_empty();
+    options.read(read_previous).write(true);
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             // Follow a dangling file symlink just as opening its target for creation would.
             if let Ok(target) = path.read_link() {
-                return write_group(&parent.join(target), snapshots, filtered);
+                return write_group(&parent.join(target), snapshots, filtered, skipped);
             }
             // Publish the first complete baseline without exposing an empty file to other runs.
             let mut builder = tempfile::Builder::new();
@@ -162,10 +172,13 @@ fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<
     // Use the same handle for the entire update so aliases and concurrent Forge processes
     // synchronize on the snapshot itself.
     file.lock()?;
-    if filtered {
+    if read_previous {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut previous = serde_json::from_slice::<Snapshots>(&bytes)?;
+        if !filtered {
+            previous.retain(|key, _| skipped.contains(key));
+        }
         previous.extend(snapshots);
         snapshots = previous;
         file.rewind()?;
