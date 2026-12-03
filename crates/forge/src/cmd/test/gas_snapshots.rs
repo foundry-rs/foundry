@@ -5,7 +5,7 @@ use eyre::{Context, Result, bail};
 use foundry_common::fs;
 use foundry_config::Config;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt::Write as _,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
@@ -50,7 +50,7 @@ impl TestArgs {
             if emit && let Some(prefix) = config.snapshots.ancestors().find(|p| p.ends_with("..")) {
                 fs::create_dir_all(prefix)?;
             }
-            let differences = snapshot_differences(&config.snapshots, &passes)?;
+            let differences = snapshot_differences(&config.snapshots, passes.iter().flatten())?;
             if !differences.is_empty() {
                 sh_eprintln!("{differences}")?;
                 bail!("Snapshots differ from previous run");
@@ -104,13 +104,31 @@ impl TestArgs {
     }
 }
 
-fn snapshot_differences(dir: &Path, passes: &[BTreeMap<String, Snapshots>]) -> Result<String> {
+fn snapshot_differences<'a>(
+    dir: &Path,
+    groups: impl Iterator<Item = (&'a String, &'a Snapshots)>,
+) -> Result<String> {
     let mut output = String::new();
-    for (group, snapshots) in passes.iter().flatten() {
-        let path = dir.join(format!("{group}.json"));
-        if path.try_exists()? {
-            let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
-                .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
+    let mut baselines = BTreeMap::new();
+    for (group, snapshots) in groups {
+        let previous = match baselines.entry(group) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let path = dir.join(format!("{group}.json"));
+                let baseline = if path.try_exists()? {
+                    Some(
+                        serde_json::from_slice::<Snapshots>(&fs::locked_read(&path)?)
+                            .wrap_err_with(|| {
+                                format!("failed to parse snapshot {}", path.display())
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                entry.insert(baseline)
+            }
+        };
+        if let Some(previous) = previous {
             let differences = snapshots.iter().filter_map(|(key, value)| {
                 let old = previous.get(key)?;
                 (old != value).then_some((key, old, value))
@@ -175,7 +193,8 @@ fn write_group(
     if read_previous {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let mut previous = serde_json::from_slice::<Snapshots>(&bytes)?;
+        let previous = serde_json::from_slice::<Snapshots>(&bytes);
+        let mut previous = if filtered { previous? } else { previous.unwrap_or_default() };
         if !filtered {
             previous.retain(|key, _| skipped.contains(key));
         }
@@ -187,4 +206,24 @@ fn write_group(
     file.write_all(&bytes)?;
     file.set_len(bytes.len() as u64)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_networks_against_one_gas_snapshot_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Core.json");
+        let group = String::from("Core");
+        let eth = Snapshots::from([("eth".into(), "1".into())]);
+        let tempo = Snapshots::from([("tempo".into(), "2".into())]);
+        fs::write(&path, r#"{"eth":"1","tempo":"0"}"#).unwrap();
+        let groups = std::iter::once((&group, &eth)).chain(std::iter::once_with(|| {
+            fs::write(&path, r#"{"eth":"0","tempo":"2"}"#).unwrap();
+            (&group, &tempo)
+        }));
+        assert!(!snapshot_differences(dir.path(), groups).unwrap().is_empty());
+    }
 }

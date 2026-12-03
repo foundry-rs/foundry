@@ -3333,6 +3333,12 @@ Error: Snapshots differ from previous run
         .assert_success();
     assert_eq!(read_core(), json!({"default":"1","tempo":"2","withdraw":"4","removed":"1"}));
 
+    fs::write(&path, "{").unwrap();
+    cmd.forge_fuse().args(["test", "--match-test", "test(Default|Tempo)"]).assert_failure();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
+    assert_eq!(read_core(), json!({"default":"1","withdraw":"4"}));
+
     fs::remove_file(&path).unwrap();
     cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
     assert_eq!(read_core(), json!({"default":"1","withdraw":"4"}));
