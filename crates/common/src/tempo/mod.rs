@@ -5,7 +5,9 @@ pub mod configurable_account;
 
 use crate::FoundryTransactionBuilder;
 use alloy_chains::NamedChain;
-use alloy_network::{Network, TransactionBuilder};
+use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumberOrTag;
+use alloy_network::{BlockResponse, Network, TransactionBuilder};
 use alloy_primitives::{
     Address, B256, Signature, TxKind, U256, address, uint, utils::format_units,
 };
@@ -637,8 +639,10 @@ where
 ///
 /// A Tempo node caps gas by the fee payer's fee-token balance, so the error does not say which
 /// token is missing. Returns the fee tokens the payer could pay with, their balances and how to
-/// choose or fund one, or `None` when `error` is another error or `request` does not pay fees in a
-/// fee token. The payer is `request`'s sender, so callers skip sponsored requests.
+/// choose or fund one, or `None` when `error` is another error, `request` does not pay fees in a
+/// fee token, or the balance of the token the node charges covers the fee at the gas limit it
+/// estimates up to, as when the transaction runs out of gas. The payer is `request`'s sender, so
+/// callers skip sponsored requests.
 pub async fn explain_fee_allowance_error<N, P>(
     provider: &P,
     request: &N::TransactionRequest,
@@ -655,19 +659,32 @@ where
         return None;
     }
     let payer = request.from()?;
-    let tokens = match request.fee_token() {
-        Some(token) => vec![token],
+    // Whether the node charges the first token, rather than the first fallback token held.
+    let (tokens, charges_first) = match request.fee_token() {
+        Some(token) => (vec![token], true),
         None => match stored_user_fee_token(provider, payer).await.ok().flatten() {
-            Some(token) => vec![token],
+            Some(token) => (vec![token], true),
             None => {
                 // The node caps gas by the token the protocol infers from the calls first.
                 let inferred = inferred_fee_token::<N>(request);
                 let mut tokens = Vec::from_iter(inferred);
                 tokens.extend(FALLBACK_FEE_TOKENS.into_iter().filter(|t| Some(*t) != inferred));
-                tokens
+                (tokens, inferred.is_some())
             }
         },
     };
+    // The node caps gas by the charged fee token's balance only at a non-zero fee, and at most at
+    // the request's or the block's gas limit; when that balance covers the fee at that limit, the
+    // transaction ran out of gas instead.
+    let fee_per_gas =
+        request.max_fee_per_gas().or_else(|| request.gas_price()).filter(|fee| *fee != 0)?;
+    let gas_cap = match request.gas_limit() {
+        Some(gas_limit) => gas_limit,
+        None => {
+            provider.get_block_by_number(BlockNumberOrTag::Latest).await.ok()??.header().gas_limit()
+        }
+    };
+    let max_fee = calc_gas_balance_spending(gas_cap, fee_per_gas);
     let mut balances = Vec::with_capacity(tokens.len());
     for token in tokens {
         let call = ITIP20::balanceOfCall { account: payer };
@@ -678,9 +695,21 @@ where
             .ok()
             .and_then(|output| ITIP20::balanceOfCall::abi_decode_returns(&output).ok())
             .unwrap_or_default();
+        balances.push((token, balance));
+    }
+    let charged = if charges_first {
+        balances.first()
+    } else {
+        balances.iter().find(|(_, balance)| !balance.is_zero())
+    };
+    if charged.is_some_and(|(_, balance)| *balance >= max_fee) {
+        return None;
+    }
+    let mut listed = Vec::with_capacity(balances.len());
+    for (token, balance) in balances {
         let balance = format_units(balance, 6).unwrap_or_else(|_| balance.to_string());
         let balance = balance.trim_end_matches('0').trim_end_matches('.');
-        balances.push(match resolve_fee_token_symbol(provider, token).await {
+        listed.push(match resolve_fee_token_symbol(provider, token).await {
             Some(symbol) => format!("{balance} {symbol} ({token})"),
             None => format!("{balance} of {token}"),
         });
@@ -688,7 +717,7 @@ where
     let mut message = format!(
         "the Tempo fee payer {payer} holds {}, not enough for the transaction fee. Fund it, or \
          pass --tempo.fee-token with a USD TIP-20 it holds",
-        balances.join(" and ")
+        listed.join(" and ")
     );
     if request.chain_id() != Some(NamedChain::Tempo as u64) {
         message.push_str(&format!(

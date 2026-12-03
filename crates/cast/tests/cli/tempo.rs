@@ -2521,7 +2521,7 @@ Context:
     provider
         .raw_request::<_, ()>(
             "anvil_dealERC20".into(),
-            (sender.address(), PATH_USD_ADDRESS, U256::from(1_000_000_000u64)),
+            (sender.address(), PATH_USD_ADDRESS, U256::from(1u64)),
         )
         .await
         .unwrap();
@@ -2532,7 +2532,40 @@ Context:
         .args(["--rpc-url", &handle.http_endpoint()])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: Failed to estimate gas: the Tempo fee payer [..] holds 0 AlphaUSD (0x20C0000000000000000000000000000000000001) and 1000 PathUSD (0x20C0000000000000000000000000000000000000) and 0 OUSD (0x20c0000000000000000000006a37DA5C996874BE), not enough for the transaction fee. Fund it, or pass --tempo.fee-token with a USD TIP-20 it holds; on a testnet, `cast rpc tempo_fundAddress [..]` mints test fee tokens
+Error: Failed to estimate gas: the Tempo fee payer [..] holds 0 AlphaUSD (0x20C0000000000000000000000000000000000001) and 0.000001 PathUSD (0x20C0000000000000000000000000000000000000) and 0 OUSD (0x20c0000000000000000000006a37DA5C996874BE), not enough for the transaction fee. Fund it, or pass --tempo.fee-token with a USD TIP-20 it holds; on a testnet, `cast rpc tempo_fundAddress [..]` mints test fee tokens
+
+Context:
+- [..]gas required exceeds allowance[..]
+
+"#]]);
+
+    // A funded payer whose call runs out of gas at the gas cap gets only the node's error.
+    let looping = Address::random();
+    provider.raw_request::<_, ()>("anvil_setCode".into(), (looping, "0x5b600056")).await.unwrap();
+    let (_, key) = dev_account(&handle, 0);
+    cmd.cast_fuse()
+        .args(["send", &looping.to_string(), "--private-key", &key])
+        .args(["--rpc-url", &handle.http_endpoint()])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to estimate gas: server returned an error response: error code -32003: Out of gas: gas required exceeds allowance: [..]
+
+"#]]);
+
+    // The protocol charges any PathUSD before OUSD, so PathUSD dust caps gas despite OUSD.
+    let (payer, key) = fresh_tempo_account(&provider).await;
+    for (token, amount) in [(PATH_USD_ADDRESS, 1u64), (OUSD_ADDRESS, 1_000_000_000)] {
+        provider
+            .raw_request::<_, ()>("anvil_dealERC20".into(), (payer, token, U256::from(amount)))
+            .await
+            .unwrap();
+    }
+    cmd.cast_fuse()
+        .args(["send", &looping.to_string(), "--private-key", &key])
+        .args(["--rpc-url", &handle.http_endpoint()])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to estimate gas: the Tempo fee payer [..] holds 0.000001 PathUSD (0x20C0000000000000000000000000000000000000) and 1000 OUSD (0x20c0000000000000000000006a37DA5C996874BE), not enough for the transaction fee. Fund it, or pass --tempo.fee-token with a USD TIP-20 it holds; on a testnet, `cast rpc tempo_fundAddress [..]` mints test fee tokens
 
 Context:
 - [..]gas required exceeds allowance[..]
