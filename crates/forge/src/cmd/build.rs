@@ -200,11 +200,16 @@ impl BuildArgs {
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
             let input_files = if self.paths.is_some() {
-                files
+                let files = files
                     .into_iter()
-                    .filter(|p| p.is_sol() || p.is_yul())
                     .map(|p| curr_dir.join(p))
-                    .collect::<Vec<_>>()
+                    .filter(|p| p.is_sol() && skip.is_match(p))
+                    .collect::<Vec<_>>();
+                // An empty target list would load the entire compilation graph.
+                if files.is_empty() {
+                    return Ok(());
+                }
+                files
             } else {
                 config
                     .project_paths::<SolcLanguage>()

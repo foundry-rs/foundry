@@ -1685,6 +1685,7 @@ Context:
 - aborting due to 1 linter note(s)
 
 "#]];
+    let yul = prj.create_file("src/counters/Y.yul", r#"object "Y" { code { sstore(0, 1) } }"#);
     for target in ["src/counters", "src/counters/CounterBWithLints.sol"] {
         cmd.forge_fuse()
             .current_dir(prj.root().parent().unwrap())
@@ -1694,6 +1695,11 @@ Context:
             .assert_failure()
             .stderr_eq(expected.clone());
     }
+    cmd.forge_fuse()
+        .args(["build", "src", "-D", "notes", "--skip", "CounterAWithLints"])
+        .assert_failure()
+        .stderr_eq(expected);
+    cmd.forge_fuse().arg("build").arg(yul).assert_success().stderr_eq("");
 }
 
 // <https://github.com/foundry-rs/foundry/issues/11392>
