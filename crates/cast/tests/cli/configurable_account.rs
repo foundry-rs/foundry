@@ -1504,3 +1504,30 @@ Error: [..] needs owner weight 2, but the local owner keys [..] reach weight 1. 
         .assert_success()
         .stdout_eq(success.as_str());
 }
+
+/// `--curl` prints the first request instead of sending it, so it would print the configurable
+/// account lookup instead of the transaction's request: every command that signs as a configurable
+/// account rejects the combination.
+#[casttest]
+fn curl_rejects_configurable_account(cmd: _) {
+    let account = Address::repeat_byte(0x11).to_string();
+    let to = Address::repeat_byte(0x73).to_string();
+    let key = private_key(&PrivateKeySigner::random());
+    for args in [
+        &["send", &to, "--private-key", &key][..],
+        &["mktx", &to, "--private-key", &key],
+        &["estimate", &to, "--from", &account],
+        &["batch-send", "--call", &to, "--private-key", &key],
+        &["batch-mktx", "--call", &to, "--private-key", &key],
+    ] {
+        cmd.cast_fuse().env("FOUNDRY_CHAIN_ID", "42431");
+        cmd.args(args);
+        cmd.args(["--curl", "--rpc-url", "http://127.0.0.1:1"]);
+        cmd.args(["--tempo.configurable-account", &account]).assert_failure().stderr_eq(str![[
+            r#"
+Error: Tempo configurable accounts cannot be combined with --curl
+
+"#
+        ]]);
+    }
+}

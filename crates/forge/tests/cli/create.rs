@@ -485,6 +485,23 @@ Error: --tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot 
 "#]]);
 }
 
+// `--curl` would print the configurable account lookup instead of deploying from the account.
+#[forgetest]
+async fn create_rejects_configurable_account_with_curl(cmd: _) {
+    cmd.args(["create", "src/Counter.sol:Counter", "--rpc-url", "http://127.0.0.1:1"])
+        .args(["--chain", "42431", "--curl", "--broadcast"])
+        .args([
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        ])
+        .args(["--tempo.configurable-account", "0x1111111111111111111111111111111111111111"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo configurable accounts cannot be combined with --curl
+
+"#]]);
+}
+
 // tests that we can deploy the template contract
 #[forgetest_init]
 async fn can_create_using_unlocked(prj: _, cmd: _) {

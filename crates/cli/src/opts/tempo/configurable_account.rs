@@ -254,4 +254,20 @@ impl TempoOpts {
             .collect();
         Ok(Some((account, config, keys)))
     }
+
+    /// Returns whether a configurable account sender can be detected: on Tempo and not with
+    /// `--curl`, which would print the lookup. Fails when configurable account options are given.
+    pub fn configurable_accounts_supported(&self, is_tempo: bool, curl: bool) -> Result<bool> {
+        if is_tempo && !curl {
+            return Ok(true);
+        }
+        if self.has_configurable_account_options() {
+            eyre::bail!(if curl {
+                "Tempo configurable accounts cannot be combined with --curl"
+            } else {
+                "Tempo configurable accounts require a Tempo network"
+            });
+        }
+        Ok(false)
+    }
 }
