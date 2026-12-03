@@ -377,9 +377,10 @@ impl SnapshotProbe {
 
     #[cfg(target_os = "macos")]
     fn usable_directory(probe: TempDir) -> std::io::Result<TempDir> {
-        // Darwin's _READ_OK, _WRITE_OK and _EXECUTE_OK (sys/unistd.h) check listing, adding a
-        // file and searching a directory. POSIX W_OK would also require adding subdirectories.
-        const MARKER_ACCESS: Access = Access::from_bits_retain((1 << 9) | (1 << 10) | (1 << 11));
+        // Darwin's _READ_OK, _WRITE_OK, _EXECUTE_OK, _APPEND_OK and _RMFILE_OK (sys/unistd.h)
+        // allow listing, adding files, searching, creating subdirectories and removing markers.
+        const MARKER_ACCESS: Access =
+            Access::from_bits_retain((1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | (1 << 14));
         if let Err(err) = accessat(CWD, probe.path(), MARKER_ACCESS, AtFlags::EACCESS) {
             // Remove the empty directory even if its inherited ACL denies listing it.
             std::fs::remove_dir(probe.keep())?;

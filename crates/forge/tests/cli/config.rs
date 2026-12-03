@@ -3405,8 +3405,13 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
     }
     #[cfg(target_os = "macos")]
     {
-        // Flat snapshot writes can succeed even when an inherited ACL restricts probe directories.
-        for permission in ["list", "add_file"] {
+        // Inherited ACLs can restrict probe creation or cleanup while allowing the snapshot write.
+        for (permission, name) in [
+            ("list", "Shared"),
+            ("add_file", "Shared"),
+            ("add_subdirectory", "nested/Shared"),
+            ("delete_child", "Shared"),
+        ] {
             let dropbox = dir.join(permission);
             fs::create_dir(&dropbox).unwrap();
             let acl = format!("everyone deny {permission},directory_inherit,only_inherit");
@@ -3418,10 +3423,10 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
                     .unwrap()
                     .success()
             );
-            let group = format!("{permission}/Shared");
+            let group = format!("{permission}/{name}");
             prj.add_test("Snapshot.t.sol", &source.replace("Shared", &group));
             cmd.forge_fuse().arg("test").assert_success();
-            assert_eq!(fs::read_to_string(dropbox.join("Shared.json")).unwrap(), baseline);
+            assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
             assert_eq!(fs::read_dir(&dropbox).unwrap().count(), 1);
         }
 
