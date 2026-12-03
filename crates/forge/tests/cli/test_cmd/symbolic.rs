@@ -9739,7 +9739,8 @@ contract SymbolicRepeatedMiss {
 // A weighted sum with complementary weights `u` and `k - u` divided by `k` stays at least a lower
 // bound on both values, as Seaport's `AmountDeriver` rounds an offer amount down between its start
 // and end amounts, but not strictly, not below one endpoint only, not with a complement of another
-// total or part or one short, and not once a product or the sum wraps.
+// total or part or one short, and not once a product or the sum wraps. A guard comparing the two
+// must not prove itself.
 //
 // An EMA or weighted average `(p * u + q * v) / k` with `u + v <= k` stays at most a bound on
 // `p` and `q`. A lerp or a two-step fee written as `a + (b - a) * t / k` stays at most `b` once
@@ -9886,6 +9887,17 @@ contract SymbolicWeightedAverage {
     {
         require(k != 0 && u <= k && b <= p && q < b);
         assert((uint256(p) * u + uint256(q) * (k - u)) / k >= b);
+    }
+
+    // Only the guard bounds `p` and `q`, so it must not supply the ranges that decide it.
+    function checkFloorGuard(uint256 p, uint256 q, uint8 u, uint256 b) public pure {
+        unchecked {
+            uint256 floor = b * 3;
+            uint256 sum = p * u + q * (3 - u);
+            require(u <= 3 && b <= p && b <= q && p <= floor && q <= floor && sum <= 1000);
+            require(floor <= sum);
+            assert(p <= 1000);
+        }
     }
 
     function checkEmaAssertedWeights(uint128 price, uint128 ema, uint64 u, uint64 v, uint128 cap)
@@ -10274,6 +10286,9 @@ contract SymbolicWeightedAverage {
                 "optimized={optimized}: {signature}"
             );
         }
+
+        let result = json_test_result(&output, "checkFloorGuard(uint256,uint256,uint8,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
 
         for signature in [
             "checkEmaWeightsOverBudget(uint128,uint128,uint64,uint64,uint128)",

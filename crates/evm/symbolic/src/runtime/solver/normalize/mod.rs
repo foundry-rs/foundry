@@ -910,6 +910,7 @@ impl ConstraintContext {
                 SymCmpOp::Ult | SymCmpOp::Ule => {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
                         || Self::addend_difference_shape(left, right)
+                        || Self::weighted_floor_shape(left, right)
                 }
                 SymCmpOp::Slt | SymCmpOp::Sgt => true,
                 SymCmpOp::Ugt | SymCmpOp::Uge => false,
@@ -921,7 +922,8 @@ impl ConstraintContext {
                     true
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right)
-                    if Self::addend_difference_shape(right, left) =>
+                    if Self::addend_difference_shape(right, left)
+                        || Self::weighted_floor_shape(right, left) =>
                 {
                     true
                 }
@@ -949,6 +951,18 @@ impl ConstraintContext {
         matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Sub, sum, _)
             if matches!(sum.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
                 if a == small || b == small))
+    }
+
+    /// Returns whether `small` is a product and `large` is a sum of two products, as for `b * k`
+    /// against a weighted sum `p * u + q * (k - u)`, whose narrow weights are still masked here.
+    /// Such a comparison is decided from neither product nor the sum wrapping, which a bound
+    /// recorded from the comparison itself could otherwise supply.
+    fn weighted_floor_shape(small: &SymExpr, large: &SymExpr) -> bool {
+        let is_product =
+            |expr: &SymExpr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::Mul, _, _));
+        is_product(small)
+            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, first, second)
+                if is_product(first) && is_product(second))
     }
 
     fn normalize_bool(
