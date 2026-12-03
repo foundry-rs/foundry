@@ -37,6 +37,7 @@ use solar::{
 };
 use soldeer_core::install::DependencyStatus;
 use std::{
+    collections::HashMap,
     fmt::Write,
     path::{Component, Path, PathBuf},
 };
@@ -209,6 +210,7 @@ impl BuildArgs {
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
+            let mut policy_paths = HashMap::new();
             let input_files = if selected_paths.is_empty() {
                 config
                     .project_paths::<SolcLanguage>()
@@ -218,7 +220,8 @@ impl BuildArgs {
             } else {
                 let mut targets = Vec::new();
                 for file in files.into_iter().filter(|p| p.is_sol() && skip.is_match(p)) {
-                    let path = lint_target_path(curr_dir.join(&file), project.root())?;
+                    let source = curr_dir.join(&file);
+                    let path = lint_target_path(source.clone(), project.root())?;
                     if !ignored.is_empty()
                         && !selected_paths.contains(&file)
                         && (is_ignored_path(&path, &ignored, &curr_dir)
@@ -226,23 +229,29 @@ impl BuildArgs {
                     {
                         continue;
                     }
-                    targets.push(path);
+                    if path != source {
+                        policy_paths.insert(source.clone(), path);
+                    }
+                    targets.push(source);
                 }
                 // An empty target list would load the entire compilation graph.
                 if targets.is_empty() {
                     return Ok(());
                 }
-                // Match the linter's canonical test/script directories, keeping aliases below them.
+                // Match the configured directories for lint policy. Keep compilation source names
+                // for Solar so it resolves relative imports from the same directory as solc.
                 for (dir, canonical) in lint_dirs.iter().zip([&config.test, &config.script]) {
                     if dir != canonical && dir.is_dir() {
                         let dir = lint_target_path(dir.clone(), project.root())?;
-                        for file in &mut targets {
-                            if let Some(prefix) = file.ancestors().find(|p| {
+                        for source in &targets {
+                            let path = policy_paths.get(source).unwrap_or(source);
+                            if let Some(prefix) = path.ancestors().find(|p| {
                                 *p == dir
                                     || (p.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
                                         && canonicalize_path(p).as_ref().ok() == Some(canonical))
                             }) {
-                                *file = canonical.join(file.strip_prefix(prefix)?);
+                                let policy_path = canonical.join(path.strip_prefix(prefix)?);
+                                policy_paths.insert(source.clone(), policy_path);
                             }
                         }
                     }
@@ -273,6 +282,7 @@ impl BuildArgs {
                 pcx.parse();
             });
 
+            let linter = linter.with_policy_paths(policy_paths);
             linter.lint(&input_files, config.deny, &mut compiler)?;
         }
 

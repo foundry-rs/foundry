@@ -190,6 +190,7 @@ impl LintSuite for ForgeLintSuite {
 #[derive(Debug)]
 pub struct SolidityLinter<'a> {
     path_config: ProjectPathsConfig,
+    policy_paths: HashMap<PathBuf, PathBuf>,
     severity: Option<Vec<Severity>>,
     lints_included: Option<Vec<SolLint>>,
     lints_excluded: Option<Vec<SolLint>>,
@@ -205,6 +206,7 @@ impl<'a> SolidityLinter<'a> {
     pub fn new(path_config: ProjectPathsConfig) -> Self {
         Self {
             path_config,
+            policy_paths: HashMap::new(),
             with_description: true,
             severity: None,
             lints_included: None,
@@ -253,6 +255,12 @@ impl<'a> SolidityLinter<'a> {
 
     pub const fn with_lint_specific(mut self, lint_specific: &'a LintSpecificConfig) -> Self {
         self.lint_specific = lint_specific;
+        self
+    }
+
+    /// Sets paths used to select lint rules when they differ from compilation source names.
+    pub fn with_policy_paths(mut self, paths: HashMap<PathBuf, PathBuf>) -> Self {
+        self.policy_paths = paths;
         self
     }
 
@@ -355,7 +363,8 @@ impl<'a> Linter for SolidityLinter<'a> {
                     _ = sh_warn!("AST source not found for {}", path.display());
                     continue;
                 };
-                let active = suite.active_lints(Some(&path));
+                let policy_path = self.policy_paths.get(&path).unwrap_or(&path);
+                let active = suite.active_lints(Some(policy_path));
                 // Inputs that resolve to the same source share one target with their combined
                 // lints.
                 match seen_sources.entry(source.file.start_pos) {

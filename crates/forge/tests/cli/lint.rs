@@ -2811,3 +2811,34 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
             .stderr_eq("");
     }
 }
+
+#[cfg(unix)]
+#[forgetest]
+fn build_lints_symlinked_test_dir_with_relative_import(prj: _, cmd: _) {
+    prj.add_source("Vm", "interface Vm { function readFile(string calldata path) external; }");
+    prj.create_file(
+        "vendor/suite/Entry.t.sol",
+        r#"pragma solidity ^0.8.0;
+import {Vm} from "../src/Vm.sol";
+contract Entry {
+    function Read_File(Vm vm) external {
+        vm.readFile("input.txt");
+    }
+}"#,
+    );
+    fs::remove_dir(&prj.paths().tests).unwrap();
+    std::os::unix::fs::symlink("vendor/suite", &prj.paths().tests).unwrap();
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    cmd.args(["build", "test"]).assert_success().stderr_eq(str![[r#"
+note[unsafe-cheatcode]: usage of unsafe cheatcodes that can perform dangerous operations
+  [FILE]:5:12
+  │
+5 │         vm.readFile("input.txt");
+  │            ━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/unsafe-cheatcode
+
+
+"#]]);
+}
