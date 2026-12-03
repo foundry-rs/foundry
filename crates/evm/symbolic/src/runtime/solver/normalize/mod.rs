@@ -1301,7 +1301,8 @@ impl ConstraintContext {
         }
     }
 
-    /// Simplifies signed addition guards once the signs of the summands are established.
+    /// Simplifies signed addition and subtraction guards once the operand ranges rule out
+    /// overflow or establish their signs.
     fn normalize_signed_add_comparison(
         &self,
         cx: &mut SymCx,
@@ -1313,6 +1314,22 @@ impl ConstraintContext {
             SymCmpOp::Sgt => (right, left),
             _ => return None,
         };
+        // `a <s a - d` is `d <s 0`, and `a - d <s a` is `0 <s d`, when the difference cannot
+        // overflow, as in the overflow guard of a checked `int256` subtraction.
+        if let SymExprKind::BinOp(SymBinOp::Sub, minuend, decrement) = base.kind()
+            && minuend == sum
+            && self.signed_difference_fits(minuend, decrement)
+        {
+            let zero = SymExpr::zero(cx);
+            return Some(self.signed_comparison(cx, decrement.clone(), zero));
+        }
+        if let SymExprKind::BinOp(SymBinOp::Sub, minuend, decrement) = sum.kind()
+            && minuend == base
+            && self.signed_difference_fits(minuend, decrement)
+        {
+            let zero = SymExpr::zero(cx);
+            return Some(self.signed_comparison(cx, zero, decrement.clone()));
+        }
         // `base <s base + inc` is `0 <s inc` when the sum cannot overflow.
         if let Some((_, increment)) = base.add_with_operand(sum)
             && self.signed_sum_fits(sum, increment)
@@ -1365,6 +1382,15 @@ impl ConstraintContext {
                 }
             }
         }
+        // Likewise `a - b <s 0` iff `a < b` for a,b in [0, int256::MAX], as for the sign of a
+        // reward `accumulated - rewardDebt` of non-negative products.
+        if base.as_const() == Some(U256::ZERO)
+            && let SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) = sum.kind()
+            && self.interval(minuend).is_some_and(|range| range.max <= SIGNED_MAX)
+            && self.interval(subtrahend).is_some_and(|range| range.max <= SIGNED_MAX)
+        {
+            return Some(SymBoolExpr::cmp(cx, SymCmpOp::Ult, minuend.clone(), subtrahend.clone()));
+        }
         // Use the sum's canonical operand order for both the overflow guard and a subsequent
         // signed-to-unsigned cast. Their conditions must normalize to the same predicate.
         let SymExprKind::BinOp(SymBinOp::Add, increment, base) = sum.kind() else {
@@ -1384,6 +1410,13 @@ impl ConstraintContext {
     fn signed_sum_fits(&self, a: &SymExpr, b: &SymExpr) -> bool {
         self.signed_interval(a).zip(self.signed_interval(b)).is_some_and(|(a, b)| {
             a.min.checked_add(b.min).is_some() && a.max.checked_add(b.max).is_some()
+        })
+    }
+
+    /// Returns whether `a - b` cannot overflow, by the signed ranges of its operands.
+    fn signed_difference_fits(&self, a: &SymExpr, b: &SymExpr) -> bool {
+        self.signed_interval(a).zip(self.signed_interval(b)).is_some_and(|(a, b)| {
+            a.min.checked_sub(b.max).is_some() && a.max.checked_sub(b.min).is_some()
         })
     }
 

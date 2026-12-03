@@ -12217,7 +12217,10 @@ contract SymbolicPayoutShare {
 // and a short on a rise, a non-negative margin plus a non-negative gain can overflow unchecked, and
 // a wider size can overflow, checked or not. Unsigned order fixes the sign of a difference only
 // between non-negative words, not mixed-sign ones. A size at most zero, or below one, may still be
-// zero.
+// zero. A checked difference compares with its minuend as its decrement compares with zero once it
+// cannot overflow, so MasterChefV2's pending reward is non-negative after the accumulator grows,
+// but not after it drops, not for a wide base or one near `int256.min` or `int256.max`, and not for
+// an operand past `int256.max`.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_signed_position_pnl");
@@ -12325,6 +12328,75 @@ contract SymbolicSignedPnl {
         assert(pnl(size, lastPrice, price) <= 0);
     }
 
+    function pending(uint128 amount, uint128 accOld, uint128 accNew) internal pure returns (int256) {
+        int256 rewardDebt = int256(uint256(amount) * accOld / 1e12);
+        int256 accumulated = int256(uint256(amount) * accNew / 1e12);
+        return accumulated - rewardDebt;
+    }
+
+    function checkPendingReward(uint128 amount, uint128 accOld, uint128 accNew) public pure {
+        require(accNew >= accOld);
+        assert(pending(amount, accOld, accNew) >= 0);
+    }
+
+    function checkPendingRewardAfterDrop(uint128 amount, uint128 accOld, uint128 accNew)
+        public
+        pure
+    {
+        require(uint256(accNew) + 1 >= accOld);
+        assert(pending(amount, accOld, accNew) >= 0);
+    }
+
+    function checkDecayAtMostBase(int128 bias, int128 slope) public pure {
+        require(slope >= 0);
+        assert(int256(bias) - slope < bias);
+    }
+
+    function checkWideDecayBelowBase(int256 bias, int256 slope) public pure {
+        require(slope > 0);
+        unchecked {
+            assert(bias - slope < bias);
+        }
+    }
+
+    function checkWideDecayAtMostBase(int128 bias, int128 slope) public pure {
+        require(slope >= 0);
+        unchecked {
+            int256 base = int256(bias) * 2 ** 128;
+            assert(base - slope <= base);
+        }
+    }
+
+    function checkHighGrowthAtLeastBase(uint128 offset, int128 slope) public pure {
+        require(slope <= 0);
+        unchecked {
+            int256 base = type(int256).max - int256(uint256(offset));
+            assert(base - slope >= base);
+        }
+    }
+
+    function checkLowDecayAtMostBase(uint128 offset, int128 slope) public pure {
+        require(slope >= 0);
+        unchecked {
+            int256 base = type(int256).min + int256(uint256(offset));
+            assert(base - slope <= base);
+        }
+    }
+
+    function checkWideDifferenceSign(uint256 a, uint128 b) public pure {
+        require(a >= b);
+        unchecked {
+            assert(int256(a - b) >= 0);
+        }
+    }
+
+    function checkWideSubtrahendSign(uint128 a, uint256 b) public pure {
+        require(a < b);
+        unchecked {
+            assert(int256(uint256(a) - b) < 0);
+        }
+    }
+
     function checkFundingNonPositive(int128 size, int128 fundingDelta) public pure {
         require(size > 0 && fundingDelta <= 0);
         assert(int256(size) * fundingDelta / UNIT <= 0);
@@ -12395,6 +12467,7 @@ contract SymbolicSignedPnl {
             "checkMarginShrinksOnFall(uint128,uint64,uint128,uint128)",
             "checkShortGainsOnFall(int128,uint128,uint128)",
             "checkShortLosesOnRise(int128,uint128,uint128)",
+            "checkPendingReward(uint128,uint128,uint128)",
             "checkFundingNonPositive(int128,int128)",
         ] {
             let result = json_test_result(&output, signature);
@@ -12411,6 +12484,14 @@ contract SymbolicSignedPnl {
             "checkMarginGrowsOnFall(uint128,int128,uint128,uint128)",
             "checkUncheckedMarginOverflows(int256,int256)",
             "checkShortGainsOnRise(int128,uint128,uint128)",
+            "checkPendingRewardAfterDrop(uint128,uint128,uint128)",
+            "checkDecayAtMostBase(int128,int128)",
+            "checkWideDecayBelowBase(int256,int256)",
+            "checkWideDecayAtMostBase(int128,int128)",
+            "checkLowDecayAtMostBase(uint128,int128)",
+            "checkHighGrowthAtLeastBase(uint128,int128)",
+            "checkWideDifferenceSign(uint256,uint128)",
+            "checkWideSubtrahendSign(uint128,uint256)",
             "checkShortFundingNonPositive(int128,int128)",
             "checkAtMostZeroIsNegative(int128)",
             "checkBelowOneIsNegative(int128)",
