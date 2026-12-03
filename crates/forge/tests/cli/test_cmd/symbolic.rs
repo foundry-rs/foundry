@@ -11980,8 +11980,8 @@ contract SymbolicPayoutShare {
 // between non-negative words, not mixed-sign ones. A size at most zero, or below one, may still be
 // zero. A checked difference compares with its minuend as its decrement compares with zero once it
 // cannot overflow, so MasterChefV2's pending reward is non-negative after the accumulator grows,
-// but not after it drops, not for a wide base or one near `int256.min`, and not for an operand past
-// `int256.max`.
+// but not after it drops, not for a wide base or one near `int256.min` or `int256.max`, and not for
+// an operand past `int256.max`.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_signed_position_pnl");
@@ -12128,6 +12128,14 @@ contract SymbolicSignedPnl {
         }
     }
 
+    function checkHighGrowthAtLeastBase(uint128 offset, int128 slope) public pure {
+        require(slope <= 0);
+        unchecked {
+            int256 base = type(int256).max - int256(uint256(offset));
+            assert(base - slope >= base);
+        }
+    }
+
     function checkLowDecayAtMostBase(uint128 offset, int128 slope) public pure {
         require(slope >= 0);
         unchecked {
@@ -12242,6 +12250,7 @@ contract SymbolicSignedPnl {
             "checkWideDecayBelowBase(int256,int256)",
             "checkWideDecayAtMostBase(int128,int128)",
             "checkLowDecayAtMostBase(uint128,int128)",
+            "checkHighGrowthAtLeastBase(uint128,int128)",
             "checkWideDifferenceSign(uint256,uint128)",
             "checkWideSubtrahendSign(uint128,uint256)",
             "checkShortFundingNonPositive(int128,int128)",
