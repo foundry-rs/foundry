@@ -16007,8 +16007,9 @@ contract SymbolicSplitSpan {
 }
 
 // Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
-// multiplier capped at `MAX_LOCK_MULTIPLIER`, so the weight is at most `liquidity * 3`, also with
-// the multiplier from its linear lock-time formula, without the solver. A multiplier above the cap
+// multiplier capped at `lock_max_multiplier`, so the weight is at most `liquidity * 3`, also with
+// the multiplier from its linear lock-time formula and with the default cap of `2e18`, whose
+// `liquidity * 2` is a shift, without the solver. A multiplier above the cap
 // fails, and so do a strict bound, which zero liquidity breaks, a weight of other liquidity, and a
 // cap `x * c` that wraps. The guard comparing the two must not prove itself.
 #[forgetest_init]
@@ -16029,6 +16030,11 @@ contract SymbolicCappedMultiple {
         require(secs <= MAX_LOCK_TIME);
         uint256 lockMultiplier = 1e18 + uint256(secs) * (3e18 - 1e18) / MAX_LOCK_TIME;
         assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkDefaultCap(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 2e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 2);
     }
 
     function checkAboveCap(uint128 liquidity, uint64 lockMultiplier) public pure {
@@ -16055,6 +16061,18 @@ contract SymbolicCappedMultiple {
         uint256 weight;
         unchecked {
             cap = x * (2**195 + 1);
+            weight = x * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkWrappedShiftCap(uint256 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = x * 2**195;
             weight = x * lockMultiplier;
         }
         require(cap <= 2**62);
@@ -16096,7 +16114,11 @@ contract SymbolicCappedMultiple {
             .get_output()
             .stdout
             .clone();
-        for signature in ["checkLockWeight(uint128,uint64)", "checkLockFormula(uint128,uint32)"] {
+        for signature in [
+            "checkLockWeight(uint128,uint64)",
+            "checkLockFormula(uint128,uint32)",
+            "checkDefaultCap(uint128,uint64)",
+        ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
                 result["symbolic"]["status"], "pass",
@@ -16119,6 +16141,7 @@ contract SymbolicCappedMultiple {
             "checkLockWeightStrict(uint128,uint64)",
             "checkOtherLiquidity(uint128,uint128,uint64)",
             "checkWrappedCap(uint256,uint64)",
+            "checkWrappedShiftCap(uint256,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(

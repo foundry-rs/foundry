@@ -792,7 +792,7 @@ impl ConstraintContext {
     }
 
     /// Returns whether `x * m <= (x * c) * k` for constants `c` and `k` once `m <= c * k`, as for
-    /// Frax's lock multiplier capped at `MAX_LOCK_MULTIPLIER`. Over the integers
+    /// Frax's lock multiplier capped at `lock_max_multiplier`. Over the integers
     /// `x * m <= x * c * k`, which fits in a word when `x * c` does not wrap and the caller has
     /// shown `(x * c + 1) * k` does not, so `x * m` does not wrap either. A constant `k` is
     /// nonzero, since `(b + 1) * 0` folds to zero, so the caller's strict order holds.
@@ -804,21 +804,44 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        let (SymExprKind::BinOp(SymBinOp::Mul, a, b), SymExprKind::BinOp(SymBinOp::Mul, x, c)) =
-            (small.kind(), bound.kind())
+        let Some((x, multiplier, c, cap)) = Self::capped_multiple_operands(small, bound, scale)
         else {
             return false;
         };
-        let Some(cap) = c.as_const().zip(scale.as_const()).and_then(|(c, k)| c.checked_mul(k))
-        else {
-            return false;
+        self.interval_cached(multiplier, intervals, remaining)
+            .is_some_and(|multiplier| multiplier.max <= cap)
+            && (self
+                .interval_cached(x, intervals, remaining)
+                .is_some_and(|x| x.max.checked_mul(c).is_some())
+                || matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, x, c)
+                    if self.mul_cannot_overflow_256_cached(x, c, intervals, remaining)))
+    }
+
+    /// Returns `(x, m, c, c * k)` when `small` is `x * m` and `bound` is `x * c` for constants `c`
+    /// and `k` whose product does not wrap. A power-of-two `c` arrives as `x << s`.
+    pub(super) fn capped_multiple_operands<'a>(
+        small: &'a SymExpr,
+        bound: &'a SymExpr,
+        scale: &SymExpr,
+    ) -> Option<(&'a SymExpr, &'a SymExpr, U256, U256)> {
+        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = small.kind() else { return None };
+        let (x, c) = match bound.kind() {
+            SymExprKind::BinOp(SymBinOp::Mul, x, c) => (x, c.as_const()?),
+            SymExprKind::BinOp(SymBinOp::Shl, x, shift) => {
+                let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?;
+                (x, U256::ONE << shift.to::<usize>())
+            }
+            _ => return None,
         };
-        [(a, b), (b, a)].into_iter().any(|(base, multiplier)| {
-            base == x
-                && self
-                    .interval_cached(multiplier, intervals, remaining)
-                    .is_some_and(|multiplier| multiplier.max <= cap)
-        }) && self.mul_cannot_overflow_256_cached(x, c, intervals, remaining)
+        let cap = c.checked_mul(scale.as_const()?)?;
+        let multiplier = if a == x {
+            b
+        } else if b == x {
+            a
+        } else {
+            return None;
+        };
+        Some((x, multiplier, c, cap))
     }
 
     /// Returns whether `a + b` cannot wrap, from value ranges or a checked addition's `b <= ~a`
