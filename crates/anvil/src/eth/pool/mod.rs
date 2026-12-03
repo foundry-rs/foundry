@@ -32,7 +32,7 @@ use crate::{
         fees::FeeManager,
         pool::transactions::{
             PendingPoolTransaction, PendingTransactions, PoolTransaction, ReadyTransactions,
-            TransactionsIterator, TxMarker,
+            TransactionsIterator, TxMarker, to_marker,
         },
     },
     mem::storage::MinedBlockOutcome,
@@ -128,6 +128,7 @@ impl<T> Pool<T> {
     }
 
     /// Returns every ready and queued transaction.
+    #[cfg(feature = "base")]
     pub fn all_transactions(&self) -> Vec<Arc<PoolTransaction<T>>> {
         let pool = self.inner.read();
         pool.pending_transactions
@@ -341,6 +342,20 @@ impl<T: Transaction> Pool<T> {
         self.notify_ready(&added);
         Ok(added)
     }
+
+    /// Updates the sender's transactions after its account nonce was set to `nonce`.
+    ///
+    /// Ready transactions whose previous nonce is neither the account nonce nor provided by the
+    /// pool are queued again, and queued transactions waiting on the previous nonce become ready.
+    pub fn set_sender_nonce(&self, sender: Address, nonce: u64)
+    where
+        T: Clone,
+    {
+        let promoted = self.inner.write().set_sender_nonce(sender, nonce);
+        for tx in &promoted {
+            self.notify_ready(tx);
+        }
+    }
 }
 
 #[cfg(feature = "base")]
@@ -538,6 +553,46 @@ impl<T: Transaction> PoolInner<T> {
         }
 
         Ok(AddedTransaction::Ready(ready))
+    }
+
+    /// See [`Pool::set_sender_nonce`].
+    fn set_sender_nonce(&mut self, sender: Address, nonce: u64) -> Vec<AddedTransaction<T>>
+    where
+        T: Clone,
+    {
+        let provided = self.ready_transactions.provided_markers();
+        let reopened = self
+            .ready_transactions
+            .get_transactions(0)
+            .filter(|tx| {
+                let tx_nonce = tx.pending_transaction.nonce();
+                *tx.pending_transaction.sender() == sender
+                    && tx.provides == [to_marker(tx_nonce, sender)]
+                    && tx_nonce > nonce
+                    && !provided.contains_key(&to_marker(tx_nonce - 1, sender))
+            })
+            .map(|tx| tx.hash())
+            .collect();
+        for tx in self.ready_transactions.remove_with_markers(reopened, None) {
+            let requires = vec![to_marker(tx.pending_transaction.nonce() - 1, sender)];
+            if let Err(err) = self.add_transaction(PoolTransaction { requires, ..(*tx).clone() }) {
+                warn!(target: "txpool", ?err, "failed to queue transaction [{:?}]", tx.hash());
+            }
+        }
+
+        let Some(prev_nonce) = nonce.checked_sub(1) else { return Vec::new() };
+        let unlocked = self.pending_transactions.mark_and_unlock([to_marker(prev_nonce, sender)]);
+        unlocked
+            .into_iter()
+            .filter_map(|tx| {
+                let hash = tx.transaction.hash();
+                self.add_ready_transaction(tx)
+                    .inspect_err(
+                        |err| warn!(target: "txpool", ?err, "failed to promote tx [{hash:?}]"),
+                    )
+                    .ok()
+            })
+            .collect()
     }
 
     /// Prunes the transactions that provide the given markers

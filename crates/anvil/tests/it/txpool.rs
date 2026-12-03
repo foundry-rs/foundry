@@ -6,7 +6,7 @@ use alloy_primitives::{TxHash, U256};
 use alloy_provider::{Provider, ext::TxPoolApi};
 use alloy_rpc_types::TransactionRequest;
 use alloy_serde::WithOtherFields;
-use anvil::{NodeConfig, spawn};
+use anvil::{NodeConfig, eth::pool::transactions::TransactionOrder, spawn};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -201,6 +201,36 @@ async fn mines_queued_after_nonce_fills_gap() {
     assert!(receipt.status());
     let status = provider.txpool_status().await.unwrap();
     assert_eq!((status.pending, status.queued), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_nonce_keeps_fifo_order_of_ready_transactions() {
+    let config =
+        NodeConfig::test().with_no_mining(true).with_transaction_order(TransactionOrder::Fifo);
+    let (api, handle) = spawn(config).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let (a, b) = (accounts[0].address(), accounts[1].address());
+    api.evm_set_block_gas_limit(U256::from(21_000)).unwrap();
+
+    let mut hashes = Vec::new();
+    for (from, nonce) in [(a, 0), (a, 1), (b, 0)] {
+        let tx = TransactionRequest::default()
+            .with_to(accounts[2].address())
+            .with_from(from)
+            .with_nonce(nonce)
+            .with_gas_limit(21_000);
+        hashes.push(*provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash());
+    }
+    api.mine_one().await.unwrap();
+    assert!(provider.get_transaction_receipt(hashes[0]).await.unwrap().is_some());
+
+    // Setting the current nonce keeps the sender's ready transaction ahead of later arrivals.
+    api.anvil_set_nonce(a, U256::ONE).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    assert!(provider.get_transaction_receipt(hashes[1]).await.unwrap().is_some());
+    assert!(provider.get_transaction_receipt(hashes[2]).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

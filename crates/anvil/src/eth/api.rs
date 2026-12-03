@@ -487,31 +487,7 @@ impl<N: Network> EthApi<N> {
         node_info!("anvil_setNonce");
         let _mining = self.backend.lock_mining().await;
         self.backend.set_nonce(address, nonce).await?;
-        // When the new nonce fills or reopens a nonce gap, re-add the sender's pooled
-        // transactions so they are promoted or queued again.
-        let nonce = nonce.saturating_to::<u64>();
-        let requires = |tx: &PoolTransaction<_>| {
-            required_marker(tx.pending_transaction.nonce(), nonce, address)
-        };
-        let mut txs = self
-            .pool
-            .all_transactions()
-            .into_iter()
-            .filter(|tx| {
-                *tx.pending_transaction.sender() == address
-                    && tx.provides == [to_marker(tx.pending_transaction.nonce(), address)]
-            })
-            .collect::<Vec<_>>();
-        if txs.iter().any(|tx| tx.requires != requires(tx)) {
-            txs.sort_by_key(|tx| tx.pending_transaction.nonce());
-            self.pool.remove_invalid(txs.iter().map(|tx| tx.hash()).collect());
-            for tx in txs {
-                let tx = PoolTransaction { requires: requires(&tx), ..(*tx).clone() };
-                if let Err(err) = self.pool.add_transaction(tx) {
-                    warn!(target: "node", ?err, "failed to re-add pooled transaction");
-                }
-            }
-        }
+        self.pool.set_sender_nonce(address, nonce.saturating_to());
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
         Ok(())
