@@ -96,7 +96,9 @@ pub struct BuildArgs {
 
 impl BuildArgs {
     pub async fn run(self, locked: bool) -> Result<ProjectCompileOutput> {
-        let mut config = self.load_config()?;
+        let config = self.load_config_unsanitized()?;
+        let lint_dirs = [&config.test, &config.script].map(|dir| config.root.join(dir));
+        let mut config = config.sanitized();
 
         if locked {
             self.check_foundry_lock_consistency(&config)?;
@@ -153,7 +155,7 @@ impl BuildArgs {
         if !self.no_lint
             && config.lint.lint_on_build
             && !output.output().errors.iter().any(|e| e.is_error())
-            && let Err(err) = self.lint(&project, &config, files, &mut output)
+            && let Err(err) = self.lint(&project, &config, files, &lint_dirs, &mut output)
         {
             if err.downcast_ref::<DeniedLintDiagnostics>().is_none() {
                 emit_lint_failure_notice();
@@ -169,6 +171,7 @@ impl BuildArgs {
         project: &Project,
         config: &Config,
         files: Vec<PathBuf>,
+        lint_dirs: &[PathBuf; 2],
         output: &mut ProjectCompileOutput,
     ) -> Result<()> {
         let format_json = shell::is_json();
@@ -213,6 +216,21 @@ impl BuildArgs {
                 // An empty target list would load the entire compilation graph.
                 if files.is_empty() {
                     return Ok(());
+                }
+                // Match the linter's canonical test/script directories, keeping aliases below them.
+                for (dir, canonical) in lint_dirs.iter().zip([&config.test, &config.script]) {
+                    if dir != canonical && dir.is_dir() {
+                        let dir = lint_target_path(dir.clone(), project.root())?;
+                        for file in &mut files {
+                            if let Some(prefix) = file.ancestors().find(|p| {
+                                *p == dir
+                                    || (p.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
+                                        && canonicalize_path(p).as_ref().ok() == Some(canonical))
+                            }) {
+                                *file = canonical.join(file.strip_prefix(prefix)?);
+                            }
+                        }
+                    }
                 }
                 files
             } else {

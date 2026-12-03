@@ -2752,9 +2752,12 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 "#]]);
 
     prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+    let shared_tests = prj.root().join("shared-tests");
+    fs::rename(&prj.paths().tests, &shared_tests).unwrap();
+    std::os::unix::fs::symlink(&shared_tests, &prj.paths().tests).unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(prj.root(), outside.path().join("workspace")).unwrap();
-    let mut targets = vec!["test", "workspace/test"];
+    let mut targets = vec!["shared-tests", "test", "workspace/test"];
     if prj.root().join("TEST").is_dir() {
         targets.push("TEST");
     }
