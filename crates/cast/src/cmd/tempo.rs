@@ -1,8 +1,9 @@
 use alloy_primitives::Address;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, eyre};
 use foundry_common::tempo::{EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key};
-use foundry_wallets::utils::create_local_signer;
+use foundry_wallets::{error::PrivateKeyError, utils::create_local_signer};
+use std::{convert::Infallible, fmt, str::FromStr};
 use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_primitives::transaction::SignedKeyAuthorization;
 
@@ -56,9 +57,8 @@ pub enum TempoSubcommand {
         account: Address,
 
         /// Access-key private key to persist.
-        // Kept as a string and parsed in `run` so a malformed key is never echoed in a clap error.
         #[arg(long, env = "TEMPO_ACCESS_KEY", hide_env_values = true)]
-        access_key: String,
+        access_key: AccessKeyInput,
 
         /// Signed key authorization encoded as RLP hex.
         #[arg(long)]
@@ -83,7 +83,15 @@ impl TempoSubcommand {
                 Ok(())
             }
             Self::ImportAccessKey { account, access_key, authorization } => {
-                let access_key = create_local_signer(&access_key)?;
+                // The helper names an unprefixed input that matches an env var; don't echo it.
+                let access_key = create_local_signer(&access_key.0).map_err(|err| {
+                    match err.downcast_ref::<PrivateKeyError>() {
+                        Some(PrivateKeyError::ExistsAsEnvVar(_)) => {
+                            eyre!("Failed to decode private key")
+                        }
+                        _ => err,
+                    }
+                })?;
                 let authorization =
                     decode_key_authorization::<SignedKeyAuthorization>(&authorization)?;
                 let chain_id = authorization.chain_id;
@@ -100,5 +108,23 @@ impl TempoSubcommand {
                 Ok(())
             }
         }
+    }
+}
+
+/// Raw access-key input, parsed in `run` so neither clap errors nor `Debug` output show it.
+#[derive(Clone)]
+pub struct AccessKeyInput(String);
+
+impl FromStr for AccessKeyInput {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_string()))
+    }
+}
+
+impl fmt::Debug for AccessKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessKeyInput(<redacted>)")
     }
 }

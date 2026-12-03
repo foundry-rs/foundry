@@ -1467,6 +1467,17 @@ fn tempo_import_access_key_rejects_malformed_key_without_echoing_it(prj: _, cmd:
 Error: Failed to decode private key
 
 "#]]);
+
+    // An unprefixed input that names an existing env var is not echoed either.
+    let named = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.cast_fuse().env(named, "1");
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", named, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
 }
 
 #[casttest]
