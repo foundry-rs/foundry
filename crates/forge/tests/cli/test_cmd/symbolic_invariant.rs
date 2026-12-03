@@ -907,6 +907,190 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic invariant counterexample did not replay"), "{stdout}");
 }
 
+// Forge drops the arbitrary values that invariant checks draw, so a copy read in a later call
+// still draws the slot and writes it into the source, over the value the handler wrote there.
+#[forgetest_init]
+fn symbolic_invariant_check_draws_leave_copy_source_writes(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_invariant_check_draws_leave_copy_source_writes");
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInvariantCopyDraws.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface ArbitraryStorageVm {
+    function setArbitraryStorage(address target) external;
+    function copyStorage(address from, address to) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+}
+
+contract Handler {
+    Words words;
+    Words copy;
+    uint256 public calls;
+
+    constructor(Words words_, Words copy_) {
+        words = words_;
+        copy = copy_;
+    }
+
+    function step() external {
+        if (++calls == 2) {
+            words.writeWord(5, 9);
+            copy.readWord(5);
+        }
+    }
+}
+
+contract SymbolicInvariantCopyDraws is Test {
+    Words words;
+    Handler handler;
+
+    function setUp() public {
+        words = new Words();
+        Words copy = new Words();
+        handler = new Handler(words, copy);
+        ArbitraryStorageVm(address(vm)).setArbitraryStorage(address(words));
+        ArbitraryStorageVm(address(vm)).copyStorage(address(words), address(copy));
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_sourceKeepsWrite() public view {
+        uint256 value = words.readWord(5);
+        if (handler.calls() >= 2) require(value == 9, "overwritten");
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_engine_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "invariant_sourceKeepsWrite",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicInvariantCopyDraws.t.sol:SymbolicInvariantCopyDraws
+[FAIL: overwritten]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(!stdout.contains("did not replay"), "{stdout}");
+}
+
+// A copy slot that an earlier call last wrote to zero is cold and zero again, so a copy read in a
+// later call draws the slot and writes it into the source, over the value the handler wrote there.
+#[forgetest_init]
+fn symbolic_invariant_zeroed_copy_slot_draws_again(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_invariant_zeroed_copy_slot_draws_again");
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInvariantZeroedCopy.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface ArbitraryStorageVm {
+    function setArbitraryStorage(address target) external;
+    function copyStorage(address from, address to) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+}
+
+contract Handler {
+    Words words;
+    Words copy;
+    uint256 public calls;
+
+    constructor(Words words_, Words copy_) {
+        words = words_;
+        copy = copy_;
+    }
+
+    function step() external {
+        ++calls;
+        if (calls == 1) {
+            copy.writeWord(5, 7);
+            copy.writeWord(5, 0);
+        }
+        if (calls == 2) {
+            words.writeWord(5, 9);
+            copy.readWord(5);
+        }
+    }
+}
+
+contract SymbolicInvariantZeroedCopy is Test {
+    Words words;
+    Handler handler;
+
+    function setUp() public {
+        words = new Words();
+        Words copy = new Words();
+        handler = new Handler(words, copy);
+        ArbitraryStorageVm(address(vm)).setArbitraryStorage(address(words));
+        ArbitraryStorageVm(address(vm)).copyStorage(address(words), address(copy));
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_sourceKeepsWrite() public view {
+        if (handler.calls() >= 2) require(words.readWord(5) == 9, "overwritten");
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_engine_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "invariant_sourceKeepsWrite",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicInvariantZeroedCopy.t.sol:SymbolicInvariantZeroedCopy
+[FAIL: overwritten]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(!stdout.contains("did not replay"), "{stdout}");
+}
+
 #[forgetest_init]
 fn symbolic_invariant_replays_initial_state_failure(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_invariant_replays_initial_state_failure");

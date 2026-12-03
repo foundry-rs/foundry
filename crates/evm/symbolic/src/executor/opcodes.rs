@@ -233,6 +233,7 @@ impl SymbolicExecutor {
                 }
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
                     parent.world.merge_replay_metadata_from(&outcome.state.world);
+                    parent.world.keep_copy_source_draws_from(&outcome.state.world);
                     let start = state.persistent_writes.len();
                     parent.replay_persistent_writes(&mut self.cx, executor, start)?;
                     parent.return_data = outcome.state.frame.return_data;
@@ -1100,7 +1101,7 @@ impl SymbolicExecutor {
                 state.record_sstore(state.storage_address, key.clone());
                 let old_value = if hook.is_some() || mapping.is_some() {
                     let concrete_key = state.constrained_word(&mut self.cx, &key);
-                    let value = state.world.sload(
+                    let value = state.world.sload_untracked(
                         &mut self.cx,
                         executor,
                         state.storage_address,
