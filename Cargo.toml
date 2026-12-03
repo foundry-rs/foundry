@@ -357,15 +357,14 @@ svm = { package = "svm-rs", version = "0.5.30", default-features = false, featur
 ] }
 
 ## evm2
-# alloy-rs/evm2 main; see the patch sections below.
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f", default-features = false, features = [
+evm2 = { version = "1.0.0", default-features = false, features = [
     "account-ext",
     "std",
 ] }
-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f", features = [
+evm2-inspectors = { version = "1.0.0", features = [
     "serde",
 ] }
-evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
+evm2-macros = "1.0.0"
 # Tempo, using upstream reth and evm2.
 tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
 tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false, features = [
@@ -659,11 +658,9 @@ reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev 
 [workspace.metadata.cargo-shear]
 ignored = ["idna_adapter", "cast", "chisel", "forge", "alloy-contract"]
 
-# The single evm2 revision for the whole graph: alloy-rs/evm2 main at `35aa328`. Tempo, reth,
-# reth-core and evm2-networks all pin `alloy-rs/evm2`, at different revisions. Cargo rejects a
-# patch from the same source, so this goes through `DaniPopes/evm2`, the pre-transfer URL of
-# alloy-rs/evm2, which GitHub redirects to it.
+# The tempo, reth, reth-core and evm2-networks git revisions this pins still depend on evm2 from git; use the
+# 1.0.0 release from crates.io so the graph has one evm2.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
-evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
+evm2 = "1.0.0"
+evm2-inspectors = "1.0.0"
+evm2-macros = "1.0.0"

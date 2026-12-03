@@ -91,7 +91,8 @@ pub use evm2_inspectors::tracing::{
     types::{
         CallKind, CallLog, CallTrace, CallTraceNode, CallTraceStep, CallTraceStepExtra,
         DecodedCallData, DecodedCallLog, DecodedCallTrace, DecodedInternalCall, DecodedTraceStep,
-        RecordedMemory, SelfdestructTrace, StorageChange, StorageChangeReason, TraceMemberOrder,
+        OpNaming, RecordedMemory, SelfdestructTrace, StorageChange, StorageChangeReason,
+        TraceMemberOrder,
     },
 };
 
@@ -999,6 +1000,7 @@ mod tests {
             steps: vec![CallTraceStep {
                 pc: 0,
                 op: OpCode::SSTORE,
+                op_naming: OpNaming::Table,
                 stack: None,
                 push_stack: None,
                 memory: None,

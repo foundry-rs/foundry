@@ -8651,7 +8651,7 @@ where
                         self.replay_block_geth_traces(
                             block,
                             TracingInspectorConfig::from_geth_call_config(&config),
-                            |inspector, gas_used, _| {
+                            |inspector, gas_used, _, _| {
                                 inspector.geth_builder().geth_call_traces(config, gas_used).into()
                             },
                         )
@@ -8661,8 +8661,11 @@ where
                 None if self.enable_steps_tracing => Some(self.replay_block_geth_traces(
                     block,
                     TracingInspectorConfig::from_geth_config(&opts.config),
-                    |inspector, gas_used, output| {
-                        inspector.geth_builder().geth_traces(gas_used, output, opts.config).into()
+                    |inspector, gas_used, failed, output| {
+                        inspector
+                            .geth_builder()
+                            .geth_traces(gas_used, failed, output, opts.config)
+                            .into()
                     },
                 )),
                 _ => None,
@@ -8701,7 +8704,7 @@ where
         &self,
         block: &Block,
         tracing_config: TracingInspectorConfig,
-        build_trace: impl Fn(&TracingInspector, u64, Bytes) -> GethTrace,
+        build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         let outcomes = {
             let storage = self.blockchain.storage.read();
@@ -8723,7 +8726,11 @@ where
                     {
                         return Err(BlockchainError::TransactionNotFound);
                     }
-                    Ok((mined.info.gas_used, mined.info.out.clone().unwrap_or_default()))
+                    Ok((
+                        mined.info.gas_used,
+                        !mined.info.exit.is_success(),
+                        mined.info.out.clone().unwrap_or_default(),
+                    ))
                 })
                 .collect::<Result<Vec<_>, BlockchainError>>()?
         };
@@ -8733,7 +8740,7 @@ where
                 self.prepare_block_replay(block, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block)?;
             let mut traces = Vec::with_capacity(block.body.transactions.len());
-            for (index, (tx, (gas_used, output))) in
+            for (index, (tx, (gas_used, failed, output))) in
                 block.body.transactions.iter().zip(&outcomes).enumerate()
             {
                 let mut inspector = TracingInspector::new(tracing_config);
@@ -8748,7 +8755,7 @@ where
                 )?;
                 inspector.set_transaction_gas_limit(tx.gas_limit());
                 traces.push(TraceResult::Success {
-                    result: build_trace(&inspector, *gas_used, output.clone()),
+                    result: build_trace(&inspector, *gas_used, *failed, output.clone()),
                     tx_hash: Some(tx.hash()),
                 });
                 commit_pending(&mut cache_db, &executed.state);
@@ -8854,6 +8861,7 @@ where
 
         // default structlog tracer
         let return_value = tx.info.out.clone().unwrap_or_default();
+        let failed = !tx.info.exit.is_success();
 
         // Steps are not recorded when mining because they would be kept for every transaction, so
         // replay the transaction to record only what this request asks for.
@@ -8866,14 +8874,14 @@ where
                 |_, _, inspector, _, _| {
                     inspector
                         .geth_builder()
-                        .geth_traces(tx.info.gas_used, return_value, config)
+                        .geth_traces(tx.info.gas_used, failed, return_value, config)
                         .into()
                 },
             );
         }
 
         Ok(GethTraceBuilder::new_borrowed(&tx.info.traces)
-            .geth_traces(tx.info.gas_used, return_value, config)
+            .geth_traces(tx.info.gas_used, failed, return_value, config)
             .into())
     }
 
