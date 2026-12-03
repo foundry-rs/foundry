@@ -425,6 +425,14 @@ fn expr_less_or_equal_uncached<'a>(
         {
             true
         }
+        // `left <= ite(c, a, b)` once `left` is at most both branches, as for a value below the
+        // floor of Solady's `divWadUp`, whichever way its remainder test goes.
+        (_, SymExprKind::Ite(_, a, b))
+            if expr_less_or_equal(left, a, facts, bounds)
+                && expr_less_or_equal(left, b, facts, bounds) =>
+        {
+            true
+        }
         // `x >> k <= y >> k` for `x <= y` and any shift `k`, as for an EIP-1559 base fee change
         // divided by eight. A shift of at least 256 zeroes both sides.
         (SymExprKind::BinOp(SymBinOp::Shr, x, k), SymExprKind::BinOp(SymBinOp::Shr, y, l))

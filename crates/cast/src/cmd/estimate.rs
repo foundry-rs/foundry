@@ -148,7 +148,7 @@ impl EstimateArgs {
             SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),
             sender => (Some(sender), None),
         };
-        let mut sender = match (tx.tempo.configurable_account, sender) {
+        let mut sender = match (tx.tempo.configurable.account, sender) {
             (Some(account), _) if !is_browser => account.into(),
             (_, Some(sender)) => sender,
             (_, None) => SenderKind::Signer(signer.as_deref().expect("an owned signer")),

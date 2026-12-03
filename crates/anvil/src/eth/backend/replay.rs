@@ -214,6 +214,7 @@ pub(crate) fn execute_historical_replay<N: AnvilEvmNetwork>(
             nonce,
             &result,
             traces,
+            executor.evm.version().chain_id,
         ));
         stored_transactions.push(MaybeImpersonatedTransaction::new(transaction.clone()));
     }

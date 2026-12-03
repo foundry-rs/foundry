@@ -758,8 +758,9 @@ async fn tempo_t14_configurable_account_revokes_access_keys(prj: _, cmd: _) {
     cmd.cast_fuse().env("HOME", home);
     cmd.args(["wallet", "new", "linked", "--unsafe-password", "secret", "--rpc-url", &rpc]);
     let stdout = cmd.assert_success().get_output().stdout_lossy();
-    let linked = stdout.trim().split('\t').next().unwrap().parse::<Address>().unwrap();
-    for account in [explicit, linked] {
+    let (linked, linked_owner) = stdout.trim().split_once('\t').unwrap();
+    let (linked, linked_owner) = (linked.parse().unwrap(), linked_owner.parse().unwrap());
+    for account in [explicit, linked, linked_owner] {
         api.anvil_deal_tip20(account, PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64))
             .await
             .unwrap();
@@ -801,4 +802,47 @@ async fn tempo_t14_configurable_account_revokes_access_keys(prj: _, cmd: _) {
         .stdout_lossy();
     let printed = parse_json::<serde_json::Value>(printed.trim()).unwrap();
     assert!(printed["sponsor_hash"].as_str().is_some_and(|hash| hash.len() == 66), "{printed}");
+
+    // A key that the keystore's own key authorized, as before it sent from its account, is
+    // managed from that key: the linked account points to `--eoa`.
+    let key = Address::repeat_byte(0x44).to_string();
+    let keychain = |cmd: &mut TestCommand, args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["keychain"]).args(args).arg(&key).args(&linked_args).args([
+            "--rpc-url",
+            &rpc,
+            "--tempo.fee-token",
+            &fee_token,
+        ]);
+    };
+    keychain(&mut cmd, &["authorize", "--eoa"]);
+    cmd.assert_success();
+    keychain(&mut cmd, &["revoke"]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+Sending as Tempo configurable account [..]
+Error: the keystore sends from its linked configurable account [..], but its key holds this access key; pass --eoa to send from its key
+
+Context:
+- Failed to estimate gas: [..]KeyNotFound
+
+"#]]);
+    assert!(!is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
+
+    // Once the linked account revokes its own copy of the key, a retried revoke keeps the
+    // account instead of pointing to the EOA's copy.
+    keychain(&mut cmd, &["authorize"]);
+    cmd.assert_success();
+    keychain(&mut cmd, &["revoke"]);
+    cmd.assert_success();
+    keychain(&mut cmd, &["revoke"]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+Sending as Tempo configurable account [..]
+Error: Failed to estimate gas: [..]KeyNotFound
+
+"#]]);
+    assert!(is_revoked(&mut cmd, linked, key.parse().unwrap()));
+    assert!(!is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
+    keychain(&mut cmd, &["revoke", "--eoa"]);
+    cmd.assert_success();
+    assert!(is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
 }

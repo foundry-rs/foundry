@@ -5,7 +5,7 @@ use alloy_primitives::{Address, B256, Bytes};
 use clap::Args;
 use eyre::{OptionExt, Result, WrapErr};
 use foundry_cli::{
-    opts::{RpcOpts, TempoOpts},
+    opts::{ConfigurableAccountOpts, RpcOpts, TempoOpts},
     utils::LoadConfig,
 };
 use foundry_wallets::WalletOpts;
@@ -13,24 +13,20 @@ use tempo_contracts::precompiles::{ISignatureVerifier, SIGNATURE_VERIFIER_ADDRES
 use tempo_primitives::transaction::{PrimitiveSignature, TempoSignature};
 
 #[derive(Debug, Args)]
-#[command(next_help_heading = "Tempo configurable account")]
+#[command(
+    next_help_heading = "Tempo configurable account",
+    mut_arg("tempo_configurable_account", |arg| {
+        arg.conflicts_with_all(["browser", "p256", "tempo_access_key"])
+            .long_help("Sign as this configurable account with its current owner quorum (Tempo T14).")
+    }),
+    mut_arg("tempo_config", |arg| arg.requires("tempo_configurable_account")),
+    mut_arg("tempo_owner", |arg| arg.requires("tempo_configurable_account")),
+    // Only `--tempo.configurable-account` selects the account here.
+    mut_arg("tempo_eoa", |arg| arg.hide(true))
+)]
 pub struct ConfigurableSignOpts {
-    /// Sign as this configurable account with its current owner quorum (Tempo T14).
-    #[arg(
-        long = "tempo.configurable-account",
-        id = "configurable_account",
-        value_name = "ADDRESS",
-        conflicts_with_all = ["browser", "p256", "tempo_access_key"]
-    )]
-    pub(super) account: Option<Address>,
-
-    /// Current configuration as JSON or a file. Supply the initial config for a fresh multisig.
-    #[arg(long = "tempo.config", requires = "configurable_account", value_name = "CONFIG")]
-    config: Option<String>,
-
-    /// Additional owner signer, in the same format as `cast send --tempo.owner`. Can be repeated.
-    #[arg(long = "tempo.owner", requires = "configurable_account", value_name = "SIGNER")]
-    owners: Vec<String>,
+    #[command(flatten)]
+    pub(super) opts: ConfigurableAccountOpts,
 }
 
 impl ConfigurableSignOpts {
@@ -48,12 +44,7 @@ impl ConfigurableSignOpts {
             );
         }
         let (mut signer, _) = wallet.maybe_signer().await?;
-        let tempo = TempoOpts {
-            configurable_account: Some(account),
-            configurable_account_config: self.config,
-            owners: self.owners,
-            ..Default::default()
-        };
+        let tempo = TempoOpts { configurable: self.opts, ..Default::default() };
         let signer = tempo
             .configurable_account_signer(
                 &rpc.load_config()?,
