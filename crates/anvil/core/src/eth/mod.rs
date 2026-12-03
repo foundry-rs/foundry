@@ -194,7 +194,11 @@ pub enum EthRequest {
     /// Returns the account and storage values of the specified account including the Merkle-proof.
     /// This call can be used to verify that the data you are pulling from is not tampered with.
     #[serde(rename = "eth_getProof")]
-    EthGetProof(Address, Vec<JsonStorageKey>, #[serde(default)] Option<BlockId>),
+    EthGetProof(
+        Address,
+        #[serde(deserialize_with = "storage_keys::deserialize")] Vec<JsonStorageKey>,
+        #[serde(default)] Option<BlockId>,
+    ),
 
     /// The sign method calculates an Ethereum specific signature with:
     #[serde(rename = "eth_sign")]

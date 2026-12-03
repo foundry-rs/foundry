@@ -248,6 +248,16 @@ async fn can_get_proof_with_quantity_keys() {
     assert_eq!(full.key, JsonStorageKey::Hash(hash));
     assert_eq!(quantity.value, U256::from(7));
     assert_eq!((&quantity.value, &quantity.proof), (&full.value, &full.proof));
+
+    // Keys must be hex strings, so a JSON number is invalid.
+    let err = provider
+        .raw_request::<_, EIP1186AccountProofResponse>(
+            "eth_getProof".into(),
+            (address, [1], "latest"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().code, -32602);
 }
 
 // A fork upstream can return one proof per distinct slot, which each requested key reuses.
