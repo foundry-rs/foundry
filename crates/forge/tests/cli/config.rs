@@ -3272,6 +3272,14 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
         prj.add_test("Snapshot.t.sol", &source.replace("Shared", group));
         cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
         assert_eq!(fs::read_to_string(dir.join(format!("{group}.json"))).unwrap(), baseline);
+
+        // A link's short target fits here even when a four-character probe name would not.
+        let target = dir.join(group).join("p/x");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        symlink(target.strip_prefix(dir).unwrap(), dir.join("Alias.json")).unwrap();
+        prj.add_test("Snapshot.t.sol", &source.replace("Shared", "Alias"));
+        cmd.forge_fuse().args(["test", "--gas-snapshot-check=false"]).assert_success();
+        assert_eq!(fs::read_to_string(target).unwrap(), baseline);
     }
     // Flat groups only need permission to create files, including on their first write.
     #[cfg(target_os = "macos")]

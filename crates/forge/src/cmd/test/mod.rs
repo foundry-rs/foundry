@@ -3669,14 +3669,26 @@ enum SnapshotProbe {
 
 impl SnapshotProbe {
     fn new(dir: &Path, json_names: bool) -> Result<Self> {
-        // A four-character directory name fits wherever a new `*.json` file would fit.
-        match tempfile::Builder::new().prefix("").rand_bytes(4).tempdir_in(dir) {
+        // A dangling link may leave room for fewer than four characters at PATH_MAX.
+        let mut len = 4;
+        let probe = loop {
+            match tempfile::Builder::new().prefix("").rand_bytes(len).tempdir_in(dir) {
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename && len > 1 => {
+                    len -= 1
+                }
+                result => break result,
+            }
+        };
+        match probe {
             Ok(probe) => Ok(Self::Directory(probe)),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || (len < 4 && err.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
                 #[cfg(target_os = "macos")]
                 if !json_names {
                     // Local macOS volumes apply filename comparison rules volume-wide. Keep the
-                    // original leaf names when the output directory only permits creating files.
+                    // original leaf names when the output directory cannot host the probe.
                     let device = std::fs::metadata(dir)?.dev();
                     let temp = std::env::temp_dir();
                     for parent in dir.ancestors().skip(1).chain([temp.as_path()]) {
