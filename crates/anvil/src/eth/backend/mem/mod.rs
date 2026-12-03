@@ -2343,6 +2343,13 @@ impl<N: Network> Backend<N> {
                 &pending,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
+            // Later transactions would replay on a state that was never mined.
+            let hash = *pending.hash();
+            let mined =
+                self.blockchain.storage.read().transactions.get(&hash).map(|mined| mined.info.exit);
+            if mined.is_some_and(|exit| exit.is_success() != executed.result.stop.is_success()) {
+                return Err(BlockchainError::ReplayMismatch(hash));
+            }
             commit_pending(cache_db, &executed.state);
         }
         Ok(())

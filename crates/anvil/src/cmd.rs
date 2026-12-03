@@ -228,6 +228,8 @@ pub struct NodeArgs {
     /// If a number argument is specified, at most this number of states is kept in memory.
     ///
     /// If enabled, no state will be persisted on disk, so `max_persisted_states` will be 0.
+    /// Calls that replay transactions, including the default `debug_traceTransaction`, fail for
+    /// blocks whose state was dropped.
     #[arg(long)]
     pub prune_history: Option<Option<usize>>,
 
@@ -742,7 +744,7 @@ pub struct AnvilEvmArgs {
 
     /// Enable steps tracing used for debug calls returning geth-style traces.
     ///
-    /// This is a noop flag kept for backwards compatibility, as struct logs are always available.
+    /// This noop flag is kept for backwards compatibility, as struct logs no longer depend on it.
     #[arg(long, alias = "tracing", hide = true)]
     pub steps_tracing: bool,
 
