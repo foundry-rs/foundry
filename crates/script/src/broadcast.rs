@@ -62,7 +62,7 @@ use foundry_common::{
         resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
-use foundry_config::Config;
+use foundry_config::{Config, Eip1559FeeEstimatePreset};
 use foundry_evm::{
     core::{
         constants::DEFAULT_CREATE2_DEPLOYER_CODEHASH,
@@ -1253,15 +1253,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             let mut fees = estimate_eip1559_fees(&provider, fee_estimate)
                             .await
                             .wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
-                            if self.script_config.evm_opts.networks.is_tempo() {
+                            let tempo = self.script_config.evm_opts.networks.is_tempo();
+                            if tempo {
                                 fees = fees.for_tempo(fee_estimate);
                             }
 
-                            // Browser wallets may suggest their own tip; query it best-effort.
+                            // Browser wallets may suggest their own tip; query it best-effort,
+                            // unless the preset sends no tip on Tempo.
                             let browser_suggested_tip = if matches!(
                                 &send_kind,
                                 SendTransactionsKind::Raw { browser: Some(_), .. }
-                            ) {
+                            ) && (!tempo
+                                || fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+                            {
                                 provider.get_max_priority_fee_per_gas().await.ok()
                             } else {
                                 None

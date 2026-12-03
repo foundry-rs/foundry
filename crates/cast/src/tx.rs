@@ -1066,13 +1066,18 @@ where
     if tx.max_fee_per_gas().is_none() || tx.max_priority_fee_per_gas().is_none() {
         let mut estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
         // Only a Tempo network's request type pays fees in a fee token.
-        if tx.supports_fee_token() {
+        let tempo = tx.supports_fee_token();
+        if tempo {
             estimate = estimate.for_tempo(eip1559_fee_estimate);
         }
 
         // Only honor the browser-suggested tip when the user has not pinned a
-        // priority fee; `resolve_broadcast_eip1559_fees` ignores a lower tip.
-        let browser_suggested_tip = if browser && tx.max_priority_fee_per_gas().is_none() {
+        // priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees` ignores a
+        // lower tip.
+        let browser_suggested_tip = if browser
+            && tx.max_priority_fee_per_gas().is_none()
+            && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+        {
             provider.get_max_priority_fee_per_gas().await.ok()
         } else {
             None

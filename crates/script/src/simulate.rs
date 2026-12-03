@@ -30,6 +30,7 @@ use foundry_common::{
     ContractData, ContractsByArtifact, provider::fee::resolve_broadcast_eip1559_fees, shell,
     tempo::known_fee_token_symbol,
 };
+use foundry_config::Eip1559FeeEstimatePreset;
 use foundry_evm::{
     core::evm::FoundryEvmNetwork,
     hardforks::ExecutionSpec,
@@ -942,8 +943,14 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
         let resolved_eip1559_fees = if self.args.with_gas_price.is_none() {
             if let Some(fees) = provider_info.eip1559_fees().copied() {
                 // `--batch` broadcasts via `broadcast_batch`, which applies no
-                // browser tip, so skip it here too. Best-effort.
-                let browser_suggested_tip = if !self.args.batch && self.browser_wallet.is_some() {
+                // browser tip, and on Tempo only `aggressive` sends one, so skip it there too.
+                // Best-effort.
+                let browser_suggested_tip = if !self.args.batch
+                    && self.browser_wallet.is_some()
+                    && (!self.script_config.evm_opts.networks.is_tempo()
+                        || self.script_config.config.eip1559_fee_estimate
+                            == Eip1559FeeEstimatePreset::Aggressive)
+                {
                     provider_info.provider.get_max_priority_fee_per_gas().await.ok()
                 } else {
                     None
