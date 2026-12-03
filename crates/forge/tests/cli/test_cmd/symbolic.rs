@@ -16104,7 +16104,8 @@ contract SymbolicSplitSpan {
 // the multiplier from its linear lock-time formula and with the default cap of `2e18`, whose
 // `liquidity * 2` is a shift, without the solver. A multiplier above the cap fails, and so do a
 // strict bound, which zero liquidity breaks, a weight of other liquidity, and a cap `x * c` that
-// wraps. The guard comparing the two must not prove itself, also with a shifted cap.
+// wraps, also for an `x` whose range lets it wrap. A shift that drops set bits does not keep the
+// range of its operand. The guard comparing the two must not prove itself, also with a shifted cap.
 #[forgetest_init]
 fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_capped_multiple");
@@ -16170,6 +16171,25 @@ contract SymbolicCappedMultiple {
         }
         require(cap <= 2**62);
         assert(weight / 1e18 <= cap);
+    }
+
+    function checkWrappedBoundedCap(uint200 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = uint256(x) * (2**195 + 1);
+            weight = uint256(x) * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkShiftedOutBits(uint256 x) public pure {
+        require(x <= 2**255 + 2**10);
+        unchecked {
+            assert(x * 2 <= 2**11);
+        }
     }
 
     function checkGuard(uint256 x, uint8 w) public pure {
@@ -16251,6 +16271,8 @@ contract SymbolicCappedMultiple {
             "checkOtherLiquidity(uint128,uint128,uint64)",
             "checkWrappedCap(uint256,uint64)",
             "checkWrappedShiftCap(uint256,uint64)",
+            "checkWrappedBoundedCap(uint200,uint64)",
+            "checkShiftedOutBits(uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
