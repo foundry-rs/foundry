@@ -313,6 +313,8 @@ impl SnapshotProbe {
                 result => break result,
             }
         };
+        #[cfg(target_os = "macos")]
+        let (created_directory, probe) = (probe.is_ok(), probe.and_then(Self::readable_directory));
         match probe {
             Ok(probe) => Ok(Self::Directory(probe)),
             Err(err)
@@ -320,14 +322,15 @@ impl SnapshotProbe {
                     || (len < 4 && err.kind() == std::io::ErrorKind::AlreadyExists) =>
             {
                 #[cfg(target_os = "macos")]
-                if !json_names {
+                if created_directory || !json_names {
                     // Local macOS volumes apply filename comparison rules volume-wide. Keep the
                     // original leaf names when the output directory cannot host the probe.
                     let device = std::fs::metadata(dir)?.dev();
                     let temp = std::env::temp_dir();
                     for parent in dir.ancestors().skip(1).chain([temp.as_path()]) {
                         if std::fs::metadata(parent).is_ok_and(|metadata| metadata.dev() == device)
-                            && let Ok(probe) = TempDir::new_in(parent)
+                            && let Ok(probe) =
+                                TempDir::new_in(parent).and_then(Self::readable_directory)
                         {
                             return Ok(Self::Directory(probe));
                         }
@@ -337,6 +340,16 @@ impl SnapshotProbe {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn readable_directory(probe: TempDir) -> std::io::Result<TempDir> {
+        if let Err(err) = File::open(probe.path()) {
+            // An inherited ACL can deny listing. Remove the empty directory without traversing it.
+            std::fs::remove_dir(probe.keep())?;
+            return Err(err);
+        }
+        Ok(probe)
     }
 
     fn file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
