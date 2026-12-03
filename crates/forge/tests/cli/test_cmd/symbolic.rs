@@ -16923,3 +16923,191 @@ contract SymbolicSplitSpan {
         }
     }
 }
+
+// Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
+// multiplier capped at `lock_max_multiplier`, so the weight is at most `liquidity * 3`, also with
+// the multiplier from its linear lock-time formula and with the default cap of `2e18`, whose
+// `liquidity * 2` is a shift, without the solver. A multiplier above the cap fails, and so do a
+// strict bound, which zero liquidity breaks, a weight of other liquidity, and a cap `x * c` that
+// wraps, also for an `x` whose range lets it wrap. A shift that drops set bits does not keep the
+// range of its operand. The guard comparing the two must not prove itself, also with a shifted cap.
+#[forgetest_init]
+fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_capped_multiple");
+    prj.add_test(
+        "SymbolicCappedMultiple.t.sol",
+        r#"
+contract SymbolicCappedMultiple {
+    uint256 internal constant MAX_LOCK_TIME = 3 * 365 days;
+
+    function checkLockWeight(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkLockFormula(uint128 liquidity, uint32 secs) public pure {
+        require(secs <= MAX_LOCK_TIME);
+        uint256 lockMultiplier = 1e18 + uint256(secs) * (3e18 - 1e18) / MAX_LOCK_TIME;
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkDefaultCap(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 2e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 2);
+    }
+
+    function checkAboveCap(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18 + 1);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkLockWeightStrict(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 < uint256(liquidity) * 3);
+    }
+
+    function checkOtherLiquidity(uint128 liquidity, uint128 other, uint64 lockMultiplier)
+        public
+        pure
+    {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(other) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkWrappedCap(uint256 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = x * (2**195 + 1);
+            weight = x * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkWrappedShiftCap(uint256 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = x * 2**195;
+            weight = x * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkWrappedBoundedCap(uint200 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = uint256(x) * (2**195 + 1);
+            weight = uint256(x) * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkShiftedOutBits(uint256 x) public pure {
+        require(x <= 2**255 + 2**10);
+        unchecked {
+            assert(x * 2 <= 2**11);
+        }
+    }
+
+    function checkGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 3 + 1) * 3;
+            require(w <= 9);
+            require(x <= a);
+            require(b <= 10);
+            require(a < b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+
+    function checkShiftGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 2 + 1) * 3;
+            require(w <= 6);
+            require(x <= a);
+            require(b <= 10);
+            require(a < b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+
+    function checkInclusiveGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 3 + 1) * 3;
+            require(w <= 9);
+            require(x <= a);
+            require(b <= 10);
+            require(a <= b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicCappedMultiple"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkLockWeight(uint128,uint64)",
+            "checkLockFormula(uint128,uint32)",
+            "checkDefaultCap(uint128,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkGuard(uint256,uint8)",
+            "checkShiftGuard(uint256,uint8)",
+            "checkInclusiveGuard(uint256,uint8)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkAboveCap(uint128,uint64)",
+            "checkLockWeightStrict(uint128,uint64)",
+            "checkOtherLiquidity(uint128,uint128,uint64)",
+            "checkWrappedCap(uint256,uint64)",
+            "checkWrappedShiftCap(uint256,uint64)",
+            "checkWrappedBoundedCap(uint200,uint64)",
+            "checkShiftedOutBits(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}

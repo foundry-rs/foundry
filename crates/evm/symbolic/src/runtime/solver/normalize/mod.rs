@@ -911,6 +911,8 @@ impl ConstraintContext {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
                         || Self::addend_difference_shape(left, right)
                         || Self::weighted_floor_shape(left, right)
+                        || Self::capped_multiple_shape(left, right)
+                        || Self::capped_multiple_shape(right, left)
                 }
                 SymCmpOp::Slt | SymCmpOp::Sgt => true,
                 SymCmpOp::Ugt | SymCmpOp::Uge => false,
@@ -923,7 +925,9 @@ impl ConstraintContext {
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right)
                     if Self::addend_difference_shape(right, left)
-                        || Self::weighted_floor_shape(right, left) =>
+                        || Self::weighted_floor_shape(right, left)
+                        || Self::capped_multiple_shape(left, right)
+                        || Self::capped_multiple_shape(right, left) =>
                 {
                     true
                 }
@@ -963,6 +967,19 @@ impl ConstraintContext {
         is_product(small)
             && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, first, second)
                 if is_product(first) && is_product(second))
+    }
+
+    /// Returns whether `small` is `x * m` and `large` is `(x * c + 1) * k` for constants `c` and
+    /// `k`. Such a comparison is decided from `x * c` not wrapping, which a bound recorded from the
+    /// comparison itself could otherwise supply. Callers check both operand orders, since `a <= b`
+    /// arrives as `!(b < a)`.
+    fn capped_multiple_shape(small: &SymExpr, large: &SymExpr) -> bool {
+        let SymExprKind::BinOp(SymBinOp::Mul, p, q) = large.kind() else { return false };
+        [(p, q), (q, p)].into_iter().any(|(multiplier, scale)| {
+            matches!(multiplier.kind(), SymExprKind::BinOp(SymBinOp::Add, bound, one)
+                if one.as_const() == Some(U256::ONE)
+                    && Self::capped_multiple_operands(small, bound, scale).is_some())
+        })
     }
 
     fn normalize_bool(
@@ -2202,6 +2219,15 @@ impl ConstraintContext {
                 let value = self.interval_cached(value, intervals, remaining)?;
                 let shift = shift.to::<usize>();
                 Some(WordInterval { min: value.min >> shift, max: value.max >> shift })
+            }
+            // `x << s` is `x * 2**s`, as `SymExpr::binop` writes a power-of-two product, and keeps
+            // its order once no set bit shifts out.
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift) => {
+                let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?;
+                let shift = shift.to::<usize>();
+                let value = self.interval_cached(value, intervals, remaining)?;
+                (value.max.leading_zeros() >= shift)
+                    .then(|| WordInterval { min: value.min << shift, max: value.max << shift })
             }
             SymExprKind::Ite(_, left, right) => {
                 let left = self.interval_cached(left, intervals, remaining)?;

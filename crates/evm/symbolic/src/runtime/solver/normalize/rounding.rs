@@ -174,6 +174,8 @@ impl ConstraintContext {
     /// `a <= c`.
     /// A sum minus part of one addend, `(c + y) - p`, is at least `y` once `p <= c` and `c + y`
     /// cannot wrap.
+    /// A capped multiple `x * m / k` is at most `x * c` for constants `c` and `k` once
+    /// `m <= c * k` and `x * c` cannot wrap.
     pub(super) fn division_comparison_value(&self, expr: &SymBoolExpr) -> Option<bool> {
         if let SymBoolExprKind::Not(inner) = expr.kind() {
             return self.division_comparison_value(inner).map(|value| !value);
@@ -331,7 +333,7 @@ impl ConstraintContext {
         // The same sum compared with `(b + 1) * k`, as written in the source or as
         // `normalize_udiv_comparison` cross-multiplies the quotient form, is at most `b * k`, so
         // strictly below it once `b + 1` and that product do not wrap. So is a pro-rata share of
-        // `b * k`.
+        // `b * k`, and a capped multiple `x * m` of `b = x * c` with `m <= c * k`.
         if let SymExprKind::BinOp(SymBinOp::Mul, x, y) = large.kind()
             && [(x, y), (y, x)].into_iter().any(|(multiplier, divisor)| {
                 matches!(multiplier.kind(), SymExprKind::BinOp(SymBinOp::Add, bound, one)
@@ -343,7 +345,8 @@ impl ConstraintContext {
                             multiplier, divisor, intervals, remaining,
                         )
                         && (self.weighted_within(small, divisor, bound, intervals, remaining)
-                            || self.share_within(small, bound, divisor, intervals, remaining)))
+                            || self.share_within(small, bound, divisor, intervals, remaining)
+                            || self.capped_multiple(small, bound, divisor, intervals, remaining)))
             })
         {
             return Some(true);
@@ -839,6 +842,59 @@ impl ConstraintContext {
                     && self.factor_within_divisor(weight, divisor, intervals, remaining)
             })
         })
+    }
+
+    /// Returns whether `x * m <= (x * c) * k` for constants `c` and `k` once `m <= c * k`, as for
+    /// Frax's lock multiplier capped at `lock_max_multiplier`. Over the integers
+    /// `x * m <= x * c * k`, which fits in a word when `x * c` does not wrap and the caller has
+    /// shown `(x * c + 1) * k` does not, so `x * m` does not wrap either. A constant `k` is
+    /// nonzero, since `(b + 1) * 0` folds to zero, so the caller's strict order holds.
+    fn capped_multiple(
+        &self,
+        small: &SymExpr,
+        bound: &SymExpr,
+        scale: &SymExpr,
+        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
+        remaining: &mut usize,
+    ) -> bool {
+        let Some((x, multiplier, c, cap)) = Self::capped_multiple_operands(small, bound, scale)
+        else {
+            return false;
+        };
+        self.interval_cached(multiplier, intervals, remaining)
+            .is_some_and(|multiplier| multiplier.max <= cap)
+            && (self
+                .interval_cached(x, intervals, remaining)
+                .is_some_and(|x| x.max.checked_mul(c).is_some())
+                || matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, base, factor)
+                    if self.mul_cannot_overflow_256_cached(base, factor, intervals, remaining)))
+    }
+
+    /// Returns `(x, m, c, c * k)` when `small` is `x * m` and `bound` is `x * c` for constants `c`
+    /// and `k` whose product does not wrap. A power-of-two `c` arrives as `x << s`.
+    pub(super) fn capped_multiple_operands<'a>(
+        small: &'a SymExpr,
+        bound: &'a SymExpr,
+        scale: &SymExpr,
+    ) -> Option<(&'a SymExpr, &'a SymExpr, U256, U256)> {
+        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = small.kind() else { return None };
+        let (x, c) = match bound.kind() {
+            SymExprKind::BinOp(SymBinOp::Mul, x, c) => (x, c.as_const()?),
+            SymExprKind::BinOp(SymBinOp::Shl, x, shift) => {
+                let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?;
+                (x, U256::ONE << shift.to::<usize>())
+            }
+            _ => return None,
+        };
+        let cap = c.checked_mul(scale.as_const()?)?;
+        let multiplier = if a == x {
+            b
+        } else if b == x {
+            a
+        } else {
+            return None;
+        };
+        Some((x, multiplier, c, cap))
     }
 
     /// Returns whether `a + b` cannot wrap, from value ranges or a checked addition's `b <= ~a`
