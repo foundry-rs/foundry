@@ -5,7 +5,7 @@ use eyre::{Context, Result, bail};
 use foundry_common::fs;
 use foundry_config::Config;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
@@ -65,18 +65,29 @@ impl TestArgs {
                 || (self.fail_fast && outcomes.any(|outcome| outcome.failures().next().is_some()));
             let mut passes = passes.into_iter();
             let mut groups = passes.next().unwrap_or_default();
+            let mut skipped_groups = BTreeSet::new();
             for (group, snapshots) in passes.flatten() {
                 let entries = groups.entry(group.clone()).or_default();
                 for (name, value) in snapshots {
                     if let Some(old) = entries.get(&name)
                         && old != &value
                     {
-                        bail!(
+                        let conflict = format_args!(
                             "conflicting gas snapshot [{group}][{name}] across networks: {old} and {value}"
                         );
+                        if check {
+                            bail!("{conflict}");
+                        }
+                        if skipped_groups.insert(group.clone()) {
+                            sh_warn!("{conflict}. Skipping this group.")?;
+                        }
+                        break;
                     }
                     entries.insert(name, value);
                 }
+            }
+            for group in skipped_groups {
+                groups.remove(&group);
             }
             for (group, snapshots) in groups {
                 let path = config.snapshots.join(format!("{group}.json"));

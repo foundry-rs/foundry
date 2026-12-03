@@ -3292,6 +3292,7 @@ contract Networks is Test {
     function testDefault() public {
         vm.snapshotValue("Core", "default", 1);
         vm.snapshotValue("Core", "tempo", 1);
+        vm.snapshotValue("Other", "default", 3);
     }
     /// forge-config: default.networks.network = "tempo"
     function testTempo() public { vm.snapshotValue("Core", "tempo", 2); }
@@ -3309,9 +3310,14 @@ Error: Snapshots differ from previous run
 
 "#]]);
     assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-    let conflict = "Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2\n";
-    cmd.forge_fuse().arg("test").assert_failure().stderr_eq(conflict);
+    let warning = "Warning: conflicting gas snapshot [Core][tempo] across networks: 1 and 2. Skipping this group.\n";
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
     assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    assert_eq!(
+        foundry_common::fs::read_json_file::<Value>(&prj.root().join("snapshots/Other.json"))
+            .unwrap(),
+        json!({"default":"3"})
+    );
     cmd.forge_fuse()
         .args(["test", "--match-test", "testTempo", "--gas-snapshot-check=true"])
         .assert_success();
@@ -3321,13 +3327,15 @@ Error: Snapshots differ from previous run
     );
 
     fs::remove_file(&path).unwrap();
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
+    assert!(!path.exists());
     cmd.forge_fuse()
         .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
         .assert_success();
     cmd.forge_fuse()
         .args(["test", "--gas-snapshot-check=true"])
         .assert_failure()
-        .stderr_eq(conflict);
+        .stderr_eq("Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2\n");
     assert!(!path.exists());
 }
 
