@@ -166,6 +166,7 @@ use foundry_primitives::{
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
@@ -7977,9 +7978,14 @@ where
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
+        let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
         self.with_database_at(block_request, |block_db, _| {
-            let db = block_db.maybe_as_full_db().ok_or(BlockchainError::DataUnavailable)?;
-            let account = db.get(&address).cloned().unwrap_or_default();
+            let account = if pending {
+                block_db.maybe_full_account(address)
+            } else {
+                block_db.maybe_as_full_db().map(|db| db.get(&address).cloned().unwrap_or_default())
+            };
+            let account = account.ok_or(BlockchainError::DataUnavailable)?;
             let storage_root = storage_root(&account.storage);
             let code_hash = account.info.code_hash;
             let balance = account.info.balance;
@@ -8083,7 +8089,8 @@ where
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<AccountProof, BlockchainError> {
         let block_number = block_request.as_ref().map(|r| r.block_number());
-        if !matches!(block_request, Some(BlockRequest::Pending(_))) {
+        let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
+        if !pending {
             let height = self.convert_block_number(block_number);
             if let Some(proof) = self.prove_tempo_account_at(address, &keys, height).await? {
                 return Ok(proof);
@@ -8092,8 +8099,8 @@ where
 
         self.with_database_at(block_request, |block_db, _| {
             trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
-            let db = block_db.maybe_as_full_db().ok_or(BlockchainError::DataUnavailable)?;
-            Ok(prove_account(db, address, &keys))
+            let db = full_accounts(&*block_db, pending)?;
+            Ok(prove_account(&db, address, &keys))
         })
         .await?
     }
@@ -9016,8 +9023,7 @@ where
             blob_gas_used,
         };
 
-        // Include timestamp in receipt to avoid extra block lookups (e.g., in Otterscan API)
-        let mut inner = FoundryTxReceipt::with_timestamp(receipt, block.header.timestamp());
+        let mut inner = FoundryTxReceipt::new(receipt);
         if let FoundryTxEnvelope::Celo(tx) = transaction.as_ref() {
             inner
                 .0
@@ -11572,6 +11578,22 @@ pub fn prove_storage(
     }
 
     (root, proofs)
+}
+
+/// Returns every account of a state that [`Backend::with_database_at`] provides.
+///
+/// The pending state only holds the accounts the pending block touched on top of the head state,
+/// so it is merged with the head state.
+fn full_accounts(
+    db: &dyn MaybeFullDatabase,
+    pending: bool,
+) -> Result<Cow<'_, AddressMap<DbAccount>>, BlockchainError> {
+    let accounts = if pending {
+        db.maybe_full_db().map(Cow::Owned)
+    } else {
+        db.maybe_as_full_db().map(Cow::Borrowed)
+    };
+    accounts.ok_or(BlockchainError::DataUnavailable)
 }
 
 /// Builds an account and storage proof from one fixed local account set.

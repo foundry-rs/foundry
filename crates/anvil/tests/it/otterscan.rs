@@ -434,6 +434,8 @@ async fn ots_search_transactions_block_number_above_head() {
     assert!(result.first_page);
     assert_eq!(result.txs.len(), 1);
     assert_eq!(result.txs[0].tx_hash(), receipt.transaction_hash);
+    let block = provider.get_block(receipt.block_hash.unwrap().into()).await.unwrap().unwrap();
+    assert_eq!(result.receipts[0].timestamp, Some(block.header.timestamp));
 
     let result = api.ots_search_transactions_after(sender, u64::MAX, 10).await.unwrap();
     assert!(result.txs.is_empty());

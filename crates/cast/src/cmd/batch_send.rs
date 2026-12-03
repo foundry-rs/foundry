@@ -84,11 +84,7 @@ impl BatchSendArgs {
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &send_tx.eth.wallet, chain.id())
                 .await?;
         let configurable_account = if unlocked || tempo_access_key.is_some() {
-            eyre::ensure!(
-                tx.tempo.configurable_access_key.is_none(),
-                "--tempo.configurable-access-key cannot be combined with --unlocked or a Tempo \
-                 access key"
-            );
+            tempo::ensure_no_configurable_account(&tx.tempo, "--unlocked or a Tempo access key")?;
             None
         } else {
             tempo::resolve_configurable_account::<TempoNetwork>(
