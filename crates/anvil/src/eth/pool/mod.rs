@@ -128,7 +128,6 @@ impl<T> Pool<T> {
     }
 
     /// Returns every ready and queued transaction.
-    #[cfg(feature = "base")]
     pub fn all_transactions(&self) -> Vec<Arc<PoolTransaction<T>>> {
         let pool = self.inner.read();
         pool.pending_transactions

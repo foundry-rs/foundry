@@ -6,7 +6,8 @@ use alloy_consensus::{
 };
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip2718::Encodable2718};
 use alloy_network::{
-    EthereumWallet, NetworkTransactionBuilder, TransactionBuilder, TransactionBuilder4844,
+    EthereumWallet, NetworkTransactionBuilder, ReceiptResponse, TransactionBuilder,
+    TransactionBuilder4844,
 };
 use alloy_primitives::{Address, B256, Bloom, Bytes, TxHash, TxKind, U256, address, b256, bytes};
 use alloy_provider::{Provider, ext::TraceApi};
@@ -1018,4 +1019,29 @@ async fn test_rejects_blob_transaction() {
             }),
         );
     }
+}
+
+// Deposits do not use the account nonce, so setting the sender's nonce keeps them in the pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_nonce_keeps_pooled_deposit() {
+    let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
+    let accounts: Vec<_> = handle.dev_wallets().collect();
+    let from = accounts[0].address();
+    let provider = http_provider(&handle.http_endpoint());
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+
+    let other: OtherFields =
+        json!({ "sourceHash": B256::ZERO, "mint": "0x0", "isSystemTx": false }).try_into().unwrap();
+    let tx = TransactionRequest::default()
+        .with_from(from)
+        .with_to(accounts[1].address())
+        .with_value(U256::ONE)
+        .with_gas_limit(21000);
+    let hash =
+        *provider.send_transaction(WithOtherFields { inner: tx, other }).await.unwrap().tx_hash();
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status());
 }

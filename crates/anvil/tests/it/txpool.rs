@@ -186,6 +186,14 @@ async fn mines_queued_after_nonce_fills_gap() {
     let status = provider.txpool_status().await.unwrap();
     assert_eq!((status.pending, status.queued), (0, 1));
 
+    // Rewinding the nonce after filling the gap queues the transaction again.
+    api.anvil_set_nonce(sender, U256::from(5)).await.unwrap();
+    api.anvil_set_nonce(sender, U256::ZERO).await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(provider.get_transaction_receipt(hash).await.unwrap().is_none());
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 1));
+
     api.anvil_set_nonce(sender, U256::from(5)).await.unwrap();
     api.mine_one().await.unwrap();
 
