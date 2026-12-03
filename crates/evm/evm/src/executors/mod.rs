@@ -1252,6 +1252,7 @@ fn execute<FEN: FoundryEvmNetwork>(
     let instrumented_edges = stack.inner.instrumented_edges;
     let instrumented_cmp_log = stack.inner.instrumented_cmp_log;
     let coverage_counters = stack.inner.coverage_counters;
+    let instrumented_code = stack.inner.instrumented_code.clone();
     let mut evm = backend.backend().create_evm();
     install_env::<FEN>(backend.backend(), &mut evm, env);
     match ext {
@@ -1262,7 +1263,12 @@ fn execute<FEN: FoundryEvmNetwork>(
         let _guard = (sancov_edges || sancov_trace_cmp)
             .then(|| SancovGuard::new(sancov_edges, sancov_trace_cmp));
         let _edgecov = edgecov_opcode.then(|| {
-            EdgeCovGuard::new(instrumented_edges, instrumented_cmp_log, coverage_counters)
+            EdgeCovGuard::new(
+                instrumented_edges,
+                instrumented_cmp_log,
+                coverage_counters,
+                instrumented_code,
+            )
         });
         evm.set_inspector(stack.as_inspector(&mut *backend));
         evm.transact(tx).map(|executed| executed.detach())
@@ -2135,7 +2141,7 @@ mod tests {
     use foundry_config::Config;
     use foundry_evm_core::{
         constants::MAGIC_SKIP,
-        edgecov::{InstrumentedEdgeHit, MAX_CMP_OBSERVATIONS_PER_SITE},
+        edgecov::{InstrumentedCode, InstrumentedEdgeHit, MAX_CMP_OBSERVATIONS_PER_SITE},
         evm::TempoEvmNetwork,
         opts::EvmOpts,
     };
@@ -2416,6 +2422,34 @@ mod tests {
         // The hits of a call are not the hits of the next one.
         let again = executor.call_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
         assert_eq!(coverage_of(&again, COVERAGE_CODE).0, [(5, 2), (7, 1)]);
+    }
+
+    #[test]
+    fn coverage_probes_run_only_in_the_code_the_filter_accepts() {
+        let mut executor = coverage_executor(1 << 20);
+        let only = |accepted: &'static [u8]| InstrumentedCode::new(move |code| code == accepted);
+        executor.inspector_mut().set_instrumented_code(Some(only(COVERAGE_CODE)));
+        let target = Address::repeat_byte(0x41);
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(COVERAGE_CODE))).unwrap();
+        let result = executor.call_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert_eq!(result.exit_reason, Some(InstrStop::Stop));
+        assert_eq!(coverage_of(&result, COVERAGE_CODE).0, [(5, 2), (7, 1)]);
+
+        // Other code, such as a fork's that gives the byte another meaning, fails on it as on an
+        // undefined opcode, also once the filter's verdict is cached.
+        let foreign: &[u8] = &[0xc2, 0x60, 0x07, 0x00];
+        let other = Address::repeat_byte(0x42);
+        executor.set_code(other, Bytecode::new_raw(Bytes::from_static(foreign))).unwrap();
+        for _ in 0..2 {
+            let result = executor.call_raw(CALLER, other, Bytes::new(), U256::ZERO).unwrap();
+            assert_eq!(result.exit_reason, Some(InstrStop::OpcodeNotFound));
+        }
+
+        // Another filter judges the code again.
+        executor.inspector_mut().set_instrumented_code(Some(only(foreign)));
+        let result = executor.call_raw(CALLER, other, Bytes::new(), U256::ZERO).unwrap();
+        assert_eq!(result.exit_reason, Some(InstrStop::Stop));
+        assert_eq!(coverage_of(&result, foreign).0, [(7, 1)]);
     }
 
     #[test]

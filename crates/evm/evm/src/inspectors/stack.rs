@@ -26,7 +26,7 @@ use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
     backend::transaction_error,
     constants::{CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER_CODEHASH},
-    edgecov,
+    edgecov::{self, InstrumentedCode},
     evm::{
         BlockEnvFor, DestructedAccount, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
         FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork, FoundryExecutionHooks,
@@ -477,6 +477,8 @@ pub struct InspectorStackInner {
     pub instrumented_cmp_log: bool,
     /// Whether to collect the hits of `COVERAGE` probes as the call's line coverage.
     pub coverage_counters: bool,
+    /// The code objects that run `COVERAGE` as a probe, or all without it.
+    pub instrumented_code: Option<InstrumentedCode>,
     pub enable_isolation: bool,
     /// Whether calls into fork contracts prefetch the remote state they are about to read, see
     /// [`Backend::prefetch_call`](foundry_evm_core::backend::Backend::prefetch_call).
@@ -893,6 +895,13 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
     pub const fn collect_coverage_counters(&mut self, yes: bool) {
         self.inner.coverage_counters = yes;
         self.inner.edgecov_opcode |= yes;
+    }
+
+    /// Set the code objects that run the compiler-instrumented `COVERAGE` opcode as a probe. In
+    /// other code it fails as an undefined opcode.
+    #[inline]
+    pub fn set_instrumented_code(&mut self, code: Option<InstrumentedCode>) {
+        self.inner.instrumented_code = code;
     }
 
     /// Drops the inspectors that only feed fuzz guidance: edge coverage, the fuzzer value

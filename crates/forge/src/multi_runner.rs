@@ -26,7 +26,10 @@ use foundry_compilers::{
 use foundry_config::{Config, FoundryHardfork, InlineConfig};
 use foundry_evm::{
     backend::Backend,
-    core::evm::{EvmEnvFor, EvmFactoryFor, FoundryEvmNetwork, SpecFor, TransactionRequestFor},
+    core::{
+        edgecov::InstrumentedCode,
+        evm::{EvmEnvFor, EvmFactoryFor, FoundryEvmNetwork, SpecFor, TransactionRequestFor},
+    },
     decode::RevertDecoder,
     executors::{EarlyExit, Executor, ExecutorBuilder, ReplayObservation, ShowmapDomain},
     fuzz::{
@@ -491,6 +494,8 @@ pub struct TestRunnerConfig<FEN: FoundryEvmNetwork> {
     /// Whether line coverage counts compiler-instrumented coverage counters instead of program
     /// counters.
     pub coverage_counters: bool,
+    /// The project's code, the only code that runs `COVERAGE` as a probe.
+    pub instrumented_code: InstrumentedCode,
     /// Whether to collect debug info
     pub debug: bool,
     /// Whether to enable steps tracking in the tracer.
@@ -566,6 +571,7 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
         inspector.enable_isolation(self.isolation);
         inspector.enable_edgecov_opcode(self.edgecov_opcode());
         inspector.collect_coverage_counters(self.line_coverage && self.coverage_counters);
+        inspector.set_instrumented_code(Some(self.instrumented_code.clone()));
         inspector.fork_prefetch(self.evm_opts.fork_prefetch);
         executor.set_spec_id(self.spec_id);
         executor.set_legacy_assertions(self.config.legacy_assertions);
@@ -610,6 +616,7 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
         executor
             .inspector_mut()
             .collect_coverage_counters(self.line_coverage && self.coverage_counters);
+        executor.inspector_mut().set_instrumented_code(Some(self.instrumented_code.clone()));
         executor
     }
 
@@ -964,6 +971,14 @@ impl MultiContractRunnerBuilder {
         let known_contracts = ContractsByArtifactBuilder::new(linked_contracts)
             .with_storage_layouts(storage_layouts)
             .build();
+        // Code of another origin, such as a fork's, may give the `COVERAGE` byte another meaning.
+        let instrumented_code = {
+            let known = known_contracts.clone();
+            InstrumentedCode::new(move |code| {
+                known.find_by_deployed_code_exact(code).is_some()
+                    || known.find_by_creation_code_prefix(code).is_some()
+            })
+        };
         let analysis = Arc::new(analysis);
 
         // Enum variant counts used to constrain fuzzed enum inputs to valid values.
@@ -1021,6 +1036,7 @@ impl MultiContractRunnerBuilder {
                 sender: self.sender.unwrap_or(self.config.sender),
                 line_coverage: self.line_coverage,
                 coverage_counters: self.coverage_counters,
+                instrumented_code,
                 debug: self.debug,
                 decode_internal: self.decode_internal,
                 record_all_steps: self.record_all_steps,

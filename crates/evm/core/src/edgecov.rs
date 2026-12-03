@@ -22,6 +22,10 @@
 //! [`take_coverage`] once the call ends. With edge recording on, plain probes also feed the edge
 //! hits as AFL-style edges, the hash of the previous probe and this one in the same call frame, and
 //! code that ran a probe no longer records its `EDGECOV` hits.
+//!
+//! Other code may give `0xC2` another meaning, as a future fork might. With an
+//! [`InstrumentedCode`] filter, `COVERAGE` runs only in the code objects the filter accepts and
+//! fails as an undefined opcode elsewhere.
 
 use alloy_primitives::{
     Address, B256, Bytes, U256,
@@ -36,7 +40,7 @@ use evm2::{
     interpreter::{InstrStop, InterpreterState, op},
 };
 use evm2_macros::instruction;
-use std::{cell::UnsafeCell, marker::PhantomData};
+use std::{cell::UnsafeCell, fmt, marker::PhantomData, sync::Arc};
 
 /// The `EDGECOV` opcode byte.
 const EDGECOV: u8 = 0xC0;
@@ -56,6 +60,27 @@ const EDGE_MASK: u32 = (1 << 16) - 1;
 
 /// The most code hashes the cache of which code ran probes holds before it starts over.
 const MAX_PROBE_CACHE: usize = 1 << 16;
+
+/// Tells which code objects are compiler-instrumented, so that `COVERAGE` runs as a probe in
+/// them only.
+#[derive(Clone)]
+pub struct InstrumentedCode(Arc<IsInstrumented>);
+
+/// Whether a code object, given by its bytes, is compiler-instrumented.
+type IsInstrumented = dyn Fn(&[u8]) -> bool + Send + Sync;
+
+impl InstrumentedCode {
+    /// Accepts the code whose bytes `is_instrumented` accepts.
+    pub fn new(is_instrumented: impl Fn(&[u8]) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(is_instrumented))
+    }
+}
+
+impl fmt::Debug for InstrumentedCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("InstrumentedCode").finish_non_exhaustive()
+    }
+}
 
 /// Gas of the `PUSHn` that precedes every `EDGECOV` or `CMPLOG`, refunded by the instruction.
 const PUSH_GAS: u64 = 3;
@@ -203,7 +228,8 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 /// Executes the instrumentation opcodes on this thread while alive, recording edge hits when
 /// `edges` is set, comparison operands when `cmp_log` is set, and the hits of `COVERAGE` probes
-/// per code object when `counting` is set.
+/// per code object when `counting` is set. `COVERAGE` runs only in the code `instrumented`
+/// accepts, or in any code without it.
 #[derive(Debug)]
 pub struct EdgeCovGuard(());
 
@@ -211,7 +237,12 @@ impl EdgeCovGuard {
     /// Enables the opcodes, and on the outermost guard clears the hits and operands of the
     /// previous call. A nested guard keeps the outer guard's recording settings and tables, so it
     /// does not reset another transaction's hits.
-    pub fn new(edges: bool, cmp_log: bool, counting: bool) -> Self {
+    pub fn new(
+        edges: bool,
+        cmp_log: bool,
+        counting: bool,
+        instrumented: Option<InstrumentedCode>,
+    ) -> Self {
         with_state(|state| {
             if state.depth == 0 {
                 state.edges = edges;
@@ -220,6 +251,7 @@ impl EdgeCovGuard {
                 state.cmps.take();
                 state.coverage.take();
                 state.coverage.counting = counting;
+                state.coverage.set_filter(instrumented);
             }
             state.depth += 1;
         });
@@ -281,7 +313,8 @@ fn edgecov(cx: _) -> Result {
         cx.gas.erase_cost(PUSH_GAS);
         if state.edges
             && let Some(id) = probe_id(id)
-            && !(state.coverage.any_probe_seen && state.coverage.executing(&*cx.state).has_probes)
+            && !(state.coverage.any_probe_seen
+                && state.coverage.executing(&*cx.state).instrumented == Some(true))
         {
             state.hits.record(id);
         }
@@ -324,7 +357,9 @@ fn cmplog(cx: _) -> Result {
 #[instruction(no_stack_preamble)]
 fn coverage(cx: _) -> Result {
     with_state(|state| {
-        if state.depth == 0 {
+        if state.depth == 0
+            || (state.coverage.filter.is_some() && !state.coverage.admit(&*cx.state))
+        {
             return Err(InstrStop::OpcodeNotFound);
         }
         // SAFETY: Legacy bytecode is padded with 33 zero bytes, which covers the byte after the
@@ -353,7 +388,7 @@ impl State {
     /// Handles a `COVERAGE` probe with value `value` in the executing code.
     #[inline]
     fn probe<T: EvmTypesHost>(&mut self, state: &InterpreterState<'_, '_, T>, value: u32) {
-        self.coverage.note_probe(state);
+        self.coverage.admit(state);
         if value & MCDC_FLAG != 0 {
             if self.coverage.counting {
                 self.coverage.mcdc(state, value);
@@ -399,8 +434,8 @@ struct Executing {
     /// The address of the code's bytes.
     ptr: *const u8,
     hash: B256,
-    /// Whether the code ran a `COVERAGE` probe.
-    has_probes: bool,
+    /// Whether the code may run probes, once it ran a `COVERAGE` opcode.
+    instrumented: Option<bool>,
     /// The index of the code's table, once it has one.
     table: Option<usize>,
 }
@@ -425,6 +460,8 @@ struct McdcEntry {
 struct CoverageState {
     /// Whether probes count hits per code object.
     counting: bool,
+    /// The code objects `COVERAGE` runs in, or all without it.
+    filter: Option<InstrumentedCode>,
     executing: Executing,
     /// The code `executing` points into, kept alive so that no other code takes its address.
     pinned: Bytecode,
@@ -444,19 +481,21 @@ struct CoverageState {
 struct CodeMaps {
     /// The index of each code object's table.
     table_of: B256HashMap<usize>,
-    /// Whether the code with a hash ran a probe. It outlives the calls, so that code that ran one
-    /// in an earlier call has no `EDGECOV` hits from its first instruction.
-    has_probes: B256HashMap<bool>,
+    /// Whether the code with a hash may run probes, once it ran a `COVERAGE` opcode. It outlives
+    /// the calls, so that code that ran a probe in an earlier call has no `EDGECOV` hits from its
+    /// first instruction, and the filter judges each code object once.
+    instrumented: B256HashMap<bool>,
 }
 
 impl CoverageState {
     const fn new() -> Self {
         Self {
             counting: false,
+            filter: None,
             executing: Executing {
                 ptr: std::ptr::null(),
                 hash: B256::ZERO,
-                has_probes: false,
+                instrumented: None,
                 table: None,
             },
             pinned: Bytecode::new(),
@@ -486,30 +525,53 @@ impl CoverageState {
         let code = &state.message().code;
         let hash = code.hash_slow();
         let maps = self.maps.get_or_insert_default();
-        if maps.has_probes.len() >= MAX_PROBE_CACHE {
-            maps.has_probes.clear();
+        if maps.instrumented.len() >= MAX_PROBE_CACHE {
+            maps.instrumented.clear();
         }
-        let has_probes = maps.has_probes.get(&hash).copied().unwrap_or(false);
+        let instrumented = maps.instrumented.get(&hash).copied();
         self.executing = Executing {
             ptr: state.bytecode().as_ptr(),
             hash,
-            has_probes,
+            instrumented,
             table: maps.table_of.get(&hash).copied(),
         };
         self.pinned = code.clone();
     }
 
-    /// Records that the executing code ran a probe, which is what tells code with probes from code
-    /// that has a `COVERAGE` byte in its data.
-    #[inline]
-    fn note_probe<T: EvmTypesHost>(&mut self, state: &InterpreterState<'_, '_, T>) {
-        self.any_probe_seen = true;
-        let executing = self.executing(state);
-        if !executing.has_probes {
-            executing.has_probes = true;
-            let hash = executing.hash;
-            self.maps.get_or_insert_default().has_probes.insert(hash, true);
+    /// Sets the filter of instrumented code, forgetting what another filter accepted.
+    fn set_filter(&mut self, filter: Option<InstrumentedCode>) {
+        let same = match (&self.filter, &filter) {
+            (Some(old), Some(new)) => Arc::ptr_eq(&old.0, &new.0),
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if !same {
+            if let Some(maps) = &mut self.maps {
+                maps.instrumented.clear();
+            }
+            self.filter = filter;
         }
+    }
+
+    /// Whether the executing code may run probes, recording that it ran a `COVERAGE` opcode.
+    /// Instrumented code runs it as an opcode while other code holds the byte only in its data,
+    /// so this is what tells the two apart.
+    #[inline]
+    fn admit<T: EvmTypesHost>(&mut self, state: &InterpreterState<'_, '_, T>) -> bool {
+        self.any_probe_seen = true;
+        match self.executing(state).instrumented {
+            Some(instrumented) => instrumented,
+            None => self.judge_executing(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn judge_executing(&mut self) -> bool {
+        let code = self.pinned.original_byte_slice();
+        let instrumented = self.filter.as_ref().is_none_or(|filter| (filter.0)(code));
+        self.executing.instrumented = Some(instrumented);
+        self.maps.get_or_insert_default().instrumented.insert(self.executing.hash, instrumented);
+        instrumented
     }
 
     /// Starts the call frame at `depth`, which has no previous probe. The frames at that depth
@@ -631,7 +693,7 @@ impl CoverageState {
             })
             .collect();
         self.executing =
-            Executing { ptr: std::ptr::null(), hash: B256::ZERO, has_probes: false, table: None };
+            Executing { ptr: std::ptr::null(), hash: B256::ZERO, instrumented: None, table: None };
         self.pinned = Bytecode::new();
         self.mcdc.clear();
         self.frames.clear();
@@ -680,7 +742,7 @@ mod tests {
     use tempo_evm::TempoEvmFactory;
 
     fn hits(ids: &[u32]) -> Vec<InstrumentedEdgeHit> {
-        let _guard = EdgeCovGuard::new(true, false, false);
+        let _guard = EdgeCovGuard::new(true, false, false, None);
         with_state(|state| {
             for &id in ids {
                 if let Some(id) = probe_id(U256::from(id)) {
