@@ -29,8 +29,8 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, mark_sponsored_gas_estimation,
-        maybe_print_fee_token, resolve_and_set_fee_token,
+        configurable_account::ConfigurableAccountSigner, explain_fee_allowance_error,
+        mark_sponsored_gas_estimation, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -592,28 +592,35 @@ impl CreateArgs {
             }
         } else {
             if self.tx.gas_price.is_none() || self.tx.priority_gas_price.is_none() {
-                let estimate = estimate_eip1559_fees(&provider, eip1559_fee_estimate).await.wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
+                let mut estimate = estimate_eip1559_fees(&provider, eip1559_fee_estimate).await.wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
+                // Only a Tempo network's request type pays fees in a fee token.
+                let tempo = deployer.tx.supports_fee_token();
+                if tempo {
+                    estimate = estimate.for_tempo(eip1559_fee_estimate);
+                }
 
                 // Only honor the browser-suggested tip when the user has not pinned
-                // a priority fee; `resolve_broadcast_eip1559_fees` ignores a lower tip.
-                let browser_suggested_tip =
-                    if browser_signer.is_some() && self.tx.priority_gas_price.is_none() {
-                        provider.get_max_priority_fee_per_gas().await.ok()
-                    } else {
-                        None
-                    };
+                // a priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees`
+                // ignores a lower tip.
+                let browser_suggested_tip = if browser_signer.is_some()
+                    && self.tx.priority_gas_price.is_none()
+                    && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+                {
+                    provider.get_max_priority_fee_per_gas().await.ok()
+                } else {
+                    None
+                };
 
-                // User `--gas-price`/`--priority-gas-price` overrides are applied
-                // below only for unset fields; pass `None` to avoid double-applying.
-                let estimate =
-                    resolve_broadcast_eip1559_fees(estimate, None, None, browser_suggested_tip)?;
-
-                if self.tx.priority_gas_price.is_none() {
-                    deployer.tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-                }
-                if self.tx.gas_price.is_none() {
-                    deployer.tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-                }
+                // The user's `--gas-price`/`--priority-gas-price` are already set on the
+                // request; passing them builds `maxFeePerGas` from the tip that is sent.
+                let estimate = resolve_broadcast_eip1559_fees(
+                    estimate,
+                    deployer.tx.max_fee_per_gas(),
+                    deployer.tx.max_priority_fee_per_gas(),
+                    browser_suggested_tip,
+                )?;
+                deployer.tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
+                deployer.tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
             }
             if let (Some(max_fee), Some(priority)) =
                 (deployer.tx.max_fee_per_gas(), deployer.tx.max_priority_fee_per_gas())
@@ -640,12 +647,13 @@ impl CreateArgs {
             } else {
                 deployer.tx.clone()
             };
-            let resolved = if self.tx.tempo.is_sponsored() {
+            let sponsored = self.tx.tempo.is_sponsored();
+            let resolved = if sponsored {
                 mark_sponsored_gas_estimation(&provider, &mut request).await
             } else {
                 None
             };
-            let estimate = async { provider.estimate_gas(request).await };
+            let estimate = async { provider.estimate_gas(request.clone()).await };
             let cap_hardfork = async {
                 Ok(gas_cap_hardfork(
                     provider.as_ref(),
@@ -656,7 +664,19 @@ impl CreateArgs {
                 .await)
             };
             // The hardfork only caps a successful estimate, so a failed one returns without it.
-            let (estimated, hardfork) = tokio::try_join!(estimate, cap_hardfork)?;
+            let (estimated, hardfork) = match tokio::try_join!(estimate, cap_hardfork) {
+                Ok(estimated) => estimated,
+                Err(err) => {
+                    let explanation = if sponsored {
+                        None
+                    } else {
+                        explain_fee_allowance_error(provider.as_ref(), &request, &err).await
+                    };
+                    let Some(explanation) = explanation else { return Err(err.into()) };
+                    return Err(eyre::Report::new(err)
+                        .wrap_err(format!("Failed to estimate gas: {explanation}")));
+                }
+            };
             deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
                 estimated,
                 self.gas_estimate_multiplier,

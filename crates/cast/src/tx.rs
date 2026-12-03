@@ -29,8 +29,9 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active,
-        mark_sponsored_gas_estimation, resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, explain_fee_allowance_error,
+        inferred_fee_token, is_tempo_hardfork_active, mark_sponsored_gas_estimation,
+        resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -801,8 +802,13 @@ where
                     || self.tx.nonce_key().is_none_or(|key| key.is_zero())))
             .then(|| self.gas_estimation_request());
             // The fee token only depends on fields that are final before filling, since this path
-            // requires no EIP-7702 authorizations and no Tempo wallet key authorization.
-            let fee_token_request = resolve_fee_token.then(|| self.tx.clone());
+            // requires no EIP-7702 authorizations and no Tempo wallet key authorization, except
+            // that a token inferred from the calls must cover the gas limit and fees; without
+            // those it is resolved once they are filled.
+            let fee_token_request = (resolve_fee_token
+                && ((fees_are_complete && self.tx.gas_limit().is_some())
+                    || inferred_fee_token::<N>(&self.tx).is_none()))
+            .then(|| self.tx.clone());
             let (blob, legacy, browser, eip1559_fee_estimate, gas_estimate_multiplier, sponsored) = (
                 self.blob,
                 self.legacy,
@@ -832,7 +838,7 @@ where
                 async {
                     let Some(mut request) = fee_token_request else { return Ok(None) };
                     let provider = provider as &dyn Provider<N>;
-                    resolve_and_set_fee_token(Some(provider), &mut request, None).await
+                    resolve_and_set_fee_token(Some(provider), &mut request, None).await.map(Some)
                 },
             )?;
             if let Some(gas_limit) = gas_limit {
@@ -888,9 +894,9 @@ where
         }
         // A resolved fee token can make the request a Tempo AA transaction, so it is only set once
         // the gas was estimated, as when sending resolves it.
-        if let Some(fee_token) = fee_token {
+        if let Some(Some(fee_token)) = fee_token {
             self.tx.set_fee_token(fee_token);
-        } else if resolve_fee_token && !resolve_in_parallel {
+        } else if resolve_fee_token && fee_token.is_none() {
             let provider = &self.provider as &dyn Provider<N>;
             resolve_and_set_fee_token(Some(provider), &mut self.tx, None).await?;
         }
@@ -1002,7 +1008,7 @@ where
             None
         };
         let chain_id = request.chain_id();
-        let estimate = async { provider.estimate_gas(request).await };
+        let estimate = async { provider.estimate_gas(request.clone()).await };
         let cap_hardfork =
             async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, resolved).await) };
         // The hardfork only caps a successful estimate, so a failed one returns without it.
@@ -1012,6 +1018,13 @@ where
             }
             Err(err) => err,
         };
+        if !sponsored
+            && let Some(explanation) = explain_fee_allowance_error(provider, &request, &err).await
+        {
+            return Err(
+                eyre::Report::new(err).wrap_err(format!("Failed to estimate gas: {explanation}"))
+            );
+        }
         // If execution reverted with code 3 during provider gas estimation then try to decode
         // custom errors and append it to the error message.
         if let TransportError::ErrorResp(payload) = &err
@@ -1052,27 +1065,35 @@ where
     }
 
     if tx.max_fee_per_gas().is_none() || tx.max_priority_fee_per_gas().is_none() {
-        let estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
+        let mut estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
+        // Only a Tempo network's request type pays fees in a fee token.
+        let tempo = tx.supports_fee_token();
+        if tempo {
+            estimate = estimate.for_tempo(eip1559_fee_estimate);
+        }
 
         // Only honor the browser-suggested tip when the user has not pinned a
-        // priority fee; `resolve_broadcast_eip1559_fees` ignores a lower tip.
-        let browser_suggested_tip = if browser && tx.max_priority_fee_per_gas().is_none() {
+        // priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees` ignores a
+        // lower tip.
+        let browser_suggested_tip = if browser
+            && tx.max_priority_fee_per_gas().is_none()
+            && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+        {
             provider.get_max_priority_fee_per_gas().await.ok()
         } else {
             None
         };
 
-        // User `--gas-price`/`--priority-gas-price` overrides are already applied
-        // to `tx`; pass `None` so they are not double-applied here.
-        let estimate = resolve_broadcast_eip1559_fees(estimate, None, None, browser_suggested_tip)?;
-
-        if tx.max_fee_per_gas().is_none() {
-            tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-        }
-
-        if tx.max_priority_fee_per_gas().is_none() {
-            tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-        }
+        // The user's `--gas-price`/`--priority-gas-price` are already set on `tx`; passing them
+        // builds `maxFeePerGas` from the tip that is sent.
+        let estimate = resolve_broadcast_eip1559_fees(
+            estimate,
+            tx.max_fee_per_gas(),
+            tx.max_priority_fee_per_gas(),
+            browser_suggested_tip,
+        )?;
+        tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
+        tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
     }
 
     if let (Some(max_fee), Some(priority)) = (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {

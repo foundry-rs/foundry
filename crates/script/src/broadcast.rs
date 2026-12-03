@@ -55,11 +55,11 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        mark_sponsored_gas_estimation, maybe_print_fee_token, resolve_and_set_fee_token,
-        sets_user_fee_token,
+        explain_fee_allowance_error, inferred_fee_token, mark_sponsored_gas_estimation,
+        maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
-use foundry_config::Config;
+use foundry_config::{Config, Eip1559FeeEstimatePreset};
 use foundry_evm::{
     core::{
         constants::DEFAULT_CREATE2_DEPLOYER_CODEHASH,
@@ -166,6 +166,16 @@ where
 
         if let Some(wallet) = tempo_wallet {
             **wallet = tx.prepare_with_tempo_wallet(provider, wallet).await?;
+        }
+
+        // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
+        // gas limit that `--skip-simulation` leaves unset.
+        if tempo_sponsor.is_none()
+            && tx.gas_limit().is_none()
+            && tx.fee_token().is_none()
+            && inferred_fee_token::<N>(tx).is_some()
+        {
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, browser, false).await?;
         }
 
         let fee_token = if let Some(sponsor) = tempo_sponsor {
@@ -1244,18 +1254,23 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             })
                         }
                         (false, false, _, _) => {
-                            let fees = estimate_eip1559_fees(
-                                &provider,
-                                self.script_config.config.eip1559_fee_estimate,
-                            )
+                            let fee_estimate = self.script_config.config.eip1559_fee_estimate;
+                            let mut fees = estimate_eip1559_fees(&provider, fee_estimate)
                             .await
                             .wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
+                            let tempo = self.script_config.evm_opts.networks.is_tempo();
+                            if tempo {
+                                fees = fees.for_tempo(fee_estimate);
+                            }
 
-                            // Browser wallets may suggest their own tip; query it best-effort.
+                            // Browser wallets may suggest their own tip; query it best-effort,
+                            // unless the preset sends no tip on Tempo.
                             let browser_suggested_tip = if matches!(
                                 &send_kind,
                                 SendTransactionsKind::Raw { browser: Some(_), .. }
-                            ) {
+                            ) && (!tempo
+                                || fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+                            {
                                 provider.get_max_priority_fee_per_gas().await.ok()
                             } else {
                                 None
@@ -2079,8 +2094,8 @@ impl BundledState<TempoEvmNetwork> {
         let nonce = provider.get_transaction_count(sender).await?;
 
         // Batch transactions are Tempo-only and always use EIP-1559 style fees.
-        let fees = estimate_eip1559_fees(&provider, self.script_config.config.eip1559_fee_estimate)
-            .await?;
+        let fee_estimate = self.script_config.config.eip1559_fee_estimate;
+        let fees = estimate_eip1559_fees(&provider, fee_estimate).await?.for_tempo(fee_estimate);
         let fees = resolve_broadcast_eip1559_fees(
             fees,
             self.args.with_gas_price.map(|p| p.to()),
@@ -2114,6 +2129,22 @@ impl BundledState<TempoEvmNetwork> {
             ..Default::default()
         };
         self.script_config.tempo.apply::<TempoNetwork>(&mut batch_tx, None);
+        let multiplier = self.args.gas_estimate_multiplier;
+        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
+        let hardfork = if tempo_sponsor.is_some() {
+            None
+        } else {
+            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
+        };
+        // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
+        // gas limit.
+        if tempo_sponsor.is_none()
+            && batch_tx.fee_token.is_none()
+            && inferred_fee_token::<TempoNetwork>(&batch_tx).is_some()
+        {
+            estimate_gas(&mut batch_tx, provider.as_ref(), multiplier, hardfork, false, false)
+                .await?;
+        }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
             None
@@ -2126,13 +2157,6 @@ impl BundledState<TempoEvmNetwork> {
         }
 
         // Estimate gas for the batch transaction
-        let multiplier = self.args.gas_estimate_multiplier;
-        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
-        let hardfork = if tempo_sponsor.is_some() {
-            None
-        } else {
-            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
-        };
         estimate_gas(
             &mut batch_tx,
             provider.as_ref(),
@@ -2398,8 +2422,20 @@ where
     // The marker's lookup also caps the margin when the caller has no hardfork.
     let resolved =
         if sponsored { mark_sponsored_gas_estimation(provider, &mut request).await } else { None };
-    let estimate =
-        provider.estimate_gas(request).await.wrap_err("Failed to estimate gas for tx")?;
+    let estimate = match provider.estimate_gas(request.clone()).await {
+        Ok(estimate) => estimate,
+        Err(err) => {
+            let explanation = if sponsored {
+                None
+            } else {
+                explain_fee_allowance_error(provider, &request, &err).await
+            };
+            return Err(eyre::Report::new(err).wrap_err(explanation.map_or_else(
+                || "Failed to estimate gas for tx".to_string(),
+                |explanation| format!("Failed to estimate gas for tx: {explanation}"),
+            )));
+        }
+    };
     tx.set_gas_limit(apply_gas_estimate_multiplier(
         estimate,
         Some(estimate_multiplier),
