@@ -1899,6 +1899,95 @@ async fn test_debug_trace_transaction_malformed_console_call() {
     );
 }
 
+// Replays report an error instead of a trace that contradicts the mined result.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_replay_mismatch() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+
+    // Reverts unless `ecrecover(calldata)` returns `expected`.
+    let expected = Address::repeat_byte(0xaa);
+    let code = [
+        &bytes!("365f5f3760205f365f60015afa505f5173")[..],
+        expected.as_slice(),
+        &bytes!("14602c575f5ffd5b00"),
+    ]
+    .concat();
+    let contract = Address::random();
+    api.anvil_set_code(contract, code.into()).await.unwrap();
+    let signature = Bytes::from(vec![0x11; 65]);
+    api.anvil_impersonate_signature(signature.clone(), expected).await.unwrap();
+    let input = [B256::random(), B256::with_last_byte(0x11)].concat();
+    let input = [&input[..], &signature[..64]].concat();
+    let call = TransactionRequest::default()
+        .from(from)
+        .to(contract)
+        .with_input(input)
+        .with_gas_limit(100_000);
+
+    // The call is mined alone and after a transfer, covering single and multi-transaction blocks.
+    let send = async |tx: TransactionRequest| {
+        provider.send_transaction(WithOtherFields::new(tx)).await.unwrap()
+    };
+    let alone = send(call.clone()).await.get_receipt().await.unwrap();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let transfer = send(TransactionRequest::default().from(from).to(from).value(U256::ONE)).await;
+    let second = send(call).await;
+    api.mine_one().await.unwrap();
+    let transfer = transfer.get_receipt().await.unwrap();
+    let second = second.get_receipt().await.unwrap();
+    assert!(alone.status() && second.status());
+    assert_eq!(transfer.block_number, second.block_number);
+
+    let opts = GethDebugTracingOptions::default();
+    let transfer_trace =
+        provider.debug_trace_transaction(transfer.transaction_hash, opts.clone()).await.unwrap();
+    for receipt in [&alone, &second] {
+        let trace =
+            provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
+        let GethTrace::Default(frame) = trace else { unreachable!("expected default trace") };
+        assert!(!frame.failed);
+    }
+
+    // A different signature override makes the replays revert.
+    api.anvil_impersonate_signature(signature, Address::repeat_byte(0xbb)).await.unwrap();
+    let mismatch =
+        |hash: B256| format!("replay of transaction {hash} does not match its mined result");
+    for receipt in [&alone, &second] {
+        let hash = receipt.transaction_hash;
+        let err = provider.debug_trace_transaction(hash, opts.clone()).await.unwrap_err();
+        let err = err.as_error_resp().unwrap();
+        assert_eq!((err.code, err.message.to_string()), (-32000, mismatch(hash)));
+    }
+    assert_eq!(
+        provider
+            .debug_trace_block_by_number(alone.block_number.unwrap().into(), opts.clone())
+            .await
+            .unwrap(),
+        [TraceResult::Error {
+            error: mismatch(alone.transaction_hash),
+            tx_hash: Some(alone.transaction_hash)
+        }]
+    );
+    assert_eq!(
+        provider
+            .debug_trace_block_by_number(second.block_number.unwrap().into(), opts)
+            .await
+            .unwrap(),
+        [
+            TraceResult::Success {
+                result: transfer_trace,
+                tx_hash: Some(transfer.transaction_hash)
+            },
+            TraceResult::Error {
+                error: mismatch(second.transaction_hash),
+                tx_hash: Some(second.transaction_hash)
+            },
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_replays_blob_base_fee() {
     let (api, handle) = spawn(NodeConfig::test()).await;

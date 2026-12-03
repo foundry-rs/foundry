@@ -8743,7 +8743,11 @@ where
                     {
                         return Err(BlockchainError::TransactionNotFound);
                     }
-                    Ok((mined.info.gas_used, mined.info.out.clone().unwrap_or_default()))
+                    Ok((
+                        mined.info.gas_used,
+                        mined.info.out.clone().unwrap_or_default(),
+                        mined.info.exit.is_success(),
+                    ))
                 })
                 .collect::<Result<Vec<_>, BlockchainError>>()?
         };
@@ -8753,7 +8757,7 @@ where
                 self.prepare_block_replay(block, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block)?;
             let mut traces = Vec::with_capacity(block.body.transactions.len());
-            for (index, (tx, (gas_used, output))) in
+            for (index, (tx, (gas_used, output, success))) in
                 block.body.transactions.iter().zip(&outcomes).enumerate()
             {
                 let mut inspector =
@@ -8767,6 +8771,9 @@ where
                     &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
+                if executed.result.stop.is_success() != *success {
+                    return Err(BlockchainError::ReplayMismatch(tx.hash()));
+                }
                 let tracer = inspector.tracer.as_mut().expect("the replay inspector traces");
                 tracer.set_transaction_gas_limit(tx.gas_limit());
                 traces.push(TraceResult::Success {
@@ -8885,11 +8892,16 @@ where
         self.replay_tx_with_inspector(
             tx.info.transaction_hash,
             inspector,
-            |_, _, inspector, _, _| {
+            |executed, _, inspector, _, _| {
+                // State the replay cannot see, such as a changed signature override, can change
+                // the outcome, so the replayed steps would not describe the mined transaction.
+                if executed.result.stop.is_success() != tx.info.exit.is_success() {
+                    return Err(BlockchainError::ReplayMismatch(tx.info.transaction_hash));
+                }
                 let tracer = inspector.tracer.expect("the replay inspector traces");
-                tracer.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into()
+                Ok(tracer.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into())
             },
-        )
+        )?
     }
 
     async fn mined_geth_trace_transaction(
