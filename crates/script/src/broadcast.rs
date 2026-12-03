@@ -58,8 +58,8 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        explain_fee_allowance_error, mark_sponsored_gas_estimation, maybe_print_fee_token,
-        resolve_and_set_fee_token, sets_user_fee_token,
+        explain_fee_allowance_error, inferred_fee_token, mark_sponsored_gas_estimation,
+        maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
 use foundry_config::{Config, Eip1559FeeEstimatePreset};
@@ -169,6 +169,16 @@ where
 
         if let Some(wallet) = tempo_wallet {
             **wallet = tx.prepare_with_tempo_wallet(provider, wallet).await?;
+        }
+
+        // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
+        // gas limit that `--skip-simulation` leaves unset.
+        if tempo_sponsor.is_none()
+            && tx.gas_limit().is_none()
+            && tx.fee_token().is_none()
+            && inferred_fee_token::<N>(tx).is_some()
+        {
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, browser, false).await?;
         }
 
         let fee_token = if let Some(sponsor) = tempo_sponsor {
@@ -2124,6 +2134,22 @@ impl BundledState<TempoEvmNetwork> {
             ..Default::default()
         };
         self.script_config.tempo.apply::<TempoNetwork>(&mut batch_tx, None);
+        let multiplier = self.args.gas_estimate_multiplier;
+        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
+        let hardfork = if tempo_sponsor.is_some() {
+            None
+        } else {
+            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
+        };
+        // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
+        // gas limit.
+        if tempo_sponsor.is_none()
+            && batch_tx.fee_token.is_none()
+            && inferred_fee_token::<TempoNetwork>(&batch_tx).is_some()
+        {
+            estimate_gas(&mut batch_tx, provider.as_ref(), multiplier, hardfork, false, false)
+                .await?;
+        }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
             None
@@ -2136,13 +2162,6 @@ impl BundledState<TempoEvmNetwork> {
         }
 
         // Estimate gas for the batch transaction
-        let multiplier = self.args.gas_estimate_multiplier;
-        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
-        let hardfork = if tempo_sponsor.is_some() {
-            None
-        } else {
-            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
-        };
         estimate_gas(
             &mut batch_tx,
             provider.as_ref(),
