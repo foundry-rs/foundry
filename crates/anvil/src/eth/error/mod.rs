@@ -410,11 +410,8 @@ impl From<HandlerError> for InvalidTransactionError {
             HandlerError::GasLimitMoreThanBlock { .. } => {
                 Self::GasTooHigh(ErrDetail { detail: String::from("CallerGasLimitMoreThanBlock") })
             }
-            HandlerError::IntrinsicGasTooLow { .. } => {
-                Self::GasTooHigh(ErrDetail { detail: String::from("CallGasCostMoreThanGasLimit") })
-            }
-            HandlerError::GasLimitBelowFloor { .. } => {
-                Self::GasTooHigh(ErrDetail { detail: String::from("GasFloorMoreThanGasLimit") })
+            HandlerError::IntrinsicGasTooLow { .. } | HandlerError::GasLimitBelowFloor { .. } => {
+                Self::GasTooLow
             }
             HandlerError::RejectCallerWithCode => Self::SenderNoEOA,
             HandlerError::InsufficientFunds { .. } => Self::InsufficientFunds,
