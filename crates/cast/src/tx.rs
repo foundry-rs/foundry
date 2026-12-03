@@ -237,6 +237,7 @@ pub(crate) async fn read_only_sender<N: Network>(
 ) -> Result<(SenderKind<'static>, bool)> {
     crate::tempo::ensure_session_not_browser(&tx.tempo, browser.browser)?;
     if let Some(session) = tx.tempo.session_signer_for_wallet(&wallet, chain_id)? {
+        crate::tempo::ensure_no_configurable_account(&tx.tempo, "a Tempo session")?;
         return Ok((session.access_key.account().into(), false));
     }
 

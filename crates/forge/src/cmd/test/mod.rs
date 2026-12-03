@@ -510,7 +510,7 @@ pub struct TestArgs {
     /// If the matching test is a fuzz test, then it will open the debugger on the first failure
     /// case. If the fuzz test does not fail, it will open the debugger on the last fuzz case.
     #[arg(long, conflicts_with_all = ["flamegraph", "flamechart", "evm_profile", "decode_internal", "rerun"])]
-    debug: bool,
+    pub(super) debug: bool,
 
     /// Generate a flamegraph for a single test. Implies `--decode-internal`.
     ///

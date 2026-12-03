@@ -58,7 +58,8 @@ impl TestArgs {
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
                 || filter.has_selection_override
-                || (self.fail_fast && outcomes.any(|outcome| outcome.failures().next().is_some()));
+                // Failed tests may not reach their measurements, so keep existing baselines.
+                || outcomes.any(|outcome| outcome.failures().next().is_some());
             let mut passes = passes.into_iter();
             let mut groups = passes.next().unwrap_or_default();
             let mut conflicts = BTreeMap::<_, BTreeSet<_>>::new();

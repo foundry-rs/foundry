@@ -151,6 +151,11 @@ impl CreateArgs {
             self.tx.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE"
         );
+        // A session signs with an access key.
+        eyre::ensure!(
+            self.tx.tempo.session_id()?.is_none(),
+            "--tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE"
+        );
 
         // Resolve chain early so we can dispatch to the correct network type.
         let chain = if let Some(chain) = self.chain_id() {
@@ -174,17 +179,16 @@ impl CreateArgs {
 
         // A configurable account sender deploys with its owners' approvals.
         let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !is_tempo
-            || tempo_access_key.is_some()
-            || self.unlocked
-            || self.browser.browser
-            || (self.load_config()?.eth_rpc_curl
-                && !self.tx.tempo.has_configurable_account_options())
-        {
+        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
+            is_tempo,
+            self.load_config_no_warnings()?.eth_rpc_curl,
+        )? {
+            None
+        } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(
                 !self.tx.tempo.has_configurable_account_options(),
-                "Tempo configurable accounts need a Tempo network and an RPC, and cannot be \
-                 combined with --unlocked, --browser or an access key"
+                "Tempo configurable accounts cannot be combined with --unlocked, --browser or an \
+                 access key"
             );
             None
         } else {

@@ -35,7 +35,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with_all = ["snap", "list", "mutate"],
+        conflicts_with_all = ["snap", "list", "debug", "mutate"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -48,7 +48,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with_all = ["diff", "list", "mutate"],
+        conflicts_with_all = ["diff", "list", "debug", "mutate"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -109,8 +109,8 @@ impl GasSnapshotArgs {
         }
 
         let outcome = self.test.compile_and_run().await?;
-        // Listing and mutation testing produce no gas measurements, so their outcomes are empty.
-        if self.test.list || self.test.mutate.is_some() {
+        // Listing, debugging, and mutation testing leave no gas measurements to snapshot.
+        if self.test.list || self.test.debug || self.test.mutate.is_some() {
             return Ok(());
         }
         if !shell::is_quiet()

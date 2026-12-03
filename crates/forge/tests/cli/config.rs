@@ -3368,7 +3368,10 @@ fn test_gas_snapshot_fail_fast(prj: _, cmd: _) {
 import {Test} from "./utils/Test.sol";
 contract EarlyExit is Test {
     function testA() public { vm.snapshotValue("Core", "first", 2); }
-    function testB() public { require(!vm.envOr("STOP_EARLY", false)); }
+    function testB() public {
+        require(!vm.envOr("STOP_EARLY", false));
+        vm.snapshotValue("Core", "middle", 4);
+    }
     function testC() public { vm.snapshotValue("Core", "last", 3); }
 }
 "#,
@@ -3384,12 +3387,21 @@ contract EarlyExit is Test {
             json!({"first":"2","last":"1","removed":"1"})
         );
     }
+    // A failing test may not reach its measurement, so a full run must keep baselines too.
+    prj.create_file("snapshots/Core.json", r#"{"middle":"1","removed":"1"}"#);
+    let cmd = cmd.forge_fuse().args(["test", "-j1"]);
+    cmd.env("STOP_EARLY", "true");
+    cmd.assert_failure();
+    assert_eq!(
+        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+        json!({"first":"2","middle":"1","last":"3","removed":"1"})
+    );
     let cmd = cmd.forge_fuse().args(["test", "-j1", "--fail-fast"]);
     cmd.env("STOP_EARLY", "false");
     cmd.assert_success();
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"first":"2","last":"3"})
+        json!({"first":"2","middle":"4","last":"3"})
     );
 }
 

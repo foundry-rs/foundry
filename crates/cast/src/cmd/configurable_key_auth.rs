@@ -3,7 +3,7 @@
 //! `cast keychain` commands send from the account in a `0x05` transaction, as `cast send` does.
 //! `cast key-authorization sign` signs an inline key authorization: the owners approve
 //! `configurable_account_digest(authorization.signature_hash(), account, version)`, and their
-//! approvals form its `0x05` signature. An unregistered multisig supplies its initial
+//! approvals form its `0x05` signature. An unregistered configurable account supplies its initial
 //! configuration with `--tempo.config`.
 
 use crate::tempo::tempo_provider;
@@ -37,8 +37,9 @@ pub struct ConfigurableAccountArgs {
     #[arg(long = "tempo.configurable-account", value_name = "ADDRESS")]
     configurable_account: Option<Address>,
 
-    /// Current owner configuration (JSON or file). Supply the initial config for a fresh
-    /// multisig. It must derive the account before registration or match its onchain commitment.
+    /// Current owner configuration (JSON or file). Supply the initial config for an unregistered
+    /// configurable account. It must derive the account before registration or match its onchain
+    /// commitment.
     #[arg(
         long = "tempo.config",
         value_name = "CONFIG",

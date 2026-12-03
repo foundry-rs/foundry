@@ -136,22 +136,19 @@ impl EstimateArgs {
             Some(chain) => chain.id(),
             None => provider.get_chain_id().await?,
         };
-        // `cast send` rejects the same conflict.
-        if let (Some(account), Some(from)) = (tx.tempo.configurable_account, wallet.from) {
-            eyre::ensure!(
-                account == from,
-                "--tempo.configurable-account {account} does not match the sender {from}"
-            );
-        }
+        tempo::ensure_configurable_account_is_from(&tx.tempo, wallet.from)?;
         let as_access_key = tx.tempo.configurable_access_key.is_some();
         let simulation_wallet = wallet.clone();
         let (sender, is_browser) = read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
+        if is_browser {
+            tempo::ensure_no_configurable_account(&tx.tempo, "--browser")?;
+        }
         // Share the resolved signer with the configurable account lookup.
         let (sender, signer) = match sender {
             SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),
             sender => (Some(sender), None),
         };
-        let mut sender = match (tx.tempo.configurable_account, sender) {
+        let mut sender = match (tx.tempo.configurable.account, sender) {
             (Some(account), _) if !is_browser => account.into(),
             (_, Some(sender)) => sender,
             (_, None) => SenderKind::Signer(signer.as_deref().expect("an owned signer")),

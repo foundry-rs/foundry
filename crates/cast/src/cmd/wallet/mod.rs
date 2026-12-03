@@ -409,7 +409,8 @@ pub enum WalletSubcommands {
     /// Combine owner signatures into a signed Tempo configurable account transaction.
     ///
     /// Owners on other machines sign the digest from `cast mktx --raw-unsigned --tempo.digest`.
-    /// For a new multisig, pass the same initial `--tempo.config` to both commands.
+    /// For an unregistered configurable account, pass the same initial `--tempo.config` to both
+    /// commands.
     /// Prints the signed raw transaction for `cast publish`.
     ///
     /// Examples:
@@ -711,7 +712,7 @@ impl WalletSubcommands {
 
                 let typed_data = data.then(|| parse_typed_data(&message, from_file)).transpose()?;
 
-                let (signature, address) = if let Some(account) = configurable.account {
+                let (signature, address) = if let Some(account) = configurable.opts.account {
                     let hash = message_hash(&message, typed_data.as_ref(), no_hash)?;
                     (configurable.sign(account, hash, wallet, &rpc).await?.to_vec(), account)
                 } else if p256 {
