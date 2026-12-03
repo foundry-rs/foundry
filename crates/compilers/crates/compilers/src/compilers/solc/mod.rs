@@ -83,10 +83,13 @@ impl Compiler for SolcCompiler {
         solc.include_paths.clone_from(&input.cli_settings.include_paths);
         solc.extra_args.extend_from_slice(&input.cli_settings.extra_args);
 
-        // Only solc is known to produce the same outputs for a split selection.
+        // Only solc is known to produce the same outputs for a split selection, and only svm
+        // installs are known to be solc: other compilers, such as solx, report a solc version
+        // and may already compile in parallel.
         let parts = (jobs > 1 && input.compiler_name() == "Solc")
             .then(|| input.input.split(jobs))
-            .flatten();
+            .flatten()
+            .filter(|_| solc.is_svm_installed());
         let solc_output = match parts {
             Some(mut parts) => {
                 trace!(parts = parts.len(), "compiling output selection in parts");

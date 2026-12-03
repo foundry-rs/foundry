@@ -8250,7 +8250,8 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     let mut settings = SolcSettings { settings, ..Default::default() };
     settings.cli_settings.base_path = Some(root.clone());
     settings.cli_settings.allow_paths = BTreeSet::from([root]);
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let svm_solc = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(svm_solc.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8265,6 +8266,27 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);
     assert_eq!(parts.contracts, whole.contracts);
+
+    // A binary given by path may be another compiler that reports a solc version, which compiles
+    // the whole input in one run.
+    #[cfg(unix)]
+    {
+        // The script finds its files next to itself, so no path is quoted in its source.
+        let wrapper_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&svm_solc.solc, wrapper_dir.path().join("real-solc")).unwrap();
+        let wrapper = wrapper_dir.path().join("solc");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$*\" in\n*--standard-json*) echo run >> \"$dir/runs.log\";;\nesac\nexec \"$dir/real-solc\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapped = SolcCompiler::Specific(Solc::new(&wrapper).unwrap());
+        let output = wrapped.compile_with_jobs(&input, 2).unwrap();
+        assert_eq!(output.contracts, whole.contracts);
+        let runs = fs::read_to_string(wrapper_dir.path().join("runs.log")).unwrap();
+        assert_eq!(runs.lines().count(), 1);
+    }
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")
