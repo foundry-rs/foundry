@@ -684,12 +684,12 @@ impl CoverageReporter for LlvmReporter {
     }
 
     fn report(&mut self, report: &CoverageReport) -> eyre::Result<()> {
-        let inputs = report.llvm_inputs();
-        let object = llvm::CoverageObject::new(&inputs)?;
+        let llvm = report.llvm().ok_or_else(|| eyre::eyre!("the coverage is not instrumented"))?;
+        let object = llvm::CoverageObject::new(&llvm.inputs)?;
         fs::write(self.root.join("coverage.proftext"), &object.proftext)?;
         fs::write(self.root.join("coverage.covmap.o"), &object.object)?;
 
-        let json = llvm::export_json(&llvm::CoverageMapping::new(inputs));
+        let json = llvm::export_json(&llvm.mapping);
         fs::write(self.root.join("coverage.json"), json)?;
 
         sh_println!(

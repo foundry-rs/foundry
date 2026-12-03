@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use alloy_primitives::map::rustc_hash::{FxHashMap, FxHashSet};
-use foundry_common::TestFunctionExt;
+use foundry_common::{TestFunctionExt, sh_warn};
 use foundry_compilers::artifacts::{
     Counter as TaggedCounter, CoverageAlias, FunctionCoverage, Region, SourceCoverage,
 };
@@ -527,11 +527,11 @@ impl InstrumentedBuild {
             .assign_bitmap(function, &mut mapped)
             .filter(|bitmap| bitmap.len() <= MAX_BITMAP_BYTES && !mcdc_broken);
         let bitmap = bitmap.unwrap_or_else(|| {
-            crate::warn_once(format!(
+            let _ = sh_warn!(
                 "dropping the MC/DC regions of `{}`: its decisions cannot be laid out in a \
                  profile bitmap",
                 function.name
-            ));
+            );
             mapped.retain(|(region, _)| region.kind != RegionKind::McdcDecision);
             for (region, _) in &mut mapped {
                 if region.kind == RegionKind::McdcBranch {
@@ -608,11 +608,11 @@ impl InstrumentedBuild {
                 .collect::<Option<Vec<_>>>()
                 .filter(|positions| positions.len() == vectors.len());
             if positions.is_none() {
-                crate::warn_once(format!(
+                let _ = sh_warn!(
                     "the MC/DC test vectors of a decision of `{}` are not those of its condition \
                      graph, so its MC/DC coverage may be wrong",
                     function.name
-                ));
+                );
             }
             // The vectors that any of the decision's runtime IDs executed.
             let vectors_run = decision
@@ -728,14 +728,20 @@ fn with_expansions(
     record
 }
 
-/// Splits a PGO name `path:Contract.function(args)` into the contract and the function name.
+/// Splits a PGO name `path:Contract.function(args)` into the contract and the function name. A Yul
+/// function, `path:Contract.function(args)::yul`, goes by its own name.
 fn parse_name(name: &str) -> (Option<&str>, &str) {
     let rest = name.split_once(':').map_or(name, |(_, rest)| rest);
     let head = &rest[..rest.find('(').unwrap_or(rest.len())];
-    match head.rsplit_once('.') {
+    let (contract, function) = match head.rsplit_once('.') {
         Some((contract, function)) => (Some(contract), function),
         None => (None, head),
-    }
+    };
+    let function = rest.rsplit_once("::").map_or(function, |(_, yul)| {
+        // Names that collide end in `@offset`.
+        yul.split_once('@').map_or(yul, |(yul, _)| yul)
+    });
+    (contract, function)
 }
 
 #[cfg(test)]
@@ -743,6 +749,16 @@ mod tests {
     use super::*;
     use crate::{CoverageReport, llvm, llvm::tests::build};
     use serde_json::json;
+
+    #[test]
+    fn names_split_into_contract_and_function() {
+        assert_eq!(parse_name("src/A.sol:C.f(uint256)"), (Some("C"), "f"));
+        assert_eq!(parse_name("src/A.sol:C.f(uint256)@40"), (Some("C"), "f"));
+        assert_eq!(parse_name("src/A.sol:free()"), (None, "free"));
+        assert_eq!(parse_name("src/A.sol:C.f(uint256)::add"), (Some("C"), "add"));
+        assert_eq!(parse_name("src/A.sol:C.f(uint256)::add@81"), (Some("C"), "add"));
+        assert_eq!(parse_name("src/A.sol:C.<init>"), (Some("C"), "<init>"));
+    }
 
     fn item_summary(report: &CoverageReport) -> Vec<String> {
         let (_, items) = report.items_by_file().next().unwrap();

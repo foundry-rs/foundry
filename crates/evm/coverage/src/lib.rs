@@ -27,7 +27,7 @@ use std::{
     num::NonZeroU32,
     ops::{Deref, DerefMut, Range},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 pub mod analysis;
@@ -71,6 +71,17 @@ pub struct CoverageReport {
     instrumented: HashMap<String, InstrumentedBuildReport>,
     /// The counter aliases of the code objects of instrumented builds.
     aliases: HashMap<(ContractId, bool), Vec<CoverageAlias>>,
+    /// The LLVM coverage of the instrumented builds, once finalized.
+    llvm: Option<Arc<LlvmCoverage>>,
+}
+
+/// The LLVM function records of the instrumented builds, and their coverage mapping.
+#[derive(Debug)]
+pub struct LlvmCoverage {
+    /// The function records, as [`CoverageReport::llvm_inputs`] returns them.
+    pub inputs: Vec<llvm::FunctionInput>,
+    /// The coverage mapping of `inputs`.
+    pub mapping: llvm::CoverageMapping,
 }
 
 /// An instrumented build with the count of each of its items, by item ID. An item that counts
@@ -121,10 +132,11 @@ impl CoverageReport {
         self.instrumented.insert(build_id, InstrumentedBuildReport { build, counts });
     }
 
-    /// Sets the hits of the items of the instrumented builds from the hit maps added so far, and
-    /// adds their line items, which follow `llvm-cov`'s line rules.
+    /// Sets the hits of the items of the instrumented builds from the hit maps added so far, adds
+    /// their line items, which follow `llvm-cov`'s line rules, and builds their LLVM coverage.
     pub fn finalize_instrumented(&mut self) {
-        let mapping = llvm::CoverageMapping::new(self.llvm_inputs());
+        let inputs = self.llvm_inputs();
+        let mapping = llvm::CoverageMapping::new(inputs.iter().cloned());
         // A source in several builds has one set of lines, from the records of all builds.
         let mut files_with_lines = FxHashSet::default();
         let mut build_ids = self.instrumented.keys().cloned().collect::<Vec<_>>();
@@ -177,6 +189,13 @@ impl CoverageReport {
             self.analyses.insert(build_id.clone(), SourceAnalysis::from_items(items));
             report.counts = counts;
         }
+        self.llvm = Some(Arc::new(LlvmCoverage { inputs, mapping }));
+    }
+
+    /// The LLVM coverage of the instrumented builds, once
+    /// [`finalize_instrumented`](Self::finalize_instrumented) built it.
+    pub fn llvm(&self) -> Option<&LlvmCoverage> {
+        self.llvm.as_deref()
     }
 
     /// The function records of the instrumented builds for the LLVM coverage mapping, with their
@@ -208,19 +227,19 @@ impl CoverageReport {
                         *first = input;
                     }
                 } else {
-                    warn_once(format!(
+                    let _ = sh_warn!(
                         "builds define `{}` with different expansions, so only the hits of one \
                          build count",
                         first.name
-                    ));
+                    );
                 }
                 continue;
             }
             if first.hash != input.hash || first.counts.len() != input.counts.len() {
-                warn_once(format!(
+                let _ = sh_warn!(
                     "builds define `{}` differently, so only the hits of the first build count",
                     input.name
-                ));
+                );
                 continue;
             }
             for (count, other) in first.counts.iter_mut().zip(&input.counts) {
@@ -239,17 +258,19 @@ impl CoverageReport {
 
     /// The `llvm-cov` summary of each source file of the instrumented builds, by path.
     pub fn llvm_file_summaries(&self) -> Vec<(PathBuf, llvm::FileSummary)> {
-        let mapping = llvm::CoverageMapping::new(self.llvm_inputs());
-        mapping
+        let Some(llvm) = self.llvm() else { return Vec::new() };
+        llvm.mapping
             .unique_source_files()
             .into_iter()
-            .map(|filename| (PathBuf::from(filename), llvm::FileSummary::new(&mapping, filename)))
+            .map(|filename| {
+                (PathBuf::from(filename), llvm::FileSummary::new(&llvm.mapping, filename))
+            })
             .collect()
     }
 
     /// The LCOV tracefile of the instrumented builds, as `llvm-cov export -format=lcov` prints it.
     pub fn llvm_lcov(&self) -> String {
-        llvm::export_lcov(&llvm::CoverageMapping::new(self.llvm_inputs()))
+        self.llvm().map(|llvm| llvm::export_lcov(&llvm.mapping)).unwrap_or_default()
     }
 
     /// Sets the counter aliases of a code object of an instrumented build.
@@ -267,11 +288,6 @@ impl CoverageReport {
     /// Returns whether the report holds compiler-instrumented builds.
     pub fn is_instrumented(&self) -> bool {
         !self.instrumented.is_empty()
-    }
-
-    /// Returns the instrumented builds.
-    pub fn instrumented_builds(&self) -> impl Iterator<Item = (&str, &InstrumentedBuild)> {
-        self.instrumented.iter().map(|(id, report)| (id.as_str(), &report.build))
     }
 
     /// Add anchors to this report.
@@ -1208,16 +1224,6 @@ impl CoverageSummary {
         for item in items {
             self.add_item(item);
         }
-    }
-}
-
-/// Warns the user of `message`, once for each message in the process: the reports build their
-/// inputs more than once.
-pub(crate) fn warn_once(message: String) {
-    static WARNED: OnceLock<Mutex<FxHashSet<String>>> = OnceLock::new();
-    let warned = WARNED.get_or_init(Default::default);
-    if warned.lock().is_ok_and(|mut warned| warned.insert(message.clone())) {
-        let _ = sh_warn!("{message}");
     }
 }
 

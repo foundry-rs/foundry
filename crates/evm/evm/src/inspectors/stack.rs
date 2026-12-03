@@ -2236,7 +2236,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
     fn initialize_interp(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         self.refresh_cheat_steps();
         let depth = interp.message().depth;
-        edgecov::enter_frame(depth);
+        if self.inner.instrumented_edges {
+            edgecov::enter_frame(depth);
+        }
         if let Some(cheats) = self.cheatcodes.as_deref_mut()
             && let Some(checkpoint) = interp.host().frame_checkpoint()
         {
