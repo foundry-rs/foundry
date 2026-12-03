@@ -369,7 +369,7 @@ Error: --tempo.configurable-access-key needs the account it signs for: pass --fr
             &["mktx", "--raw-unsigned"],
             [&call[..], &from].concat(),
             str![[r#"
-Error: --tempo.configurable-access-key cannot be combined with --raw-unsigned, --ethsign, --signature or a Tempo access key
+Error: Tempo configurable accounts cannot be combined with --raw-unsigned, --ethsign, --signature or a Tempo access key
 
 "#]],
         ),

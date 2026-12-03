@@ -8756,7 +8756,11 @@ contract SymbolicCeilDivTest {
 // Rounding a quotient up covers its dividend: `ceil(n / d) * d >= n`, so shares previewed with
 // rounding up always pay for the requested assets. OpenZeppelin's `Math.ceilDiv` (MIT) rounds up as
 // `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`. The
-// next multiple `(a / b + 1) * b` is strictly above `a`.
+// next multiple `(a / b + 1) * b` is strictly above `a`, and at most `b` above it: Liquity's
+// `StabilityPool._computeRewardsPerUnitStaked` rounds the loss per unit staked up as
+// `numerator / totalDeposits + 1` and carries `perUnit * totalDeposits - numerator` as the error,
+// which holds without the solver. The error against a different divisor can wrap, and its checked
+// multiple can overflow.
 #[forgetest_init]
 fn symbolic_proves_ceil_multiple_covers_dividend(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_ceil_multiple_covers_dividend");
@@ -8894,6 +8898,44 @@ contract SymbolicCeilMultipleTest {
         assert(uint256(t) / 1 weeks * 1 days + 1 weeks > t);
     }
 
+    function checkDebtError(uint128 debt, uint128 lastErr, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits && uint256(debt) * 1e18 > lastErr);
+        uint256 numerator = uint256(debt) * 1e18 - lastErr;
+        uint256 perUnit = numerator / totalDeposits + 1;
+        assert(perUnit * totalDeposits - numerator <= totalDeposits);
+    }
+
+    function checkOtherDivisor(uint128 numerator, uint128 totalDeposits, uint128 other)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && other != 0);
+        uint256 error;
+        unchecked {
+            error = (uint256(numerator) / other + 1) * totalDeposits - numerator;
+        }
+        assert(error <= totalDeposits);
+    }
+
+    function nextMultiple(uint128 numerator, uint256 totalDeposits, uint256 other)
+        external
+        pure
+        returns (uint256)
+    {
+        return (uint256(numerator) / other + 1) * totalDeposits;
+    }
+
+    function checkOtherDivisorOverflow(uint128 numerator, uint256 totalDeposits, uint256 other)
+        public
+        view
+    {
+        require(totalDeposits <= 2**200 && other != 0);
+        try this.nextMultiple(numerator, totalDeposits, other) returns (uint256) {}
+        catch {
+            assert(false);
+        }
+    }
+
     // A zero period makes the next multiple zero.
     function checkNextMultipleOfZeroPeriod(uint64 t, uint32 period) public pure {
         uint256 next;
@@ -8937,6 +8979,7 @@ contract SymbolicCeilMultipleTest {
             "checkSharesCoverAssets(uint128,uint128,uint128)",
             "checkNextEpochAfter(uint64)",
             "checkNextMultipleAfter(uint64,uint32)",
+            "checkDebtError(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "{signature} optimized={optimized}");
@@ -8960,6 +9003,8 @@ contract SymbolicCeilMultipleTest {
             "checkNextEpochOverOtherPeriod(uint64)",
             "checkNextEpochInOtherUnits(uint64)",
             "checkNextMultipleOfZeroPeriod(uint64,uint32)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
+            "checkOtherDivisorOverflow(uint128,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -15337,7 +15382,12 @@ contract SymbolicLaterVestingClaim {
 // the next period. A period that ends at most `duration` after now leaves at most
 // `duration * rewardRate`, without timing out. A period one second longer, a period measured from
 // another start, a bound on another finish, and a wrapped remaining time all fail, with or without
-// the rate.
+// the rate. An EIP-1559 base fee with elasticity 2 grows by
+// `baseFee * (gasUsed - target) / target / 8` before the 1 wei minimum `max(delta, 1)` applies, and
+// that raw delta is at most `baseFee / 8` once `gasUsed <= 2 * target`: the excess is at most the
+// target, and shifting both sides right by three keeps their order, also without the solver. Gas
+// above twice the target fails, and so do an excess over another floor, a doubled other value, a
+// quadrupled target, and quotients shifted by different amounts.
 #[forgetest_init]
 fn symbolic_proves_reward_period_leftover(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_reward_period_leftover");
@@ -15406,6 +15456,38 @@ contract SymbolicRewardPeriodLeftover {
         }
         assert(remaining * rate <= uint256(duration) * rate);
     }
+
+    function checkBaseFeeStep(uint128 baseFee, uint64 gasUsed, uint64 target) public pure {
+        require(target != 0 && gasUsed > target && gasUsed <= 2 * uint256(target));
+        uint256 delta = uint256(baseFee) * (gasUsed - target) / target / 8;
+        assert(baseFee + delta <= uint256(baseFee) + baseFee / 8);
+    }
+
+    function checkAboveElasticity(uint128 baseFee, uint64 gasUsed, uint64 target) public pure {
+        require(target != 0 && gasUsed > target && gasUsed <= 2 * uint256(target) + 1);
+        uint256 delta = uint256(baseFee) * (gasUsed - target) / target / 8;
+        assert(baseFee + delta <= uint256(baseFee) + baseFee / 8);
+    }
+
+    function checkOtherFloor(uint64 gasUsed, uint64 target, uint64 floor) public pure {
+        require(gasUsed <= 2 * uint256(target) && floor <= gasUsed);
+        assert(gasUsed - floor <= target);
+    }
+
+    function checkOtherDoubled(uint64 gasUsed, uint64 target, uint64 other) public pure {
+        require(gasUsed <= 2 * uint256(other) && target <= gasUsed);
+        assert(gasUsed - target <= target);
+    }
+
+    function checkQuadrupledTarget(uint64 gasUsed, uint64 target) public pure {
+        require(gasUsed <= 4 * uint256(target) && target <= gasUsed);
+        assert(gasUsed - target <= target);
+    }
+
+    function checkMixedShifts(uint64 x, uint64 y) public pure {
+        require(x <= y);
+        assert(x / 2 <= y / 8);
+    }
 }
 "#,
     );
@@ -15426,12 +15508,23 @@ contract SymbolicRewardPeriodLeftover {
             .clone();
         let result = json_test_result(&output, "checkLeftover(uint64,uint64,uint128,uint64)");
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        let result = json_test_result(&output, "checkBaseFeeStep(uint128,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
         for signature in [
             "checkLongerPeriod(uint64,uint64,uint128,uint64)",
             "checkOtherStart(uint64,uint64,uint64,uint128,uint64)",
             "checkOtherFinish(uint64,uint64,uint64,uint128,uint64)",
             "checkWrappedRemaining(uint64,uint64,uint128,uint64)",
             "checkWrappedTime(uint64,uint64,uint64)",
+            "checkAboveElasticity(uint128,uint64,uint64)",
+            "checkOtherFloor(uint64,uint64,uint64)",
+            "checkOtherDoubled(uint64,uint64,uint64)",
+            "checkQuadrupledTarget(uint64,uint64)",
+            "checkMixedShifts(uint64,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(

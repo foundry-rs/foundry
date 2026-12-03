@@ -425,6 +425,13 @@ fn expr_less_or_equal_uncached<'a>(
         {
             true
         }
+        // `x >> k <= y >> k` for `x <= y` and any shift `k`, as for an EIP-1559 base fee change
+        // divided by eight. A shift of at least 256 zeroes both sides.
+        (SymExprKind::BinOp(SymBinOp::Shr, x, k), SymExprKind::BinOp(SymBinOp::Shr, y, l))
+            if k == l && expr_less_or_equal(x, y, facts, bounds) =>
+        {
+            true
+        }
         // `t - f <= (t - b) + x` for `b - f <= x` when the sum does not wrap, as for MasterChef's
         // reward multiplier split at the bonus end block. Word subtraction gives
         // `(t - b) + (b - f) == t - f` modulo 2^256, and that integer sum is at most `(t - b) + x`,
@@ -452,16 +459,22 @@ fn expr_less_or_equal_uncached<'a>(
         (SymExprKind::Not(x), SymExprKind::Not(y)) => expr_less_or_equal(y, x, facts, bounds),
         // `x - e <= right` when `e <= x`, so the difference does not wrap, and either `x <= right`,
         // as for an accrued index delta, or another constraint asserts `x <= right + e`, as for the
-        // time left in a reward period that ends at most its duration after now. A wrapped
-        // `right + e` would be below `e`, contradicting `e <= x <= right + e`.
+        // time left in a reward period that ends at most its duration after now, or `x <= e << 1`
+        // with `right == e`, as for EIP-1559 gas used at most twice its target. A wrapped
+        // `right + e` or `e << 1` would be below `e`, contradicting `e <= x` and the asserted
+        // bound.
         (SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend), _)
             if expr_less_or_equal(subtrahend, minuend, facts, bounds)
                 && (expr_less_or_equal(minuend, right, facts, bounds)
                     || facts.less_or_equal.iter().any(|(small, large)| {
                         *small == minuend
-                            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                            && (matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
                                 if (a == subtrahend && b == right)
                                     || (a == right && b == subtrahend))
+                                || (subtrahend == right
+                                    && shifted_operands(large).is_some_and(|(value, shift)| {
+                                        value == right && shift.as_const() == Some(U256::ONE)
+                                    })))
                     })) =>
         {
             true
