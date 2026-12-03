@@ -2,7 +2,7 @@ use crate::skip_unless_z3;
 use alloy_primitives::{U256, hex, keccak256};
 use foundry_common::sh_eprintln;
 use foundry_test_utils::{
-    forgetest_init,
+    TestProject, forgetest_init,
     snapbox::IntoData,
     str,
     util::{OutputExt, SOLC_VERSION},
@@ -13640,28 +13640,9 @@ contract SymbolicFeeOnRemainder {
     }
 }
 
-// Uniswap v4 `FullMath`, OpenZeppelin `Math` and solady `FixedPointMathLib` (MIT) compute the
-// 512-bit `mulDiv` with a Newton inverse that SMT cannot decide. The normalizer replaces it with
-// its exact quotient, and a false rounding claim must still reach a replayed counterexample. A
-// five-step inverse is wrong for large odd denominators, and without the high-word guard the
-// quotient wraps; neither may be rewritten into a false proof. Rounding up is monotone, bounds the
-// product from above, and exceeds the floor by at most one. Claims that it is at most the floor
-// of a larger product, at least the floor plus one, strictly above the product, or above it in
-// low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
-// `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
-// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
-// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
-// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
-// The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
-// product fits; Solmate's says nothing of another product sharing one factor.
-// Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
-// power of two, built as right shifts, but not right shifts of a product that wraps or by
-// different amounts.
-// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
-// still wraps.
-#[forgetest_init]
-fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_full_precision_mul_div");
+/// Adds Uniswap v4 `FullMath` with its five-step and unguarded variants, OpenZeppelin `Math` and
+/// solady `FixedPointMathLib` (MIT), which compute the 512-bit `mulDiv` with a Newton inverse.
+fn add_full_precision_mul_div_sources(prj: &TestProject) {
     let full_math = r#"
 library FullMath {
     function mulDiv(uint256 a, uint256 b, uint256 denominator) internal pure returns (uint256 result) {
@@ -13882,6 +13863,31 @@ library FixedPointMathLib {
 }
 "#,
     );
+}
+
+// Uniswap v4 `FullMath`, OpenZeppelin `Math` and solady `FixedPointMathLib` (MIT) compute the
+// 512-bit `mulDiv` with a Newton inverse that SMT cannot decide. The normalizer replaces it with
+// its exact quotient, and a false rounding claim must still reach a replayed counterexample. A
+// five-step inverse is wrong for large odd denominators, and without the high-word guard the
+// quotient wraps; neither may be rewritten into a false proof. Rounding up is monotone, bounds the
+// product from above, and exceeds the floor by at most one. Claims that it is at most the floor
+// of a larger product, at least the floor plus one, strictly above the product, or above it in
+// low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
+// `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
+// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
+// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
+// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
+// The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
+// product fits; Solmate's says nothing of another product sharing one factor.
+// Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
+// power of two, built as right shifts, but not right shifts of a product that wraps or by
+// different amounts.
+// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
+// still wraps.
+#[forgetest_init]
+fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_full_precision_mul_div");
+    add_full_precision_mul_div_sources(&prj);
     prj.add_test(
         "FullPrecisionMulDiv.t.sol",
         r#"
@@ -14322,6 +14328,243 @@ contract FullPrecisionMulDivTest {
             ("proveSoladyMulDivPow2DenominatorAntitone", "uint256,uint256,uint256"),
             ("proveWrappingProductShiftMonotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivUnevenPow2DenominatorMonotone", "uint256,uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{name}, optimized={optimized}"
+            );
+            assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{name}");
+        }
+    }
+}
+
+// A full-precision `mulDiv` whose high-word guard `mul_high(x, y) < d` holds does not wrap, so it
+// is zero exactly when the 512-bit product is below `d`. A share conversion that branches on a zero
+// quotient proves, as do a collateral release that values the shares and the claims that a wide
+// product has a nonzero quotient and that a zero quotient needs a small product. False zero claims,
+// and claims on a quotient that wraps without the guard, must still reach replayed
+// counterexamples.
+#[forgetest_init]
+fn symbolic_decides_full_precision_mul_div_zero_checks(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_decides_full_precision_mul_div_zero_checks");
+    add_full_precision_mul_div_sources(&prj);
+    prj.add_test(
+        "FullPrecisionMulDivZeroCheck.t.sol",
+        r#"
+import {FullMath, UnguardedMath} from "../src/FullMath.sol";
+import {Math} from "../src/Math.sol";
+import {FixedPointMathLib} from "../src/FixedPointMathLib.sol";
+
+interface Vm {
+    function assume(bool condition) external pure;
+    function prank(address sender) external;
+    function setArbitraryStorage(address target) external;
+}
+
+contract Vault {
+    uint256 public totalAssets;
+    uint256 public totalSupply;
+
+    function convertToAssets(uint256 shares) public view returns (uint256) {
+        return Math.mulDiv(shares, totalAssets + 1, totalSupply + 1);
+    }
+}
+
+contract PriceOracle {
+    uint256 public price;
+}
+
+contract CollateralPool {
+    error BelowMinimum(uint256 minimum, uint256 value);
+
+    Vault public immutable vault;
+    PriceOracle public immutable oracle;
+    uint256 public minValue;
+    mapping(address => uint256) public locked;
+
+    constructor(Vault vault_, PriceOracle oracle_) {
+        vault = vault_;
+        oracle = oracle_;
+    }
+
+    function valueOf(uint256 shares) public view returns (uint256) {
+        return vault.convertToAssets(shares) * oracle.price() / 1e18;
+    }
+
+    function release(uint256 shares) external {
+        uint256 remaining = locked[msg.sender] - shares;
+        uint256 value = valueOf(remaining);
+        if (remaining != 0 && value < minValue) revert BelowMinimum(minValue, value);
+        locked[msg.sender] = remaining;
+    }
+}
+
+contract CollateralPoolTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault vault;
+    PriceOracle oracle;
+    CollateralPool pool;
+
+    function setUp() public {
+        vault = new Vault();
+        oracle = new PriceOracle();
+        pool = new CollateralPool(vault, oracle);
+        vm.setArbitraryStorage(address(vault));
+        vm.setArbitraryStorage(address(oracle));
+        vm.setArbitraryStorage(address(pool));
+    }
+
+    function proveReleaseAboveMinimum(address owner, uint256 shares) external {
+        uint256 lockedShares = pool.locked(owner);
+        vm.assume(shares < lockedShares);
+        uint256 assets = vault.convertToAssets(lockedShares - shares);
+        uint256 price = oracle.price();
+        vm.assume(price != 0);
+        (bool fits, uint256 product) = tryMul(assets, price);
+        vm.assume(fits && product / 1e18 >= pool.minValue());
+
+        vm.prank(owner);
+        pool.release(shares);
+        assert(pool.locked(owner) == lockedShares - shares);
+    }
+
+    function tryMul(uint256 a, uint256 b) internal pure returns (bool, uint256) {
+        unchecked {
+            if (a == 0) return (true, 0);
+            uint256 c = a * b;
+            if (c / a != b) return (false, 0);
+            return (true, c);
+        }
+    }
+}
+
+contract FullPrecisionMulDivZeroCheckTest {
+    function proveV4ZeroBranch(uint256 shares, uint256 assets, uint256 supply) external pure {
+        uint256 quotient = FullMath.mulDiv(shares, assets + 1, supply + 1);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveOzZeroBranch(uint256 shares, uint256 assets, uint256 supply) external pure {
+        uint256 quotient = Math.mulDiv(shares, assets + 1, supply + 1);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveConstantDenominatorZeroBranch(uint256 x, uint256 y) external pure {
+        uint256 quotient = FullMath.mulDiv(x, y, 1e18);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveV4WideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveOzWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(Math.mulDiv(x, y, d) != 0);
+    }
+
+    function proveSoladyWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FixedPointMathLib.fullMulDiv(x, y, d) != 0);
+    }
+
+    function proveZeroQuotientMeansSmallProduct(uint256 x, uint256 y, uint256 d) external pure {
+        if (FullMath.mulDiv(x, y, d) == 0) {
+            (uint256 hi, uint256 lo) = mul512(x, y);
+            assert(hi == 0 && lo < d);
+        }
+    }
+
+    function proveQuotientNeverZero(uint256 x, uint256 y, uint256 d) external pure {
+        assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveZeroQuotientMeansZeroFactor(uint256 x, uint256 y, uint256 d) external pure {
+        if (FullMath.mulDiv(x, y, d) == 0) assert(x == 0 || y == 0);
+    }
+
+    function proveWideProductIsAtLeastTwo(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FullMath.mulDiv(x, y, d) >= 2);
+    }
+
+    function proveSmallProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        if (hi == 0 && lo < d) assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveUnguardedWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(UnguardedMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveUnguardedZeroQuotientMeansSmallProduct(uint256 x, uint256 y, uint256 d)
+        external
+        pure
+    {
+        if (UnguardedMath.mulDiv(x, y, d) == 0) {
+            (uint256 hi, uint256 lo) = mul512(x, y);
+            assert(hi == 0 && lo < d);
+        }
+    }
+
+    function high(uint256 a, uint256 b) internal pure returns (uint256 hi) {
+        (hi,) = mul512(a, b);
+    }
+
+    function mul512(uint256 a, uint256 b) internal pure returns (uint256 hi, uint256 lo) {
+        assembly ("memory-safe") {
+            let mm := mulmod(a, b, not(0))
+            lo := mul(a, b)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--symbolic-timeout", "20"])
+            .args(["--match-path", "test/FullPrecisionMulDivZeroCheck.t.sol"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for (name, args) in [
+            ("proveReleaseAboveMinimum", "address,uint256"),
+            ("proveV4WideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveOzWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveSoladyWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveZeroQuotientMeansSmallProduct", "uint256,uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+        }
+        for (name, args) in [
+            ("proveV4ZeroBranch", "uint256,uint256,uint256"),
+            ("proveOzZeroBranch", "uint256,uint256,uint256"),
+            ("proveConstantDenominatorZeroBranch", "uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{name}, optimized={optimized}"
+            );
+        }
+        for (name, args) in [
+            ("proveQuotientNeverZero", "uint256,uint256,uint256"),
+            ("proveZeroQuotientMeansZeroFactor", "uint256,uint256,uint256"),
+            ("proveWideProductIsAtLeastTwo", "uint256,uint256,uint256"),
+            ("proveSmallProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveUnguardedWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveUnguardedZeroQuotientMeansSmallProduct", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(

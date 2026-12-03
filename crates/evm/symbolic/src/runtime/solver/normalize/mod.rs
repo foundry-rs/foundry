@@ -906,6 +906,9 @@ impl ConstraintContext {
                         || Self::mul_div_identity_operands(right, left).is_some()
                         || Self::masked_word_side_eq_self_shape(left, right).is_some()
                         || Self::masked_word_side_eq_self_shape(right, left).is_some()
+                        || expr.zero_check_operand().is_some_and(|word| {
+                            matches!(word.kind(), SymExprKind::TernOp(SymTernOp::MulDiv, ..))
+                        })
                 }
                 SymCmpOp::Ult | SymCmpOp::Ule => {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
@@ -927,7 +930,11 @@ impl ConstraintContext {
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Slt | SymCmpOp::Sgt, _, _) => true,
                 _ => value.zero_check_operand().is_some_and(|word| {
-                    matches!(word.kind(), SymExprKind::BinOp(SymBinOp::Or, _, _))
+                    matches!(
+                        word.kind(),
+                        SymExprKind::BinOp(SymBinOp::Or, _, _)
+                            | SymExprKind::TernOp(SymTernOp::MulDiv, ..)
+                    )
                 }),
             },
             SymBoolExprKind::Const(_) | SymBoolExprKind::And(_) => false,
@@ -970,6 +977,9 @@ impl ConstraintContext {
             expr
         };
         if let Some(normalized) = self.normalize_signed_add_comparison(cx, &expr) {
+            return normalized;
+        }
+        if let Some(normalized) = self.normalize_mul_div_zero_check(cx, &expr) {
             return normalized;
         }
         if let Some(value) = self.rounding_comparison_value(&expr) {
