@@ -23,7 +23,7 @@ use foundry_test_utils::{
 };
 use path_slash::PathBufExt;
 use semver::VersionReq;
-use serde_json::Value;
+use serde_json::{Value, json};
 use similar_asserts::assert_eq;
 use std::{
     fs,
@@ -3135,6 +3135,256 @@ Error: Snapshots differ from previous run
 
 "#]]);
     assert_eq!(fs::read(&snapshot_path).unwrap(), previous_snapshot);
+}
+
+#[forgetest]
+fn test_gas_snapshot_filtered_run(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "unit/Core.t.sol",
+        r#"
+import {Test} from "test/utils/Test.sol";
+
+contract Core is Test {
+    function testDeposit() public {
+        vm.setEnv("FOUNDRY_SKIP", "");
+        vm.snapshotValue("Core", "deposit", 2);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Withdraw.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+
+contract Withdraw is Test {
+    function testWithdraw() public { vm.snapshotValue("Core", "withdraw", 3); }
+}
+"#,
+    );
+    let path = prj.root().join("snapshots/Core.json");
+    #[cfg(unix)]
+    {
+        let unit = prj.root().join("test/unit");
+        fs::rename(&unit, prj.root().join("shared-unit")).unwrap();
+        symlink("../shared-unit", unit).unwrap();
+    }
+    prj.create_file(
+        "fast.toml",
+        r#"[profile.inherited]
+skip = ["Withdraw.t.sol"]"#,
+    );
+    prj.create_file(
+        Config::FILE_NAME,
+        &format!(
+            r#"
+[profile.default]
+solc = "{SOLC_VERSION}"
+skip = ["Unused.t.sol"]
+
+[profile.inherited]
+extends = "fast.toml"
+
+[profile.unit]
+test = "test/unit"
+
+[profile.full]
+"#
+        ),
+    );
+    for (args, env) in [
+        (["--skip", "Withdraw.t.sol"].as_slice(), None),
+        (&["--profile", "inherited"], None),
+        (&[], Some(("FOUNDRY_SKIP", r#"["Withdraw.t.sol"]"#))),
+        (&["--profile", "unit"], None),
+        (&[], Some(("FOUNDRY_TEST", "test/unit"))),
+        (&[], Some(("DAPP_TEST", "test/unit"))),
+        (&[], Some(("DAPP_TEST_TEST", "test/unit"))),
+    ] {
+        prj.create_file("snapshots/Core.json", r#"{"deposit":"1","withdraw":"1","removed":"1"}"#);
+        let cmd = cmd.forge_fuse().arg("test").args(args);
+        if let Some((key, value)) = env {
+            cmd.env(key, value);
+        }
+        cmd.assert_success();
+        assert_data_eq!(
+            fs::read_to_string(&path).unwrap(),
+            str![[r#"{
+  "deposit": "2",
+  "removed": "1",
+  "withdraw": "1"
+}"#]]
+        );
+    }
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+
+[Core] Failed to match snapshots:
+- [withdraw] 1 → 3
+
+Error: Snapshots differ from previous run
+
+"#]]);
+
+    // Project-wide exclusions still allow a full run to prune stale entries.
+    cmd.forge_fuse().args(["test", "--profile", "full"]).assert_success();
+    assert_data_eq!(
+        fs::read_to_string(path).unwrap(),
+        str![[r#"{
+  "deposit": "2",
+  "withdraw": "3"
+}"#]]
+    );
+}
+
+#[forgetest]
+fn test_gas_snapshot_sibling_test_dirs(prj: _, cmd: _) {
+    prj.insert_utils();
+    for suite in ["unit", "integration"] {
+        prj.add_test(
+            &format!("{suite}/Core.t.sol"),
+            &format!(
+                r#"
+import {{Test}} from "test/utils/Test.sol";
+
+contract Core is Test {{
+    function testSnapshot() public {{ vm.snapshotValue("Core", "{suite}", 1); }}
+}}
+"#
+            ),
+        );
+    }
+    prj.create_file(
+        Config::FILE_NAME,
+        &format!(
+            r#"[profile.default]
+solc = "{SOLC_VERSION}"
+test = "test/unit"
+
+[profile.integration]
+test = "test/integration"
+"#
+        ),
+    );
+    cmd.args(["test"]).assert_success();
+    cmd.forge_fuse().args(["test", "--profile", "integration"]).assert_success();
+    assert_data_eq!(
+        fs::read_to_string(prj.root().join("snapshots/Core.json")).unwrap(),
+        str![[r#"{
+  "integration": "1",
+  "unit": "1"
+}"#]]
+    );
+}
+
+#[forgetest]
+fn test_gas_snapshot_across_networks(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Networks.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+contract Networks is Test {
+    function testDefault() public { vm.snapshotValue("Core", "default", 1); }
+    /// forge-config: default.networks.network = "tempo"
+    function testTempo() public { vm.snapshotValue("Core", "tempo", 2); }
+}
+"#,
+    );
+    let baseline = r#"{"default":"1","tempo":"1","removed":"1"}"#;
+    let path = prj.create_file("snapshots/Core.json", baseline);
+    cmd.args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![[r#"
+
+[Core] Failed to match snapshots:
+- [tempo] 1 → 2
+
+Error: Snapshots differ from previous run
+
+"#]]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    cmd.forge_fuse().arg("test").assert_success();
+    assert_eq!(
+        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+        json!({"default":"1","tempo":"2"})
+    );
+}
+
+#[forgetest]
+fn test_gas_snapshot_fail_fast(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "EarlyExit.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+contract EarlyExit is Test {
+    function testA() public { vm.snapshotValue("Core", "first", 2); }
+    function testB() public { require(!vm.envOr("STOP_EARLY", false)); }
+    function testC() public { vm.snapshotValue("Core", "last", 3); }
+}
+"#,
+    );
+    let path = prj.root().join("snapshots/Core.json");
+    for format in [None, Some("--json"), Some("--junit")] {
+        prj.create_file("snapshots/Core.json", r#"{"last":"1","removed":"1"}"#);
+        let cmd = cmd.forge_fuse().args(["test", "-j1", "--fail-fast"]).args(format);
+        cmd.env("STOP_EARLY", "true");
+        cmd.assert_failure();
+        assert_eq!(
+            foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+            json!({"first":"2","last":"1","removed":"1"})
+        );
+    }
+    let cmd = cmd.forge_fuse().args(["test", "-j1", "--fail-fast"]);
+    cmd.env("STOP_EARLY", "false");
+    cmd.assert_success();
+    assert_eq!(
+        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+        json!({"first":"2","last":"3"})
+    );
+}
+
+#[forgetest]
+fn test_gas_snapshot_concurrent_filtered_runs(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.add_test(
+        "Core.t.sol",
+        r#"
+import {Test} from "./utils/Test.sol";
+
+contract Core is Test {
+    function testDeposit() public { vm.snapshotValue("nested/Core", "deposit", 2); }
+    function testWithdraw() public { vm.snapshotValue("nested/Core", "withdraw", 3); }
+}
+"#,
+    );
+    cmd.args(["build"]).assert_success();
+    let path = prj.root().join("snapshots/nested/Core.json");
+    for baseline_keys in [0, 2500] {
+        let mut expected = serde_json::Map::new();
+        if baseline_keys > 0 {
+            // A populated group makes overlapping read/merge/write operations more likely.
+            expected.insert("deposit".into(), "1".into());
+            for key in 0..baseline_keys {
+                expected.insert(format!("existing-{key}"), "1".into());
+            }
+            fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                prj.forge_command().args(["test", "--match-test", "testDeposit"]).assert_success();
+            });
+            cmd.forge_fuse().args(["test", "--match-test", "testWithdraw"]).assert_success();
+        });
+        expected.insert("deposit".into(), "2".into());
+        expected.insert("withdraw".into(), "3".into());
+        assert_eq!(
+            foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+            Value::Object(expected)
+        );
+    }
 }
 
 // Absolute paths and parent-directory traversal must be rejected, so a dependency cannot write

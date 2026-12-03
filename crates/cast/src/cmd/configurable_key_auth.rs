@@ -1,36 +1,24 @@
 //! Tempo access keys authorized by a configurable account's owners (T14, TIP-1111).
 //!
-//! `cast keychain authorize` sends `authorizeKey` from the account in a `0x05` transaction.
+//! `cast keychain` commands send from the account in a `0x05` transaction, as `cast send` does.
 //! `cast key-authorization sign` signs an inline key authorization: the owners approve
 //! `configurable_account_digest(authorization.signature_hash(), account, version)`, and their
 //! approvals form its `0x05` signature. An unregistered multisig supplies its initial
 //! configuration with `--tempo.config`.
 
-use crate::{
-    cmd::{
-        auth::confirm_and_build,
-        send::{SendOptions, cast_send_with_configurable_account},
-    },
-    tempo::{apply_fee_payment, print_expires, resolve_configurable_account, tempo_provider},
-    tx::{CastTxBuilder, SendTxOpts, apply_poll_interval},
-};
+use crate::tempo::tempo_provider;
 use alloy_eips::BlockId;
-use alloy_ens::NameOrAddress;
-use alloy_primitives::{Address, hex};
+use alloy_primitives::Address;
 use alloy_provider::Provider;
 use alloy_signer::Signer;
 use clap::Args;
 use eyre::{OptionExt, Result, WrapErr};
-use foundry_cli::{
-    opts::TransactionOpts,
-    utils::{LoadConfig, resolve_lane},
-};
+use foundry_cli::utils::LoadConfig;
 use foundry_common::tempo::configurable_account::{
-    combine_approvals, detect_configurable_account, parse_config, parse_owner_signature,
+    combine_approvals, detect_configurable_account, initial_approvers, parse_config,
+    parse_owner_signature,
 };
 use foundry_wallets::WalletSigner;
-use tempo_alloy::TempoNetwork;
-use tempo_contracts::precompiles::ACCOUNT_KEYCHAIN_ADDRESS;
 use tempo_primitives::transaction::{
     ConfigurableAccountConfig, KeyAuthorization, PrimitiveSignature, SignedKeyAuthorization,
     configurable_account_digest,
@@ -99,11 +87,8 @@ impl ConfigurableAccountArgs {
         let mut keys = Vec::new();
         if self.config.is_none() {
             // A fresh 1-of-1, salt-0 account can be derived from an owner's key alone.
-            let initial = configurable_account_digest(inner, account, 0);
             keys.extend(owner.map(Signer::address));
-            keys.extend(
-                self.owner_signatures.iter().filter_map(|sig| sig.recover_signer(&initial).ok()),
-            );
+            keys.extend(initial_approvers(account, inner, &self.owner_signatures));
         }
         let config = detect_configurable_account(
             &provider,
@@ -130,83 +115,4 @@ impl ConfigurableAccountArgs {
             })?;
         Ok(authorization.into_signed(signature))
     }
-}
-
-/// Sends `calldata` to the AccountKeychain precompile from the configurable account that
-/// `--tempo.configurable-account` names, in a `0x05` transaction that its local owners approve
-/// (T14): the wallet signer, `--tempo.owner` and the Tempo Accounts store, as `cast send` does.
-pub(crate) async fn send_keychain_tx_as_configurable_account(
-    calldata: Vec<u8>,
-    mut tx: TransactionOpts,
-    send_tx: &SendTxOpts,
-    force: bool,
-) -> Result<()> {
-    eyre::ensure!(
-        tx.tempo.sponsor_url.is_none() && !tx.tempo.print_sponsor_hash,
-        "--sponsor-url and --tempo.print-sponsor-hash are not supported for configurable accounts"
-    );
-    eyre::ensure!(
-        tx.tempo.configurable_access_key.is_none(),
-        "an access key cannot manage the keys of the account it signs for"
-    );
-    eyre::ensure!(
-        !send_tx.browser.browser,
-        "browser wallets cannot approve as a configurable account owner"
-    );
-    eyre::ensure!(
-        tx.tempo.session_id()?.is_none(),
-        "configurable account owners approve with their own keys; Tempo Accounts sessions cannot \
-         sign for them"
-    );
-    let (config, provider) = tempo_provider(&send_tx.eth)?;
-
-    // `--from` may name the account, so the wallet's own key is resolved without it.
-    let mut key_wallet = send_tx.eth.wallet.clone();
-    key_wallet.from = None;
-    let (mut signer, access_key) = foundry_common::tempo::maybe_signer(&key_wallet, None).await?;
-    eyre::ensure!(
-        access_key.is_none(),
-        "configurable account owners approve with their own keys, not a Tempo access key"
-    );
-    let account = resolve_configurable_account::<TempoNetwork>(
-        &tx.tempo,
-        &config,
-        &send_tx.eth.wallet,
-        &mut signer,
-    )
-    .await?
-    .ok_or_else(|| eyre::eyre!("the sender is not a Tempo configurable account"))?;
-
-    let print_expires_at = tx.tempo.resolve_expires();
-    let tempo_sponsor = tx.tempo.sponsor_config().await?;
-    let resolved_lane = resolve_lane(&mut tx.tempo, &config.root)?;
-    let mut builder = CastTxBuilder::new(&provider, tx, &config)
-        .await?
-        .with_to(Some(NameOrAddress::Address(ACCOUNT_KEYCHAIN_ADDRESS)))
-        .await?
-        .with_code_sig_and_args(None, Some(hex::encode_prefixed(&calldata)), vec![])
-        .await?;
-    apply_poll_interval(&provider, send_tx.poll_interval, builder.chain().id());
-    account.prepare_request::<TempoNetwork>(builder.tx_mut());
-    let Some(mut request) =
-        confirm_and_build(builder, account.account(), force, resolved_lane.as_ref(), false).await?
-    else {
-        return Ok(());
-    };
-    print_expires(print_expires_at)?;
-    apply_fee_payment::<TempoNetwork, _>(
-        tempo_sponsor.as_ref(),
-        Some(&provider),
-        &mut request,
-        account.account(),
-    )
-    .await?;
-    cast_send_with_configurable_account(
-        &provider,
-        request,
-        &account,
-        &SendOptions::new(send_tx, &config),
-    )
-    .await?;
-    Ok(())
 }

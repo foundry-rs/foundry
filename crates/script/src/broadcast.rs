@@ -56,7 +56,7 @@ use foundry_common::{
     tempo::{
         TempoSponsor, active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, detect_configurable_account, reaches_threshold,
+            ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
         mark_sponsored_gas_estimation, maybe_print_fee_token, resolve_and_set_fee_token,
         sets_user_fee_token,
@@ -1047,8 +1047,11 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
                         Some((account, config, keys)) => {
-                            let local = keys.iter().map(|key| key.address()).collect::<Vec<_>>();
-                            if reaches_threshold(&config, &local) {
+                            if select_owners(&config, |owner| {
+                                keys.iter().any(|key| key.address() == *owner)
+                            })
+                            .is_ok()
+                            {
                                 configurable_accounts.insert(
                                     scope,
                                     ConfigurableAccountSigner::new(account, config, keys, "")?,
