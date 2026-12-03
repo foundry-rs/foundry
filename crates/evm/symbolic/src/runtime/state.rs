@@ -3206,7 +3206,16 @@ impl SymbolicWorld {
             copied_source?
         };
         let mut symbol = symbolic_storage_symbol(cx, symbol_address, key, false);
-        if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
+        let concrete_slot = concrete_key.or_else(|| key.as_const());
+        // Forge writes a copy's value into its source only when it draws the slot's first value,
+        // and the draws outlive reverts like the slot's first read. It draws nothing for a slot
+        // of the copy that `vm.store` wrote.
+        let source_drawn = concrete_slot.is_some_and(|slot| {
+            self.concrete_slot_symbols.contains_key(&(symbol_address, slot))
+                || self.stored_slots.contains(&(address, Some(slot)))
+                || self.stored_slots.contains(&(address, None))
+        });
+        if let Some(slot) = concrete_slot {
             let stored = |address| {
                 self.stored_slots.contains(&(address, Some(slot)))
                     || self.stored_slots.contains(&(address, None))
@@ -3237,7 +3246,12 @@ impl SymbolicWorld {
                 } else {
                     self.concrete_slot_symbol(symbol_address, slot, symbol)
                 };
-                if guard.is_none() && self.unsaved_first_symbols.contains(&first) {
+                // A copy that reads a value its source drew saves it only in the copy, so the
+                // source keeps the mark.
+                if guard.is_none()
+                    && symbol_address == address
+                    && self.unsaved_first_symbols.contains(&first)
+                {
                     Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
                 }
                 // This read saves that value again, so a later `vm.store` mark reads it too. Copies
@@ -3281,7 +3295,7 @@ impl SymbolicWorld {
             self.record_replay_symbolic_storage_key(symbol, address, key);
         }
         let value = SymExpr::get_var(cx, symbol);
-        if let Some(source) = copied_source {
+        if let Some(source) = copied_source.filter(|_| !source_drawn) {
             match self.symbolic_account_guard.clone() {
                 Some(guard) => self.guarded_sstore(source, key.clone(), value.clone(), guard),
                 None => self.sstore(source, key.clone(), value.clone()),

@@ -675,7 +675,9 @@ Suite result: FAILED. 10 passed; 5 failed; 0 skipped; [ELAPSED]
 // that a reverted `vm.store` marked no longer reads that value. Loading another slot, loading
 // after the store, loading first, or not loading at all must fail the same way, and a loaded value
 // still replays. Where the address is the account, the load saves the value in Forge, but the
-// read cannot save it only there, so that claim is incomplete rather than proven.
+// read cannot save it only there, so that claim is incomplete rather than proven. A copy writes
+// its source only when it draws the slot's first value, so reading the copy afterwards, or at a
+// slot of the copy that `vm.store` wrote, saves nothing either.
 #[forgetest_init]
 fn symbolic_load_at_symbolic_address_saves_no_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_load_at_symbolic_address_saves_no_slot");
@@ -806,6 +808,28 @@ contract SymbolicLoadSavesCopy is LoadBase {
         try this.storeRevert() {} catch {}
         assert(seen == words.readWord(5));
     }
+
+    function checkLoadOfCopyBeforeRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        vm.load(address(copy), bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkReadCopyBeforeRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkReadStoredCopyBeforeRevertedStore() public {
+        vm.store(address(copy), bytes32(uint256(5)), bytes32(uint256(7)));
+        copy.readWord(5);
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
 }
 "#,
     );
@@ -838,9 +862,12 @@ Suite result: FAILED. 0 passed; 9 failed; 0 skipped; [ELAPSED]
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 1 test for test/SymbolicLoadSaves.t.sol:SymbolicLoadSavesCopy
+Ran 4 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSavesCopy
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadCopyBeforeRevertedStore(address) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadOfCopyBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadCopyBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadStoredCopyBeforeRevertedStore() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
