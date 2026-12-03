@@ -147,11 +147,10 @@ impl ConstraintContext {
     /// for nonzero `x` and `z`. The Euclidean sum `(a / d) * d + a % d` is `a`, so each summand is
     /// at most the other's complement. With a nonzero divisor, `a / d <= (a - 1) / d + 1`, also
     /// when selected by `a != 0`, and `(x * y - 1) / d + 1 <= x` once `y <= d` and `x * y` is
-    /// nonzero or selected away when zero, even if `x * y` wraps, as is Solmate's and Solady's
-    /// `x * y / d + (x * y % d != 0)`. With a nonzero divisor,
-    /// `(x * y + c) / d <= x` once `y <= d` and `c < d`, also with
-    /// `x * y` rounded down to a multiple `(x * y / t) * t` and with `x` replaced by a factor
-    /// proved at most `x`.
+    /// nonzero or selected away when zero, even if `x * y` wraps, and so is Solmate's and Solady's
+    /// `x * y / d + (x * y % d != 0)`. With a nonzero divisor, `(x * y + c) / d <= x` once
+    /// `y <= d` and `c < d`, also with `x * y` rounded down to a multiple `(x * y / t) * t` and
+    /// with `x` replaced by a factor proved at most `x`.
     /// Another conjunct's cross-multiplied `x * k <= y * l` also decides `x <= y` once `k` is
     /// positive, `l <= k`, and `x * k` cannot wrap.
     /// A shift `x >> k <= x`, and a shifted product `(x * y) >> k <= x` once `y <= 2**k`, even
@@ -428,8 +427,7 @@ impl ConstraintContext {
                 }
                 // `x / d <= (x - 1) / d + 1` for `d >= 1`, as in OpenZeppelin's `ceilDiv`: for
                 // `x >= 1` the quotients differ by at most one and the sum cannot wrap, and
-                // `0 / d` is zero. The mod-based ceiling `x / d + (x % d != 0)` is at least
-                // `x / d` too. SMT's `x / 0` is all ones, so `d` must be nonzero.
+                // `0 / d` is zero. SMT's `x / 0` is all ones, so `d` must be nonzero.
                 if ceil_div_operands(large) == Some((dividend, divisor)) {
                     return nonzero(interval(divisor)).then_some(false);
                 }

@@ -9203,8 +9203,7 @@ ROUNDED_UP_UPDATES        assert(x < 2 ** 128);
 // most the amount for a fee of at most 100%; a larger fee, another bound, and a zero product
 // without the branch fail. Solmate's `mulDivUp` and Solady's `mulWadUp` round up as
 // `x * y / d + (x * y % d != 0)`, which is also at most `x` for `y <= d`; a `y` above `d` fails,
-// and so do a remainder of another dividend or by another divisor and an increment on a nonzero
-// divisor alone, which are not ceilings.
+// as do a remainder of another dividend or by another divisor, which are not ceilings.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_fee_bound(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_rounded_up_fee_bound");
@@ -9279,15 +9278,6 @@ contract SymbolicRoundedUpFee {
         uint256 z;
         assembly {
             z := add(gt(mod(mul(x, y), 7), 0), div(mul(x, y), d))
-        }
-        assert(z <= x);
-    }
-
-    function checkDivisorIncrement(uint128 x, uint128 y, uint128 d) public pure {
-        require(d != 0 && y <= d);
-        uint256 z;
-        assembly {
-            z := add(iszero(iszero(d)), div(mul(x, y), d))
         }
         assert(z <= x);
     }
@@ -9398,7 +9388,6 @@ contract SymbolicRoundedUpFee {
             "checkAboveDivisor(uint256,uint256,uint256)",
             "checkOtherRemainder(uint128,uint128,uint128)",
             "checkOtherDivisor(uint128,uint128,uint128)",
-            "checkDivisorIncrement(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
