@@ -729,8 +729,10 @@ impl WalletSubcommands {
                     let hash = B256::from_str(&message).wrap_err("invalid 32-byte hash")?;
                     let sig = sign_p256(&parse_p256_key(&private_key)?, &hash)?;
                     let address = sig.recover_signer(&hash).map_err(ca_error)?;
+                    ensure_from_is_signer(wallet.from, address, false)?;
                     (sig.to_bytes().to_vec(), address)
                 } else if let Some(browser) = browser.run::<alloy_network::Ethereum>().await? {
+                    ensure_from_is_signer(wallet.from, browser.address(), false)?;
                     let sig = if let Some(typed_data) = &typed_data {
                         browser.sign_dynamic_typed_data(typed_data).await?
                     } else {
@@ -738,7 +740,9 @@ impl WalletSubcommands {
                     };
                     (sig.as_bytes().to_vec(), browser.address())
                 } else {
+                    let from = wallet.from;
                     let wallet = wallet.signer().await?;
+                    ensure_from_is_signer(from, wallet.address(), true)?;
                     let sig = if let Some(typed_data) = &typed_data {
                         wallet.sign_dynamic_typed_data(typed_data).await?
                     } else if no_hash {
@@ -1631,6 +1635,28 @@ fn touch_id_enrollment_failure(
             touch_id_sidecar_path(keystore_path).display()
         ),
     }
+}
+
+/// Fails unless the sender `from` (from `--from` or `ETH_FROM`), if any, is the `signer`. With
+/// `configurable`, the error also points to `--tempo.configurable-account`, which the signer
+/// allows.
+fn ensure_from_is_signer(from: Option<Address>, signer: Address, configurable: bool) -> Result<()> {
+    if let Some(from) = from
+        && from != signer
+    {
+        let account = if configurable {
+            format!(
+                ", or --tempo.configurable-account {from} to sign as that Tempo configurable account"
+            )
+        } else {
+            String::new()
+        };
+        eyre::bail!(
+            "sender {from} (--from or ETH_FROM) is not the signer {signer}; unset ETH_FROM or pass \
+             --from {signer} to sign as the signer{account}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
