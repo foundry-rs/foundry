@@ -38,7 +38,7 @@ use solar::{
 use soldeer_core::install::DependencyStatus;
 use std::{
     fmt::Write,
-    path::{Component, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 foundry_config::merge_impl_figment_convert!(BuildArgs, build);
@@ -207,7 +207,7 @@ impl BuildArgs {
                 let mut files = files
                     .into_iter()
                     .filter(|p| p.is_sol())
-                    .map(|p| lint_target_path(curr_dir.join(p)))
+                    .map(|p| lint_target_path(curr_dir.join(p), project.root()))
                     .collect::<Result<Vec<_>>>()?;
                 files.retain(|p| skip.is_match(p));
                 // An empty target list would load the entire compilation graph.
@@ -360,9 +360,9 @@ fn emit_lint_failure_notice() {
     let _ = sh_eprintln!("\n{LINT_FAILURE_NOTICE}");
 }
 
-/// Resolves parent components while preserving symlink aliases used by lint policy.
-fn lint_target_path(path: PathBuf) -> Result<PathBuf> {
-    if !path.components().any(|c| c == Component::ParentDir) {
+/// Uses on-disk path names for lint policy while preserving symlinks within the project.
+fn lint_target_path(path: PathBuf, root: &Path) -> Result<PathBuf> {
+    if canonicalize_path(&path)? == path {
         return Ok(path);
     }
     let mut target = PathBuf::new();
@@ -373,6 +373,18 @@ fn lint_target_path(path: PathBuf) -> Result<PathBuf> {
             }
             Component::ParentDir => {
                 target.pop();
+            }
+            Component::Normal(name) => {
+                target.push(name);
+                let resolved = canonicalize_path(&target)?;
+                if resolved == root && !target.starts_with(root) {
+                    target = resolved;
+                } else if let Some(actual) = resolved.file_name()
+                    && actual != name
+                    && !target.is_symlink()
+                {
+                    target.set_file_name(actual);
+                }
             }
             _ => target.push(component),
         }

@@ -2750,4 +2750,19 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 
 
 "#]]);
+
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(prj.root(), outside.path().join("workspace")).unwrap();
+    let mut targets = vec!["test", "workspace/test"];
+    if prj.root().join("TEST").is_dir() {
+        targets.push("TEST");
+    }
+    for target in targets {
+        cmd.forge_fuse()
+            .current_dir(outside.path())
+            .args(["build", "--root", "workspace", target])
+            .assert_success()
+            .stderr_eq("");
+    }
 }
