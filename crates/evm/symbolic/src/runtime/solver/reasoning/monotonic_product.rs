@@ -403,12 +403,7 @@ fn expr_less_or_equal_uncached<'a>(
         (SymExprKind::BinOp(SymBinOp::Add, a, b), SymExprKind::BinOp(SymBinOp::Add, c, d))
             if let Some((x, y)) = [(a, b), (b, a)].into_iter().find_map(|(common, x)| {
                 (common == c).then_some((x, d)).or((common == d).then_some((x, c)))
-            }) && (facts.less_or_equal.iter().any(|(small, large)| {
-                matches!(large.kind(), SymExprKind::Not(inner) if same_factors(small, inner, c, d))
-            }) || bounds
-                .word_range(c)
-                .zip(bounds.word_range(d))
-                .is_some_and(|((_, c), (_, d))| c.checked_add(d).is_some()))
+            }) && sum_cannot_wrap(c, d, facts, bounds)
                 && expr_less_or_equal(x, y, facts, bounds) =>
         {
             true
@@ -435,6 +430,29 @@ fn expr_less_or_equal_uncached<'a>(
         (_, SymExprKind::Ite(_, a, b))
             if expr_less_or_equal(left, a, facts, bounds)
                 && expr_less_or_equal(left, b, facts, bounds) =>
+        {
+            true
+        }
+        // `t - f <= (t - b) + x` for `b - f <= x` when the sum does not wrap, as for MasterChef's
+        // reward multiplier split at the bonus end block. Word subtraction gives
+        // `(t - b) + (b - f) == t - f` modulo 2^256, and that integer sum is at most `(t - b) + x`,
+        // so it does not wrap either. `b - f` is `x` itself or a factor of it. The sum does not
+        // wrap when its operands' ranges fit or a checked addition asserts it.
+        (SymExprKind::BinOp(SymBinOp::Sub, t, f), SymExprKind::BinOp(SymBinOp::Add, p, q))
+            if [(p, q), (q, p)].into_iter().any(|(span, x)| {
+                let SymExprKind::BinOp(SymBinOp::Sub, minuend, b) = span.kind() else {
+                    return false;
+                };
+                minuend == t
+                    && mul_operands(x)
+                        .map_or([Some(x), None], |(y, z)| [Some(y), Some(z)])
+                        .into_iter()
+                        .flatten()
+                        .any(|part| {
+                            matches!(part.kind(), SymExprKind::BinOp(SymBinOp::Sub, b2, f2)
+                                if b2 == b && f2 == f && expr_less_or_equal(part, x, facts, bounds))
+                        })
+            }) && sum_cannot_wrap(p, q, facts, bounds) =>
         {
             true
         }
@@ -761,6 +779,22 @@ fn is_mul_high_of(expr: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
         expr.kind(),
         SymExprKind::BinOp(SymBinOp::MulHigh, a, b) if same_factors(a, b, left, right)
     )
+}
+
+/// Returns whether `a + b` cannot wrap: the operands' ranges fit, or one operand is at most the
+/// other's complement, as a checked addition asserts.
+fn sum_cannot_wrap(
+    a: &SymExpr,
+    b: &SymExpr,
+    facts: &OrderFacts<'_>,
+    bounds: &ConstraintContext,
+) -> bool {
+    facts.less_or_equal.iter().any(|(small, large)| {
+        matches!(large.kind(), SymExprKind::Not(inner) if same_factors(small, inner, a, b))
+    }) || bounds
+        .word_range(a)
+        .zip(bounds.word_range(b))
+        .is_some_and(|((_, a), (_, b))| a.checked_add(b).is_some())
 }
 
 /// Returns whether `{a, b}` and `{x, y}` are the same factors in either order.
