@@ -7832,9 +7832,11 @@ where
             if let Some(state) = write_guard.get_on_disk_state(&block_hash) {
                 return Ok(f(Box::new(state), block_env));
             }
+
+            warn!(target: "backend", "Not historic state found for block={}", block_number);
+            return Err(BlockchainError::StateUnavailable(block_number));
         }
 
-        warn!(target: "backend", "Not historic state found for block={}", block_number);
         Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
     }
 
@@ -7932,9 +7934,11 @@ where
             if let Some(state) = write_guard.get_on_disk_state(&block_hash) {
                 return f(Box::new(state), block_env, context);
             }
+
+            warn!(target: "backend", "Not historic state found for block={}", block_number);
+            return Err(BlockchainError::StateUnavailable(block_number));
         }
 
-        warn!(target: "backend", "Not historic state found for block={}", block_number);
         Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
     }
 
