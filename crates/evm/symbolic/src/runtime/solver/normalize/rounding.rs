@@ -155,6 +155,8 @@ impl ConstraintContext {
     /// positive, `l <= k`, and `x * k` cannot wrap.
     /// A shift `x >> k <= x`, and a shifted product `(x * y) >> k <= x` once `y <= 2**k`, even
     /// when `x * y` wraps.
+    /// A weighted sum `p * u + q * (k - u)` is at least `b * k` for a lower bound `b` on `p` and
+    /// `q` once neither product nor the sum can wrap.
     /// The shares `w * a / k + w * b / k <= w` once `a + b <= k`, and `n <= ceil(n / d) * d` for a
     /// nonzero `d` once the multiple cannot wrap. With a nonzero `d` and an `n + d` that cannot
     /// wrap, `n / d <= (n + d - 1) / d <= n / d + 1`, and `(n + e) / d <= n / d + 1` for any
@@ -267,6 +269,33 @@ impl ConstraintContext {
         }
         if let Some((dividend, divisor)) = small.udiv_operands()
             && self.weighted_within(dividend, divisor, large, intervals, remaining)
+        {
+            return Some(false);
+        }
+        // `b * k <= p * u + q * (k - u)` once `b <= p`, `b <= q`, and neither product nor the sum
+        // wraps, so an interpolation stays at least its lower endpoint, as for Seaport's offer
+        // amounts rounded down. Over the integers the sum is at least `b * u + b * (k - u)` when
+        // `u <= k`, and at least `p * u >= b * u >= b * k` otherwise; a wrapped `b * k` is smaller.
+        if let SymExprKind::BinOp(SymBinOp::Mul, x, y) = small.kind()
+            && let SymExprKind::BinOp(SymBinOp::Add, first, second) = large.kind()
+            && let (
+                SymExprKind::BinOp(SymBinOp::Mul, p1, u1),
+                SymExprKind::BinOp(SymBinOp::Mul, q1, v1),
+            ) = (first.kind(), second.kind())
+            && [(x, y), (y, x)].into_iter().any(|(bound, k)| {
+                [(p1, u1, q1, v1), (u1, p1, q1, v1), (p1, u1, v1, q1), (u1, p1, v1, q1)]
+                    .into_iter()
+                    .any(|(p, u, q, v)| {
+                        [(u, v), (v, u)].into_iter().any(|(u, v)| {
+                            matches!(v.kind(), SymExprKind::BinOp(SymBinOp::Sub, total, part)
+                                if total == k && part == u)
+                        }) && self.factor_within_divisor(bound, p, intervals, remaining)
+                            && self.factor_within_divisor(bound, q, intervals, remaining)
+                    })
+            })
+            && self.mul_cannot_overflow_256_cached(p1, u1, intervals, remaining)
+            && self.mul_cannot_overflow_256_cached(q1, v1, intervals, remaining)
+            && self.sum_cannot_wrap(first, second, intervals, remaining)
         {
             return Some(false);
         }

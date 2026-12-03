@@ -9736,6 +9736,11 @@ contract SymbolicRepeatedMiss {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// A weighted sum with complementary weights `u` and `k - u` divided by `k` stays at least a lower
+// bound on both values, as Seaport's `AmountDeriver` rounds an offer amount down between its start
+// and end amounts, but not strictly, not below one endpoint only, not with a complement of another
+// total or part or one short, and not once a product or the sum wraps.
+//
 // An EMA or weighted average `(p * u + q * v) / k` with `u + v <= k` stays at most a bound on
 // `p` and `q`. A lerp or a two-step fee written as `a + (b - a) * t / k` stays at most `b` once
 // `a <= b` and `t <= k`, but not strictly, not at most `a`, not without either guard, and not
@@ -9783,6 +9788,99 @@ contract SymbolicWeightedAverage {
     function checkWeightedAverageBelowMaxReordered(uint64 w, uint128 b, uint128 a) public pure {
         require(w <= WAD && a <= b);
         assert((uint256(a) * w + uint256(b) * (WAD - w)) / WAD <= b);
+    }
+
+    function checkEmaAboveFloor(uint128 price, uint128 ema, uint64 alpha, uint128 floor)
+        public
+        pure
+    {
+        require(alpha <= WAD && floor <= price && floor <= ema);
+        assert((uint256(price) * alpha + uint256(ema) * (WAD - alpha)) / WAD >= floor);
+    }
+
+    function offerAmount(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 duration = uint256(end) - start;
+        uint256 elapsed = uint256(nowTs) - start;
+        uint256 remaining = duration - elapsed;
+        return (uint256(s) * remaining + uint256(e) * elapsed) / duration;
+    }
+
+    function checkOfferAboveStart(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(offerAmount(s, e, start, end, nowTs) >= s);
+    }
+
+    function checkOfferStrictlyAboveStart(
+        uint128 s,
+        uint128 e,
+        uint64 start,
+        uint64 end,
+        uint64 nowTs
+    ) public pure {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(offerAmount(s, e, start, end, nowTs) > s);
+    }
+
+    function checkOfferDescending(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end);
+        assert(offerAmount(s, e, start, end, nowTs) >= s);
+    }
+
+    function checkFloorOtherTotal(uint8 p, uint8 q, uint8 u, uint8 k, uint8 other) public pure {
+        require(u <= k && u <= other && q <= p);
+        assert((uint256(p) * u + uint256(q) * (other - u)) / k >= q);
+    }
+
+    function checkFloorShortComplement(uint8 p, uint8 q, uint8 u, uint8 k, uint8 b) public pure {
+        require(u < k && b <= p && b <= q);
+        assert((uint256(p) * u + uint256(q) * (k - u - 1)) / k >= b);
+    }
+
+    function checkFloorOtherPart(uint8 p, uint8 q, uint8 u, uint8 k, uint8 w) public pure {
+        require(u <= k && w <= k && q <= p);
+        assert((uint256(p) * u + uint256(q) * (k - w)) / k >= q);
+    }
+
+    // The sum is checked, so only the products may wrap.
+    function checkFloorWrappingProduct(uint256 p, uint256 q, uint8 u, uint256 b) public pure {
+        require(u <= 2 && b <= p && b <= q);
+        uint256 first;
+        uint256 second;
+        unchecked {
+            first = p * u;
+            second = q * (2 - u);
+        }
+        assert((first + second) / 2 >= b);
+    }
+
+    // The products are checked, so only the sum may wrap.
+    function checkFloorWrappingSum(uint256 p, uint256 q, uint8 u, uint128 b) public pure {
+        require(u <= 2 && b <= p && b <= q);
+        uint256 first = p * u;
+        uint256 second = q * (2 - u);
+        uint256 total;
+        unchecked {
+            total = first + second;
+        }
+        assert(total / 2 >= b);
+    }
+
+    function checkFloorBelowOneEndpoint(uint128 p, uint128 q, uint8 u, uint8 k, uint128 b)
+        public
+        pure
+    {
+        require(k != 0 && u <= k && b <= p && q < b);
+        assert((uint256(p) * u + uint256(q) * (k - u)) / k >= b);
     }
 
     function checkEmaAssertedWeights(uint128 price, uint128 ema, uint64 u, uint64 v, uint128 cap)
@@ -10150,6 +10248,8 @@ contract SymbolicWeightedAverage {
             "checkWeightedAverageBelowMaxReordered(uint64,uint128,uint128)",
             "checkEmaAssertedWeights(uint128,uint128,uint64,uint64,uint128)",
             "checkWeightedMean(uint128,uint128,uint64,uint64,uint128)",
+            "checkEmaAboveFloor(uint128,uint128,uint64,uint128)",
+            "checkOfferAboveStart(uint128,uint128,uint64,uint64,uint64)",
             "checkEmaWideCap(uint256,uint256,uint64,uint256)",
             "checkWeightedScaled(uint128,uint128,uint64,uint128)",
             "checkMaskedComplement(uint128,uint128,uint256,uint256,uint128)",
@@ -10174,6 +10274,14 @@ contract SymbolicWeightedAverage {
             "checkEmaWeightsOverBudget(uint128,uint128,uint64,uint64,uint128)",
             "checkEmaPriceAboveCap(uint128,uint128,uint64,uint128)",
             "checkEmaAverageAboveCap(uint128,uint128,uint64,uint128)",
+            "checkOfferStrictlyAboveStart(uint128,uint128,uint64,uint64,uint64)",
+            "checkOfferDescending(uint128,uint128,uint64,uint64,uint64)",
+            "checkFloorOtherTotal(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorShortComplement(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorOtherPart(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorWrappingProduct(uint256,uint256,uint8,uint256)",
+            "checkFloorWrappingSum(uint256,uint256,uint8,uint128)",
+            "checkFloorBelowOneEndpoint(uint128,uint128,uint8,uint8,uint128)",
             "checkWeightedScaledWraps(uint128,uint128,uint64,uint256)",
             "checkWeightedZeroWhole(uint128,uint128,uint64,uint64,uint128)",
             "checkEmaOtherComplement(uint128,uint128,uint64,uint64,uint128)",
