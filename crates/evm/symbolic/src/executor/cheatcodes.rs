@@ -2515,9 +2515,7 @@ impl SymbolicExecutor {
             accessListCall::SELECTOR
             | warmSlotCall::SELECTOR
             | coolCall::SELECTOR
-            | coolSlotCall::SELECTOR => {
-                Ok(CheatcodeOutcome::Continue(Vec::new()))
-            }
+            | coolSlotCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
             setEvmVersionCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.setEvmVersion not modeled"))
             }
