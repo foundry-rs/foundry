@@ -26,6 +26,7 @@ use std::{
 
 type Snapshots = BTreeMap<String, String>;
 pub(super) type GasSnapshots = BTreeMap<String, Snapshots>;
+type SnapshotDestinations = BTreeMap<String, (FileId, bool)>;
 
 impl TestArgs {
     /// Collects one network pass. Multi-pass runs check the baselines after all tests finish.
@@ -210,20 +211,37 @@ fn publish_group_at(parent: &Path, path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(published?)
 }
 
-/// Resolves each group spelling once, even if another process publishes it between passes.
+/// Resolves group spellings against a consistent view of concurrently published snapshots.
 fn snapshot_destinations<'a>(
     dir: &Path,
     names: impl Iterator<Item = &'a String>,
-) -> Result<BTreeMap<String, (FileId, bool)>> {
+) -> Result<SnapshotDestinations> {
+    let (mut destinations, mut missing) = probe_snapshot_destinations(dir, names.unique())?;
+    while let Some(path) = missing.pop_first() {
+        if path.try_exists()? {
+            // A file or parent appeared during lookup. Resolve all aliases against the new prefix.
+            (destinations, missing) = probe_snapshot_destinations(dir, destinations.keys())?;
+        }
+    }
+    Ok(destinations)
+}
+
+/// Records the first missing component of each path so the caller can validate its probe IDs.
+fn probe_snapshot_destinations<'a>(
+    dir: &Path,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<(SnapshotDestinations, BTreeSet<PathBuf>)> {
+    let mut missing = BTreeSet::new();
     let mut paths = Vec::new();
     let mut other_extensions = BTreeSet::new();
-    for group in names.unique() {
+    for group in names {
         let dest = snapshot_destination(dir.join(format!("{group}.json")))?;
-        // A dangling link may resolve to a filename with a different extension.
-        if !dest.tail.as_os_str().is_empty()
-            && dest.tail.extension().is_none_or(|ext| ext != "json")
-        {
-            other_extensions.insert(dest.id);
+        if let Some(first) = dest.tail.iter().next() {
+            missing.insert(dest.prefix.join(first));
+            // A dangling link may resolve to a filename with a different extension.
+            if dest.tail.extension().is_none_or(|ext| ext != "json") {
+                other_extensions.insert(dest.id);
+            }
         }
         paths.push((group, dest));
     }
@@ -245,7 +263,7 @@ fn snapshot_destinations<'a>(
         };
         destinations.insert(group.clone(), (id, dangling));
     }
-    Ok(destinations)
+    Ok((destinations, missing))
 }
 
 /// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
@@ -557,17 +575,23 @@ mod tests {
 
     #[test]
     fn shared_group_published_between_passes() {
-        let dir = TempDir::new().unwrap();
-        let target = dir.path().join("Shared.json");
-        std::os::unix::fs::symlink(&target, dir.path().join("Alias.json")).unwrap();
-        let shared = String::from("Shared");
-        let alias = String::from("Alias");
-        let names = [&shared, &alias].into_iter().chain(std::iter::once_with(|| {
-            fs::write(&target, "{}").unwrap();
-            &shared
-        }));
-        let destinations = snapshot_destinations(dir.path(), names).unwrap();
-        assert_eq!(destinations[&shared].0, destinations[&alias].0);
+        for publish_file in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let parent = dir.path().join("nested");
+            let target = parent.join("Shared.json");
+            std::os::unix::fs::symlink(&target, dir.path().join("Alias.json")).unwrap();
+            let shared = String::from("nested/Shared");
+            let alias = String::from("Alias");
+            let names = std::iter::once(&shared).chain(std::iter::once_with(|| {
+                fs::create_dir(&parent).unwrap();
+                if publish_file {
+                    fs::write(&target, "{}").unwrap();
+                }
+                &alias
+            }));
+            let destinations = snapshot_destinations(dir.path(), names).unwrap();
+            assert_eq!(destinations[&shared].0, destinations[&alias].0);
+        }
     }
 
     #[test]
