@@ -84,11 +84,13 @@ impl InstrumentedSource {
         start..end
     }
 
-    /// The contracts with a test function.
+    /// The contracts with a test function. A Yul function whose name looks like a test makes no
+    /// test contract.
     fn test_contracts(&self) -> Vec<&str> {
         self.coverage
             .functions
             .iter()
+            .filter(|function| !function.name.contains("::"))
             .map(|function| parse_name(&function.name))
             .filter(|(_, function)| function.is_any_test())
             .filter_map(|(contract, _)| contract)
@@ -206,11 +208,7 @@ impl InstrumentedBuild {
                 .iter()
                 .map(|function| parse_name(&function.name))
                 .collect::<Vec<_>>();
-            let test_contracts = names
-                .iter()
-                .filter(|(_, function)| function.is_any_test())
-                .filter_map(|(contract, _)| *contract)
-                .collect::<Vec<_>>();
+            let test_contracts = source.test_contracts();
             let mut overloads = FxHashMap::<_, usize>::default();
             for &(contract, function) in &names {
                 *overloads.entry((contract, function)).or_default() += 1;
@@ -1335,6 +1333,33 @@ end_of_record
         // A dropped counter whose replacement did not run gets none, even if it counted.
         build.add_hits([(22, 9)].into_iter(), std::iter::empty(), &[[22, 23]]);
         assert_eq!(build.hits(22), 0);
+    }
+
+    #[test]
+    fn a_yul_function_named_like_a_test_makes_no_test_contract() {
+        let text = "library L { function f() internal { assembly { function testBit() {} } } }";
+        let source = InstrumentedSource::new(
+            "src/A.sol".into(),
+            text.into(),
+            true,
+            serde_json::from_value(json!({
+                "version": 2,
+                "functions": [
+                    {
+                        "name": "src/A.sol:L.f()", "hash": "0x1", "counters": [1, 1],
+                        "files": [0], "regions": [[0, 0, 34, 39, 1]],
+                    },
+                    {
+                        "name": "src/A.sol:L.f()::testBit", "hash": "0x2", "counters": [2, 1],
+                        "files": [0], "regions": [[0, 0, 70, 2, 1]],
+                    },
+                ]
+            }))
+            .unwrap(),
+        );
+        let inputs = InstrumentedBuild::new(BTreeMap::from([(0, source)])).function_inputs();
+        let names = inputs.iter().map(|input| input.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["src/A.sol:L.f()", "src/A.sol:L.f()::testBit"]);
     }
 
     #[test]
