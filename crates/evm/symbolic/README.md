@@ -379,8 +379,10 @@ fits and does not wrap is at least the ceiling, so `a * b <= (q + 1) * d` for
 `d != 0`. This makes the rounding-up variants monotone and bounds
 `ceil(a * b / d) * d` below by `a * b`. A path where `q + 1` wraps is
 infeasible when a product at least as large, with the same divisor, has a zero
-remainder and a quotient that fits a word. Models are still validated against
-the original bytecode terms and counterexamples are still replayed. Other
+remainder and a quotient that fits a word. A quotient whose path shows
+`high(a * b) < d` is not truncated, so a zero check of it is decided as
+`high(a * b) == 0 && a * b < d`. Models are still validated against the
+original bytecode terms and counterexamples are still replayed. Other
 properties of these terms go to the solver and can time out.
 
 ## Writing Symbolic Tests
