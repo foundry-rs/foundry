@@ -23,8 +23,9 @@ use alloy_signer_aws::{AwsSigner, aws_config::BehaviorVersion, aws_sdk_kms::Clie
 use alloy_signer_gcp::{
     GcpKeyRingRef, GcpSigner, GcpSignerError, KeySpecifier,
     gcloud_sdk::{
-        GoogleApi,
+        GoogleApi, error::Error as GcloudError,
         google::cloud::kms::v1::key_management_service_client::KeyManagementServiceClient,
+        google_cloud_auth::credentials::Builder as CredentialsBuilder,
     },
 };
 
@@ -139,21 +140,24 @@ impl WalletSigner {
     ) -> Result<Self> {
         #[cfg(feature = "gcp-kms")]
         {
+            let gcp_error = |e: GcloudError| {
+                WalletSignerError::Gcp(Box::new(GcpSignerError::GoogleKmsError(e)))
+            };
             let keyring = GcpKeyRingRef::new(&project_id, &location, &keyring);
-            let client = match GoogleApi::from_function(
+            // Request no scopes, so user credentials refresh with the scopes they were granted
+            // instead of `cloud-platform`. Service account and external account credentials
+            // still default to `cloud-platform`, and the metadata server returns the scopes it was
+            // configured with.
+            let credentials =
+                CredentialsBuilder::default().build().map_err(|e| gcp_error(e.into()))?;
+            let client = GoogleApi::from_function_with_credentials(
                 KeyManagementServiceClient::new,
                 "https://cloudkms.googleapis.com",
                 None,
+                credentials,
             )
             .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    return Err(WalletSignerError::Gcp(Box::new(GcpSignerError::GoogleKmsError(
-                        e,
-                    ))));
-                }
-            };
+            .map_err(gcp_error)?;
 
             let specifier = KeySpecifier::new(keyring, &key_name, key_version);
 
