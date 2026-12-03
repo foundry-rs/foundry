@@ -2745,6 +2745,11 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 
 
 "#]]);
+
+    for ignored in ["examples/**", "hidden/**"] {
+        prj.update_config(|config| config.lint.ignore = vec![ignored.into()]);
+        cmd.forge_fuse().args(["build", "examples", "-D", "notes"]).assert_success().stderr_eq("");
+    }
 }
 
 // Symlinked sources are loaded under their canonical path and must still be linted.

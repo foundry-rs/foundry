@@ -215,7 +215,8 @@ impl BuildArgs {
                     let path = curr_dir.join(&file);
                     if !ignored.is_empty()
                         && !selected_paths.contains(&file)
-                        && is_ignored_path(&canonicalize_path(&path)?, &ignored, &curr_dir)
+                        && (is_ignored_path(&path, &ignored, &curr_dir)
+                            || is_ignored_path(&canonicalize_path(&path)?, &ignored, &curr_dir))
                     {
                         continue;
                     }
