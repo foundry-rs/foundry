@@ -209,7 +209,13 @@ impl BuildArgs {
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
-            let input_files = if !selected_paths.is_empty() {
+            let input_files = if selected_paths.is_empty() {
+                config
+                    .project_paths::<SolcLanguage>()
+                    .input_files_iter()
+                    .filter(|p| skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir))
+                    .collect()
+            } else {
                 let mut targets = Vec::new();
                 for file in files.into_iter().filter(|p| p.is_sol() && skip.is_match(p)) {
                     let path = lint_target_path(curr_dir.join(&file), project.root())?;
@@ -242,12 +248,6 @@ impl BuildArgs {
                     }
                 }
                 targets
-            } else {
-                config
-                    .project_paths::<SolcLanguage>()
-                    .input_files_iter()
-                    .filter(|p| skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir))
-                    .collect()
             };
 
             let solar_sources =
