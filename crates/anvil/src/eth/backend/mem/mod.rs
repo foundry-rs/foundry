@@ -145,7 +145,7 @@ use evm2::{
 use evm2_inspectors::{
     access_list::AccessListInspector,
     opcode::OpcodeGasInspector,
-    tracing::{FourByteInspector, GethTraceBuilder, TracingInspector, TracingInspectorConfig},
+    tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig},
 };
 use eyre::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -1265,7 +1265,6 @@ pub struct Backend<N: Network> {
     active_state_snapshots: Arc<Mutex<HashMap<U256, StateSnapshot>>>,
     /// Local gas limits that transaction-hash fork replays executed with, by replayed block hash.
     fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, u64>>>,
-    enable_steps_tracing: bool,
     print_logs: bool,
     print_traces: bool,
     /// Recorder used for decoding traces, used together with print_traces.
@@ -1320,7 +1319,6 @@ impl<N: Network> Clone for Backend<N> {
             new_block_listeners: self.new_block_listeners.clone(),
             active_state_snapshots: self.active_state_snapshots.clone(),
             fork_replayed_blocks: self.fork_replayed_blocks.clone(),
-            enable_steps_tracing: self.enable_steps_tracing,
             print_logs: self.print_logs,
             print_traces: self.print_traces,
             call_trace_decoder: self.call_trace_decoder.clone(),
@@ -1482,7 +1480,12 @@ impl<N: Network> Backend<N> {
 
     /// Returns the chain ID that defines protocol behavior.
     pub(crate) fn protocol_chain_id(&self) -> u64 {
-        self.get_fork().map_or_else(|| self.evm_env.read().cfg_env.chain_id, |fork| fork.chain_id())
+        self.protocol_chain_id_at(&self.evm_env.read())
+    }
+
+    /// Returns the chain ID that defines protocol behavior when executing in `evm_env`.
+    fn protocol_chain_id_at(&self, evm_env: &EvmEnv) -> u64 {
+        self.get_fork().map_or(evm_env.cfg_env.chain_id, |fork| fork.chain_id())
     }
 
     pub fn set_chain_id(&self, chain_id: u64) {
@@ -1671,6 +1674,7 @@ impl<N: Network> Backend<N> {
     /// Returns canonical Ethereum transition configuration only for an Ethereum network.
     fn ethereum_block_transitions(
         &self,
+        evm_env: &EvmEnv,
         hardfork: FoundryHardfork,
         parent_beacon_block_root: Option<B256>,
         execution_kind: BlockExecutionKind,
@@ -1686,7 +1690,7 @@ impl<N: Network> Backend<N> {
             // Scroll's l2geth applies EIP-2935 but has no beacon chain: its headers carry no
             // beacon root and it never calls the EIP-4788 contract.
             eip4788: !matches!(
-                NamedChain::try_from(self.protocol_chain_id()),
+                NamedChain::try_from(self.protocol_chain_id_at(evm_env)),
                 Ok(NamedChain::Scroll | NamedChain::ScrollSepolia)
             ),
             execution_kind,
@@ -2239,6 +2243,16 @@ impl<N: Network> Backend<N> {
     fn tx_replay_evm_env(&self, block: &Block) -> (EvmEnv, FoundryHardfork) {
         let mut evm_env = self.evm_env.read().clone();
         evm_env.block_env = self.block_env_from_header(&block.header);
+        // `anvil_setChainId` may have changed the chain ID since the block was mined. Dumps from
+        // before the stored execution chain ID existed fall back to the signed envelopes.
+        let transactions = &block.body.transactions;
+        let stored = transactions.first().and_then(|tx| {
+            self.blockchain.storage.read().transactions.get(&tx.hash())?.info.chain_id
+        });
+        if let Some(chain_id) = stored.or_else(|| transactions.iter().find_map(|tx| tx.chain_id()))
+        {
+            evm_env.cfg_env.chain_id = chain_id;
+        }
         let hardfork = self.hardfork();
         #[cfg(feature = "monad")]
         let hardfork = if self.is_monad() {
@@ -2262,10 +2276,8 @@ impl<N: Network> Backend<N> {
         } else {
             hardfork
         };
-        apply_chain_specific_tx_replay_env_changes_for_chain(
-            &mut evm_env,
-            self.protocol_chain_id(),
-        );
+        let protocol_chain_id = self.protocol_chain_id_at(&evm_env);
+        apply_chain_specific_tx_replay_env_changes_for_chain(&mut evm_env, protocol_chain_id);
         (evm_env, hardfork)
     }
 
@@ -2322,7 +2334,7 @@ impl<N: Network> Backend<N> {
         let monad_context = self.active_monad_context_for_mined_block(block)?;
         for (index, transaction) in block.body.transactions[..end].iter().enumerate() {
             let pending = self.pending_mined_transaction(transaction.clone())?;
-            let mut inspector = AnvilInspector::default();
+            let mut inspector = self.build_replay_inspector();
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
                 &*cache_db,
@@ -2360,6 +2372,15 @@ impl<N: Network> Backend<N> {
             inspector = inspector.with_trace_printer();
         }
         inspector
+    }
+
+    /// Builds an inspector that replays a mined transaction along the path mining took.
+    ///
+    /// The log collector reverts console calls with malformed input, so replays install it
+    /// whenever mining does.
+    fn build_replay_inspector(&self) -> AnvilInspector {
+        let inspector = AnvilInspector::default();
+        if self.print_logs { inspector.with_log_collector() } else { inspector }
     }
 
     /// Returns a new block event stream that yields Notifications when a new block was added or
@@ -2888,7 +2909,7 @@ impl<N: Network> Backend<N> {
             precompile_factory: self.precompile_factory.clone(),
             cheats: Some(self.cheats.clone()),
             arbitrum_block_number: self.arbitrum_block_number(evm_env),
-            bsc_p256: bsc_p256(self.protocol_chain_id(), timestamp),
+            bsc_p256: bsc_p256(self.protocol_chain_id_at(evm_env), timestamp),
             precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: self.get_fork().map(|fork| fork.chain_id()),
             base_activation_admin,
@@ -3116,8 +3137,12 @@ impl<N: Network> Backend<N> {
             &AccountInfo,
         ) -> Result<(), InvalidTransactionError>,
     ) -> Result<ExecutedBlock, BlockchainError> {
-        let transitions =
-            self.ethereum_block_transitions(hardfork, parent_beacon_block_root, execution_kind);
+        let transitions = self.ethereum_block_transitions(
+            evm_env,
+            hardfork,
+            parent_beacon_block_root,
+            execution_kind,
+        );
         if self.is_fork()
             && let Some(transitions) = &transitions
         {
@@ -4034,7 +4059,7 @@ impl<N: Network> Backend<N> {
         }
     }
     fn arbitrum_block_number(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if !arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
+        if !arbitrum::is_arbitrum_chain(self.protocol_chain_id_at(evm_env)) {
             return None;
         }
 
@@ -4753,7 +4778,6 @@ impl<N: Network> Backend<N> {
         genesis: GenesisConfig,
         fees: FeeManager,
         fork: Arc<RwLock<Option<ClientFork>>>,
-        enable_steps_tracing: bool,
         print_logs: bool,
         print_traces: bool,
         call_trace_decoder: Arc<CallTraceDecoder>,
@@ -4897,7 +4921,6 @@ impl<N: Network> Backend<N> {
             genesis,
             active_state_snapshots: Arc::new(Mutex::new(Default::default())),
             fork_replayed_blocks: Arc::new(Mutex::new(Default::default())),
-            enable_steps_tracing,
             print_logs,
             print_traces,
             call_trace_decoder: Arc::new(RwLock::new(call_trace_decoder)),
@@ -4964,9 +4987,13 @@ impl<N: Network> Backend<N> {
         // the evm
         db.insert_block_hash(U256::from(self.best_number()), self.best_hash());
 
-        if let Some(transitions) =
-            self.ethereum_block_transitions(self.hardfork(), None, BlockExecutionKind::Complete)
-        {
+        let evm_env = self.evm_env.read().clone();
+        if let Some(transitions) = self.ethereum_block_transitions(
+            &evm_env,
+            self.hardfork(),
+            None,
+            BlockExecutionKind::Complete,
+        ) {
             if transitions.hardfork >= EthereumHardfork::Cancun {
                 db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
             }
@@ -6568,6 +6595,7 @@ where
             None
         };
         let transitions = self.ethereum_block_transitions(
+            evm_env,
             hardfork,
             parent_beacon_block_root,
             BlockExecutionKind::TransactionPrefix,
@@ -8657,8 +8685,7 @@ where
                         )
                     })
                 }
-                // Without steps tracing, struct logs come from the traces stored while mining.
-                None if self.enable_steps_tracing => Some(self.replay_block_geth_traces(
+                None => Some(self.replay_block_geth_traces(
                     block,
                     TracingInspectorConfig::from_geth_config(&opts.config),
                     |inspector, gas_used, output| {
@@ -8723,7 +8750,11 @@ where
                     {
                         return Err(BlockchainError::TransactionNotFound);
                     }
-                    Ok((mined.info.gas_used, mined.info.out.clone().unwrap_or_default()))
+                    Ok((
+                        mined.info.gas_used,
+                        mined.info.out.clone().unwrap_or_default(),
+                        mined.info.exit.is_success(),
+                    ))
                 })
                 .collect::<Result<Vec<_>, BlockchainError>>()?
         };
@@ -8733,10 +8764,11 @@ where
                 self.prepare_block_replay(block, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block)?;
             let mut traces = Vec::with_capacity(block.body.transactions.len());
-            for (index, (tx, (gas_used, output))) in
+            for (index, (tx, (gas_used, output, success))) in
                 block.body.transactions.iter().zip(&outcomes).enumerate()
             {
-                let mut inspector = TracingInspector::new(tracing_config);
+                let mut inspector =
+                    self.build_replay_inspector().with_tracing_config(tracing_config);
                 let pending = self.pending_mined_transaction(tx.clone())?;
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -8746,9 +8778,13 @@ where
                     &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
-                inspector.set_transaction_gas_limit(tx.gas_limit());
+                if executed.result.stop.is_success() != *success {
+                    return Err(BlockchainError::ReplayMismatch(tx.hash()));
+                }
+                let tracer = inspector.tracer.as_mut().expect("the replay inspector traces");
+                tracer.set_transaction_gas_limit(tx.gas_limit());
                 traces.push(TraceResult::Success {
-                    result: build_trace(&inspector, *gas_used, output.clone()),
+                    result: build_trace(tracer, *gas_used, output.clone()),
                     tx_hash: Some(tx.hash()),
                 });
                 commit_pending(&mut cache_db, &executed.state);
@@ -8857,24 +8893,22 @@ where
 
         // Steps are not recorded when mining because they would be kept for every transaction, so
         // replay the transaction to record only what this request asks for.
-        if self.enable_steps_tracing {
-            let inspector =
-                TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
-            return self.replay_tx_with_inspector(
-                tx.info.transaction_hash,
-                inspector,
-                |_, _, inspector, _, _| {
-                    inspector
-                        .geth_builder()
-                        .geth_traces(tx.info.gas_used, return_value, config)
-                        .into()
-                },
-            );
-        }
-
-        Ok(GethTraceBuilder::new_borrowed(&tx.info.traces)
-            .geth_traces(tx.info.gas_used, return_value, config)
-            .into())
+        let inspector = self
+            .build_replay_inspector()
+            .with_tracing_config(TracingInspectorConfig::from_geth_config(&config));
+        self.replay_tx_with_inspector(
+            tx.info.transaction_hash,
+            inspector,
+            |executed, _, inspector, _, _| {
+                // State the replay cannot see, such as a changed signature override, can change
+                // the outcome, so the replayed steps would not describe the mined transaction.
+                if executed.result.stop.is_success() != tx.info.exit.is_success() {
+                    return Err(BlockchainError::ReplayMismatch(tx.info.transaction_hash));
+                }
+                let tracer = inspector.tracer.expect("the replay inspector traces");
+                Ok(tracer.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into())
+            },
+        )?
     }
 
     async fn mined_geth_trace_transaction(
@@ -9914,7 +9948,12 @@ impl Backend<FoundryNetwork> {
                     EvmEnv::new(self.evm_env.read().cfg_env.clone(), block_env.clone());
                 let spec_id = *simulation_evm_env.spec_id();
                 let ethereum_transitions = self
-                    .ethereum_block_transitions(self.hardfork(), None, BlockExecutionKind::Complete)
+                    .ethereum_block_transitions(
+                        &simulation_evm_env,
+                        self.hardfork(),
+                        None,
+                        BlockExecutionKind::Complete,
+                    )
                     .map(|mut transitions| {
                         transitions.parent_beacon_block_root = (transitions.hardfork
                             >= EthereumHardfork::Cancun)
