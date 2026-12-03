@@ -345,8 +345,9 @@ impl<T: Transaction> Pool<T> {
 
     /// Updates the sender's transactions after its account nonce was set to `nonce`.
     ///
-    /// Ready transactions whose previous nonce is neither the account nonce nor provided by the
-    /// pool are queued again, and queued transactions waiting on the previous nonce become ready.
+    /// Ready transactions above the account nonce that do not depend on a pooled transaction are
+    /// added again, so they are queued or linked to their predecessor, and queued transactions
+    /// waiting on the previous nonce become ready.
     pub fn set_sender_nonce(&self, sender: Address, nonce: u64)
     where
         T: Clone,
@@ -560,7 +561,8 @@ impl<T: Transaction> PoolInner<T> {
     where
         T: Clone,
     {
-        let provided = self.ready_transactions.provided_markers();
+        // A ready transaction above the account nonce is only valid while it depends on the
+        // pooled transaction of the previous nonce.
         let reopened = self
             .ready_transactions
             .get_transactions(0)
@@ -569,14 +571,16 @@ impl<T: Transaction> PoolInner<T> {
                 *tx.pending_transaction.sender() == sender
                     && tx.provides == [to_marker(tx_nonce, sender)]
                     && tx_nonce > nonce
-                    && !provided.contains_key(&to_marker(tx_nonce - 1, sender))
+                    && self.ready_transactions.get(&tx.hash()).is_some_and(|ready| {
+                        ready.requires_offset == ready.transaction.transaction.requires.len()
+                    })
             })
             .map(|tx| tx.hash())
             .collect();
         for tx in self.ready_transactions.remove_with_markers(reopened, None) {
             let requires = vec![to_marker(tx.pending_transaction.nonce() - 1, sender)];
             if let Err(err) = self.add_transaction(PoolTransaction { requires, ..(*tx).clone() }) {
-                warn!(target: "txpool", ?err, "failed to queue transaction [{:?}]", tx.hash());
+                warn!(target: "txpool", ?err, "failed to re-add transaction [{:?}]", tx.hash());
             }
         }
 

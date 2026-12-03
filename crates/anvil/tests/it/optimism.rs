@@ -1045,3 +1045,42 @@ async fn test_set_nonce_keeps_pooled_deposit() {
     let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
     assert!(receipt.status());
 }
+
+// A transaction promoted by a nonce update runs after a deposit that provides its predecessor
+// nonce once the nonce is rewound.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_nonce_rewind_links_promoted_tx_to_deposit() {
+    let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
+    let accounts: Vec<_> = handle.dev_wallets().collect();
+    let (from, to) = (accounts[0].address(), accounts[1].address());
+    let provider = http_provider(&handle.http_endpoint());
+    let transfer = TransactionRequest::default()
+        .with_from(from)
+        .with_to(to)
+        .with_value(U256::ONE)
+        .with_nonce(1)
+        .with_gas_limit(21000);
+    let transfer =
+        *provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap().tx_hash();
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+
+    let other: OtherFields =
+        json!({ "sourceHash": B256::ZERO, "mint": "0x0", "isSystemTx": false }).try_into().unwrap();
+    let deposit = TransactionRequest::default()
+        .with_from(from)
+        .with_to(to)
+        .with_value(U256::ONE)
+        .with_gas_limit(21000);
+    let deposit = *provider
+        .send_transaction(WithOtherFields { inner: deposit, other })
+        .await
+        .unwrap()
+        .tx_hash();
+    api.anvil_set_nonce(from, U256::ZERO).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let deposit = provider.get_transaction_receipt(deposit).await.unwrap().unwrap();
+    let transfer = provider.get_transaction_receipt(transfer).await.unwrap().unwrap();
+    assert!(deposit.status() && transfer.status());
+    assert!(deposit.transaction_index < transfer.transaction_index);
+}
