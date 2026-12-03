@@ -8,7 +8,9 @@ use foundry_common::{
     fs::canonicalize_path,
     sh_warn,
 };
-use foundry_compilers::{ProjectPathsConfig, solc::SolcLanguage};
+use foundry_compilers::{
+    ProjectPathsConfig, solc::SolcLanguage, utils::normalize_solidity_import_path,
+};
 use foundry_config::{
     DenyLevel,
     lint::{LintSpecificConfig, Severity},
@@ -190,7 +192,6 @@ impl LintSuite for ForgeLintSuite {
 #[derive(Debug)]
 pub struct SolidityLinter<'a> {
     path_config: ProjectPathsConfig,
-    policy_paths: HashMap<PathBuf, PathBuf>,
     severity: Option<Vec<Severity>>,
     lints_included: Option<Vec<SolLint>>,
     lints_excluded: Option<Vec<SolLint>>,
@@ -206,7 +207,6 @@ impl<'a> SolidityLinter<'a> {
     pub fn new(path_config: ProjectPathsConfig) -> Self {
         Self {
             path_config,
-            policy_paths: HashMap::new(),
             with_description: true,
             severity: None,
             lints_included: None,
@@ -255,12 +255,6 @@ impl<'a> SolidityLinter<'a> {
 
     pub const fn with_lint_specific(mut self, lint_specific: &'a LintSpecificConfig) -> Self {
         self.lint_specific = lint_specific;
-        self
-    }
-
-    /// Sets paths used to select lint rules when they differ from compilation source names.
-    pub fn with_policy_paths(mut self, paths: HashMap<PathBuf, PathBuf>) -> Self {
-        self.policy_paths = paths;
         self
     }
 
@@ -354,17 +348,30 @@ impl<'a> Linter for SolidityLinter<'a> {
                 let path = self.path_config.root.join(path);
                 // Builds preserve source names for relative imports. Standalone lint can load
                 // the same source under its canonical path.
-                let source = gcx
-                    .get_ast_source(&path)
-                    .or_else(|| gcx.get_ast_source(canonicalize_path(&path).ok()?));
+                let canonical = canonicalize_path(&path).ok();
+                let source =
+                    gcx.get_ast_source(&path).or_else(|| gcx.get_ast_source(canonical.as_ref()?));
                 let Some((_, source)) = source else {
                     // Issue a warning rather than panicking when some input files use old
                     // Solidity versions that Solar does not support.
                     _ = sh_warn!("AST source not found for {}", path.display());
                     continue;
                 };
-                let policy_path = self.policy_paths.get(&path).unwrap_or(&path);
-                let active = suite.active_lints(Some(policy_path));
+                // A file gets the test or script policy when a directory it is named under
+                // resolves into the test or script directory, including through symlinks. A file
+                // alias keeps the policy of the directory that holds it.
+                let named = normalize_solidity_import_path(&self.path_config.root, &path)
+                    .unwrap_or_else(|_| path.clone());
+                let policy_path = named
+                    .ancestors()
+                    .skip(1)
+                    .find_map(|dir| {
+                        let canonical = canonicalize_path(dir).ok()?;
+                        let rest = named.strip_prefix(dir).ok()?;
+                        self.path_config.is_test_or_script(&canonical).then(|| canonical.join(rest))
+                    })
+                    .unwrap_or(named);
+                let active = suite.active_lints(Some(&policy_path));
                 // Inputs that resolve to the same source share one target with their combined
                 // lints.
                 match seen_sources.entry(source.file.start_pos) {

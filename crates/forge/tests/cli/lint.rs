@@ -2794,12 +2794,13 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 "#]]);
 
     prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
-    let shared_tests = prj.root().join("shared-tests");
+    let shared_tests = prj.root().join("vendor/suite");
+    fs::create_dir_all(prj.root().join("vendor")).unwrap();
     fs::rename(&prj.paths().tests, &shared_tests).unwrap();
     std::os::unix::fs::symlink(&shared_tests, &prj.paths().tests).unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(prj.root(), outside.path().join("workspace")).unwrap();
-    let mut targets = vec!["shared-tests", "test", "workspace/test"];
+    let mut targets = vec!["vendor/suite", "test", "workspace/test"];
     if prj.root().join("TEST").is_dir() {
         targets.push("TEST");
     }
@@ -2810,6 +2811,30 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
             .assert_success()
             .stderr_eq("");
     }
+
+    // Relative imports resolve through the `test` link, not its target in `vendor/suite`.
+    fs::write(
+        shared_tests.join("Import.t.sol"),
+        r#"pragma solidity ^0.8.0;
+import {Entry} from "../src/Entry.sol";
+contract ImportTest is Entry { uint256 public Bad_Name; }"#,
+    )
+    .unwrap();
+    for target in ["test", "test/Import.t.sol"] {
+        cmd.forge_fuse().args(["build", target]).assert_success().stderr_eq("");
+    }
+
+    // A linked directory inside `test` keeps the test policy.
+    fs::remove_file(shared_tests.join("Import.t.sol")).unwrap();
+    fs::create_dir_all(prj.root().join("shared")).unwrap();
+    fs::write(
+        prj.root().join("shared/Helper.sol"),
+        "pragma solidity ^0.8.0; contract Helper { uint256 public Bad_Name; }",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(prj.root().join("shared"), shared_tests.join("shared")).unwrap();
+    cmd.forge_fuse().args(["build", "test"]).assert_success().stderr_eq("");
+    cmd.forge_fuse().args(["lint", "test"]).assert_success().stderr_eq("");
 }
 
 #[cfg(unix)]

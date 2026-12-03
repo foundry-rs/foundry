@@ -36,11 +36,7 @@ use solar::{
     sema::Compiler,
 };
 use soldeer_core::install::DependencyStatus;
-use std::{
-    collections::HashMap,
-    fmt::Write,
-    path::{Component, Path, PathBuf},
-};
+use std::{fmt::Write, path::PathBuf};
 
 foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 
@@ -99,9 +95,7 @@ pub struct BuildArgs {
 
 impl BuildArgs {
     pub async fn run(self, locked: bool) -> Result<ProjectCompileOutput> {
-        let config = self.load_config_unsanitized()?;
-        let lint_dirs = [&config.test, &config.script].map(|dir| config.root.join(dir));
-        let mut config = config.sanitized();
+        let mut config = self.load_config()?;
 
         if locked {
             self.check_foundry_lock_consistency(&config)?;
@@ -158,8 +152,7 @@ impl BuildArgs {
         if !self.no_lint
             && config.lint.lint_on_build
             && !output.output().errors.iter().any(|e| e.is_error())
-            && let Err(err) =
-                Self::lint(&project, &config, files, &selected_paths, &lint_dirs, &mut output)
+            && let Err(err) = Self::lint(&project, &config, files, &selected_paths, &mut output)
         {
             if err.downcast_ref::<DeniedLintDiagnostics>().is_none() {
                 emit_lint_failure_notice();
@@ -175,7 +168,6 @@ impl BuildArgs {
         config: &Config,
         files: Vec<PathBuf>,
         selected_paths: &[PathBuf],
-        lint_dirs: &[PathBuf; 2],
         output: &mut ProjectCompileOutput,
     ) -> Result<()> {
         let format_json = shell::is_json();
@@ -210,7 +202,6 @@ impl BuildArgs {
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
-            let mut policy_paths = HashMap::new();
             let input_files = if selected_paths.is_empty() {
                 config
                     .project_paths::<SolcLanguage>()
@@ -220,41 +211,19 @@ impl BuildArgs {
             } else {
                 let mut targets = Vec::new();
                 for file in files.into_iter().filter(|p| p.is_sol() && skip.is_match(p)) {
-                    let source = curr_dir.join(&file);
-                    let path = lint_target_path(source.clone(), project.root())?;
+                    // Keep the compilation source name so relative imports resolve through it.
+                    let path = curr_dir.join(&file);
                     if !ignored.is_empty()
                         && !selected_paths.contains(&file)
-                        && (is_ignored_path(&path, &ignored, &curr_dir)
-                            || is_ignored_path(&canonicalize_path(&path)?, &ignored, &curr_dir))
+                        && is_ignored_path(&canonicalize_path(&path)?, &ignored, &curr_dir)
                     {
                         continue;
                     }
-                    if path != source {
-                        policy_paths.insert(source.clone(), path);
-                    }
-                    targets.push(source);
+                    targets.push(path);
                 }
                 // An empty target list would load the entire compilation graph.
                 if targets.is_empty() {
                     return Ok(());
-                }
-                // Match the configured directories for lint policy. Keep compilation source names
-                // for Solar so it resolves relative imports from the same directory as solc.
-                for (dir, canonical) in lint_dirs.iter().zip([&config.test, &config.script]) {
-                    if dir != canonical && dir.is_dir() {
-                        let dir = lint_target_path(dir.clone(), project.root())?;
-                        for source in &targets {
-                            let path = policy_paths.get(source).unwrap_or(source);
-                            if let Some(prefix) = path.ancestors().find(|p| {
-                                *p == dir
-                                    || (p.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
-                                        && canonicalize_path(p).as_ref().ok() == Some(canonical))
-                            }) {
-                                let policy_path = canonical.join(path.strip_prefix(prefix)?);
-                                policy_paths.insert(source.clone(), policy_path);
-                            }
-                        }
-                    }
                 }
                 targets
             };
@@ -282,7 +251,6 @@ impl BuildArgs {
                 pcx.parse();
             });
 
-            let linter = linter.with_policy_paths(policy_paths);
             linter.lint(&input_files, config.deny, &mut compiler)?;
         }
 
@@ -395,38 +363,6 @@ fn emit_lint_failure_notice() {
         return;
     }
     let _ = sh_eprintln!("\n{LINT_FAILURE_NOTICE}");
-}
-
-/// Uses on-disk path names for lint policy while preserving symlinks within the project.
-fn lint_target_path(path: PathBuf, root: &Path) -> Result<PathBuf> {
-    if canonicalize_path(&path)? == path {
-        return Ok(path);
-    }
-    let mut target = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir if target.is_symlink() => {
-                target = canonicalize_path(target.join(".."))?;
-            }
-            Component::ParentDir => {
-                target.pop();
-            }
-            Component::Normal(name) => {
-                target.push(name);
-                let resolved = canonicalize_path(&target)?;
-                if resolved == root && !target.starts_with(root) {
-                    target = resolved;
-                } else if let Some(actual) = resolved.file_name()
-                    && actual != name
-                    && !target.is_symlink()
-                {
-                    target.set_file_name(actual);
-                }
-            }
-            _ => target.push(component),
-        }
-    }
-    Ok(target)
 }
 
 // Make this args a `figment::Provider` so that it can be merged into the `Config`
