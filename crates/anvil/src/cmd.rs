@@ -200,7 +200,8 @@ pub struct NodeArgs {
     /// This will save the in-memory states of the chain at particular block hashes.
     ///
     /// These historical states will be loaded into the memory when `--load-state` / `--state`, and
-    /// aids in RPC calls beyond the block at which state was dumped.
+    /// aids in RPC calls beyond the block at which state was dumped. Without them, debug and trace
+    /// calls cannot replay transactions mined before the dump.
     #[arg(long, conflicts_with = "init", default_value = "false")]
     pub preserve_historical_states: bool,
 
