@@ -120,8 +120,8 @@ impl TempoOpts {
     /// taking `signer` when it is one of them.
     ///
     /// The sender is `--tempo.configurable-account`, else `--from`, else the account linked to
-    /// the signer's keystore (see [`Self::linked_account`]) when T14 is active, else the signer's
-    /// address. It is a configurable account when the chain says so (see
+    /// the signer's keystore (see [`ConfigurableAccountOpts::linked_account`]) when T14 is active,
+    /// else the signer's address. It is a configurable account when the chain says so (see
     /// [`detect_configurable_account`]), or `--tempo.config` gives its configuration. Its owners
     /// are taken from `signer`, `--tempo.owner` and the Tempo Accounts store. Fails with `hint`
     /// when the local owners do not reach the threshold.
