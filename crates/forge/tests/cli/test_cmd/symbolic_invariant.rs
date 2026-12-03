@@ -1227,7 +1227,7 @@ interface ArbitraryStorageVm {
 }
 
 contract TokenLike {
-    mapping(address => uint256) public balanceOf;
+    mapping(uint256 => uint256) public balanceOf;
 }
 
 contract MappingBackedTarget {
@@ -1238,12 +1238,14 @@ contract MappingBackedTarget {
         token = token_;
     }
 
-    function useIt(address who) external {
-        require(token.balanceOf(who) == 777);
+    function useIt(uint256 id) external {
+        require(id < 2 && token.balanceOf(id) == 777);
         hit = true;
     }
 }
 
+// The read at a symbolic `id` does not see the slots that setUp stores, which replay keeps, so the
+// modeled call does not replay.
 contract SymbolicInvariantReplayMismatch is Test {
     TokenLike token;
     MappingBackedTarget target;
@@ -1252,6 +1254,8 @@ contract SymbolicInvariantReplayMismatch is Test {
         token = new TokenLike();
         target = new MappingBackedTarget(token);
         ArbitraryStorageVm(address(vm)).setArbitraryStorage(address(token));
+        vm.store(address(token), keccak256(abi.encode(uint256(0), uint256(0))), bytes32(uint256(5)));
+        vm.store(address(token), keccak256(abi.encode(uint256(1), uint256(0))), bytes32(uint256(5)));
         targetContract(address(target));
     }
 

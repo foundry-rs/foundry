@@ -255,6 +255,10 @@ impl SymbolicExecutor {
                         );
                         state_a.settle_fixed_addresses(&mut self.cx, &input.executor)?;
                         state_a.constraints = constraints_a;
+                        // Both transactions end before their states are compared, which deletes
+                        // the accounts they self-destructed.
+                        state_a.world.clear_transaction_scoped_state(&mut self.cx);
+                        state_b.world.clear_transaction_scoped_state(&mut self.cx);
                     }
                     let mismatch = self.equivalence_mismatch(
                         &input.executor,
@@ -726,7 +730,7 @@ impl SymbolicExecutor {
             Some(_) => calldata.model_to_args(&mut self.cx, &model)?,
             None => Vec::new(),
         };
-        let storage = state_b.world.replay_storage_assignments(&model, false)?;
+        let storage = state_b.world.replay_storage_assignments(&self.cx, &model, false)?;
         let word = |expr: &SymExpr| -> Result<U256, SymbolicError> {
             Ok(expr.eval_model_if_complete(&model)?.unwrap_or_default())
         };

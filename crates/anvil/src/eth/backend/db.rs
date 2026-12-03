@@ -774,6 +774,12 @@ pub trait MaybeFullDatabase: DatabaseRef {
         self.maybe_as_full_db().cloned()
     }
 
+    /// Returns one account of [`Self::maybe_full_db`], or the default account if it does not
+    /// exist.
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.maybe_as_full_db().map(|accounts| accounts.get(&address).cloned().unwrap_or_default())
+    }
+
     /// Returns the accounts if they are stored behind a shared, immutable allocation.
     fn maybe_shared_full_db(&self) -> Option<Arc<AddressMap<DbAccount>>> {
         None
@@ -808,6 +814,10 @@ impl<'a, T: 'a + MaybeFullDatabase + ?Sized> MaybeFullDatabase for &'a T {
         T::maybe_full_db(self)
     }
 
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        T::maybe_full_account(self, address)
+    }
+
     fn is_persistent(&self) -> bool {
         T::is_persistent(self)
     }
@@ -836,6 +846,10 @@ impl<T: MaybeFullDatabase + ?Sized> MaybeFullDatabase for Box<T> {
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         T::maybe_full_db(self)
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        T::maybe_full_account(self, address)
     }
 
     fn maybe_shared_full_db(&self) -> Option<Arc<AddressMap<DbAccount>>> {
@@ -1074,6 +1088,25 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
         Some(accounts)
     }
 
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        let Some(overlay) = self.cache.accounts.get(&address) else {
+            return self.db.maybe_full_account(address);
+        };
+        // An account that was deleted or created here does not depend on the underlying state.
+        if overlay.account_state == AccountState::NotExisting {
+            return Some(DbAccount::default());
+        }
+        if overlay.account_state.is_storage_cleared() {
+            return Some(overlay.clone());
+        }
+
+        let mut account = self.db.maybe_full_account(address)?;
+        account.info = overlay.info.clone();
+        account.account_state = overlay.account_state.clone();
+        account.storage.extend(overlay.storage.clone());
+        Some(account)
+    }
+
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
         let state_snapshot = self.read_as_state_snapshot();
         self.cache = Cache::default();
@@ -1133,6 +1166,10 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
 impl MaybeFullDatabase for EmptyDb {
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         Some(AddressMap::default())
+    }
+
+    fn maybe_full_account(&self, _address: Address) -> Option<DbAccount> {
+        Some(DbAccount::default())
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -1203,6 +1240,10 @@ impl MaybeFullDatabase for StateDb {
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         self.0.maybe_full_db()
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.0.maybe_full_account(address)
     }
 
     fn maybe_shared_full_db(&self) -> Option<Arc<AddressMap<DbAccount>>> {

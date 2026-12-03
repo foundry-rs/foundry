@@ -5,7 +5,7 @@ use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, fixed_bytes, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
-    EIP1186AccountProofResponse, EIP1186StorageProof, TransactionRequest,
+    BlockId, EIP1186AccountProofResponse, EIP1186StorageProof, TransactionRequest,
     serde_helpers::JsonStorageKey,
 };
 use alloy_serde::WithOtherFields;
@@ -198,4 +198,31 @@ async fn test_missing_account_proof() {
     assert_eq!(proof.nonce, 1);
     assert_eq!(proof.code_hash, KECCAK_EMPTY);
     assert_eq!(proof.storage_hash, EMPTY_ROOT_HASH);
+}
+
+// Accounts that the pending block does not touch keep their head state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_proof() {
+    // Shanghai runs no system calls, so an empty pending block does not change the state.
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()))).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut accounts = handle.dev_accounts();
+    let (sender, untouched) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let latest = provider.get_proof(untouched, vec![B256::ZERO]).await.unwrap();
+    assert_eq!(provider.get_proof(untouched, vec![B256::ZERO]).pending().await.unwrap(), latest);
+
+    let recipient = Address::random();
+    let tx = TransactionRequest::default().from(sender).to(recipient).value(U256::from(100));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let pending_root =
+        provider.get_block(BlockId::pending()).await.unwrap().unwrap().header.state_root;
+    for (address, balance) in [(untouched, latest.balance), (recipient, U256::from(100))] {
+        let proof = provider.get_proof(address, vec![]).pending().await.unwrap();
+        assert_eq!(proof.balance, balance);
+        assert_eq!(keccak256(&proof.account_proof[0]), pending_root);
+    }
 }

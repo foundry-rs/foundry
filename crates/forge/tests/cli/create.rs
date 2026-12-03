@@ -462,8 +462,8 @@ async fn create_rejects_tempo_access_key_before_broadcast(prj: _, cmd: _) {
     assert!(stderr.contains("Tempo access-key transactions cannot use CREATE"), "{stderr}");
 }
 
-// Tempo rejects keychain transactions whose first call is a CREATE, so a configurable access key
-// cannot deploy.
+// Tempo rejects keychain transactions whose first call is a CREATE, so neither a configurable
+// access key nor a session, which signs with an access key, can deploy.
 #[forgetest]
 async fn create_rejects_configurable_access_key(cmd: _) {
     cmd.args(["create", "src/Counter.sol:Counter", "--rpc-url", "http://127.0.0.1:1"])
@@ -472,6 +472,15 @@ async fn create_rejects_configurable_access_key(cmd: _) {
         .assert_failure()
         .stderr_eq(str![[r#"
 Error: --tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["create", "src/Counter.sol:Counter", "--rpc-url", "http://127.0.0.1:1"])
+        .args(["--tempo.session", &format!("0x{}", "11".repeat(32)), "--broadcast"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE
 
 "#]]);
 }
