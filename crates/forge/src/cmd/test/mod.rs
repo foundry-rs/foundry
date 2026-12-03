@@ -2638,7 +2638,7 @@ impl TestArgs {
                 self.allow_failure,
                 fuzz_seed,
             );
-            let snapshots = self.checked_gas_snapshots(&config, &outcome)?;
+            let snapshots = self.collect_gas_snapshots(&config, &outcome, is_multi_pass)?;
             return Ok((outcome, snapshots));
         }
 
@@ -2917,7 +2917,7 @@ impl TestArgs {
             }
         }
 
-        let snapshots = self.checked_gas_snapshots(&config, &outcome)?;
+        let snapshots = self.collect_gas_snapshots(&config, &outcome, is_multi_pass)?;
 
         let regressions =
             self.emit_symbolic_regressions(&config, &known_contracts, &mut outcome.results)?;

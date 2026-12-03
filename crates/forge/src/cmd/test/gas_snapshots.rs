@@ -5,6 +5,7 @@ use eyre::{Context, Result, bail};
 use file_id::{FileId, get_file_id};
 use foundry_common::fs;
 use foundry_config::Config;
+use itertools::Itertools;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt::Write as _,
@@ -27,11 +28,12 @@ type Snapshots = BTreeMap<String, String>;
 pub(super) type GasSnapshots = BTreeMap<String, Snapshots>;
 
 impl TestArgs {
-    /// Collects one network pass and checks its measurements against the original files.
-    pub(super) fn checked_gas_snapshots(
+    /// Collects one network pass. Multi-pass runs check the baselines after all tests finish.
+    pub(super) fn collect_gas_snapshots(
         &self,
         config: &Config,
         outcome: &TestOutcome,
+        is_multi_pass: bool,
     ) -> Result<GasSnapshots> {
         let mut groups = GasSnapshots::new();
         for (_, result) in outcome.tests() {
@@ -42,18 +44,14 @@ impl TestArgs {
                     .extend(snapshots.iter().map(|(key, value)| (key.clone(), value.clone())));
             }
         }
-        if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
-            let differences = snapshot_differences(&config.snapshots, &groups)?;
-            if !differences.is_empty() {
-                sh_eprintln!("{differences}")?;
-                bail!("Snapshots differ from previous run");
-            }
+        if !is_multi_pass && self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
+            check_gas_snapshots(&config.snapshots, std::slice::from_ref(&groups))?;
         }
 
         Ok(groups)
     }
 
-    /// Writes each destination once after all network passes have checked their baselines.
+    /// Checks all network passes before writing any shared destination.
     pub(super) fn write_gas_snapshots(
         &self,
         config: &Config,
@@ -61,17 +59,17 @@ impl TestArgs {
         outcome: &TestOutcome,
         mut passes: Vec<GasSnapshots>,
     ) -> Result<()> {
+        let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
+        if check && passes.len() > 1 {
+            check_gas_snapshots(&config.snapshots, &passes)?;
+        }
         if !self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
             return Ok(());
         }
         let groups = if passes.len() == 1 {
             passes.pop().unwrap()
         } else {
-            merge_gas_snapshots(
-                &config.snapshots,
-                passes,
-                self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check),
-            )?
+            merge_gas_snapshots(&config.snapshots, passes, check)?
         };
         let filtered = !filter.is_empty()
             || filter.rerun_failures().is_some()
@@ -88,9 +86,9 @@ impl TestArgs {
     }
 }
 
-fn snapshot_differences(dir: &Path, groups: &GasSnapshots) -> Result<String> {
+fn check_gas_snapshots(dir: &Path, passes: &[GasSnapshots]) -> Result<()> {
     let mut output = String::new();
-    for (group, snapshots) in groups {
+    for (group, snapshots) in passes.iter().flatten() {
         let path = dir.join(format!("{group}.json"));
         if path.try_exists()? {
             let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
@@ -108,7 +106,11 @@ fn snapshot_differences(dir: &Path, groups: &GasSnapshots) -> Result<String> {
             }
         }
     }
-    Ok(output)
+    if !output.is_empty() {
+        sh_eprintln!("{output}")?;
+        bail!("Snapshots differ from previous run");
+    }
+    Ok(())
 }
 
 fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<()> {
@@ -208,41 +210,51 @@ fn publish_group_at(parent: &Path, path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(published?)
 }
 
-/// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
-fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
-    let mut destinations = Vec::with_capacity(passes.len());
+/// Resolves each group spelling once, even if another process publishes it between passes.
+fn snapshot_destinations<'a>(
+    dir: &Path,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<BTreeMap<String, (FileId, bool)>> {
+    let mut paths = Vec::new();
     let mut other_extensions = BTreeSet::new();
-    for pass in passes {
-        let mut resolved = Vec::with_capacity(pass.len());
-        for (group, snapshots) in pass {
-            let dest = snapshot_destination(dir.join(format!("{group}.json")))?;
-            // A dangling link may resolve to a filename with a different extension.
-            if !dest.tail.as_os_str().is_empty()
-                && dest.tail.extension().is_none_or(|ext| ext != "json")
-            {
-                other_extensions.insert(dest.id);
-            }
-            resolved.push((group, snapshots, dest));
+    for group in names.unique() {
+        let dest = snapshot_destination(dir.join(format!("{group}.json")))?;
+        // A dangling link may resolve to a filename with a different extension.
+        if !dest.tail.as_os_str().is_empty()
+            && dest.tail.extension().is_none_or(|ext| ext != "json")
+        {
+            other_extensions.insert(dest.id);
         }
-        destinations.push(resolved);
+        paths.push((group, dest));
     }
 
-    let mut groups = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
     let mut probes = BTreeMap::new();
-    for (pass_index, pass) in destinations.into_iter().enumerate() {
-        for (group, snapshots, SnapshotDestination { id, prefix, tail, dangling }) in pass {
-            let id = if tail.as_os_str().is_empty() {
-                id
-            } else {
-                // Probe on the destination filesystem before writing any baseline.
-                let probe = match probes.entry(id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(SnapshotProbe::new(&prefix, !other_extensions.contains(&id))?)
-                    }
-                };
-                probe.file_id(&prefix, &tail)?
+    for (group, SnapshotDestination { id, prefix, tail, dangling }) in paths {
+        let id = if tail.as_os_str().is_empty() {
+            id
+        } else {
+            // Probe on the destination filesystem before writing any baseline.
+            let probe = match probes.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(SnapshotProbe::new(&prefix, !other_extensions.contains(&id))?)
+                }
             };
+            probe.file_id(&prefix, &tail)?
+        };
+        destinations.insert(group.clone(), (id, dangling));
+    }
+    Ok(destinations)
+}
+
+/// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
+fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
+    let destinations = snapshot_destinations(dir, passes.iter().flat_map(BTreeMap::keys))?;
+    let mut groups = BTreeMap::new();
+    for (pass_index, pass) in passes.into_iter().enumerate() {
+        for (group, snapshots) in pass {
+            let (id, dangling) = destinations[&group];
             let (first_group, writer, records) = groups.entry(id).or_insert_with(|| {
                 (group.clone(), None, Vec::<(usize, BTreeMap<String, String>)>::new())
             });
@@ -542,6 +554,21 @@ fn snapshot_destination(mut path: PathBuf) -> Result<SnapshotDestination> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_group_published_between_passes() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("Shared.json");
+        std::os::unix::fs::symlink(&target, dir.path().join("Alias.json")).unwrap();
+        let shared = String::from("Shared");
+        let alias = String::from("Alias");
+        let names = [&shared, &alias].into_iter().chain(std::iter::once_with(|| {
+            fs::write(&target, "{}").unwrap();
+            &shared
+        }));
+        let destinations = snapshot_destinations(dir.path(), names).unwrap();
+        assert_eq!(destinations[&shared].0, destinations[&alias].0);
+    }
 
     #[test]
     fn file_only_snapshot_probe_at_name_max() {

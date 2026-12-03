@@ -3523,9 +3523,12 @@ contract Networks is Test {
 }
 "#,
     );
-    let baseline = r#"{"default":"1","tempo":"1","removed":"1"}"#;
+    let baseline = r#"{"default":"0","tempo":"1","removed":"1"}"#;
     let path = prj.create_file("snapshots/Core.json", baseline);
     cmd.args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![[r#"
+
+[Core] Failed to match snapshots:
+- [default] 0 → 1
 
 [Core] Failed to match snapshots:
 - [tempo] 1 → 2
@@ -3537,7 +3540,7 @@ Error: Snapshots differ from previous run
     cmd.forge_fuse().args(["test", "--match-test", "testTempo"]).assert_success();
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"default":"1","tempo":"2","removed":"1"})
+        json!({"default":"0","tempo":"2","removed":"1"})
     );
     cmd.forge_fuse().arg("test").assert_success();
     assert_eq!(
