@@ -12179,7 +12179,7 @@ contract CaChecksScript is Script {
              not fit in one simulated block, and a node simulates at most 256 blocks; split the \
              script so that at most 256 operations run up to the last transaction of a \
              configurable account with offline owners; server returned an error response: error \
-             code -38013: err: intrinsic gas too high -- CallGasCostMoreThanGasLimit"
+             code -38013: err: intrinsic gas too low"
                 .to_string(),
         ),
         (

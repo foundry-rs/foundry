@@ -6236,10 +6236,11 @@ impl TryFrom<Result<CallOutcome>> for GasEstimationCallResult {
 
     fn try_from(res: Result<CallOutcome>) -> Result<Self> {
         match res {
-            // Exceptional case: init used too much gas, treated as out of gas error
-            Err(BlockchainError::InvalidTransaction(InvalidTransactionError::GasTooHigh(_))) => {
-                Ok(Self::OutOfGas)
-            }
+            // A gas limit below the intrinsic gas or calldata floor, or above a gas limit cap, is
+            // out of gas.
+            Err(BlockchainError::InvalidTransaction(
+                InvalidTransactionError::GasTooLow | InvalidTransactionError::GasTooHigh(_),
+            )) => Ok(Self::OutOfGas),
             // Tempo intrinsic gas errors come through as Message variants
             Err(BlockchainError::Message(ref msg))
                 if msg.contains("insufficient gas for intrinsic cost") =>
