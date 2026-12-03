@@ -3246,13 +3246,15 @@ impl EthApi<FoundryNetwork> {
 
         // Return one proof per requested key, in request order and in the form it was requested.
         // A fork upstream can deduplicate repeated slots, so look each key's proof up by slot.
-        let proofs = std::mem::take(&mut proof.storage_proof);
+        let mut proofs = HashMap::<_, _>::default();
+        for storage_proof in std::mem::take(&mut proof.storage_proof) {
+            proofs.entry(storage_proof.key.as_b256()).or_insert(storage_proof);
+        }
         proof.storage_proof = keys
             .iter()
             .filter_map(|key| {
-                let storage_proof =
-                    proofs.iter().find(|proof| proof.key.as_b256() == key.as_b256());
-                storage_proof.map(|proof| EIP1186StorageProof { key: *key, ..proof.clone() })
+                let storage_proof = proofs.get(&key.as_b256())?;
+                Some(EIP1186StorageProof { key: *key, ..storage_proof.clone() })
             })
             .collect();
         Ok(proof)
