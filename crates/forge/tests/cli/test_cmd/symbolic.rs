@@ -17,6 +17,12 @@ use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
 };
 
+#[cfg(unix)]
+use std::{
+    os::unix::fs::PermissionsExt,
+    time::{Duration, Instant},
+};
+
 fn z3_available() -> bool {
     Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
 }
@@ -9514,6 +9520,177 @@ contract SymbolicTwapCeiling {
     }
 }
 
+// Scaling by a symbolic power of ten, as ERC-4626 decimal offsets and price feeds do, makes each
+// quote a selection among many constants, so every branch condition over a quote is a large
+// expression. One local witness search over such conditions must stay bounded by the work it
+// spends evaluating them, not only by its number of candidate assignments. A nested call also
+// repeats its branch conditions on every caller path, so a search that found nothing must not run
+// again. The solver answers `unknown`, so all time is spent before it and both tests end
+// incomplete.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_hard_arith_witness_search(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicFallbackBudget.t.sol",
+        r#"
+contract ScaledQuoter {
+    function remaining(uint256 a, uint256 b, uint256 price, uint8 decimals, uint256 limit)
+        external
+        pure
+        returns (uint256)
+    {
+        require(decimals <= 77);
+        uint256 quoteA = a * price / 10 ** decimals;
+        uint256 quoteB = b * price / 10 ** decimals;
+        require(quoteA + quoteB <= limit);
+        if (quoteA > limit) {
+            return type(uint256).max;
+        }
+        return limit - quoteA;
+    }
+}
+
+contract SymbolicFallbackRepeatedMiss {
+    ScaledQuoter quoter;
+
+    function setUp() public {
+        quoter = new ScaledQuoter();
+    }
+
+    function checkRemaining(
+        uint256 a,
+        uint256 b,
+        uint256 price,
+        uint8 decimals,
+        uint256 limit,
+        bool f0,
+        bool f1,
+        bool f2,
+        bool f3,
+        bool f4
+    ) public view {
+        uint256 fee = 1;
+        if (f0) fee += 1;
+        if (f1) fee += 2;
+        if (f2) fee += 4;
+        if (f3) fee += 8;
+        if (f4) fee += 16;
+        uint256 room = quoter.remaining(a, b, price, decimals, limit);
+        assert(room <= limit && fee != 0);
+    }
+}
+
+contract SymbolicFallbackLargeMiss {
+    function checkThreeQuotes(
+        uint256 a,
+        uint256 b,
+        uint256 c,
+        uint256 price,
+        uint8 decimalsA,
+        uint8 decimalsB,
+        uint256 limit
+    ) public pure {
+        uint256 quoteA = a * price / 10 ** decimalsA;
+        uint256 quoteB = b * price / 10 ** decimalsB;
+        uint256 quoteC = c * price / 10 ** decimalsA;
+        require(quoteA + quoteB + quoteC <= limit);
+        assert(quoteA <= limit);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicFallback"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "hard-arithmetic witness search exceeded its budget: {elapsed:?}"
+    );
+    for signature in [
+        "checkRemaining(uint256,uint256,uint256,uint8,uint256,bool,bool,bool,bool,bool)",
+        "checkThreeQuotes(uint256,uint256,uint256,uint256,uint8,uint8,uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["status"], "Failure", "{result}");
+        assert_eq!(
+            result["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+            "{result}"
+        );
+        assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+        assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    }
+}
+
+// The local witness search finds no factor pair for the nested product branch, which repeats on
+// every caller path. Remembering that miss only skips the search: the branch still reaches the
+// solver, which finds the pair, so the remembered miss never turns into a pass.
+#[forgetest_init]
+fn symbolic_repeated_hard_arith_miss_reaches_solver(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_repeated_hard_arith_miss_reaches_solver");
+    prj.add_test(
+        "SymbolicRepeatedMiss.t.sol",
+        r#"
+contract FactorOracle {
+    function isFactorPair(uint256 x, uint256 y) external pure returns (bool) {
+        if (x <= 1000 || y <= 1000 || x >= 65536 || y >= 65536) {
+            return false;
+        }
+        return x * y == 1009 * 1013;
+    }
+}
+
+contract SymbolicRepeatedMiss {
+    FactorOracle oracle;
+
+    function setUp() public {
+        oracle = new FactorOracle();
+    }
+
+    function checkNoFactorPair(uint256 x, uint256 y, bool f0, bool f1) public view {
+        uint256 fee = 1;
+        if (f0) fee += 1;
+        if (f1) fee += 2;
+        assert(!oracle.isFactorPair(x, y) && fee != 0);
+    }
+}
+"#,
+    );
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicRepeatedMiss"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkNoFactorPair(uint256,uint256,bool,bool)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 // An EMA or weighted average `(p * u + q * v) / k` with `u + v <= k` stays at most a bound on
 // `p` and `q`. A lerp or a two-step fee written as `a + (b - a) * t / k` stays at most `b` once
 // `a <= b` and `t <= k`, but not strictly, not at most `a`, not without either guard, and not
@@ -11748,13 +11925,15 @@ contract SymbolicPayoutShare {
 
 // A perpetuals position's profit and loss, `size * (price - lastPrice) / UNIT` in checked `int256`
 // as in Synthetix v3's `Position.getPnl`, stays non-negative for a long when the price rises and
-// non-positive when it falls: signed ranges show the checked multiplication cannot overflow and fix
-// the sign of the price move from the asserted order. Adding it to the margin, `margin + pnl`
-// compares with `margin` as `pnl` compares with zero once the signed sum cannot overflow. A gain or
-// a loss may round to zero, a long loses on a fall and a short on a rise, a non-negative margin
-// plus a non-negative gain can overflow unchecked, and a wider size can overflow, checked or not.
-// Unsigned order fixes the sign of a difference only between non-negative words, not mixed-sign
-// ones.
+// non-positive when it falls, and the reverse for a short: signed ranges show the checked
+// multiplication cannot overflow and fix the sign of the price move from the asserted order. Adding
+// it to the margin, `margin + pnl` compares with `margin` as `pnl` compares with zero once the
+// signed sum cannot overflow. A long's funding `size * fundingDelta / UNIT` at a non-positive rate
+// is non-positive, but not a short's. A gain or a loss may round to zero, a long loses on a fall
+// and a short on a rise, a non-negative margin plus a non-negative gain can overflow unchecked, and
+// a wider size can overflow, checked or not. Unsigned order fixes the sign of a difference only
+// between non-negative words, not mixed-sign ones. A size at most zero, or below one, may still be
+// zero.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_signed_position_pnl");
@@ -11852,6 +12031,36 @@ contract SymbolicSignedPnl {
         assert(pnl(size, lastPrice, price) >= 0);
     }
 
+    function checkShortGainsOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price <= lastPrice);
+        assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function checkShortLosesOnRise(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price >= lastPrice);
+        assert(pnl(size, lastPrice, price) <= 0);
+    }
+
+    function checkFundingNonPositive(int128 size, int128 fundingDelta) public pure {
+        require(size > 0 && fundingDelta <= 0);
+        assert(int256(size) * fundingDelta / UNIT <= 0);
+    }
+
+    function checkShortFundingNonPositive(int128 size, int128 fundingDelta) public pure {
+        require(size < 0 && fundingDelta <= 0);
+        assert(int256(size) * fundingDelta / UNIT <= 0);
+    }
+
+    function checkAtMostZeroIsNegative(int128 size) public pure {
+        require(size <= 0);
+        assert(size < 0);
+    }
+
+    function checkBelowOneIsNegative(int128 size) public pure {
+        require(size < 1);
+        assert(size < 0);
+    }
+
     function scale(int136 size, int128 priceShift) external pure returns (int256) {
         return int256(size) * priceShift;
     }
@@ -11900,6 +12109,9 @@ contract SymbolicSignedPnl {
             "checkLongLosesOnFall(int128,uint128,uint128)",
             "checkMarginGrowsOnRise(uint128,int128,uint128,uint128)",
             "checkMarginShrinksOnFall(uint128,uint64,uint128,uint128)",
+            "checkShortGainsOnFall(int128,uint128,uint128)",
+            "checkShortLosesOnRise(int128,uint128,uint128)",
+            "checkFundingNonPositive(int128,int128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -11915,6 +12127,9 @@ contract SymbolicSignedPnl {
             "checkMarginGrowsOnFall(uint128,int128,uint128,uint128)",
             "checkUncheckedMarginOverflows(int256,int256)",
             "checkShortGainsOnRise(int128,uint128,uint128)",
+            "checkShortFundingNonPositive(int128,int128)",
+            "checkAtMostZeroIsNegative(int128)",
+            "checkBelowOneIsNegative(int128)",
             "checkUncheckedFullSize(int256,uint128,uint128)",
             "checkCheckedWideSizeOverflows(int136,int128)",
             "checkMixedSignShiftAtMostZero(uint128,int128)",
@@ -14649,6 +14864,55 @@ contract SymbolicFallbackBackjump {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Once both subtrahends are at most the minuend, `a - b >= c` and `a - c < b` contradict each
+// other, so the proof needs no solver, while the strict mirror still fails at `a - b == c`.
+#[forgetest_init]
+fn symbolic_orders_guarded_difference_comparisons(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_orders_guarded_difference_comparisons");
+
+    prj.add_test(
+        "SymbolicGuardedDifference.t.sol",
+        r#"
+contract SymbolicGuardedDifference {
+    function checkMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 left = a - b;
+        uint256 right = a - c;
+        if (left >= c) assert(right >= b);
+    }
+
+    function checkStrictMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 left = a - b;
+        uint256 right = a - c;
+        if (left >= c) assert(right > b);
+    }
+}
+"#,
+    );
+
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicGuardedDifference"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        let result = json_test_result(&output, "checkMirroredDifference(uint256,uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}"
+        );
+
+        let result =
+            json_test_result(&output, "checkStrictMirroredDifference(uint256,uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
 // Wrapping addition and subtraction cancel, so these identities need no solver.
 #[forgetest_init]
 fn symbolic_cancels_wrapping_add_and_sub(prj: _, cmd: _) {
@@ -14756,6 +15020,105 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed");
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
+}
+
+// Each config word packs a pinned address beside a field the quote reads. A local witness for a
+// checked product's branch must keep the pinned address while it varies the rest of the word, or
+// the branch goes to a solver that times out on 256-bit products. A zero
+// amount quotes `0 / 10 ** decimals * factorBps / 10_000`, which must fold to zero without a
+// query: the power of ten is never zero and `0 / x` is zero.
+#[forgetest_init]
+fn symbolic_finds_witnesses_beside_pinned_packed_fields(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_finds_witnesses_beside_pinned_packed_fields");
+
+    prj.add_test(
+        "SymbolicPinnedPackedFields.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PackedQuoter {
+    struct Asset {
+        address token;
+        uint8 decimals;
+    }
+
+    struct Terms {
+        address feed;
+        bool active;
+    }
+
+    Asset public asset;
+    Terms public terms;
+    uint256 public price;
+    uint256 public factorBps;
+    bool public stale;
+
+    function quote(uint256 amount) external view returns (uint256 value, bool isStale) {
+        require(terms.active, "inactive");
+        uint256 decimals = asset.decimals;
+        require(decimals <= 77, "decimals");
+        uint256 unit;
+        unchecked {
+            unit = 10 ** decimals;
+        }
+        value = amount * price / unit;
+        value = value * factorBps / 10_000;
+        isStale = stale;
+    }
+}
+
+contract SymbolicPinnedPackedFields is Test {
+    PackedQuoter internal quoter;
+
+    function setUp() public {
+        quoter = new PackedQuoter();
+        vm.setArbitraryStorage(address(quoter));
+    }
+
+    function _quote(uint256 amount) internal view returns (uint256 value, bool isStale) {
+        (address token,) = quoter.asset();
+        (address feed,) = quoter.terms();
+        vm.assume(token == address(0x1111) && feed == address(0x2222));
+        (bool ok, bytes memory data) =
+            address(quoter).staticcall(abi.encodeCall(quoter.quote, (amount)));
+        vm.assume(ok);
+        (value, isStale) = abi.decode(data, (uint256, bool));
+    }
+
+    function checkReportsStaleness(uint256 amount) external view {
+        (, bool isStale) = _quote(amount);
+        assert(isStale == quoter.stale());
+    }
+
+    function checkNeverStale(uint256 amount) external view {
+        (, bool isStale) = _quote(amount);
+        assert(!isStale);
+    }
+
+    function checkZeroAmountQuotesZero() external view {
+        (uint256 value,) = _quote(0);
+        assert(value == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicPinnedPackedFields"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let staleness = json_test_result(&output, "checkReportsStaleness(uint256)");
+    assert_eq!(staleness["symbolic"]["status"], "pass");
+
+    let never_stale = json_test_result(&output, "checkNeverStale(uint256)");
+    assert_eq!(never_stale["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(never_stale["symbolic"]["replay"]["status"], "confirmed");
+
+    let zero = json_test_result(&output, "checkZeroAmountQuotesZero()");
+    assert_eq!(zero["symbolic"]["status"], "pass");
+    assert_eq!(zero["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
 #[forgetest_init]
@@ -15331,6 +15694,115 @@ contract SymbolicFeeFromAccruedInterest {
     }
 }
 
+// A loop that strips trailing decimal zeros branches on `x / 10^k`, and the witnesses of a later
+// iteration are multiples of `10^k` next to the bound scaled by `10^k`. The single-variable
+// fallback finds them without SMT queries. Both loop forms prove that the exponent stays bounded,
+// and a bound that is one too tight fails at the deepest iteration, also when the bound scaled by
+// `10^k` overflows, and so does an exponent in the middle.
+#[forgetest_init]
+fn symbolic_solves_trailing_zeros_loop(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_solves_trailing_zeros_loop");
+
+    prj.add_test(
+        "SymbolicTrailingZeros.t.sol",
+        r#"
+contract SymbolicTrailingZeros {
+    function stripZeros(uint256 value, uint256 bits) internal pure returns (uint256 significand, uint256 exponent) {
+        significand = value;
+        while (significand > (1 << bits) - 1) {
+            require(significand % 10 == 0, "inexact");
+            significand /= 10;
+            exponent++;
+        }
+    }
+
+    function stripZerosShift(uint256 value) internal pure returns (uint256 significand, uint256 exponent) {
+        significand = value;
+        while (significand >> 16 != 0) {
+            require(significand % 10 == 0, "inexact");
+            significand /= 10;
+            exponent++;
+        }
+    }
+
+    // 2**128 < 65536 * 10**34, so at most 34 iterations run.
+    function checkExponentBound(uint128 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 16);
+        assert(exponent <= 34);
+    }
+
+    function checkExponentBoundShift(uint128 value) public pure {
+        (, uint256 exponent) = stripZerosShift(value);
+        assert(exponent <= 34);
+    }
+
+    // 2**256 < 2**128 * 10**39, so at most 39 iterations run.
+    function checkWideExponentBound(uint256 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 128);
+        assert(exponent <= 39);
+    }
+
+    // 6554 * 10**34 < 2**128 takes 34 iterations.
+    function checkExponentTooTight(uint128 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 16);
+        assert(exponent < 34);
+    }
+
+    function checkExponentSkipsMiddle(uint128 value) public pure {
+        (, uint256 exponent) = stripZerosShift(value);
+        assert(exponent != 20);
+    }
+
+    // (2**128 / 10 + 1) * 10**39 < 2**256 takes 39 iterations.
+    function checkWideExponentTooTight(uint256 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 128);
+        assert(exponent < 39);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicTrailingZeros"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkExponentBound(uint128)",
+            "checkExponentBoundShift(uint128)",
+            "checkWideExponentBound(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkExponentSkipsMiddle(uint128)",
+            "checkExponentTooTight(uint128)",
+            "checkWideExponentTooTight(uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // Liquity's `StabilityPool._computeRewardsPerUnitStaked` carries the rounding error
 // `numerator - perUnit * totalDeposits` with `perUnit = numerator / totalDeposits`. That error is
 // the remainder `numerator % totalDeposits`, so it stays below the deposits without the solver. A
@@ -15402,6 +15874,124 @@ contract SymbolicDivisionRemainderError {
             "checkCollErrorStrict(uint128,uint128,uint128)",
             "checkOtherDividend(uint128,uint128,uint128)",
             "checkOtherDivisor(uint128,uint128,uint128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
+// SushiSwap's `MasterChef.getMultiplier`, forked by PancakeSwap and others, pays `bonus` units per
+// block before `bonusEndBlock` and one after, so with a constant bonus such as 10 it never pays
+// less than one unit per block, without the solver: a span split at the bonus end is the whole
+// span, also without a bonus. A bonus below one fails, and so do parts that start, meet, or end
+// elsewhere and a split sum that wraps.
+#[forgetest_init]
+fn symbolic_proves_split_span(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_split_span");
+    prj.add_test(
+        "SymbolicSplitSpan.t.sol",
+        r#"
+contract SymbolicSplitSpan {
+    function getMultiplier(uint64 from, uint64 to, uint64 bonusEnd, uint256 bonus)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (to <= bonusEnd) return (uint256(to) - from) * bonus;
+        else if (from >= bonusEnd) return uint256(to) - from;
+        else return (uint256(bonusEnd) - from) * bonus + (uint256(to) - bonusEnd);
+    }
+
+    function checkMultiplier(uint64 from, uint64 to, uint64 bonusEnd) public pure {
+        require(from <= to);
+        assert(getMultiplier(from, to, bonusEnd, 10) >= uint256(to) - from);
+    }
+
+    function checkCheckedSplit(uint64 from, uint256 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) * 10 + (to - bonusEnd) >= to - from);
+    }
+
+    function checkWholeSpan(uint64 from, uint64 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkSymbolicBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
+        require(from <= to);
+        assert(getMultiplier(from, to, bonusEnd, bonus) >= uint256(to) - from);
+    }
+
+    function checkSplitBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) * bonus + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherStart(uint64 from, uint64 to, uint64 bonusEnd, uint64 start) public pure {
+        require(from <= start && start < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - start) * 10 + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherMiddle(uint64 from, uint64 to, uint64 bonusEnd, uint64 mid) public pure {
+        require(from < mid && mid < bonusEnd && bonusEnd < to);
+        assert((uint256(mid) - from) * 10 + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherEnd(uint64 from, uint64 to, uint64 bonusEnd, uint64 end) public pure {
+        require(from < bonusEnd && bonusEnd < end && end < to);
+        assert((uint256(bonusEnd) - from) * 10 + (uint256(end) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkWrappedSplit(uint64 from, uint256 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && to > type(uint256).max - type(uint64).max);
+        uint256 total;
+        unchecked {
+            total = (uint256(bonusEnd) - from) * 3 + (to - bonusEnd);
+        }
+        assert(total >= to - from);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSplitSpan"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkMultiplier(uint64,uint64,uint64)",
+            "checkCheckedSplit(uint64,uint256,uint64)",
+            "checkWholeSpan(uint64,uint64,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkSymbolicBonus(uint64,uint64,uint64,uint8)",
+            "checkSplitBonus(uint64,uint64,uint64,uint8)",
+            "checkOtherStart(uint64,uint64,uint64,uint64)",
+            "checkOtherMiddle(uint64,uint64,uint64,uint64)",
+            "checkOtherEnd(uint64,uint64,uint64,uint64)",
+            "checkWrappedSplit(uint64,uint256,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(

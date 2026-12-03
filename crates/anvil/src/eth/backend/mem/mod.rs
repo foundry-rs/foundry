@@ -9016,8 +9016,7 @@ where
             blob_gas_used,
         };
 
-        // Include timestamp in receipt to avoid extra block lookups (e.g., in Otterscan API)
-        let mut inner = FoundryTxReceipt::with_timestamp(receipt, block.header.timestamp());
+        let mut inner = FoundryTxReceipt::new(receipt);
         if let FoundryTxEnvelope::Celo(tx) = transaction.as_ref() {
             inner
                 .0
