@@ -12358,6 +12358,120 @@ contract SymbolicSignedPrice {
     }
 }
 
+// Morpho's AdaptiveCurveIrm scales its utilization error by a constant, `ADJUSTMENT_SPEED *
+// err`, so solc's checked signed product guard `sdiv(c * err, c) == err` has no `c == 0` case.
+// The error's signed range keeps the product from overflowing, so the speed stays within the
+// constant. Utilization above full breaks the bound, and a factor past `int256.max / c`
+// overflows. The quotient equals that factor, not another value, and not for a zero factor.
+#[forgetest_init]
+fn symbolic_proves_signed_constant_product(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_signed_constant_product");
+    prj.add_test(
+        "SymbolicSignedConstantProduct.t.sol",
+        r#"
+contract SymbolicSignedConstantProduct {
+    int256 constant WAD = 1e18;
+    int256 constant ADJUSTMENT_SPEED = 50 ether / int256(365 days);
+
+    function wMulToZero(int256 x, int256 y) internal pure returns (int256) {
+        return (x * y) / WAD;
+    }
+
+    function wDivToZero(int256 x, int256 y) internal pure returns (int256) {
+        return (x * WAD) / y;
+    }
+
+    function err(uint256 utilization) internal pure returns (int256) {
+        int256 target = 0.9 ether;
+        int256 errNormFactor = int256(utilization) > target ? WAD - target : target;
+        return wDivToZero(int256(utilization) - target, errNormFactor);
+    }
+
+    function checkSpeedWithinAdjustment(uint64 utilization) public pure {
+        require(utilization <= uint256(WAD));
+        int256 speed = wMulToZero(ADJUSTMENT_SPEED, err(utilization));
+        assert(speed >= -ADJUSTMENT_SPEED && speed <= ADJUSTMENT_SPEED);
+    }
+
+    function checkSpeedAboveFullUtilization(uint64 utilization) public pure {
+        require(utilization <= 2 * uint256(WAD));
+        int256 speed = wMulToZero(ADJUSTMENT_SPEED, err(utilization));
+        assert(speed >= -ADJUSTMENT_SPEED && speed <= ADJUSTMENT_SPEED);
+    }
+
+    function scaleDown(int256 y) external pure returns (int256) {
+        return -3e18 * y;
+    }
+
+    function checkNegativeScaleFits(int128 y) public view {
+        try this.scaleDown(y) {} catch { assert(false); }
+    }
+
+    function checkNegativeScaleOverflows(int256 y) public view {
+        require(y >= type(int256).max / 3e18);
+        try this.scaleDown(y) {} catch { assert(false); }
+    }
+
+    function checkScaledValueKeepsIdentity(int128 y) public pure {
+        assert((3 * int256(y)) / 3 != int256(y) + 1);
+    }
+
+    function checkZeroFactorBreaksIdentity(int8 x, int8 y) public pure {
+        bool exact;
+        assembly {
+            exact := eq(sdiv(mul(x, y), x), y)
+        }
+        assert(exact);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicSignedConstantProduct",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkSpeedWithinAdjustment(uint64)",
+            "checkNegativeScaleFits(int128)",
+            "checkScaledValueKeepsIdentity(int128)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature}, optimized={optimized}: {result}"
+            );
+        }
+        let result = json_test_result(&output, "checkSpeedWithinAdjustment(uint64)");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{result}");
+        for signature in [
+            "checkSpeedAboveFullUtilization(uint64)",
+            "checkNegativeScaleOverflows(int256)",
+            "checkZeroFactorBreaksIdentity(int8,int8)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature}, optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature}, optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // Synthetix and MasterChef reward accrual scale a staked balance by a per-token rate
 // `reward * 1e18 / supply`. With the balance at most the supply, `balance * rate` cannot overflow
 // and stays within `reward * 1e18`, so the earned amount `balance * rate / 1e18` stays within
