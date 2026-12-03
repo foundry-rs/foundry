@@ -1222,6 +1222,21 @@ mod tests {
         assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
     }
 
+    /// Among equally small quorums, local signing keeps address order instead of preferring
+    /// heavier owners, which are often hardware keys such as a Ledger that cannot sign a hash.
+    #[test]
+    fn select_owners_prefers_lower_owners() {
+        let owners = [(0x11, 1), (0x22, 2)]
+            .map(|(byte, weight)| ConfigurableAccountOwner {
+                owner: Address::repeat_byte(byte),
+                weight,
+            })
+            .to_vec();
+        let config =
+            ConfigurableAccountConfig { salt: B256::ZERO, version: 1, threshold: 1, owners };
+        assert_eq!(select_owners(&config, |_| true).unwrap(), [Address::repeat_byte(0x11)]);
+    }
+
     /// Assembly keeps the fewest supplied approvals that the node accepts, even when all of them
     /// together exceed the eight-signature limit.
     #[test]

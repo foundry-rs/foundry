@@ -332,8 +332,6 @@ pub struct NodeConfig {
     pub compute_units_per_second: u64,
     /// The ipc path
     pub ipc_path: Option<Option<String>>,
-    /// Enable transaction/call steps tracing for debug calls returning geth-style traces
-    pub enable_steps_tracing: bool,
     /// Enable printing of `console.log` invocations.
     pub print_logs: bool,
     /// Enable printing of traces.
@@ -692,7 +690,6 @@ impl Default for NodeConfig {
             disable_min_priority_fee: false,
             blob_excess_gas_and_price: None,
             enable_tracing: true,
-            enable_steps_tracing: false,
             print_logs: true,
             print_traces: false,
             enable_auto_impersonate: false,
@@ -1281,13 +1278,6 @@ impl NodeConfig {
         self
     }
 
-    /// Sets whether to enable steps tracing
-    #[must_use]
-    pub const fn with_steps_tracing(mut self, enable_steps_tracing: bool) -> Self {
-        self.enable_steps_tracing = enable_steps_tracing;
-        self
-    }
-
     /// Sets whether to print `console.log` invocations to stdout.
     #[must_use]
     pub const fn with_print_logs(mut self, print_logs: bool) -> Self {
@@ -1664,7 +1654,6 @@ impl NodeConfig {
             genesis,
             fees,
             Arc::new(RwLock::new(fork)),
-            self.enable_steps_tracing,
             self.print_logs,
             self.print_traces,
             Arc::new(decoder_builder.build()),

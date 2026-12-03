@@ -731,6 +731,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                         nonce,
                         &result,
                         traces,
+                        self.evm.version().chain_id,
                     );
                     included.push(pool_tx.clone());
                     tx_info.push(info);
@@ -761,6 +762,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 }
 
 /// Builds the stored execution info of an included transaction.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn transaction_info(
     transaction_hash: B256,
     transaction_index: u64,
@@ -769,6 +771,7 @@ pub(crate) fn transaction_info(
     nonce: u64,
     result: &ExecResult,
     traces: Vec<evm2_inspectors::tracing::types::CallTraceNode>,
+    chain_id: u64,
 ) -> TransactionInfo {
     let contract_address = transaction.to().is_none().then(|| sender.create(nonce));
     TransactionInfo {
@@ -782,6 +785,7 @@ pub(crate) fn transaction_info(
         out: (!result.stop.is_halt()).then(|| result.output.clone()),
         nonce,
         gas_used: result.ext.charged_gas,
+        chain_id: Some(chain_id),
     }
 }
 

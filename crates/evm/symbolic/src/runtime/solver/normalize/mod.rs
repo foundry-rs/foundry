@@ -1238,6 +1238,22 @@ impl ConstraintContext {
                         return Some(false);
                     }
                 }
+                // Solc's checked signed `c * y` guard `sdiv(c * y, c) == y` holds without its
+                // `c == 0` disjunct once the signed range of `c` excludes zero, as for Morpho's
+                // `ADJUSTMENT_SPEED.wMulToZero(err)` with a constant left factor.
+                if *op == SymCmpOp::Eq
+                    && [(left, right), (right, left)].into_iter().any(|(quotient, expected)| {
+                        self.exact_signed_quotient_divisor(quotient, expected).is_some_and(
+                            |divisor| {
+                                self.signed_interval(divisor).is_some_and(|interval| {
+                                    interval.min > I256::ZERO || interval.max < I256::ZERO
+                                })
+                            },
+                        )
+                    })
+                {
+                    return Some(true);
+                }
                 let left = self.interval(left)?;
                 let right = self.interval(right)?;
                 if *op == SymCmpOp::Eq {
@@ -2941,24 +2957,37 @@ impl ConstraintContext {
             }
             _ => (quotient, None),
         };
+        self.exact_signed_quotient_divisor(quotient, expected).is_some_and(|divisor| {
+            self.signed_zero_check(zero_condition, divisor)
+                && branch_condition
+                    .is_none_or(|condition| self.signed_zero_check(condition, divisor))
+        })
+    }
+
+    /// Returns `x` when `quotient` is `sdiv(x * y, x)` with `y` equal to `expected` and the signed
+    /// ranges of `x` and `y` rule out overflow, so the quotient is `y` whenever `x` is nonzero.
+    fn exact_signed_quotient_divisor<'a>(
+        &self,
+        quotient: &'a SymExpr,
+        expected: &SymExpr,
+    ) -> Option<&'a SymExpr> {
         let SymExprKind::BinOp(SymBinOp::SDiv, product, divisor) = quotient.kind() else {
-            return false;
+            return None;
         };
-        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = product.kind() else { return false };
+        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = product.kind() else { return None };
         let other = if a == divisor {
             b
         } else if b == divisor {
             a
         } else {
-            return false;
+            return None;
         };
-        other == expected
-            && self.signed_zero_check(zero_condition, divisor)
-            && branch_condition.is_none_or(|condition| self.signed_zero_check(condition, divisor))
+        (other == expected
             && self
                 .signed_interval(divisor)
                 .zip(self.signed_interval(other))
-                .is_some_and(|(x, y)| x.checked_mul(y).is_some())
+                .is_some_and(|(x, y)| x.checked_mul(y).is_some()))
+        .then_some(divisor)
     }
 
     /// Checks a zero predicate against a divisor, also when the divisor is a sign extension
