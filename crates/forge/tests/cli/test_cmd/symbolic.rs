@@ -9531,7 +9531,8 @@ contract SymbolicTwapCeiling {
 // it. The final addition is unchecked because intervals do not yet bound the optimized overflow
 // guard on `duration + MAX`. A descending range fails, and so do rounding with the whole duration
 // added, which reaches `e + 1` once both amounts are equal, adding one less than another value,
-// and subtracting two from a duration of one, which wraps.
+// and subtracting two from a duration of one, which wraps. An unrounded weighted sum whose first
+// product is one less than the whole still stays at most the bound.
 #[forgetest_init]
 fn symbolic_proves_weighted_average_bound(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_weighted_average_bound");
@@ -9974,6 +9975,18 @@ contract SymbolicWeightedAverage {
         require(start <= nowTs && nowTs < end && s <= e);
         assert(locate(s, e, start, end, nowTs, uint256(end) - start) <= e);
     }
+
+    function checkWeightedProductBelowWhole(uint64 p, uint64 u, uint64 v, uint256 q, uint256 cap)
+        public
+        pure
+    {
+        uint256 product = uint256(p) * u;
+        uint256 k = product + 1;
+        require(uint256(u) + v <= k && p <= cap && q <= cap);
+        unchecked {
+            assert((product + q * v) / k <= cap);
+        }
+    }
 }
 "#,
     );
@@ -10006,6 +10019,7 @@ contract SymbolicWeightedAverage {
             "checkBoundIntoRange(uint256,uint128,uint128)",
             "checkRemainderWithinSpan(uint256,uint128)",
             "checkRoundUp(uint128,uint128,uint64,uint64,uint64)",
+            "checkWeightedProductBelowWhole(uint64,uint64,uint64,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
