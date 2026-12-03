@@ -1655,7 +1655,7 @@ note[unused-import]: unused import
 #[forgetest]
 fn can_lint_only_built_files(prj: _, cmd: _) {
     prj.add_source("CounterAWithLints", COUNTER_A);
-    prj.add_source("CounterBWithLints", COUNTER_B);
+    prj.add_source("counters/CounterBWithLints", COUNTER_B);
 
     prj.update_config(|config| {
         config.lint.severity = vec![LintSeverity::Info];
@@ -1669,9 +1669,8 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 ...
 "#]]);
 
-    // Only contract CounterBWithLints that we build should be linted.
-    let args = ["build", "src/CounterBWithLints.sol"];
-    cmd.forge_fuse().args(args).assert_success().stderr_eq(str![[r#"
+    // Selecting the file or its parent directory should report only CounterB.
+    let expected = str![[r#"
 note[mixed-case-variable]: mutable variable name is not `mixedCase`
   [FILE]:6:20
   │
@@ -1680,8 +1679,21 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
   │
   ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
 
+Error: post-build lint step failed
 
-"#]]);
+Context:
+- aborting due to 1 linter note(s)
+
+"#]];
+    for target in ["src/counters", "src/counters/CounterBWithLints.sol"] {
+        cmd.forge_fuse()
+            .current_dir(prj.root().parent().unwrap())
+            .args(["build", "--root"])
+            .arg(prj.root())
+            .args(["-D", "notes", target])
+            .assert_failure()
+            .stderr_eq(expected.clone());
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/11392>

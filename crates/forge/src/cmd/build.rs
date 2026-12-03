@@ -8,7 +8,7 @@ use forge_lint::{
 };
 use foundry_cli::{
     opts::{BuildOpts, configure_pcx_from_solc, get_solar_sources_from_compile_output},
-    utils::{Git, LoadConfig, cache_local_signatures},
+    utils::{FoundryPathExt, Git, LoadConfig, cache_local_signatures},
 };
 use foundry_common::{
     compile::{ContractSizeLimits, ProjectCompiler},
@@ -124,7 +124,7 @@ impl BuildArgs {
         let mut output = ProjectCompiler::new()
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
-            .files(files)
+            .files(files.iter().cloned())
             .selected_paths(selected_paths)
             .dynamic_test_linking(config.dynamic_test_linking)
             .print_compiler_settings(shell::verbosity() >= 2)
@@ -149,7 +149,7 @@ impl BuildArgs {
         if !self.no_lint
             && config.lint.lint_on_build
             && !output.output().errors.iter().any(|e| e.is_error())
-            && let Err(err) = self.lint(&project, &config, self.paths.as_deref(), &mut output)
+            && let Err(err) = self.lint(&project, &config, files, &mut output)
         {
             if err.downcast_ref::<DeniedLintDiagnostics>().is_none() {
                 emit_lint_failure_notice();
@@ -164,7 +164,7 @@ impl BuildArgs {
         &self,
         project: &Project,
         config: &Config,
-        files: Option<&[PathBuf]>,
+        files: Vec<PathBuf>,
         output: &mut ProjectCompileOutput,
     ) -> Result<()> {
         let format_json = shell::is_json();
@@ -199,17 +199,19 @@ impl BuildArgs {
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
-            let input_files = config
-                .project_paths::<SolcLanguage>()
-                .input_files_iter()
-                .filter(|p| {
-                    // Lint only specified build files, if any.
-                    if let Some(files) = files {
-                        return files.iter().any(|file| &curr_dir.join(file) == p);
-                    }
-                    skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir)
-                })
-                .collect::<Vec<_>>();
+            let input_files = if self.paths.is_some() {
+                files
+                    .into_iter()
+                    .filter(|p| p.is_sol() || p.is_yul())
+                    .map(|p| curr_dir.join(p))
+                    .collect::<Vec<_>>()
+            } else {
+                config
+                    .project_paths::<SolcLanguage>()
+                    .input_files_iter()
+                    .filter(|p| skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir))
+                    .collect()
+            };
 
             let solar_sources =
                 get_solar_sources_from_compile_output(config, output, Some(&input_files), None)?;
