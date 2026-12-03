@@ -209,10 +209,9 @@ impl BuildArgs {
             let input_files = if self.paths.is_some() {
                 let mut files = files
                     .into_iter()
-                    .filter(|p| p.is_sol())
+                    .filter(|p| p.is_sol() && skip.is_match(p))
                     .map(|p| lint_target_path(curr_dir.join(p), project.root()))
                     .collect::<Result<Vec<_>>>()?;
-                files.retain(|p| skip.is_match(p));
                 // An empty target list would load the entire compilation graph.
                 if files.is_empty() {
                     return Ok(());

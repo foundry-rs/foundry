@@ -1704,6 +1704,11 @@ Context:
         .args(["build", "src", "-D", "notes", "--skip", "CounterAWithLints"])
         .assert_failure()
         .stderr_eq(expected);
+    cmd.forge_fuse()
+        .current_dir(&prj.paths().sources)
+        .args(["build", "--root", "..", "counters", "-D", "notes", "--skip", "counters/**"])
+        .assert_success()
+        .stderr_eq("");
     cmd.forge_fuse().arg("build").arg(yul).assert_success().stderr_eq("");
 }
 
