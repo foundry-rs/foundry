@@ -285,6 +285,9 @@ dynamic calldata length settings, and `symbolic.invariant_depth`.
 `Incomplete` can occur when exploration reaches a configured bound, the solver
 times out or returns `unknown`, a test uses unsupported EVM or cheatcode
 semantics, a backend error occurs, or a solver model does not replay concretely.
+Once the solver leaves a branch undecided, the test can only fail or end
+incomplete, so the rest of its search for counterexamples, including other
+queries of that branch check, is bounded by one more `symbolic.timeout`.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
@@ -737,7 +740,8 @@ solver = "z3"
 # `solver_command` is set. Entries with spaces/quotes/backslashes are parsed as
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
-# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase.
+# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase and
+# the rest of a test after a query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 10000

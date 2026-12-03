@@ -138,6 +138,12 @@ impl SolverCommand {
 pub(crate) struct SmtLibSubprocessSolver {
     commands: Result<Vec<SolverCommand>, SolverConfigError>,
     timeout: Option<u32>,
+    /// When the current run times out. Queries then stop, and the time left caps each one.
+    deadline: Option<Instant>,
+    /// One timeout after the first query of the current call that the solver left undecided.
+    /// Queries of the same call, such as for other constraint groups or refinement rounds, then
+    /// share that time, and past it the call is undecided as well.
+    unknown_deadline: Option<Instant>,
     max_queries: usize,
     queries: usize,
     dump_smt: bool,
@@ -168,6 +174,8 @@ impl SmtLibSubprocessSolver {
         Self {
             commands: solver_commands_for_config(config),
             timeout: config.timeout,
+            deadline: None,
+            unknown_deadline: None,
             max_queries: config.max_solver_queries as usize,
             queries: 0,
             dump_smt: config.dump_smt,
@@ -221,6 +229,17 @@ impl SmtLibSubprocessSolver {
         self.sat_cache.clear();
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
+    }
+
+    /// Sets when the current run times out, or `None` for no wall-clock limit.
+    pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Returns when the time that the last call left to queries after one the solver left
+    /// undecided ends, if it had such a query.
+    pub(crate) const fn unknown_deadline(&self) -> Option<Instant> {
+        self.unknown_deadline
     }
 
     /// Verifies that a configured solver can be invoked before exploration starts.
@@ -297,6 +316,7 @@ impl SmtLibSubprocessSolver {
         operation: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let previous = std::mem::replace(&mut self.replayable_storage, replayable_storage.clone());
+        self.unknown_deadline = None;
         let result = operation(self);
         self.replayable_storage = previous;
         result
@@ -971,6 +991,7 @@ impl SmtLibSubprocessSolver {
         model: bool,
         validation_constraints: Option<&[SymBoolExpr]>,
     ) -> Result<String, SymbolicError> {
+        let timeout = self.query_timeout()?;
         self.smt_queries += 1;
         let build_started = Instant::now();
         let mut vars = SymbolicVars::default();
@@ -986,7 +1007,7 @@ impl SmtLibSubprocessSolver {
         let mut smt = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
         smt.push_str("(set-logic QF_BV)\n");
         if commands.iter().all(|command| command.smt_timeout)
-            && let Some(timeout) = self.timeout.filter(|timeout| *timeout > 0)
+            && let Some(timeout) = timeout.filter(|timeout| *timeout > 0)
         {
             let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
         }
@@ -1014,10 +1035,10 @@ impl SmtLibSubprocessSolver {
             && command.program == "z3"
             && command.args == ["-in", "-smt2"]
         {
-            let output = self.query_z3(command, &smt).into_result();
+            let output = self.query_z3(command, &smt, timeout).into_result();
             SolverCommandRun { output, summaries: Vec::new() }
         } else {
-            run_solver_commands(cx, &commands, &smt, self.timeout, validation_constraints)
+            run_solver_commands(cx, &commands, &smt, timeout, validation_constraints)
         };
         let query_time = started.elapsed();
         self.solver_time += query_time;
@@ -1030,10 +1051,25 @@ impl SmtLibSubprocessSolver {
                 format_solver_portfolio_summaries(&result.summaries)
             );
         }
+        let unknown = match &result.output {
+            Ok(output) => output.lines().next().is_some_and(|line| line.trim() == "unknown"),
+            Err(err) => matches!(err, SymbolicError::SolverUnknown),
+        };
+        if unknown && self.unknown_deadline.is_none() {
+            self.unknown_deadline = self
+                .timeout
+                .filter(|timeout| *timeout > 0)
+                .map(|timeout| Instant::now() + Duration::from_secs(timeout.into()));
+        }
         result.output
     }
 
-    fn query_z3(&mut self, command: &SolverCommand, smt: &str) -> SolverProcessOutcome {
+    fn query_z3(
+        &mut self,
+        command: &SolverCommand,
+        smt: &str,
+        timeout: Option<u32>,
+    ) -> SolverProcessOutcome {
         let mut session = match self.z3_session.take() {
             Some(session) => session,
             None => match Z3Session::spawn(command) {
@@ -1041,7 +1077,7 @@ impl SmtLibSubprocessSolver {
                 Err(err) => return SolverProcessOutcome::Error(err),
             },
         };
-        let outcome = session.query(command, smt, self.timeout);
+        let outcome = session.query(command, smt, timeout);
         match outcome {
             output @ SolverProcessOutcome::Output(_) => {
                 self.z3_session = Some(session);
@@ -1049,10 +1085,33 @@ impl SmtLibSubprocessSolver {
             }
             SolverProcessOutcome::Error(_) => {
                 drop(session);
-                run_solver_process(command, smt, self.timeout, &AtomicBool::new(false))
+                run_solver_process(command, smt, timeout, &AtomicBool::new(false))
             }
             other => other,
         }
+    }
+
+    /// Returns the timeout in seconds for the next query: the configured one, capped by the time
+    /// left before the run's deadline and the current call's unknown deadline. Past the run's
+    /// deadline, the run has timed out. Past the unknown deadline, the query is undecided without
+    /// asking the solver, so callers that would otherwise go on querying, such as one per
+    /// constraint group, stop.
+    fn query_timeout(&self) -> Result<Option<u32>, SymbolicError> {
+        let now = Instant::now();
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(SymbolicError::Timeout(self.timeout.unwrap_or_default()));
+        }
+        if self.unknown_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(SymbolicError::SolverUnknown);
+        }
+        let Some(deadline) = self.deadline.into_iter().chain(self.unknown_deadline).min() else {
+            return Ok(self.timeout);
+        };
+        let left = deadline.saturating_duration_since(now);
+        let left = u32::try_from(left.as_secs().saturating_add(1)).unwrap_or(u32::MAX);
+        Ok(Some(
+            self.timeout.filter(|timeout| *timeout > 0).map_or(left, |timeout| timeout.min(left)),
+        ))
     }
 }
 

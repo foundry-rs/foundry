@@ -188,7 +188,9 @@ pub struct SymbolicConfig {
     ///
     /// It bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless
     /// tests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test
-    /// before it falls back to fuzzing. A timeout makes the result incomplete. `0` removes these
+    /// before it falls back to fuzzing. Once the solver leaves a branch of a stateless test
+    /// undecided, which makes the test incomplete, it also bounds the rest of that test, starting
+    /// from the first undecided query. A timeout makes the result incomplete. `0` removes these
     /// limits, except for `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.

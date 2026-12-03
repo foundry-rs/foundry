@@ -9646,6 +9646,73 @@ contract SymbolicFallbackLargeMiss {
     }
 }
 
+// A query the solver leaves undecided makes the test incomplete, so the rest of its search for
+// counterexamples gets one more timeout. The solver answers `unknown` after a second to each of
+// the 24 branch checks, which without that bound would take 24 seconds.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_search_after_solver_unknown(prj: _, cmd: _) {
+    let solver = prj.root().join("slow-unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+sleep 1
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+        config.symbolic.timeout = Some(2);
+    });
+    prj.add_test(
+        "SymbolicUnknownBudget.t.sol",
+        r#"
+contract SymbolicUnknownBudget {
+    function checkHashBits(uint256 x) public pure {
+        uint256 h = uint256(keccak256(abi.encode(x)));
+        uint256 found;
+        for (uint256 i; i < 24; ++i) {
+            if ((h >> i) & 1 == 1) {
+                found += 1;
+            }
+        }
+        assert(found < 25);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicUnknownBudget"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "search after unknown exceeded its budget: {elapsed:?}"
+    );
+    let result = json_test_result(&output, "checkHashBits(uint256)");
+    assert_eq!(
+        result["reason"],
+        "incomplete symbolic execution (Timeout): symbolic execution timeout exceeded (2s)",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+}
+
 // The local witness search finds no factor pair for the nested product branch, which repeats on
 // every caller path. Remembering that miss only skips the search: the branch still reaches the
 // solver, which finds the pair, so the remembered miss never turns into a pass.
