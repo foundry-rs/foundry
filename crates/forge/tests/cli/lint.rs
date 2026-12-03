@@ -1669,10 +1669,7 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 ...
 "#]]);
 
-    prj.update_config(|config| config.lint.ignore = vec!["src/**".into()]);
-    cmd.forge_fuse().args(["build", "-D", "notes"]).assert_success().stderr_eq("");
-
-    // Selecting the file or its parent directory overrides lint.ignore and reports only CounterB.
+    // Selecting the file or its parent directory reports only CounterB.
     let expected = str![[r#"
 note[mixed-case-variable]: mutable variable name is not `mixedCase`
   [FILE]:6:20
@@ -1688,6 +1685,15 @@ Context:
 - aborting due to 1 linter note(s)
 
 "#]];
+    prj.update_config(|config| config.lint.ignore = vec!["src/**".into()]);
+    cmd.forge_fuse().args(["build", "-D", "notes"]).assert_success().stderr_eq("");
+    cmd.forge_fuse().args(["build", "src", "-D", "notes"]).assert_success().stderr_eq("");
+    cmd.forge_fuse()
+        .args(["build", "src", "src/counters/CounterBWithLints.sol", "-D", "notes"])
+        .assert_failure()
+        .stderr_eq(expected.clone());
+
+    prj.update_config(|config| config.lint.ignore.clear());
     let yul = prj.create_file("src/counters/Y.yul", r#"object "Y" { code { sstore(0, 1) } }"#);
     let outside = prj.root().parent().unwrap();
     for (cwd, target) in [
@@ -2711,6 +2717,34 @@ fn lint_resolves_nested_library_absolute_imports(prj: _, cmd: _) {
     cmd.forge_fuse().arg("lint").assert_success();
     // Lint diagnostics during `forge test` don't fail the run, so check none were printed.
     cmd.forge_fuse().arg("test").assert_success().stderr_eq(str![[""]]);
+}
+
+#[cfg(unix)]
+#[forgetest]
+fn build_lints_symlink_with_relative_import(prj: _, cmd: _) {
+    let entry = prj.create_file(
+        "hidden/Entry.sol",
+        r#"pragma solidity ^0.8.0;
+import {Dep} from "./Dep.sol";
+contract Entry is Dep {
+    uint256 public Bad_Name;
+}"#,
+    );
+    prj.create_file("examples/Dep.sol", "pragma solidity ^0.8.0; contract Dep {}");
+    std::os::unix::fs::symlink(entry, prj.root().join("examples/Entry.sol")).unwrap();
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    cmd.args(["build", "examples"]).assert_success().stderr_eq(str![[r#"
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:4:20
+  │
+4 │     uint256 public Bad_Name;
+  │                    ━━━━━━━━ help: consider using: `badName`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+
+"#]]);
 }
 
 // Symlinked sources are loaded under their canonical path and must still be linted.

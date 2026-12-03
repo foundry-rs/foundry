@@ -59,7 +59,7 @@ foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 pub struct BuildArgs {
     /// Build source files from specified paths.
     ///
-    /// Explicit files and directories override `lint.ignore` for post-build linting.
+    /// Only explicitly named files override `lint.ignore` for post-build linting.
     #[serde(skip)]
     pub paths: Option<Vec<PathBuf>>,
 
@@ -133,7 +133,7 @@ impl BuildArgs {
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
             .files(files.iter().cloned())
-            .selected_paths(selected_paths)
+            .selected_paths(selected_paths.iter().cloned())
             .dynamic_test_linking(config.dynamic_test_linking)
             .print_compiler_settings(shell::verbosity() >= 2)
             .print_names(self.names)
@@ -157,7 +157,8 @@ impl BuildArgs {
         if !self.no_lint
             && config.lint.lint_on_build
             && !output.output().errors.iter().any(|e| e.is_error())
-            && let Err(err) = self.lint(&project, &config, files, &lint_dirs, &mut output)
+            && let Err(err) =
+                Self::lint(&project, &config, files, &selected_paths, &lint_dirs, &mut output)
         {
             if err.downcast_ref::<DeniedLintDiagnostics>().is_none() {
                 emit_lint_failure_notice();
@@ -169,10 +170,10 @@ impl BuildArgs {
     }
 
     fn lint(
-        &self,
         project: &Project,
         config: &Config,
         files: Vec<PathBuf>,
+        selected_paths: &[PathBuf],
         lint_dirs: &[PathBuf; 2],
         output: &mut ProjectCompileOutput,
     ) -> Result<()> {
@@ -208,21 +209,28 @@ impl BuildArgs {
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
-            let input_files = if self.paths.is_some() {
-                let mut files = files
-                    .into_iter()
-                    .filter(|p| p.is_sol() && skip.is_match(p))
-                    .map(|p| lint_target_path(curr_dir.join(p), project.root()))
-                    .collect::<Result<Vec<_>>>()?;
+            let input_files = if !selected_paths.is_empty() {
+                let mut targets = Vec::new();
+                for file in files.into_iter().filter(|p| p.is_sol() && skip.is_match(p)) {
+                    let path = lint_target_path(curr_dir.join(&file), project.root())?;
+                    if !ignored.is_empty()
+                        && !selected_paths.contains(&file)
+                        && (is_ignored_path(&path, &ignored, &curr_dir)
+                            || is_ignored_path(&canonicalize_path(&path)?, &ignored, &curr_dir))
+                    {
+                        continue;
+                    }
+                    targets.push(path);
+                }
                 // An empty target list would load the entire compilation graph.
-                if files.is_empty() {
+                if targets.is_empty() {
                     return Ok(());
                 }
                 // Match the linter's canonical test/script directories, keeping aliases below them.
                 for (dir, canonical) in lint_dirs.iter().zip([&config.test, &config.script]) {
                     if dir != canonical && dir.is_dir() {
                         let dir = lint_target_path(dir.clone(), project.root())?;
-                        for file in &mut files {
+                        for file in &mut targets {
                             if let Some(prefix) = file.ancestors().find(|p| {
                                 *p == dir
                                     || (p.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
@@ -233,7 +241,7 @@ impl BuildArgs {
                         }
                     }
                 }
-                files
+                targets
             } else {
                 config
                     .project_paths::<SolcLanguage>()

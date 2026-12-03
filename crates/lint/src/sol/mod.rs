@@ -344,10 +344,12 @@ impl<'a> Linter for SolidityLinter<'a> {
             let mut seen_sources = HashMap::<_, usize>::new();
             for path in input {
                 let path = self.path_config.root.join(path);
-                // Sources are loaded under canonical paths, so resolve symlinks for the lookup
-                // but keep the given path for lint policy.
-                let canonical = canonicalize_path(&path).unwrap_or_else(|_| path.clone());
-                let Some((_, source)) = gcx.get_ast_source(&canonical) else {
+                // Builds preserve source names for relative imports. Standalone lint can load
+                // the same source under its canonical path.
+                let source = gcx
+                    .get_ast_source(&path)
+                    .or_else(|| gcx.get_ast_source(canonicalize_path(&path).ok()?));
+                let Some((_, source)) = source else {
                     // Issue a warning rather than panicking when some input files use old
                     // Solidity versions that Solar does not support.
                     _ = sh_warn!("AST source not found for {}", path.display());
@@ -376,7 +378,7 @@ impl<'a> Linter for SolidityLinter<'a> {
                     inline: Arc::new(parse_inline_config(gcx.sess, &comments, ast)),
                     active,
                 });
-                targets.push(canonical);
+                targets.push(source.file.name.as_real().expect("looked up by path").to_path_buf());
             }
             sources.sort_unstable_by_key(|source| source.file.start_pos);
             suite.run_active = Some(Arc::new(

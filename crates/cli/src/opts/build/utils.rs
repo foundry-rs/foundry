@@ -178,9 +178,9 @@ pub fn get_solar_sources_from_compile_output(
         && !targets.is_empty()
     {
         let mut source_paths = HashSet::new();
-        for path in targets.iter().filter_map(|path| {
-            is_solidity_file(path).then(|| canonicalize_path(path).ok()).flatten()
-        }) {
+        // Keep the source name used for relative imports, including symlinks.
+        for path in targets.iter().filter(|path| is_solidity_file(path) && path.is_file()) {
+            let path = std::path::absolute(path)?;
             if source_paths.insert(path.clone()) {
                 // `imports` already includes transitive dependencies.
                 source_paths.extend(
@@ -210,9 +210,9 @@ pub fn get_solar_sources_from_compile_output(
     let (version, sources) = {
         let (mut max_version, mut sources) = (MIN_SOLIDITY_VERSION, Sources::new());
         for (id, _) in output.artifact_ids() {
-            if let Ok(path) = canonicalize_path(&id.source)
-                && source_paths.remove(&path)
-            {
+            if let Some(path) = source_paths.take(&id.source).or_else(|| {
+                canonicalize_path(&id.source).ok().and_then(|path| source_paths.take(&path))
+            }) {
                 if id.version < MIN_SOLIDITY_VERSION {
                     continue;
                 } else if max_version < id.version {
