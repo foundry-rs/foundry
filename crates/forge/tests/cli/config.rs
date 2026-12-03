@@ -3405,21 +3405,25 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
     }
     #[cfg(target_os = "macos")]
     {
-        // Snapshot writes can succeed even when new subdirectories cannot be listed.
-        let dropbox = dir.join("dropbox");
-        fs::create_dir(&dropbox).unwrap();
-        assert!(
-            std::process::Command::new("chmod")
-                .args(["+a", "everyone deny list,directory_inherit,only_inherit"])
-                .arg(&dropbox)
-                .status()
-                .unwrap()
-                .success()
-        );
-        prj.add_test("Snapshot.t.sol", &source.replace("Shared", "dropbox/Shared"));
-        cmd.forge_fuse().arg("test").assert_success();
-        assert_eq!(fs::read_to_string(dropbox.join("Shared.json")).unwrap(), baseline);
-        assert_eq!(fs::read_dir(&dropbox).unwrap().count(), 1);
+        // Flat snapshot writes can succeed even when an inherited ACL restricts probe directories.
+        for permission in ["list", "add_file"] {
+            let dropbox = dir.join(permission);
+            fs::create_dir(&dropbox).unwrap();
+            let acl = format!("everyone deny {permission},directory_inherit,only_inherit");
+            assert!(
+                std::process::Command::new("chmod")
+                    .args(["+a", &acl])
+                    .arg(&dropbox)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let group = format!("{permission}/Shared");
+            prj.add_test("Snapshot.t.sol", &source.replace("Shared", &group));
+            cmd.forge_fuse().arg("test").assert_success();
+            assert_eq!(fs::read_to_string(dropbox.join("Shared.json")).unwrap(), baseline);
+            assert_eq!(fs::read_dir(&dropbox).unwrap().count(), 1);
+        }
 
         // Leave enough room for the snapshot itself at PATH_MAX, including its terminator.
         let mut parent = dir.to_path_buf();

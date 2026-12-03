@@ -24,6 +24,9 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
 };
 
+#[cfg(target_os = "macos")]
+use rustix::fs::{Access, CWD, accessat};
+
 type Snapshots = BTreeMap<String, String>;
 pub(super) type GasSnapshots = BTreeMap<String, Snapshots>;
 type SnapshotDestinations = BTreeMap<String, (FileId, bool)>;
@@ -344,7 +347,7 @@ impl SnapshotProbe {
             }
         };
         #[cfg(target_os = "macos")]
-        let (created_directory, probe) = (probe.is_ok(), probe.and_then(Self::readable_directory));
+        let (created_directory, probe) = (probe.is_ok(), probe.and_then(Self::usable_directory));
         match probe {
             Ok(probe) => Ok(Self::Directory(probe)),
             Err(err)
@@ -360,7 +363,7 @@ impl SnapshotProbe {
                     for parent in dir.ancestors().skip(1).chain([temp.as_path()]) {
                         if std::fs::metadata(parent).is_ok_and(|metadata| metadata.dev() == device)
                             && let Ok(probe) =
-                                TempDir::new_in(parent).and_then(Self::readable_directory)
+                                TempDir::new_in(parent).and_then(Self::usable_directory)
                         {
                             return Ok(Self::Directory(probe));
                         }
@@ -373,11 +376,14 @@ impl SnapshotProbe {
     }
 
     #[cfg(target_os = "macos")]
-    fn readable_directory(probe: TempDir) -> std::io::Result<TempDir> {
-        if let Err(err) = File::open(probe.path()) {
-            // An inherited ACL can deny listing. Remove the empty directory without traversing it.
+    fn usable_directory(probe: TempDir) -> std::io::Result<TempDir> {
+        // Darwin's _READ_OK, _WRITE_OK and _EXECUTE_OK (sys/unistd.h) check listing, adding a
+        // file and searching a directory. POSIX W_OK would also require adding subdirectories.
+        const MARKER_ACCESS: Access = Access::from_bits_retain((1 << 9) | (1 << 10) | (1 << 11));
+        if let Err(err) = accessat(CWD, probe.path(), MARKER_ACCESS, AtFlags::EACCESS) {
+            // Remove the empty directory even if its inherited ACL denies listing it.
             std::fs::remove_dir(probe.keep())?;
-            return Err(err);
+            return Err(err.into());
         }
         Ok(probe)
     }
