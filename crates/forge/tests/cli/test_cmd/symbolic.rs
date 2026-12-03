@@ -9210,6 +9210,9 @@ ROUNDED_UP_UPDATES        assert(x < 2 ** 128);
     }
 }
 
+// Balancer's `divUp(b, b + a)` stays at most ONE while the sum cannot wrap, but not over a wrapping
+// sum or with a larger dividend.
+//
 // A fee rounded up adds less than one divisor, so it stays at most the amount once the rate is at
 // most the divisor: `(x * y + d - 1) / d <= x`. Balancer's `mulUp` rounds up as
 // `(x * y - 1) / d + 1` for a nonzero product, branching on zero or selecting it away, and stays at
@@ -9240,6 +9243,14 @@ library FixedPoint {
             result := mul(iszero(iszero(product)), add(div(sub(product, 1), ONE), 1))
         }
     }
+
+    function divUp(uint256 a, uint256 b) internal pure returns (uint256) {
+        require(b != 0);
+        if (a == 0) return 0;
+        uint256 aInflated = a * ONE;
+        require(aInflated / a == ONE);
+        return ((aInflated - 1) / b) + 1;
+    }
 }
 
 contract SymbolicRoundedUpFee {
@@ -9251,6 +9262,26 @@ contract SymbolicRoundedUpFee {
     function checkBranchlessMulUpBelowAmount(uint256 amount, uint256 fee) public pure {
         require(fee <= 1e18);
         assert(FixedPoint.mulUpBranchless(amount, fee) <= amount);
+    }
+
+    function checkDivUpBaseBelowOne(uint256 balanceIn, uint256 amountIn) public pure {
+        assert(FixedPoint.divUp(balanceIn, balanceIn + amountIn) <= 1e18);
+    }
+
+    function checkNarrowDivUpBaseBelowOne(uint128 balanceIn, uint128 amountIn) public pure {
+        assert(FixedPoint.divUp(balanceIn, uint256(amountIn) + balanceIn) <= 1e18);
+    }
+
+    function checkDivUpWrappingSum(uint256 balanceIn, uint256 amountIn) public pure {
+        uint256 total;
+        unchecked {
+            total = balanceIn + amountIn;
+        }
+        assert(FixedPoint.divUp(balanceIn, total) <= 1e18);
+    }
+
+    function checkDivUpOtherDividend(uint256 balanceIn, uint256 amountIn) public pure {
+        assert(FixedPoint.divUp(balanceIn + 1, balanceIn + amountIn) <= 1e18);
     }
 
     function checkMulUpFeeTooLarge(uint256 amount, uint256 fee) public pure {
@@ -9325,6 +9356,8 @@ contract SymbolicRoundedUpFee {
             .clone();
 
         for signature in [
+            "checkDivUpBaseBelowOne(uint256,uint256)",
+            "checkNarrowDivUpBaseBelowOne(uint128,uint128)",
             "checkFeeBelowAmount(uint128,uint16)",
             "checkMulDivUpBelowAmount(uint128,uint128,uint128)",
             "checkParenthesizedAddend(uint128,uint128,uint128)",
@@ -9337,6 +9370,8 @@ contract SymbolicRoundedUpFee {
         }
 
         for signature in [
+            "checkDivUpWrappingSum(uint256,uint256)",
+            "checkDivUpOtherDividend(uint256,uint256)",
             "checkAddendTooLarge(uint128,uint16)",
             "checkRateTooLarge(uint128,uint16)",
             "checkOtherAddend(uint128,uint128,uint128,uint128)",
