@@ -12641,6 +12641,97 @@ contract SymbolicSignedPnl {
     }
 }
 
+// Curve's VotingEscrow takes a lock's bias as the checked `int128` product `slope * (end - now)`.
+// A sign extension of a value that already fits `int128` is that value, so the bias of a positive
+// lock is non-negative, but not for any amount. Narrowing a value above `int128.max`, at
+// `2**127`, one below `int128.min`, or far below it still changes it.
+#[forgetest_init]
+fn symbolic_proves_sign_extension_of_fitting_value(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_sign_extension_of_fitting_value");
+    prj.add_test(
+        "SymbolicSignExtension.t.sol",
+        r#"
+contract SymbolicSignExtension {
+    int128 constant MAXTIME = 4 * 365 * 86400;
+
+    function bias(int128 amount, uint64 end, uint64 nowTs) internal pure returns (int128) {
+        int128 slope = amount / MAXTIME;
+        return slope * int128(int256(uint256(end - nowTs)));
+    }
+
+    function checkLockBiasNonNegative(int128 amount, uint64 end, uint64 nowTs) public pure {
+        require(amount > 0 && end > nowTs && end - nowTs <= uint128(MAXTIME));
+        assert(bias(amount, end, nowTs) >= 0);
+    }
+
+    function checkLockBiasOfAnyAmount(int128 amount, uint64 end, uint64 nowTs) public pure {
+        require(end > nowTs && end - nowTs <= uint128(MAXTIME));
+        assert(bias(amount, end, nowTs) >= 0);
+    }
+
+    function checkNarrowedAboveInt128(uint256 value) public pure {
+        require(value > 2 ** 127 && value < 2 ** 128);
+        assert(int128(int256(value)) > 0);
+    }
+
+    function checkNarrowedAtBoundary(uint256 value) public pure {
+        require(value != 0 && value <= 2 ** 127);
+        assert(int128(int256(value)) > 0);
+    }
+
+    function checkNarrowedBelowMin(uint8 offset) public pure {
+        int256 value;
+        unchecked {
+            value = int256(uint256(offset)) - 2 ** 127 - 1;
+        }
+        assert(int128(value) < 0);
+    }
+
+    function checkNarrowedFarNegative(uint8 offset) public pure {
+        int256 value;
+        unchecked {
+            value = int256(uint256(offset)) - 2 ** 200;
+        }
+        assert(int128(value) < 0);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSignExtension"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkLockBiasNonNegative(int128,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkLockBiasOfAnyAmount(int128,uint64,uint64)",
+            "checkNarrowedAboveInt128(uint256)",
+            "checkNarrowedAtBoundary(uint256)",
+            "checkNarrowedBelowMin(uint8)",
+            "checkNarrowedFarNegative(uint8)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature}, optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature}, optimized={optimized}: {result}"
+            );
+        }
+    }
+}
+
 // A Chainlink `int256 answer` checked positive and at most the feed scale, or a rate cast by
 // SafeCast's `toUint256`, is a non-negative word equal to its unsigned value, so scaling an amount
 // by it cannot overflow and stays below the amount. A signed cap alone, or a negative floor,

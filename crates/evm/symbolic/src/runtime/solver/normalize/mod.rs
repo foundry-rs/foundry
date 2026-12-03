@@ -1158,6 +1158,16 @@ impl ConstraintContext {
             if let Some(condition) = self.normalize_signed_add_comparison(cx, condition) {
                 return SymExpr::ite(cx, condition, then_value.clone(), else_value.clone());
             }
+            // A sign extension of a value that already fits the narrower signed type, such as a
+            // checked `int128` result, is the value itself.
+            if let Some((value, sign_bit)) = sign_extension_operands(&expr)
+                && self.signed_interval(value).is_some_and(|range| {
+                    let half = I256::from_raw(sign_bit);
+                    range.min >= -half && range.max < half
+                })
+            {
+                return value.clone();
+            }
         }
         if let Some(value) = self.quotient_of_rounded_product(&expr) {
             return value.clone();
@@ -2226,10 +2236,22 @@ impl ConstraintContext {
                 self.structural_signed_interval(expr, signed, intervals, remaining)
             }
             None => None,
-        }
-        .or_else(|| {
-            SignedInterval::from_unsigned(self.interval_cached(expr, intervals, remaining)?)
-        });
+        };
+        let interval = match interval {
+            // Bounds a conjunct asserts on the word itself also hold, so they narrow the
+            // structural range, as for a capped span `end - now`.
+            Some(interval) => WordInterval::new(
+                self.lower_bounds.get(expr).copied().unwrap_or(U256::ZERO),
+                self.upper_bounds.get(expr).copied().unwrap_or(U256::MAX),
+            )
+            .and_then(SignedInterval::from_unsigned)
+            .map_or(Some(interval), |explicit| {
+                SignedInterval::new(interval.min.max(explicit.min), interval.max.min(explicit.max))
+            }),
+            None => self
+                .interval_cached(expr, intervals, remaining)
+                .and_then(SignedInterval::from_unsigned),
+        };
         signed.insert(expr.clone(), interval);
         interval
     }
