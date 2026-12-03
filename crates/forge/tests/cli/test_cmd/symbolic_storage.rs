@@ -670,6 +670,181 @@ Suite result: FAILED. 10 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// `vm.load` through a symbolic address reads each account it may denote only where it denotes
+// that account, so it does not save a value drawn in reverted code for the others, and a slot
+// that a reverted `vm.store` marked no longer reads that value. Loading another slot, loading
+// after the store, loading first, or not loading at all must fail the same way, and a loaded value
+// still replays. Where the address is the account, the load saves the value in Forge, but the
+// read cannot save it only there, so that claim is incomplete rather than proven.
+#[forgetest_init]
+fn symbolic_load_at_symbolic_address_saves_no_slot(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_load_at_symbolic_address_saves_no_slot");
+
+    prj.add_test(
+        "SymbolicLoadSaves.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function revertToState(uint256 id) external returns (bool);
+    function setArbitraryStorage(address target) external;
+    function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function readRevert(uint256 key) external view {
+        assembly {
+            mstore(0, sload(key))
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract LoadBase {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function revertedRead(uint256 key) internal view returns (uint256 seen) {
+        try words.readRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+    }
+}
+
+contract SymbolicLoadSaves is LoadBase {
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+    }
+
+    function checkLoadBeforeRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadBeforeRevertedStoreAtFixedKey(address t, uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(key);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadBeforeRevertToState(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        uint256 id = vm.snapshotState();
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadFirstBeforeRevertedStore(address t) public {
+        vm.load(t, bytes32(uint256(5)));
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadOfWordsBeforeRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        if (t == address(words)) assert(seen == words.readWord(5));
+    }
+
+    function checkLoadValue(address t) public view {
+        assert(uint256(vm.load(t, bytes32(uint256(5)))) != 42);
+    }
+
+    function checkNoLoad() public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadOtherSlot(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(6)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadAfterRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        vm.load(t, bytes32(uint256(5)));
+        assert(seen == words.readWord(5));
+    }
+}
+
+contract SymbolicLoadSavesCopy is LoadBase {
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+    }
+
+    function checkLoadCopyBeforeRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLoadSaves$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSaves
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadAfterRevertedStore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertToState(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStoreAtFixedKey(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadFirstBeforeRevertedStore(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLoadOfWordsBeforeRevertedStore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadOtherSlot(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadValue(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoLoad() ([METRICS])
+Suite result: FAILED. 0 passed; 9 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicLoadSavesCopy",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicLoadSaves.t.sol:SymbolicLoadSavesCopy
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadCopyBeforeRevertedStore(address) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_generic_storage_exposes_arbitrary_uninitialized_reads(prj: _, cmd: _) {
     if !z3_available() {

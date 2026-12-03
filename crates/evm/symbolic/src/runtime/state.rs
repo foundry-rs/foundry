@@ -2451,6 +2451,9 @@ pub(crate) struct SymbolicWorld {
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
+    /// While a read through a symbolic address reads one account it may denote, the condition
+    /// that it denotes that account. The read happens only where the condition holds.
+    symbolic_account_guard: Option<SymBoolExpr>,
 }
 
 impl SymbolicWorldState {
@@ -3208,6 +3211,10 @@ impl SymbolicWorld {
                 self.stored_slots.contains(&(address, Some(slot)))
                     || self.stored_slots.contains(&(address, None))
             };
+            // A read through a symbolic address happens only where the address denotes this
+            // account. The world's records of drawn and saved values cannot hold that condition,
+            // so such a read changes none of them.
+            let guard = self.symbolic_account_guard.clone();
             let mut replayed = true;
             if stored(address) || stored(symbol_address) {
                 // Reads of a slot `vm.store` wrote keep their own symbols, as before the first
@@ -3222,14 +3229,22 @@ impl SymbolicWorld {
             } else {
                 // Other reads of this key term, such as one made before the path fixed it, drew
                 // its own value, so keep it and equate it with the slot's first value.
-                let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
-                if self.unsaved_first_symbols.contains(&first) {
+                let first = if guard.is_some() {
+                    self.concrete_slot_symbols
+                        .get(&(symbol_address, slot))
+                        .copied()
+                        .unwrap_or(symbol)
+                } else {
+                    self.concrete_slot_symbol(symbol_address, slot, symbol)
+                };
+                if guard.is_none() && self.unsaved_first_symbols.contains(&first) {
                     Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
                 }
                 // This read saves that value again, so a later `vm.store` mark reads it too. Copies
                 // share their source's symbols but save per account, so they keep the marks.
-                if (self.reverted_linked_symbols.contains(&first)
-                    || self.reverted_linked_symbols.contains(&symbol))
+                if guard.is_none()
+                    && (self.reverted_linked_symbols.contains(&first)
+                        || self.reverted_linked_symbols.contains(&symbol))
                     && copied_source.is_none()
                     && !self.arbitrary_storage_copies.values().any(|source| *source == address)
                 {
@@ -3240,7 +3255,15 @@ impl SymbolicWorld {
                 if first != symbol {
                     let own = SymExpr::get_var(cx, symbol);
                     let first_value = SymExpr::get_var(cx, first);
-                    self.slot_symbol_links.push(SymBoolExpr::eq(cx, own, first_value));
+                    let mut link = SymBoolExpr::eq(cx, own, first_value);
+                    if let Some(guard) = guard {
+                        let elsewhere = guard.not(cx);
+                        link = SymBoolExpr::or(cx, vec![elsewhere, link]);
+                        // Elsewhere the two symbols may differ, so they would seed one slot with
+                        // two values. Where the link holds, the first symbol seeds it already.
+                        replayed = false;
+                    }
+                    self.slot_symbol_links.push(link);
                     let state = Arc::make_mut(&mut self.state);
                     state.linked_symbols.extend([symbol, first]);
                 }
@@ -3259,7 +3282,10 @@ impl SymbolicWorld {
         }
         let value = SymExpr::get_var(cx, symbol);
         if let Some(source) = copied_source {
-            self.sstore(source, key.clone(), value.clone());
+            match self.symbolic_account_guard.clone() {
+                Some(guard) => self.guarded_sstore(source, key.clone(), value.clone(), guard),
+                None => self.sstore(source, key.clone(), value.clone()),
+            }
         }
         Some(value)
     }
@@ -3795,9 +3821,11 @@ impl SymbolicWorld {
         let representative = address_expr.representative_symbolic_address();
         let mut result = value_for(self, cx, representative)?;
         for address in self.candidate_addresses(executor, has_state) {
-            let value = value_for(self, cx, address)?;
             let condition = self.symbolic_address_condition(cx, &address_expr, address);
-            result = SymExpr::ite(cx, condition, value, result);
+            let outer = self.symbolic_account_guard.replace(condition.clone());
+            let value = value_for(self, cx, address);
+            self.symbolic_account_guard = outer;
+            result = SymExpr::ite(cx, condition, value?, result);
         }
         Ok(result)
     }
