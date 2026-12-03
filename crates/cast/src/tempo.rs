@@ -366,14 +366,7 @@ where
 {
     // Only Tempo requests carry a fee token.
     let is_tempo = N::TransactionRequest::default().supports_fee_token();
-    if !is_tempo || (config.eth_rpc_curl && !tempo.has_configurable_account_options()) {
-        eyre::ensure!(
-            !tempo.has_configurable_account_options(),
-            "Tempo configurable accounts require a Tempo network and an RPC"
-        );
-        return Ok(false);
-    }
-    Ok(true)
+    tempo.configurable_accounts_supported(is_tempo, config.eth_rpc_curl)
 }
 
 /// Detects a Tempo configurable account sender and selects its local owners, taking `signer` when
