@@ -1112,20 +1112,34 @@ impl SymExpr {
             return None;
         };
         if then_expr.as_const().is_some_and(|value| value.is_zero()) {
-            if !Self::duplicating_branchless_rewrite_fits(base, conditional) {
-                return None;
-            }
-            let selected = Self::binop(cx, SymBinOp::Xor, base.clone(), else_expr.clone());
+            let selected = Self::xor_select_arm(cx, base, else_expr, conditional)?;
             return Some(Self::ite(cx, condition.clone(), base.clone(), selected));
         }
         if else_expr.as_const().is_some_and(|value| value.is_zero()) {
-            if !Self::duplicating_branchless_rewrite_fits(base, conditional) {
-                return None;
-            }
-            let selected = Self::binop(cx, SymBinOp::Xor, base.clone(), then_expr.clone());
+            let selected = Self::xor_select_arm(cx, base, then_expr, conditional)?;
             return Some(Self::ite(cx, condition.clone(), selected, base.clone()));
         }
         None
+    }
+
+    /// Returns `base ^ delta`, the non-`base` arm of rewriting `base ^ ite(c, delta, 0)`.
+    ///
+    /// A delta of `base ^ b` is a branchless select: the arm cancels to `b` and the rewrite yields
+    /// `ite(c, b, base)`, which is smaller than its input whatever the operand size, so it needs no
+    /// growth budget. Any other delta places `base` in both arms and must fit the rewrite budget.
+    fn xor_select_arm(
+        cx: &mut SymCx,
+        base: &Self,
+        delta: &Self,
+        conditional: &Self,
+    ) -> Option<Self> {
+        if let Some(selected) = Self::xor_with_shared_operand(base, delta) {
+            return Some(selected);
+        }
+        if !Self::duplicating_branchless_rewrite_fits(base, conditional) {
+            return None;
+        }
+        Some(Self::binop(cx, SymBinOp::Xor, base.clone(), delta.clone()))
     }
 
     /// Checks the occurrence cost of a rewrite that places one operand in both ITE arms.
