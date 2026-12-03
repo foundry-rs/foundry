@@ -1479,7 +1479,12 @@ impl<N: Network> Backend<N> {
 
     /// Returns the chain ID that defines protocol behavior.
     pub(crate) fn protocol_chain_id(&self) -> u64 {
-        self.get_fork().map_or_else(|| self.evm_env.read().cfg_env.chain_id, |fork| fork.chain_id())
+        self.protocol_chain_id_at(&self.evm_env.read())
+    }
+
+    /// Returns the chain ID that defines protocol behavior when executing in `evm_env`.
+    fn protocol_chain_id_at(&self, evm_env: &EvmEnv) -> u64 {
+        self.get_fork().map_or(evm_env.cfg_env.chain_id, |fork| fork.chain_id())
     }
 
     pub fn set_chain_id(&self, chain_id: u64) {
@@ -2236,9 +2241,11 @@ impl<N: Network> Backend<N> {
     fn tx_replay_evm_env(&self, block: &Block) -> (EvmEnv, FoundryHardfork) {
         let mut evm_env = self.evm_env.read().clone();
         evm_env.block_env = self.block_env_from_header(&block.header);
-        // `anvil_setChainId` may have changed the chain ID since the block was mined, and its
-        // transactions that have a chain ID were mined with it.
-        if let Some(chain_id) = block.body.transactions.iter().find_map(|tx| tx.chain_id()) {
+        // `anvil_setChainId` may have changed the chain ID since the block was mined.
+        if let Some(tx) = block.body.transactions.first()
+            && let Some(mined) = self.blockchain.storage.read().transactions.get(&tx.hash())
+            && let Some(chain_id) = mined.info.chain_id
+        {
             evm_env.cfg_env.chain_id = chain_id;
         }
         let hardfork = self.hardfork();
@@ -2264,10 +2271,8 @@ impl<N: Network> Backend<N> {
         } else {
             hardfork
         };
-        apply_chain_specific_tx_replay_env_changes_for_chain(
-            &mut evm_env,
-            self.protocol_chain_id(),
-        );
+        let protocol_chain_id = self.protocol_chain_id_at(&evm_env);
+        apply_chain_specific_tx_replay_env_changes_for_chain(&mut evm_env, protocol_chain_id);
         (evm_env, hardfork)
     }
 
@@ -2324,7 +2329,7 @@ impl<N: Network> Backend<N> {
         let monad_context = self.active_monad_context_for_mined_block(block)?;
         for (index, transaction) in block.body.transactions[..end].iter().enumerate() {
             let pending = self.pending_mined_transaction(transaction.clone())?;
-            let mut inspector = AnvilInspector::default();
+            let mut inspector = self.build_replay_inspector();
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
                 &*cache_db,
@@ -2362,6 +2367,15 @@ impl<N: Network> Backend<N> {
             inspector = inspector.with_trace_printer();
         }
         inspector
+    }
+
+    /// Builds an inspector that replays a mined transaction along the path mining took.
+    ///
+    /// The log collector reverts console calls with malformed input, so replays install it
+    /// whenever mining does.
+    fn build_replay_inspector(&self) -> AnvilInspector {
+        let inspector = AnvilInspector::default();
+        if self.print_logs { inspector.with_log_collector() } else { inspector }
     }
 
     /// Returns a new block event stream that yields Notifications when a new block was added or
@@ -2890,7 +2904,7 @@ impl<N: Network> Backend<N> {
             precompile_factory: self.precompile_factory.clone(),
             cheats: Some(self.cheats.clone()),
             arbitrum_block_number: self.arbitrum_block_number(evm_env),
-            bsc_p256: bsc_p256(self.protocol_chain_id(), timestamp),
+            bsc_p256: bsc_p256(self.protocol_chain_id_at(evm_env), timestamp),
             precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: self.get_fork().map(|fork| fork.chain_id()),
             base_activation_admin,
@@ -4036,7 +4050,7 @@ impl<N: Network> Backend<N> {
         }
     }
     fn arbitrum_block_number(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if !arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
+        if !arbitrum::is_arbitrum_chain(self.protocol_chain_id_at(evm_env)) {
             return None;
         }
 
@@ -8729,7 +8743,8 @@ where
             for (index, (tx, (gas_used, output))) in
                 block.body.transactions.iter().zip(&outcomes).enumerate()
             {
-                let mut inspector = TracingInspector::new(tracing_config);
+                let mut inspector =
+                    self.build_replay_inspector().with_tracing_config(tracing_config);
                 let pending = self.pending_mined_transaction(tx.clone())?;
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -8739,9 +8754,10 @@ where
                     &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork),
                 )?;
-                inspector.set_transaction_gas_limit(tx.gas_limit());
+                let tracer = inspector.tracer.as_mut().expect("the replay inspector traces");
+                tracer.set_transaction_gas_limit(tx.gas_limit());
                 traces.push(TraceResult::Success {
-                    result: build_trace(&inspector, *gas_used, output.clone()),
+                    result: build_trace(tracer, *gas_used, output.clone()),
                     tx_hash: Some(tx.hash()),
                 });
                 commit_pending(&mut cache_db, &executed.state);
@@ -8850,12 +8866,15 @@ where
 
         // Steps are not recorded when mining because they would be kept for every transaction, so
         // replay the transaction to record only what this request asks for.
-        let inspector = TracingInspector::new(TracingInspectorConfig::from_geth_config(&config));
+        let inspector = self
+            .build_replay_inspector()
+            .with_tracing_config(TracingInspectorConfig::from_geth_config(&config));
         self.replay_tx_with_inspector(
             tx.info.transaction_hash,
             inspector,
             |_, _, inspector, _, _| {
-                inspector.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into()
+                let tracer = inspector.tracer.expect("the replay inspector traces");
+                tracer.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into()
             },
         )
     }

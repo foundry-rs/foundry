@@ -5,11 +5,15 @@ use crate::{
     fork::fork_config,
     utils::http_provider_with_signer,
 };
-use alloy_eips::BlockId;
+use alloy_chains::NamedChain;
+use alloy_consensus::{SignableTransaction, TxLegacy};
+use alloy_eips::{BlockId, eip2718::Encodable2718};
 use alloy_genesis::Genesis;
-use alloy_network::{AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder};
+use alloy_network::{
+    AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder, TxSignerSync,
+};
 use alloy_primitives::{
-    Address, B256, Bytes, U256, address, bytes,
+    Address, B256, Bytes, TxKind, U256, address, bytes,
     hex::{self, FromHex},
 };
 use alloy_provider::{
@@ -36,6 +40,7 @@ use alloy_rpc_types::{
 };
 use alloy_rpc_types_eth::AccountInfo;
 use alloy_serde::WithOtherFields;
+use alloy_signer::Signer;
 use alloy_sol_types::{SolCall, SolValue, sol};
 use anvil::{
     CHAIN_ID, NodeConfig, NodeHandle,
@@ -43,7 +48,9 @@ use anvil::{
     spawn,
 };
 use axum::{Json, Router, routing::post};
+use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
 use foundry_evm_hardforks::EthereumHardfork;
+use foundry_evm_networks::arbitrum;
 use foundry_primitives::FoundryNetwork;
 use serde_json::{Value, json};
 
@@ -1707,16 +1714,93 @@ async fn test_debug_trace_transaction_struct_logs() {
     }
 }
 
-// Replays use the chain ID that the block was mined with.
+/// Asserts that the default traces of mined transactions do not change with the chain ID.
+async fn assert_traces_survive_chain_id_change(
+    api: &EthApi<FoundryNetwork>,
+    handle: &NodeHandle,
+    tx_hashes: &[B256],
+    chain_id: u64,
+) {
+    let provider = handle.http_provider();
+    let opts = GethDebugTracingOptions::default();
+    let mut traces = Vec::new();
+    for &hash in tx_hashes {
+        let block = provider.get_transaction_receipt(hash).await.unwrap().unwrap().block_number;
+        let block = block.unwrap().into();
+        traces.push((
+            provider.debug_trace_transaction(hash, opts.clone()).await.unwrap(),
+            provider.debug_trace_block_by_number(block, opts.clone()).await.unwrap(),
+        ));
+    }
+
+    api.anvil_set_chain_id(chain_id).await.unwrap();
+    for (&hash, (trace, block_traces)) in tx_hashes.iter().zip(traces) {
+        assert_eq!(provider.debug_trace_transaction(hash, opts.clone()).await.unwrap(), trace);
+        let block = provider.get_transaction_receipt(hash).await.unwrap().unwrap().block_number;
+        let block = block.unwrap().into();
+        assert_eq!(
+            provider.debug_trace_block_by_number(block, opts.clone()).await.unwrap(),
+            block_traces
+        );
+    }
+}
+
+// Replays use the chain ID that each transaction was mined with.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_after_chain_id_change() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
-    let from = handle.dev_accounts().next().unwrap();
+    let wallet = handle.dev_wallets().next().unwrap();
     // `SSTORE(0, CHAINID)`.
     let contract = Address::random();
     api.anvil_set_code(contract, bytes!("4660005500")).await.unwrap();
-    let tx = TransactionRequest::default().from(from).to(contract);
+
+    let tx = TransactionRequest::default().from(wallet.address()).to(contract);
+    let protected = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .transaction_hash;
+
+    // An unprotected legacy transaction carries no chain ID.
+    let mut tx = TxLegacy {
+        nonce: 1,
+        gas_price: 10_000_000_000,
+        gas_limit: 100_000,
+        to: TxKind::Call(contract),
+        ..Default::default()
+    };
+    let signature = wallet.clone().with_chain_id(None).sign_transaction_sync(&mut tx).unwrap();
+    let unprotected = tx.into_signed(signature).encoded_2718();
+    let unprotected = provider
+        .send_raw_transaction(&unprotected)
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .transaction_hash;
+
+    assert_traces_survive_chain_id_change(&api, &handle, &[protected, unprotected], CHAIN_ID + 1)
+        .await;
+}
+
+// Replays keep the chain's precompiles after the chain ID changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_arbitrum_precompile_after_chain_id_change() {
+    let chain_id = NamedChain::Arbitrum as u64;
+    let (api, handle) = spawn(NodeConfig::test().with_chain_id(Some(chain_id))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+
+    // ArbSys rejects empty calldata, so the transaction fails.
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(arbitrum::ARB_SYS_ADDRESS)
+        .with_gas_limit(100_000);
     let receipt = provider
         .send_transaction(WithOtherFields::new(tx))
         .await
@@ -1724,18 +1808,42 @@ async fn test_debug_trace_transaction_after_chain_id_change() {
         .get_receipt()
         .await
         .unwrap();
-    let block_number = receipt.block_number.unwrap().into();
+    assert!(!receipt.status());
+
+    assert_traces_survive_chain_id_change(&api, &handle, &[receipt.transaction_hash], CHAIN_ID)
+        .await;
+}
+
+// Replays revert malformed console calls like mining does.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_transaction_malformed_console_call() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(HARDHAT_CONSOLE_ADDRESS)
+        .with_input(bytes!("01"))
+        .with_gas_limit(100_000);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(!receipt.status());
+
     let opts = GethDebugTracingOptions::default();
     let trace =
         provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
-    let block = provider.debug_trace_block_by_number(block_number, opts.clone()).await.unwrap();
-
-    api.anvil_set_chain_id(CHAIN_ID + 1).await.unwrap();
+    let GethTrace::Default(frame) = &trace else { unreachable!("expected default trace") };
+    assert!(frame.failed);
+    let block_number = receipt.block_number.unwrap().into();
     assert_eq!(
-        provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap(),
-        trace
+        provider.debug_trace_block_by_number(block_number, opts).await.unwrap(),
+        [TraceResult::Success { result: trace, tx_hash: Some(receipt.transaction_hash) }]
     );
-    assert_eq!(provider.debug_trace_block_by_number(block_number, opts).await.unwrap(), block);
 }
 
 #[tokio::test(flavor = "multi_thread")]
