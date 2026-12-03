@@ -997,8 +997,8 @@ Ran 1 test for test/SymbolicInvariantCopyDraws.t.sol:SymbolicInvariantCopyDraws
     assert!(!stdout.contains("did not replay"), "{stdout}");
 }
 
-// A copy slot that an earlier call wrote to zero is cold and zero again, so a copy read in a later
-// call draws the slot and writes it into the source, over the value the handler wrote there.
+// A copy slot that an earlier call last wrote to zero is cold and zero again, so a copy read in a
+// later call draws the slot and writes it into the source, over the value the handler wrote there.
 #[forgetest_init]
 fn symbolic_invariant_zeroed_copy_slot_draws_again(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_invariant_zeroed_copy_slot_draws_again");
@@ -1040,7 +1040,10 @@ contract Handler {
 
     function step() external {
         ++calls;
-        if (calls == 1) copy.writeWord(5, 0);
+        if (calls == 1) {
+            copy.writeWord(5, 7);
+            copy.writeWord(5, 0);
+        }
         if (calls == 2) {
             words.writeWord(5, 9);
             copy.readWord(5);

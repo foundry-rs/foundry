@@ -880,7 +880,12 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 // of the copy, and a copy read returns a value drawn before. Where a reverted `vm.store` at a free
 // slot of the copy may have written its slot, a copy read records no draw, so another copy still
 // writes the source, and the claim is not proven. A `vm.warmSlot` that may decide whether a source
-// read draws is incomplete.
+// read draws is incomplete. Overwrite mode redraws a written slot only for an `SLOAD`, so a
+// `vm.load` of a written or nonzero source draws nothing, nor does a store hook's read of the old
+// value, which saves nothing either, so a copy read still writes the source. Under isolation, a
+// copy slot an earlier call wrote to zero is cold again, so a copy read draws and writes the
+// source. Reads of a copy or its source at a key the path does not fix are incomplete, since the
+// world does not record whether they draw.
 #[forgetest_init]
 fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_copy_read_saves_no_drawn_source_slot");
@@ -892,7 +897,9 @@ interface Vm {
     function assume(bool condition) external pure;
     function copyStorage(address from, address to) external;
     function load(address target, bytes32 slot) external view returns (bytes32);
+    function registerSstoreHook(address target, bytes4 callback) external;
     function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
     function store(address target, bytes32 slot, bytes32 value) external;
     function warmSlot(address target, bytes32 slot) external;
 }
@@ -1035,6 +1042,21 @@ contract SymbolicCopyReads {
         assert(words.readWord(5) == 9);
     }
 
+    function checkCopyReadAfterRevertedSymbolicKeyRead(uint256 key) public {
+        uint256 seen = revertedRead(key);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        if (key == 5) assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterCopyZeroWrite() public {
+        copy.writeWord(5, 0);
+        copy.readWord(5);
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
     function checkCopyReadAfterRevertedShadowedRead() public {
         try this.shadowedReadRevert() {} catch {}
         uint256 copied = copy.readWord(5);
@@ -1042,18 +1064,97 @@ contract SymbolicCopyReads {
         assert(copied == words.readWord(5));
     }
 }
+
+contract SymbolicCopyReadsOverwrite {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words), true);
+        vm.copyStorage(address(words), address(copy));
+    }
+
+    function checkCopyReadAfterLoadOfWrittenSource() public {
+        words.writeWord(5, 9);
+        vm.load(address(words), bytes32(uint256(5)));
+        copy.readWord(5);
+        assert(uint256(vm.load(address(words), bytes32(uint256(5)))) == 9);
+    }
+}
+
+contract SymbolicCopyReadsBackend {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words), true);
+        vm.copyStorage(address(words), address(copy));
+        words.writeWord(5, 1);
+    }
+
+    function checkCopyReadAfterLoadOfNonzeroSource() public {
+        vm.load(address(words), bytes32(uint256(5)));
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+}
+
+contract SymbolicCopyReadsHook {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.registerSstoreHook(address(words), this.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32) external {}
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function hookedWriteRevert() external {
+        words.writeWord(5, 9);
+        revert();
+    }
+
+    function checkRevertedHookedWriteSavesNoDraw() public {
+        uint256 seen;
+        try words.readRevert(5) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        try this.hookedWriteRevert() {} catch {}
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterHookedSourceWrite() public {
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+}
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReads"]))
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReads$"]))
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 13 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
+Ran 15 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadBeforeRevertedStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterCopyStoreAtOtherSlot(uint256) ([METRICS])
+[PASS] checkCopyReadAfterCopyZeroWrite() ([METRICS])
 [PASS] checkCopyReadAfterRevertedShadowedRead() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterRevertedStore() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic key reads of copied arbitrary storage] checkCopyReadAfterRevertedSymbolicKeyRead(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterShadowedSourceRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic warmth of copied arbitrary storage] checkCopyReadAfterWarmSourceRead() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadBeforeRevertedStore() ([METRICS])
@@ -1063,7 +1164,46 @@ Ran 13 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyValueBeforeRevertedStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoCopyRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkOtherCopyReadAfterRevertedCopyStore(uint256) ([METRICS])
-Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 11 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCopyReadsOverwrite",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsOverwrite
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterLoadOfWrittenSource() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsBackend"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsBackend
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterLoadOfNonzeroSource() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsHook"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsHook
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterHookedSourceWrite() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedHookedWriteSavesNoDraw() ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
