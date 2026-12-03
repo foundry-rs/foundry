@@ -147,10 +147,10 @@ impl ConstraintContext {
     /// for nonzero `x` and `z`. The Euclidean sum `(a / d) * d + a % d` is `a`, so each summand is
     /// at most the other's complement. With a nonzero divisor, `a / d <= (a - 1) / d + 1`, also
     /// when selected by `a != 0`, and `(x * y - 1) / d + 1 <= x` once `y <= d` and `x * y` is
-    /// nonzero or selected away when zero, even if `x * y` wraps. With a nonzero divisor,
-    /// `(x * y + c) / d <= x` once `y <= d` and `c < d`, also with
-    /// `x * y` rounded down to a multiple `(x * y / t) * t` and with `x` replaced by a factor
-    /// proved at most `x`.
+    /// nonzero or selected away when zero, even if `x * y` wraps, and so is Solmate's and Solady's
+    /// `x * y / d + (x * y % d != 0)`. With a nonzero divisor, `(x * y + c) / d <= x` once
+    /// `y <= d` and `c < d`, also with `x * y` rounded down to a multiple `(x * y / t) * t` and
+    /// with `x` replaced by a factor proved at most `x`.
     /// Another conjunct's cross-multiplied `x * k <= y * l` also decides `x <= y` once `k` is
     /// positive, `l <= k`, and `x * k` cannot wrap.
     /// A shift `x >> k <= x`, and a shifted product `(x * y) >> k <= x` once `y <= 2**k`, even
@@ -243,7 +243,8 @@ impl ConstraintContext {
         // `ceil(x * y / d) <= x` for `y <= d`, as for Balancer's `mulUp` fee on an amount. A
         // nonzero `p = x * y` is at most `x * d` over the integers, a wrapped product only shrinks,
         // so `(p - 1) / d + 1 <= x`. The product must be nonzero, or selected away when zero:
-        // `ceil_div_operands` only accepts an `Ite` that selects zero for a zero product.
+        // `ceil_div_operands` only accepts an `Ite` that selects zero for a zero product, or the
+        // exact mod-based ceiling of Solmate's `mulDivUp`, which is zero for a zero product.
         if let Some((product, divisor)) = ceil_div_operands(small)
             && let SymExprKind::BinOp(SymBinOp::Mul, left, right) = product.kind()
             && let Some(factor) =
@@ -308,10 +309,11 @@ impl ConstraintContext {
         {
             return Some(true);
         }
-        // `n <= ceil(n / d) * d` for a nonzero `d`, rounding up as `(n + d - 1) / d` or as
-        // OpenZeppelin's `ceilDiv`. Over the integers the multiple lies in `[n, n + d - 1]`, so it
-        // cannot wrap once `n + d` does not, from value ranges or a checked addition's `d <= ~n`
-        // guard. A checked product also covers `ceilDiv`, whose zero `n` makes the bound trivial.
+        // `n <= ceil(n / d) * d` for a nonzero `d`, rounding up as `(n + d - 1) / d`, as
+        // OpenZeppelin's `ceilDiv`, or as the mod-based `n / d + (n % d != 0)`. Over the integers
+        // the multiple lies in `[n, n + d - 1]`, so it cannot wrap once `n + d` does not, from
+        // value ranges or a checked addition's `d <= ~n` guard. A checked product also covers
+        // `ceilDiv`, whose zero `n` makes the bound trivial.
         if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = large.kind()
             && let Some(divisor) =
                 [(left, right), (right, left)].into_iter().find_map(|(ceiling, divisor)| {
@@ -965,7 +967,11 @@ impl ConstraintContext {
 }
 
 /// Returns `(n, d)` for OpenZeppelin's `ceilDiv`, `(n - 1) / d + 1`. v5 selects zero for `n == 0`.
+/// Also accepts Solmate's and Solady's `n / d + (n % d != 0)`, the exact ceiling for a nonzero `d`.
 fn ceil_div_operands(ceiling: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
+    if let Some(operands) = mod_ceil_operands(ceiling) {
+        return Some(operands);
+    }
     let (ceiling, selector) = match ceiling.kind() {
         SymExprKind::Ite(condition, value, zero)
             if zero.as_const() == Some(U256::ZERO)
@@ -1026,4 +1032,32 @@ fn next_multiple_divisor<'a>(next: &'a SymExpr, n: &SymExpr) -> Option<&'a SymEx
         };
         found.then_some(d)
     })
+}
+
+/// Returns `(n, d)` for `ite(n % d != 0, n / d + 1, n / d)`, whose condition may also require
+/// `d != 0`. For a nonzero `d` it is `ceil(n / d)`: `n / d + 1` wraps only for `d == 1`, which
+/// leaves no remainder. Callers must prove `d` nonzero, since SMT's `n / 0` is all ones.
+fn mod_ceil_operands(ceiling: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
+    let SymExprKind::Ite(condition, then_value, floor) = ceiling.kind() else { return None };
+    let (n, d) = floor.udiv_operands()?;
+    if !matches!(then_value.kind(), SymExprKind::BinOp(SymBinOp::Add, q, one)
+        if q == floor && one.as_const() == Some(U256::ONE))
+    {
+        return None;
+    }
+    let terms = match condition.kind() {
+        SymBoolExprKind::And(terms) => &**terms,
+        _ => std::slice::from_ref(condition),
+    };
+    let mut has_remainder = false;
+    for term in terms {
+        let SymBoolExprKind::Not(inner) = term.kind() else { return None };
+        let operand = inner.zero_check_operand()?;
+        if matches!(operand.kind(), SymExprKind::BinOp(SymBinOp::URem, a, b) if a == n && b == d) {
+            has_remainder = true;
+        } else if operand != d {
+            return None;
+        }
+    }
+    has_remainder.then_some((n, d))
 }

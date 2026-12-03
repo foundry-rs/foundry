@@ -8755,8 +8755,9 @@ contract SymbolicCeilDivTest {
 
 // Rounding a quotient up covers its dividend: `ceil(n / d) * d >= n`, so shares previewed with
 // rounding up always pay for the requested assets. OpenZeppelin's `Math.ceilDiv` (MIT) rounds up as
-// `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`. The
-// next multiple `(a / b + 1) * b` is strictly above `a`, and at most `b` above it: Liquity's
+// `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`.
+// Solmate's and Solady's mod-based `divUp`, `n / d + (n % d != 0)`, covers it too. The next
+// multiple `(a / b + 1) * b` is strictly above `a`, and at most `b` above it: Liquity's
 // `StabilityPool._computeRewardsPerUnitStaked` rounds the loss per unit staked up as
 // `numerator / totalDeposits + 1` and carries `perUnit * totalDeposits - numerator` as the error,
 // which holds without the solver. The error against a different divisor can wrap, and its checked
@@ -8805,6 +8806,15 @@ contract SymbolicCeilMultipleTest {
         unchecked {
             assert(Math.ceilDivV5(a, b) * b >= a);
         }
+    }
+
+    function checkModCeilMultipleCoversDividend(uint128 n, uint128 d) public pure {
+        if (d == 0) return;
+        uint256 ceiling;
+        assembly {
+            ceiling := add(gt(mod(n, d), 0), div(n, d))
+        }
+        assert(ceiling * d >= n);
     }
 
     function checkSharesCoverAssets(uint128 assets, uint128 supply, uint128 total) public pure {
@@ -8998,6 +9008,7 @@ contract SymbolicCeilMultipleTest {
 
         for signature in [
             "checkCeilDivV5MultipleCoversDividend(uint128,uint128)",
+            "checkModCeilMultipleCoversDividend(uint128,uint128)",
             "checkSharesCoverAssets(uint128,uint128,uint128)",
             "checkNextEpochAfter(uint64)",
             "checkNextMultipleAfter(uint64,uint32)",
@@ -9217,7 +9228,9 @@ ROUNDED_UP_UPDATES        assert(x < 2 ** 128);
 // most the divisor: `(x * y + d - 1) / d <= x`. Balancer's `mulUp` rounds up as
 // `(x * y - 1) / d + 1` for a nonzero product, branching on zero or selecting it away, and stays at
 // most the amount for a fee of at most 100%; a larger fee, another bound, and a zero product
-// without the branch fail.
+// without the branch fail. Solmate's `mulDivUp` and Solady's `mulWadUp` round up as
+// `x * y / d + (x * y % d != 0)`, which is also at most `x` for `y <= d`; a `y` above `d` fails,
+// as do a remainder of another dividend or by another divisor, which are not ceilings.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_fee_bound(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_rounded_up_fee_bound");
@@ -9254,6 +9267,56 @@ library FixedPoint {
 }
 
 contract SymbolicRoundedUpFee {
+    function mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            if iszero(mul(d, iszero(mul(y, gt(x, div(not(0), y)))))) { revert(0, 0) }
+            z := add(gt(mod(mul(x, y), d), 0), div(mul(x, y), d))
+        }
+    }
+
+    function mulWadUp(uint256 x, uint256 y) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            if iszero(eq(div(z, y), x)) {
+                if y { revert(0, 0) }
+            }
+            z := add(iszero(iszero(mod(z, 1000000000000000000))), div(z, 1000000000000000000))
+        }
+    }
+
+    function checkMulDivUp(uint256 x, uint256 y, uint256 d) public pure {
+        require(y <= d);
+        assert(mulDivUp(x, y, d) <= x);
+    }
+
+    function checkMulWadUp(uint256 x, uint256 y) public pure {
+        require(y <= 1e18);
+        assert(mulWadUp(x, y) <= x);
+    }
+
+    function checkAboveDivisor(uint256 x, uint256 y, uint256 d) public pure {
+        require(y <= d + 1);
+        assert(mulDivUp(x, y, d) <= x);
+    }
+
+    function checkOtherRemainder(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(gt(mod(x, d), 0), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+
+    function checkOtherDivisor(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(gt(mod(mul(x, y), 7), 0), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+
     function checkMulUpBelowAmount(uint256 amount, uint256 fee) public pure {
         require(fee <= 1e18);
         assert(FixedPoint.mulUp(amount, fee) <= amount);
@@ -9363,6 +9426,8 @@ contract SymbolicRoundedUpFee {
             "checkParenthesizedAddend(uint128,uint128,uint128)",
             "checkMulUpBelowAmount(uint256,uint256)",
             "checkBranchlessMulUpBelowAmount(uint256,uint256)",
+            "checkMulDivUp(uint256,uint256,uint256)",
+            "checkMulWadUp(uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -9379,6 +9444,9 @@ contract SymbolicRoundedUpFee {
             "checkMulUpFeeTooLarge(uint256,uint256)",
             "checkMulUpOtherBound(uint256,uint256,uint256)",
             "checkMulUpZeroProduct(uint128,uint256)",
+            "checkAboveDivisor(uint256,uint256,uint256)",
+            "checkOtherRemainder(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
