@@ -7978,9 +7978,14 @@ where
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
+        let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
         self.with_database_at(block_request, |block_db, _| {
-            let db = block_db.maybe_as_full_db().ok_or(BlockchainError::DataUnavailable)?;
-            let account = db.get(&address).cloned().unwrap_or_default();
+            let account = if pending {
+                block_db.maybe_full_account(address)
+            } else {
+                block_db.maybe_as_full_db().map(|db| db.get(&address).cloned().unwrap_or_default())
+            };
+            let account = account.ok_or(BlockchainError::DataUnavailable)?;
             let storage_root = storage_root(&account.storage);
             let code_hash = account.info.code_hash;
             let balance = account.info.balance;
