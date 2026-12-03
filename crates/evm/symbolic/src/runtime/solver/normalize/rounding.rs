@@ -866,10 +866,11 @@ impl ConstraintContext {
                         && self.asserted_upper_bounds(end).contains(end2)))
     }
 
-    /// Returns whether `factor <= divisor`, by equality, another conjunct, a divisor that is a sum
-    /// minus part of its other addend, or value ranges, so `(n / divisor) * factor` is at most
-    /// `(n / divisor) * divisor <= n`. SMT's `n / 0` is all ones, but a zero divisor then forces a
-    /// zero factor and product.
+    /// Returns whether `factor <= divisor`, by equality, another conjunct, a divisor
+    /// `factor + y` whose sum cannot wrap, as in Balancer's `divUp(b, b + a)`, a divisor that is
+    /// a sum minus part of its other addend, or value ranges, so
+    /// `(n / divisor) * factor` is at most `(n / divisor) * divisor <= n`. SMT's `n / 0` is all
+    /// ones, but a zero divisor then forces a zero factor and product.
     pub(super) fn factor_within_divisor(
         &self,
         factor: &SymExpr,
@@ -879,6 +880,8 @@ impl ConstraintContext {
     ) -> bool {
         factor == divisor
             || self.asserts_less_or_equal(factor, divisor)
+            || matches!(divisor.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                if (a == factor || b == factor) && self.sum_cannot_wrap(a, b, intervals, remaining))
             || matches!(divisor.kind(), SymExprKind::BinOp(SymBinOp::Sub, sum, part)
                 if self.addends_within_difference(sum, part, intervals, remaining)
                     .contains(&Some(factor)))
