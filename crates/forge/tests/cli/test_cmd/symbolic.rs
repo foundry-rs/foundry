@@ -14975,11 +14975,11 @@ contract SymbolicLaterVestingClaim {
 // `duration * rewardRate`, without timing out. A period one second longer, a period measured from
 // another start, a bound on another finish, and a wrapped remaining time all fail, with or without
 // the rate. An EIP-1559 base fee with elasticity 2 grows by
-// `baseFee * (gasUsed - target) / target / 8`, which is at most `baseFee / 8` once
-// `gasUsed <= 2 * target`: the excess is at most the target, and shifting both sides right by three
-// keeps their order, also without the solver. Gas above twice the target fails, and so do an
-// excess over another floor, a doubled other value, a quadrupled target, and quotients shifted by
-// different amounts.
+// `baseFee * (gasUsed - target) / target / 8` before the 1 wei minimum `max(delta, 1)` applies, and
+// that raw delta is at most `baseFee / 8` once `gasUsed <= 2 * target`: the excess is at most the
+// target, and shifting both sides right by three keeps their order, also without the solver. Gas
+// above twice the target fails, and so do an excess over another floor, a doubled other value, a
+// quadrupled target, and quotients shifted by different amounts.
 #[forgetest_init]
 fn symbolic_proves_reward_period_leftover(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_reward_period_leftover");
