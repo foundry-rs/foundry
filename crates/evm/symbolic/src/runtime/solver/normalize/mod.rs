@@ -1144,6 +1144,16 @@ impl ConstraintContext {
             if let Some(condition) = self.normalize_signed_add_comparison(cx, condition) {
                 return SymExpr::ite(cx, condition, then_value.clone(), else_value.clone());
             }
+            // A sign extension of a value that already fits the narrower signed type, such as a
+            // checked `int128` result, is the value itself.
+            if let Some((value, sign_bit)) = sign_extension_operands(&expr)
+                && self.signed_interval(value).is_some_and(|range| {
+                    let half = I256::from_raw(sign_bit);
+                    range.min >= -half && range.max < half
+                })
+            {
+                return value.clone();
+            }
         }
         if let Some(value) = self.quotient_of_rounded_product(&expr) {
             return value.clone();
@@ -2157,16 +2167,22 @@ impl ConstraintContext {
         if let Some(interval) = signed.get(expr) {
             return *interval;
         }
-        let interval = match remaining.checked_sub(1) {
+        let structural = match remaining.checked_sub(1) {
             Some(left) => {
                 *remaining = left;
                 self.structural_signed_interval(expr, signed, intervals, remaining)
             }
             None => None,
-        }
-        .or_else(|| {
-            SignedInterval::from_unsigned(self.interval_cached(expr, intervals, remaining)?)
-        });
+        };
+        // Both ranges hold, so their intersection does, as for a span `end - now` that the
+        // structural rules leave unbounded but a conjunct caps.
+        let unsigned = self
+            .interval_cached(expr, intervals, remaining)
+            .and_then(SignedInterval::from_unsigned);
+        let interval = match (structural, unsigned) {
+            (Some(a), Some(b)) => SignedInterval::new(a.min.max(b.min), a.max.min(b.max)),
+            (a, b) => a.or(b),
+        };
         signed.insert(expr.clone(), interval);
         interval
     }
