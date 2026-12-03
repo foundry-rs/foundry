@@ -2680,3 +2680,25 @@ async fn legacy_transaction_signed_for_another_chain_is_rejected() {
         "{error}"
     );
 }
+
+// Receipts only carry standard fields; the block timestamp is not one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_have_no_block_timestamp() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(1));
+    let tx = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt = tx.get_receipt().await.unwrap();
+
+    let single: serde_json::Value = provider
+        .raw_request("eth_getTransactionReceipt".into(), (receipt.transaction_hash,))
+        .await
+        .unwrap();
+    let block: Vec<serde_json::Value> = provider
+        .raw_request("eth_getBlockReceipts".into(), (BlockId::from(receipt.block_hash.unwrap()),))
+        .await
+        .unwrap();
+    assert_eq!(block, vec![single.clone()]);
+    assert_eq!(single.get("blockTimestamp"), None);
+}

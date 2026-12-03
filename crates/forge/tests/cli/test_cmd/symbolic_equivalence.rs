@@ -1,6 +1,8 @@
 //! `forge equivalence` checks of two runtime bytecodes.
 
 use crate::skip_unless_z3;
+use foundry_compilers::artifacts::EvmVersion;
+use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{forgetest, str, util::OutputExt};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
@@ -637,4 +639,56 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
             .args(["equivalence", "--code-a", code_a, "--code-b", code_b])
             .assert_failure();
     }
+}
+
+#[forgetest]
+fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
+    skip_unless_z3!("equivalence_deletes_self_destructed_accounts");
+    // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
+    // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.
+    prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
+    let args = ["--value", "0", "--calldata-lengths", "0", "--empty-storage"];
+    cmd.args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x602a60005500"])
+        .args(args)
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned no data
+  code-b: returned no data
+  storage slot 0x0: code-a 0x0, code-b 0x2a
+  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
+Explored [..]
+
+"#]]);
+    // Deleting the account is the only difference: `if (selfbalance() == 0)
+    // selfdestruct(address())` against `stop`.
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", "0x4715600657005b30ff", "--code-b", "0x00"])
+        .args(args)
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned no data
+  code-b: returned no data
+  account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
+Explored [..]
+
+"#]]);
+    // Both programs delete the account the same way.
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x5b602a60005530ff"])
+        .args(args)
+        .assert_success();
+    // A hardfork of another family can't run here, rather than falling back to `evm_version`.
+    prj.update_config(|config| config.hardfork = Some(TempoHardfork::T3.into()));
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x30ff"])
+        .args(args)
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
+
+"#]]);
 }

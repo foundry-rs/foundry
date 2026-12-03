@@ -31,7 +31,7 @@ use foundry_common::{
     namespaced_storage,
     provider::{ProviderBuilder, set_chain_poll_interval},
     tempo::configurable_account::{
-        detect_configurable_account, parse_config, reaches_threshold, stored_owner_keys,
+        detect_configurable_account, parse_config, select_owners, stored_owner_keys,
     },
 };
 use foundry_compilers::{
@@ -790,12 +790,12 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
         .await;
         match detected {
             Ok(Some(config)) => {
-                let keys = keys
-                    .iter()
-                    .copied()
-                    .chain(stored_owner_keys(scope.chain, &config).iter().map(|key| key.address()))
-                    .collect::<Vec<_>>();
-                if !reaches_threshold(&config, &keys) {
+                let stored = stored_owner_keys(scope.chain, &config);
+                if select_owners(&config, |owner| {
+                    keys.contains(owner) || stored.iter().any(|key| key.address() == *owner)
+                })
+                .is_err()
+                {
                     return Ok(false);
                 }
             }
