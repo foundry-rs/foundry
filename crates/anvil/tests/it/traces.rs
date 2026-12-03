@@ -1906,12 +1906,13 @@ async fn test_debug_trace_replay_mismatch() {
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
 
-    // Reverts unless `ecrecover(calldata)` returns `expected`.
+    // Increments slot 0 if `ecrecover(calldata)` returns `expected` and reverts otherwise. Without
+    // calldata it copies slot 0 to slot 1.
     let expected = Address::repeat_byte(0xaa);
     let code = [
-        &bytes!("365f5f3760205f365f60015afa505f5173")[..],
+        &bytes!("36600a575f54600155005b365f5f3760205f365f60015afa505f5173")[..],
         expected.as_slice(),
-        &bytes!("14602c575f5ffd5b00"),
+        &bytes!("146037575f5ffd5b60015f54015f5500"),
     ]
     .concat();
     let contract = Address::random();
@@ -1927,6 +1928,7 @@ async fn test_debug_trace_replay_mismatch() {
         .with_gas_limit(100_000);
 
     // The call is mined alone and after a transfer, covering single and multi-transaction blocks.
+    // The last transaction of the second block reads the slot the call before it writes.
     let send = async |tx: TransactionRequest| {
         provider.send_transaction(WithOtherFields::new(tx)).await.unwrap()
     };
@@ -1934,31 +1936,42 @@ async fn test_debug_trace_replay_mismatch() {
     api.anvil_set_auto_mine(false).await.unwrap();
     let transfer = send(TransactionRequest::default().from(from).to(from).value(U256::ONE)).await;
     let second = send(call).await;
+    let dependent =
+        send(TransactionRequest::default().from(from).to(contract).with_gas_limit(100_000)).await;
     api.mine_one().await.unwrap();
     let transfer = transfer.get_receipt().await.unwrap();
     let second = second.get_receipt().await.unwrap();
-    assert!(alone.status() && second.status());
+    let dependent = dependent.get_receipt().await.unwrap();
+    assert!(alone.status() && second.status() && dependent.status());
     assert_eq!(transfer.block_number, second.block_number);
+    assert_eq!(second.block_number, dependent.block_number);
+    assert_eq!(provider.get_storage_at(contract, U256::ONE).await.unwrap(), U256::from(2));
 
     let opts = GethDebugTracingOptions::default();
     let transfer_trace =
         provider.debug_trace_transaction(transfer.transaction_hash, opts.clone()).await.unwrap();
-    for receipt in [&alone, &second] {
+    for receipt in [&alone, &second, &dependent] {
         let trace =
             provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
         let GethTrace::Default(frame) = trace else { unreachable!("expected default trace") };
         assert!(!frame.failed);
     }
 
-    // A different signature override makes the replays revert.
+    // A different signature override makes the replays revert. The dependent call still succeeds,
+    // but on a state that was never mined, so its trace reports the call that diverged before it.
     api.anvil_impersonate_signature(signature, Address::repeat_byte(0xbb)).await.unwrap();
     let mismatch =
         |hash: B256| format!("replay of transaction {hash} does not match its mined result");
-    for receipt in [&alone, &second] {
-        let hash = receipt.transaction_hash;
-        let err = provider.debug_trace_transaction(hash, opts.clone()).await.unwrap_err();
+    for (traced, diverged) in [(&alone, &alone), (&second, &second), (&dependent, &second)] {
+        let err = provider
+            .debug_trace_transaction(traced.transaction_hash, opts.clone())
+            .await
+            .unwrap_err();
         let err = err.as_error_resp().unwrap();
-        assert_eq!((err.code, err.message.to_string()), (-32000, mismatch(hash)));
+        assert_eq!(
+            (err.code, err.message.to_string()),
+            (-32000, mismatch(diverged.transaction_hash))
+        );
     }
     assert_eq!(
         provider
@@ -1983,6 +1996,10 @@ async fn test_debug_trace_replay_mismatch() {
             TraceResult::Error {
                 error: mismatch(second.transaction_hash),
                 tx_hash: Some(second.transaction_hash)
+            },
+            TraceResult::Error {
+                error: mismatch(second.transaction_hash),
+                tx_hash: Some(dependent.transaction_hash)
             },
         ]
     );
