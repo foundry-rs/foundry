@@ -8679,7 +8679,7 @@ where
                         self.replay_block_geth_traces(
                             block,
                             TracingInspectorConfig::from_geth_call_config(&config),
-                            |inspector, gas_used, _| {
+                            |inspector, gas_used, _, _| {
                                 inspector.geth_builder().geth_call_traces(config, gas_used).into()
                             },
                         )
@@ -8688,8 +8688,11 @@ where
                 None => Some(self.replay_block_geth_traces(
                     block,
                     TracingInspectorConfig::from_geth_config(&opts.config),
-                    |inspector, gas_used, output| {
-                        inspector.geth_builder().geth_traces(gas_used, output, opts.config).into()
+                    |inspector, gas_used, failed, output| {
+                        inspector
+                            .geth_builder()
+                            .geth_traces(gas_used, failed, output, opts.config)
+                            .into()
                     },
                 )),
                 _ => None,
@@ -8728,7 +8731,7 @@ where
         &self,
         block: &Block,
         tracing_config: TracingInspectorConfig,
-        build_trace: impl Fn(&TracingInspector, u64, Bytes) -> GethTrace,
+        build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         let outcomes = {
             let storage = self.blockchain.storage.read();
@@ -8784,7 +8787,7 @@ where
                 let tracer = inspector.tracer.as_mut().expect("the replay inspector traces");
                 tracer.set_transaction_gas_limit(tx.gas_limit());
                 traces.push(TraceResult::Success {
-                    result: build_trace(tracer, *gas_used, output.clone()),
+                    result: build_trace(tracer, *gas_used, !*success, output.clone()),
                     tx_hash: Some(tx.hash()),
                 });
                 commit_pending(&mut cache_db, &executed.state);
@@ -8890,6 +8893,7 @@ where
 
         // default structlog tracer
         let return_value = tx.info.out.clone().unwrap_or_default();
+        let failed = !tx.info.exit.is_success();
 
         // Steps are not recorded when mining because they would be kept for every transaction, so
         // replay the transaction to record only what this request asks for.
@@ -8906,7 +8910,10 @@ where
                     return Err(BlockchainError::ReplayMismatch(tx.info.transaction_hash));
                 }
                 let tracer = inspector.tracer.expect("the replay inspector traces");
-                Ok(tracer.geth_builder().geth_traces(tx.info.gas_used, return_value, config).into())
+                Ok(tracer
+                    .geth_builder()
+                    .geth_traces(tx.info.gas_used, failed, return_value, config)
+                    .into())
             },
         )?
     }
