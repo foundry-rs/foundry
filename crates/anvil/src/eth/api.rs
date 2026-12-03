@@ -5472,7 +5472,12 @@ impl EthApi<FoundryNetwork> {
         request: FoundryTransactionRequest,
         nonce: u64,
     ) -> Result<FoundryTypedTx> {
-        self.build_tx_request_with_fee_defaults(request, nonce, None, None).await
+        // Estimate a missing gas limit on the pending block, unless the transaction replaces a
+        // pooled one, which the pending block would execute first.
+        let from = request.from().or(self.accounts()?.first().copied());
+        let replaces_pooled = from.is_some_and(|from| self.pool.contains_sender_nonce(from, nonce));
+        let gas_estimation_block = (!replaces_pooled).then(BlockId::pending);
+        self.build_tx_request_with_fee_defaults(request, nonce, None, gas_estimation_block).await
     }
 
     async fn build_tx_request_with_fee_defaults(

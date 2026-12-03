@@ -7,7 +7,7 @@ use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP;
 use alloy_genesis::Genesis;
 use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U64, U256, bytes, uint};
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{
     AccessList, AccessListItem, BlockId, BlockNumberOrTag, FeeHistory, TransactionRequest,
     trace::parity::TraceType,
@@ -1157,4 +1157,54 @@ async fn test_fee_history_fractional_reward_percentiles() {
     let history =
         api.fee_history(U256::ONE, BlockNumberOrTag::Latest, vec![50.0, 50.1]).await.unwrap();
     assert_eq!(history.reward, Some(vec![vec![1_000_000_000, 2_000_000_000]]));
+}
+
+// A transaction sent without a gas limit is estimated on the block it will be mined in.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_on_pending_block() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    let latest = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let timestamp = latest.header.timestamp + 100;
+    // Reverts if `TIMESTAMP` is below `timestamp`.
+    let mut code = vec![0x63];
+    code.extend_from_slice(&(timestamp as u32).to_be_bytes());
+    code.extend_from_slice(&[0x42, 0x10, 0x60, 0x0b, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd]);
+    api.anvil_set_code(contract, code.into()).await.unwrap();
+    api.evm_set_next_block_timestamp(timestamp).unwrap();
+
+    let tx = TransactionRequest::default().with_from(from).with_to(contract);
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
+}
+
+// A replacement sent without a gas limit is not estimated on top of the transaction it replaces.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_replacement_estimates_gas_without_replaced_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let tx = TransactionRequest::default()
+        .with_from(from)
+        .with_to(contract)
+        .with_nonce(0)
+        .with_gas_price(INITIAL_BASE_FEE as u128 * 2);
+
+    api.send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(100_000))).await.unwrap();
+    let hash = api
+        .send_transaction(WithOtherFields::new(tx.with_gas_price(INITIAL_BASE_FEE as u128 * 4)))
+        .await
+        .unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status());
 }
