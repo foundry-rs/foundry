@@ -16433,7 +16433,11 @@ contract SymbolicCrossedLiquidityQuotes {
 // `WAD` fails, and so do a fee taken from other interest than was added, a wrapped total, a strict
 // bound that zero interest breaks, and the same bound against the interest instead of the old
 // total. A comparison of an addend with such a difference must not supply the bound that decides
-// it.
+// it. Morpho also packs `totalSupplyAssets` with `totalSupplyShares` in one slot, so reading the
+// accrued total back masks a word that already holds masked halves. Nested disjoint constant masks
+// fold to zero and a mask that keeps every bit of an inner one drops away, so the packed bound is
+// decided without the solver too, while partially overlapping masks, which neither fold to zero nor
+// drop the outer mask, and a wrapping increase of the packed field fail.
 #[forgetest_init]
 fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_fee_from_accrued_interest");
@@ -16441,6 +16445,51 @@ fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
         "SymbolicFeeFromAccruedInterest.t.sol",
         r#"
 contract SymbolicFeeFromAccruedInterest {
+    struct Market {
+        uint128 totalSupplyAssets;
+        uint128 totalSupplyShares;
+    }
+
+    Market internal market;
+
+    function checkPackedFeeBase(uint128 assets, uint128 shares, uint128 interest, uint64 fee) public {
+        require(fee <= 0.25e18);
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        market.totalSupplyAssets += interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(market.totalSupplyAssets - feeAmount >= assets);
+    }
+
+    function checkNestedMasks(uint256 value) public pure {
+        uint256 disjoint;
+        uint256 wider;
+        uint256 inner;
+        assembly {
+            disjoint := and(and(value, 0xff00), 0x00ff)
+            wider := and(and(value, 0x0f00), 0xff00)
+            inner := and(value, 0x0f00)
+        }
+        assert(disjoint == 0 && wider == inner);
+    }
+
+    function checkOverlappingMasks(uint256 value) public pure {
+        uint256 overlap;
+        assembly {
+            overlap := and(and(value, 0xff00), 0x0ff0)
+        }
+        assert(overlap == 0 || overlap == value & 0xff00);
+    }
+
+    function checkWrappingPackedAccrue(uint128 assets, uint128 shares, uint128 interest) public {
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        unchecked {
+            market.totalSupplyAssets += interest;
+        }
+        assert(market.totalSupplyAssets >= assets);
+    }
+
     function checkFeeBase(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
         require(fee <= 0.25e18);
         uint256 total = uint256(totalSupplyAssets) + interest;
@@ -16524,12 +16573,21 @@ contract SymbolicFeeFromAccruedInterest {
             .get_output()
             .stdout
             .clone();
-        let result = json_test_result(&output, "checkFeeBase(uint128,uint128,uint64)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
-        assert_eq!(
-            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-            "optimized={optimized}: {result}"
-        );
+        for signature in [
+            "checkFeeBase(uint128,uint128,uint64)",
+            "checkNestedMasks(uint256)",
+            "checkPackedFeeBase(uint128,uint128,uint128,uint64)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
         let result = json_test_result(&output, "checkSelfBoundedAddend(uint256,uint256,uint256)");
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
         for signature in [
@@ -16537,7 +16595,9 @@ contract SymbolicFeeFromAccruedInterest {
             "checkFeeBaseAgainstInterest(uint128,uint128,uint64)",
             "checkFeeBaseStrict(uint128,uint128,uint64)",
             "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
+            "checkOverlappingMasks(uint256)",
             "checkWrappedTotal(uint256,uint128,uint64)",
+            "checkWrappingPackedAccrue(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
