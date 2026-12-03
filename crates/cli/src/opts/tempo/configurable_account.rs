@@ -30,7 +30,9 @@ pub struct ConfigurableAccountOpts {
     /// Not needed for a sender named with `--from` or `--sender`, or linked to the keystore: a
     /// configurable account sender is detected from the chain, and the local owner keys (the
     /// wallet options, `--tempo.owner`, and owner keys in the Tempo Accounts store) sign for it,
-    /// as many as reach the threshold.
+    /// as many as reach the threshold. `cast tempo zone withdraw` only looks a sender up on Tempo
+    /// L1 when `--from` is not the wallet's key, so an EOA upgraded to a configurable account
+    /// names itself here to withdraw.
     #[arg(
         long = "tempo.configurable-account",
         id = "tempo_configurable_account",
