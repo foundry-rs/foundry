@@ -15671,7 +15671,8 @@ contract SymbolicCrossedLiquidityQuotes {
 // it. Morpho also packs `totalSupplyAssets` with `totalSupplyShares` in one slot, so reading the
 // accrued total back masks a word that already holds masked halves. Nested disjoint constant masks
 // fold to zero and a mask that keeps every bit of an inner one drops away, so the packed bound is
-// decided without the solver too, and a wrapping increase of the packed field fails.
+// decided without the solver too, while partially overlapping masks and a wrapping increase of the
+// packed field fail.
 #[forgetest_init]
 fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_fee_from_accrued_interest");
@@ -15705,6 +15706,14 @@ contract SymbolicFeeFromAccruedInterest {
             inner := and(value, 0x0f00)
         }
         assert(disjoint == 0 && wider == inner);
+    }
+
+    function checkOverlappingMasks(uint256 value) public pure {
+        uint256 overlap;
+        assembly {
+            overlap := and(and(value, 0xff00), 0x0ff0)
+        }
+        assert(overlap == value & 0xff00);
     }
 
     function checkWrappingPackedAccrue(uint128 assets, uint128 shares, uint128 interest) public {
@@ -15821,6 +15830,7 @@ contract SymbolicFeeFromAccruedInterest {
             "checkFeeBaseAgainstInterest(uint128,uint128,uint64)",
             "checkFeeBaseStrict(uint128,uint128,uint64)",
             "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
+            "checkOverlappingMasks(uint256)",
             "checkWrappedTotal(uint256,uint128,uint64)",
             "checkWrappingPackedAccrue(uint128,uint128,uint128)",
         ] {
