@@ -1669,7 +1669,10 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 ...
 "#]]);
 
-    // Selecting the file or its parent directory should report only CounterB.
+    prj.update_config(|config| config.lint.ignore = vec!["src/**".into()]);
+    cmd.forge_fuse().args(["build", "-D", "notes"]).assert_success().stderr_eq("");
+
+    // Selecting the file or its parent directory overrides lint.ignore and reports only CounterB.
     let expected = str![[r#"
 note[mixed-case-variable]: mutable variable name is not `mixedCase`
   [FILE]:6:20

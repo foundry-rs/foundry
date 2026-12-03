@@ -58,6 +58,8 @@ foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 #[command(next_help_heading = "Build options", about = None, long_about = None)] // override doc
 pub struct BuildArgs {
     /// Build source files from specified paths.
+    ///
+    /// Explicit files and directories override `lint.ignore` for post-build linting.
     #[serde(skip)]
     pub paths: Option<Vec<PathBuf>>,
 
