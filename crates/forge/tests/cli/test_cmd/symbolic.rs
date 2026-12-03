@@ -16072,6 +16072,18 @@ contract SymbolicCappedMultiple {
             assert(x != type(uint256).max / 3);
         }
     }
+
+    function checkInclusiveGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 3 + 1) * 3;
+            require(w <= 9);
+            require(x <= a);
+            require(b <= 10);
+            require(a <= b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
 }
 "#,
     );
@@ -16095,8 +16107,13 @@ contract SymbolicCappedMultiple {
                 "{signature} optimized={optimized}: {result}"
             );
         }
-        let result = json_test_result(&output, "checkGuard(uint256,uint8)");
-        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        for signature in ["checkGuard(uint256,uint8)", "checkInclusiveGuard(uint256,uint8)"] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
         for signature in [
             "checkAboveCap(uint128,uint64)",
             "checkLockWeightStrict(uint128,uint64)",

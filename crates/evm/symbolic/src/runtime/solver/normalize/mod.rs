@@ -911,6 +911,7 @@ impl ConstraintContext {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
                         || Self::addend_difference_shape(left, right)
                         || Self::capped_multiple_shape(left, right)
+                        || Self::capped_multiple_shape(right, left)
                 }
                 SymCmpOp::Slt | SymCmpOp::Sgt => true,
                 SymCmpOp::Ugt | SymCmpOp::Uge => false,
@@ -923,7 +924,8 @@ impl ConstraintContext {
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right)
                     if Self::addend_difference_shape(right, left)
-                        || Self::capped_multiple_shape(left, right) =>
+                        || Self::capped_multiple_shape(left, right)
+                        || Self::capped_multiple_shape(right, left) =>
                 {
                     true
                 }
@@ -955,7 +957,7 @@ impl ConstraintContext {
 
     /// Returns whether `small` is `x * m` and `large` is `(x * c + 1) * k`. Such a comparison is
     /// decided from `x * c` not wrapping, which a bound recorded from the comparison itself could
-    /// otherwise supply.
+    /// otherwise supply. Callers check both operand orders, since `a <= b` arrives as `!(b < a)`.
     fn capped_multiple_shape(small: &SymExpr, large: &SymExpr) -> bool {
         let (SymExprKind::BinOp(SymBinOp::Mul, a, b), SymExprKind::BinOp(SymBinOp::Mul, p, q)) =
             (small.kind(), large.kind())
