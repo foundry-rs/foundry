@@ -64,10 +64,19 @@ impl TestArgs {
         mut passes: Vec<GasSnapshots>,
     ) -> Result<()> {
         let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
+        let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
+        // A configured path such as `artifacts/../snapshots` must be traversable before lookup.
+        if emit
+            && passes.len() > 1
+            && let Some(prefix) = config.snapshots.ancestors().find(|path| path.ends_with(".."))
+            && passes.iter().any(|groups| !groups.is_empty())
+        {
+            fs::create_dir_all(prefix)?;
+        }
         if check && passes.len() > 1 {
             check_gas_snapshots(&config.snapshots, &passes)?;
         }
-        if !self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
+        if !emit {
             return Ok(());
         }
         let groups = if passes.len() == 1 {

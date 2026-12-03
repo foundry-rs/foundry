@@ -3300,6 +3300,7 @@ contract SnapshotTest {
     }
 }
 "#;
+    prj.update_config(|config| config.snapshots = "artifacts/../snapshots".into());
     prj.add_test("Snapshot.t.sol", source);
     cmd.args(["test"]).assert_success();
 
