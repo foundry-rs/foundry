@@ -904,6 +904,7 @@ impl ConstraintContext {
                 SymCmpOp::Ult | SymCmpOp::Ule => {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
                         || Self::addend_difference_shape(left, right)
+                        || Self::capped_multiple_shape(left, right)
                 }
                 SymCmpOp::Slt | SymCmpOp::Sgt => true,
                 SymCmpOp::Ugt | SymCmpOp::Uge => false,
@@ -915,7 +916,8 @@ impl ConstraintContext {
                     true
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right)
-                    if Self::addend_difference_shape(right, left) =>
+                    if Self::addend_difference_shape(right, left)
+                        || Self::capped_multiple_shape(left, right) =>
                 {
                     true
                 }
@@ -943,6 +945,23 @@ impl ConstraintContext {
         matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Sub, sum, _)
             if matches!(sum.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
                 if a == small || b == small))
+    }
+
+    /// Returns whether `small` is `x * m` and `large` is `(x * c + 1) * k`. Such a comparison is
+    /// decided from `x * c` not wrapping, which a bound recorded from the comparison itself could
+    /// otherwise supply.
+    fn capped_multiple_shape(small: &SymExpr, large: &SymExpr) -> bool {
+        let (SymExprKind::BinOp(SymBinOp::Mul, a, b), SymExprKind::BinOp(SymBinOp::Mul, p, q)) =
+            (small.kind(), large.kind())
+        else {
+            return false;
+        };
+        [p, q].into_iter().any(|multiplier| {
+            matches!(multiplier.kind(), SymExprKind::BinOp(SymBinOp::Add, bound, one)
+                if one.as_const() == Some(U256::ONE)
+                    && matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, x, _)
+                        if x == a || x == b))
+        })
     }
 
     fn normalize_bool(

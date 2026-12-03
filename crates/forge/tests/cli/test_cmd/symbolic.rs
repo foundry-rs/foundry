@@ -15420,7 +15420,7 @@ contract SymbolicDivisionRemainderError {
 // multiplier capped at `MAX_LOCK_MULTIPLIER`, so the weight is at most `liquidity * 3`, also with
 // the multiplier from its linear lock-time formula, without the solver. A multiplier above the cap
 // fails, and so do a strict bound, which zero liquidity breaks, a weight of other liquidity, and a
-// cap `x * c` that wraps.
+// cap `x * c` that wraps. The guard comparing the two must not prove itself.
 #[forgetest_init]
 fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_capped_multiple");
@@ -15470,6 +15470,18 @@ contract SymbolicCappedMultiple {
         require(cap <= 2**62);
         assert(weight / 1e18 <= cap);
     }
+
+    function checkGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 3 + 1) * 3;
+            require(w <= 9);
+            require(x <= a);
+            require(b <= 10);
+            require(a < b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
 }
 "#,
     );
@@ -15493,6 +15505,8 @@ contract SymbolicCappedMultiple {
                 "{signature} optimized={optimized}: {result}"
             );
         }
+        let result = json_test_result(&output, "checkGuard(uint256,uint8)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
         for signature in [
             "checkAboveCap(uint128,uint64)",
             "checkLockWeightStrict(uint128,uint64)",
