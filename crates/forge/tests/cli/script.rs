@@ -9254,14 +9254,24 @@ contract ExpiringCreate is Script {
         .unwrap();
     let nonce = provider.get_transaction_count(sender).await.unwrap();
     assert_eq!(nonce, 1);
-    cmd.args(["--resume", "--tempo.expires", "30"]);
-    cmd.assert_failure().stderr_eq(str![[r#"
+    // A 2D nonce lane's nonce is not the protocol nonce that the CREATE address derives from.
+    for nonce_args in [["--tempo.expires", "30"], ["--tempo.nonce-key", "42"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--resume",
+        ]);
+        cmd.args(nonce_args);
+        cmd.assert_failure().stderr_eq(str![[r#"
 Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
 
 "#]]);
-    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
-    assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
-    assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
+        assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
+        assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
+    }
 }
 
 #[forgetest_init]

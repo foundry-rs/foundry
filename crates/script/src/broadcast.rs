@@ -263,7 +263,8 @@ where
         })
     }
 
-    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator.
+    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator or
+    /// a 2D nonce lane's nonce.
     async fn validate_expiring_create_nonce(
         &self,
         provider: &RootProvider<N>,
@@ -287,7 +288,7 @@ where
             )
             .nonce_key(),
         };
-        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY) {
+        if nonce_key.is_some_and(|key| key == TEMPO_EXPIRING_NONCE_KEY || is_lane_nonce_key(key)) {
             let sender = planned.tx().from().context("CREATE is missing its planned sender")?;
             let expected = match planned.tx() {
                 TransactionMaybeSigned::Signed { .. } => {
