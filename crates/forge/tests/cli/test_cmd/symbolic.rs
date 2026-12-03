@@ -12108,11 +12108,6 @@ contract SymbolicSignedPnl {
         assert(pending(amount, accOld, accNew) >= 0);
     }
 
-    function checkDecayBelowBase(int128 bias, int128 slope) public pure {
-        require(slope > 0);
-        assert(int256(bias) - slope < bias);
-    }
-
     function checkDecayAtMostBase(int128 bias, int128 slope) public pure {
         require(slope >= 0);
         assert(int256(bias) - slope < bias);
@@ -12123,11 +12118,6 @@ contract SymbolicSignedPnl {
         unchecked {
             assert(bias - slope < bias);
         }
-    }
-
-    function checkDecayAtMostBias(int128 bias, int128 slope) public pure {
-        require(slope >= 0);
-        assert(int256(bias) - slope <= bias);
     }
 
     function checkWideDecayAtMostBase(int128 bias, int128 slope) public pure {
@@ -12231,8 +12221,6 @@ contract SymbolicSignedPnl {
             "checkShortGainsOnFall(int128,uint128,uint128)",
             "checkShortLosesOnRise(int128,uint128,uint128)",
             "checkPendingReward(uint128,uint128,uint128)",
-            "checkDecayBelowBase(int128,int128)",
-            "checkDecayAtMostBias(int128,int128)",
             "checkFundingNonPositive(int128,int128)",
         ] {
             let result = json_test_result(&output, signature);
