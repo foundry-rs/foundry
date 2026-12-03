@@ -1673,6 +1673,7 @@ impl<N: Network> Backend<N> {
     /// Returns canonical Ethereum transition configuration only for an Ethereum network.
     fn ethereum_block_transitions(
         &self,
+        evm_env: &EvmEnv,
         hardfork: FoundryHardfork,
         parent_beacon_block_root: Option<B256>,
         execution_kind: BlockExecutionKind,
@@ -1688,7 +1689,7 @@ impl<N: Network> Backend<N> {
             // Scroll's l2geth applies EIP-2935 but has no beacon chain: its headers carry no
             // beacon root and it never calls the EIP-4788 contract.
             eip4788: !matches!(
-                NamedChain::try_from(self.protocol_chain_id()),
+                NamedChain::try_from(self.protocol_chain_id_at(evm_env)),
                 Ok(NamedChain::Scroll | NamedChain::ScrollSepolia)
             ),
             execution_kind,
@@ -2241,10 +2242,13 @@ impl<N: Network> Backend<N> {
     fn tx_replay_evm_env(&self, block: &Block) -> (EvmEnv, FoundryHardfork) {
         let mut evm_env = self.evm_env.read().clone();
         evm_env.block_env = self.block_env_from_header(&block.header);
-        // `anvil_setChainId` may have changed the chain ID since the block was mined.
-        if let Some(tx) = block.body.transactions.first()
-            && let Some(mined) = self.blockchain.storage.read().transactions.get(&tx.hash())
-            && let Some(chain_id) = mined.info.chain_id
+        // `anvil_setChainId` may have changed the chain ID since the block was mined. Dumps from
+        // before the stored execution chain ID existed fall back to the signed envelopes.
+        let transactions = &block.body.transactions;
+        let stored = transactions.first().and_then(|tx| {
+            self.blockchain.storage.read().transactions.get(&tx.hash())?.info.chain_id
+        });
+        if let Some(chain_id) = stored.or_else(|| transactions.iter().find_map(|tx| tx.chain_id()))
         {
             evm_env.cfg_env.chain_id = chain_id;
         }
@@ -3132,8 +3136,12 @@ impl<N: Network> Backend<N> {
             &AccountInfo,
         ) -> Result<(), InvalidTransactionError>,
     ) -> Result<ExecutedBlock, BlockchainError> {
-        let transitions =
-            self.ethereum_block_transitions(hardfork, parent_beacon_block_root, execution_kind);
+        let transitions = self.ethereum_block_transitions(
+            evm_env,
+            hardfork,
+            parent_beacon_block_root,
+            execution_kind,
+        );
         if self.is_fork()
             && let Some(transitions) = &transitions
         {
@@ -4978,9 +4986,13 @@ impl<N: Network> Backend<N> {
         // the evm
         db.insert_block_hash(U256::from(self.best_number()), self.best_hash());
 
-        if let Some(transitions) =
-            self.ethereum_block_transitions(self.hardfork(), None, BlockExecutionKind::Complete)
-        {
+        let evm_env = self.evm_env.read().clone();
+        if let Some(transitions) = self.ethereum_block_transitions(
+            &evm_env,
+            self.hardfork(),
+            None,
+            BlockExecutionKind::Complete,
+        ) {
             if transitions.hardfork >= EthereumHardfork::Cancun {
                 db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
             }
@@ -6582,6 +6594,7 @@ where
             None
         };
         let transitions = self.ethereum_block_transitions(
+            evm_env,
             hardfork,
             parent_beacon_block_root,
             BlockExecutionKind::TransactionPrefix,
@@ -9917,7 +9930,12 @@ impl Backend<FoundryNetwork> {
                     EvmEnv::new(self.evm_env.read().cfg_env.clone(), block_env.clone());
                 let spec_id = *simulation_evm_env.spec_id();
                 let ethereum_transitions = self
-                    .ethereum_block_transitions(self.hardfork(), None, BlockExecutionKind::Complete)
+                    .ethereum_block_transitions(
+                        &simulation_evm_env,
+                        self.hardfork(),
+                        None,
+                        BlockExecutionKind::Complete,
+                    )
                     .map(|mut transitions| {
                         transitions.parent_beacon_block_root = (transitions.hardfork
                             >= EthereumHardfork::Cancun)

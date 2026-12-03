@@ -7,7 +7,7 @@ use crate::{
 };
 use alloy_chains::NamedChain;
 use alloy_consensus::{SignableTransaction, TxLegacy};
-use alloy_eips::{BlockId, eip2718::Encodable2718};
+use alloy_eips::{BlockId, eip2718::Encodable2718, eip4788::BEACON_ROOTS_ADDRESS};
 use alloy_genesis::Genesis;
 use alloy_network::{
     AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder, TxSignerSync,
@@ -1812,6 +1812,59 @@ async fn test_debug_trace_arbitrum_precompile_after_chain_id_change() {
 
     assert_traces_survive_chain_id_change(&api, &handle, &[receipt.transaction_hash], CHAIN_ID)
         .await;
+}
+
+// Replays apply the EIP-4788 beacon root write the block was mined with.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_beacon_root_after_chain_id_change() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let timestamp = api.backend.time().current_call_timestamp() + 100;
+    api.evm_set_next_block_timestamp(timestamp).unwrap();
+    api.anvil_set_next_block_parent_beacon_block_root(B256::repeat_byte(1)).await.unwrap();
+
+    // The beacon roots contract reverts unless the block stored a root for this timestamp.
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(BEACON_ROOTS_ADDRESS)
+        .with_input(U256::from(timestamp).to_be_bytes::<32>())
+        .with_gas_limit(100_000);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+
+    let scroll = NamedChain::Scroll as u64;
+    assert_traces_survive_chain_id_change(&api, &handle, &[receipt.transaction_hash], scroll).await;
+}
+
+// Replays of a dump without stored chain IDs use the signed transactions' chain ID.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_debug_trace_older_dump_after_chain_id_change() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let from = handle.dev_accounts().next().unwrap();
+    let tx = TransactionRequest::default().from(from).to(Address::random()).value(U256::ONE);
+    let hash = handle
+        .http_provider()
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .transaction_hash;
+
+    let mut state = api.serialized_state(true).await.unwrap();
+    for tx in &mut state.transactions {
+        tx.info.chain_id = None;
+    }
+    let (api, handle) = spawn(NodeConfig::test().with_init_state(Some(state))).await;
+    assert_traces_survive_chain_id_change(&api, &handle, &[hash], CHAIN_ID + 1).await;
 }
 
 // Replays revert malformed console calls like mining does.
