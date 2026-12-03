@@ -26,6 +26,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 use rustix::fs::{Access, CWD, accessat};
+#[cfg(target_os = "macos")]
+use std::process::Command;
 
 type Snapshots = BTreeMap<String, String>;
 pub(super) type GasSnapshots = BTreeMap<String, Snapshots>;
@@ -386,6 +388,28 @@ impl SnapshotProbe {
 
     #[cfg(target_os = "macos")]
     fn usable_directory(probe: TempDir) -> std::io::Result<TempDir> {
+        // Darwin's _DELETE_OK checks the directory itself, independently of its contents.
+        const DELETE: Access = Access::from_bits_retain(1 << 12);
+        if accessat(CWD, probe.path(), DELETE, AtFlags::EACCESS) == Err(rustix::io::Errno::ACCESS) {
+            // Discard the empty probe before falling back. Address its ACL by descriptor.
+            let dir = openat(
+                CWD,
+                probe.path(),
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let output = Command::new("/bin/chmod")
+                .args(["-N", "/dev/fd/0"])
+                .stdin(File::from(dir))
+                .output()?;
+            if !output.status.success() {
+                return Err(std::io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ));
+            }
+            std::fs::remove_dir(probe.keep())?;
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         // Darwin's _READ_OK, _WRITE_OK, _EXECUTE_OK, _APPEND_OK and _RMFILE_OK (sys/unistd.h)
         // allow listing, adding files, searching, creating subdirectories and removing markers.
         const MARKER_ACCESS: Access =

@@ -3412,6 +3412,7 @@ Error: conflicting gas snapshot [Shared][tempo] across networks: 1 and 2
             ("add_file", "Shared"),
             ("add_subdirectory", "nested/Shared"),
             ("delete_child", "Shared"),
+            ("delete", "Shared"),
         ] {
             let dropbox = dir.join(permission);
             fs::create_dir(&dropbox).unwrap();
