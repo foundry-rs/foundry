@@ -2501,11 +2501,23 @@ impl SymbolicExecutor {
             | startSnapshotGas_0Call::SELECTOR
             | startSnapshotGas_1Call::SELECTOR
             | sleepCall::SELECTOR
-            | coolCall::SELECTOR
-            | accessListCall::SELECTOR
-            | warmSlotCall::SELECTOR
-            | coolSlotCall::SELECTOR
             | noAccessListCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
+            // Warmth decides whether a read draws an arbitrary value, and with it whether a copy
+            // read writes its source, but the world does not track it.
+            accessListCall::SELECTOR
+            | warmSlotCall::SELECTOR
+            | coolCall::SELECTOR
+            | coolSlotCall::SELECTOR
+                if state.world.has_arbitrary_storage_copies() =>
+            {
+                Err(SymbolicError::Unsupported("symbolic warmth of copied arbitrary storage"))
+            }
+            accessListCall::SELECTOR
+            | warmSlotCall::SELECTOR
+            | coolCall::SELECTOR
+            | coolSlotCall::SELECTOR => {
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
             setEvmVersionCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.setEvmVersion not modeled"))
             }

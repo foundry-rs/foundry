@@ -870,6 +870,204 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A copy read of a slot whose source value was already drawn, here in reverted code, returns that
+// value but neither saves it in the source nor writes the source, as Forge's copy does. So after
+// a reverted `vm.store` of the source slot, the source no longer reads the drawn value, through
+// `readWord` or `vm.load` of the copy alike, and with no copy read, a copy read of another slot or
+// after the store, or a copy value compared with the source. A source read that its own write
+// serves draws nothing, also in reverted code, so a copy read after it draws the value and writes
+// it to the source, as a copy read that draws first does, also after a `vm.store` of another slot
+// of the copy, and a copy read returns a value drawn before. Where a reverted `vm.store` at a free
+// slot of the copy may have written its slot, a copy read records no draw, so another copy still
+// writes the source, and the claim is not proven. A `vm.warmSlot` that may decide whether a source
+// read draws is incomplete.
+#[forgetest_init]
+fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_copy_read_saves_no_drawn_source_slot");
+
+    prj.add_test(
+        "SymbolicCopyReads.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function setArbitraryStorage(address target) external;
+    function store(address target, bytes32 slot, bytes32 value) external;
+    function warmSlot(address target, bytes32 slot) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+
+    function readRevert(uint256 key) external view {
+        assembly {
+            mstore(0, sload(key))
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract SymbolicCopyReads {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+    Words immutable copy2 = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.copyStorage(address(words), address(copy2));
+    }
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function revertedRead(uint256 key) internal view returns (uint256 seen) {
+        try words.readRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+    }
+
+    function checkCopyReadBeforeRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyLoadBeforeRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        vm.load(address(copy), bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == uint256(vm.load(address(words), bytes32(uint256(5)))));
+    }
+
+    function checkCopyValueBeforeRevertedStore() public {
+        revertedRead(5);
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+
+    function checkNoCopyRead() public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadOtherSlot() public {
+        uint256 seen = revertedRead(5);
+        copy.readWord(6);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        copy.readWord(5);
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadsDrawnValue() public view {
+        uint256 seen = revertedRead(5);
+        assert(copy.readWord(5) == seen);
+    }
+
+    function checkCopyReadFirstWritesSource() public {
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+
+    function checkCopyReadAfterShadowedSourceRead() public {
+        words.writeWord(5, 9);
+        words.readWord(5);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function shadowedReadRevert() external {
+        words.writeWord(5, 9);
+        words.readWord(5);
+        revert();
+    }
+
+    function checkCopyReadAfterCopyStoreAtOtherSlot(uint256 key) public {
+        vm.assume(key != 5);
+        vm.store(address(copy), bytes32(key), bytes32(0));
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function storeCopyRevert(uint256 key) external {
+        vm.store(address(copy), bytes32(key), bytes32(0));
+        revert();
+    }
+
+    function checkOtherCopyReadAfterRevertedCopyStore(uint256 key) public {
+        try this.storeCopyRevert(key) {} catch {}
+        copy.readWord(5);
+        words.writeWord(5, 9);
+        copy2.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadAfterWarmSourceRead() public {
+        vm.warmSlot(address(words), bytes32(uint256(5)));
+        words.readWord(5);
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadAfterRevertedShadowedRead() public {
+        try this.shadowedReadRevert() {} catch {}
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReads"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 13 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterCopyStoreAtOtherSlot(uint256) ([METRICS])
+[PASS] checkCopyReadAfterRevertedShadowedRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterShadowedSourceRead() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic warmth of copied arbitrary storage] checkCopyReadAfterWarmSourceRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadBeforeRevertedStore() ([METRICS])
+[PASS] checkCopyReadFirstWritesSource() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOtherSlot() ([METRICS])
+[PASS] checkCopyReadsDrawnValue() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyValueBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoCopyRead() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkOtherCopyReadAfterRevertedCopyStore(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_generic_storage_exposes_arbitrary_uninitialized_reads(prj: _, cmd: _) {
     if !z3_available() {
