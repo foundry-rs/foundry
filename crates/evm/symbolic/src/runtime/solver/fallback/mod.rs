@@ -86,7 +86,11 @@ pub(crate) fn hard_arith_fallback_model(
             vars
         })
         .collect::<Vec<_>>();
-    let search = |vars: &[Symbol], max_assignments: usize| {
+    let constraint_visits = constraints.iter().map(support_constraint_visits).collect::<Vec<_>>();
+    let search = |vars: &[Symbol],
+                  max_assignments: usize,
+                  max_check_visits: usize,
+                  max_support_visits: usize| {
         let candidates = vars
             .iter()
             .map(|var| fallback_candidates_for_var(var, constraints, &constants))
@@ -94,18 +98,26 @@ pub(crate) fn hard_arith_fallback_model(
         let searched_vars = vars.iter().copied().collect::<SymbolicVars>();
         let mut model = SymbolicModel::default();
         let mut assignments = 0usize;
+        let mut check_visits = max_check_visits;
+        let mut support_visits = max_support_visits;
         FallbackSearch {
             constraints,
             constraint_vars: &constraint_vars,
+            constraint_visits: &constraint_visits,
             searched_vars: &searched_vars,
             vars,
             candidates: &candidates,
             max_assignments,
         }
-        .model(0, &mut model, &mut assignments)
+        .model(0, &mut model, &mut assignments, &mut check_visits, &mut support_visits)
         .ok()
     };
-    if let Some(model) = search(&selected, HARD_ARITH_FALLBACK_MAX_ASSIGNMENTS) {
+    if let Some(model) = search(
+        &selected,
+        HARD_ARITH_FALLBACK_MAX_ASSIGNMENTS,
+        HARD_ARITH_FALLBACK_MAX_CHECK_VISITS,
+        HARD_ARITH_FALLBACK_MAX_SUPPORT_VISITS,
+    ) {
         return Some(model);
     }
     // A narrow selection leaves its other variables to constructive completion, which can pin
@@ -114,7 +126,12 @@ pub(crate) fn hard_arith_fallback_model(
     // once, under a smaller budget, since a miss here usually means the branch is infeasible.
     let wide = fallback_search_vars(cx, &vars, constraints, HARD_ARITH_FALLBACK_MAX_VARS);
     if wide.len() <= HARD_ARITH_FALLBACK_MAX_VARS && wide != selected {
-        return search(&wide, HARD_ARITH_FALLBACK_RETRY_MAX_ASSIGNMENTS);
+        return search(
+            &wide,
+            HARD_ARITH_FALLBACK_RETRY_MAX_ASSIGNMENTS,
+            HARD_ARITH_FALLBACK_RETRY_MAX_CHECK_VISITS,
+            HARD_ARITH_FALLBACK_RETRY_MAX_SUPPORT_VISITS,
+        );
     }
     None
 }
@@ -524,6 +541,8 @@ fn fallback_candidates_for_var(
 struct FallbackSearch<'a> {
     constraints: &'a [SymBoolExpr],
     constraint_vars: &'a [SymbolicVars],
+    /// Support visits charged for one evaluation of each constraint.
+    constraint_visits: &'a [usize],
     searched_vars: &'a SymbolicVars,
     vars: &'a [Symbol],
     candidates: &'a [Vec<U256>],
@@ -534,38 +553,35 @@ impl FallbackSearch<'_> {
     /// Searches assignments of `vars[index..]` depth first with conflict-directed backjumping.
     ///
     /// On failure, returns `Err(Some(conflict))` with the earlier variables whose values caused
-    /// every candidate of this subtree to fail, or `Err(None)` when the budget ran out. A level
-    /// whose variable is not in its subtree's conflict returns that conflict without trying its
-    /// other candidates, since no other value of its variable can make the subtree succeed. It
-    /// therefore visits a subset of the assignments a plain depth-first search visits, in the
-    /// same order.
+    /// every candidate of this subtree to fail, or `Err(None)` when the assignment, check visit
+    /// or support visit budget ran out. A level whose variable is not in its subtree's conflict
+    /// returns that conflict without trying its other candidates, since no other value of its
+    /// variable can make the subtree succeed. It therefore visits a subset of the assignments a
+    /// plain depth-first search visits, in the same order.
     fn model(
         &self,
         index: usize,
         model: &mut SymbolicModel,
         assignments: &mut usize,
+        check_visits: &mut usize,
+        support_visits: &mut usize,
     ) -> Result<SymbolicModel, Option<SymbolicVars>> {
         if index == self.vars.len() {
             let mut completed = model.clone();
-            let mut remaining_support_visits = usize::MAX;
-            if complete_fallback_support_model(
-                self.constraints,
-                &mut completed,
-                &mut remaining_support_visits,
-            ) {
+            if complete_fallback_support_model(self.constraints, &mut completed, support_visits) {
                 return Ok(completed);
             }
             // Greedy completion can choose one endpoint before seeing a tighter bound. Retry
             // from the search assignment after intersecting all currently evaluable bounds.
             let mut completed = model.clone();
-            if seed_bounded_support_vars(self.constraints, &mut completed)
-                && complete_fallback_support_model(
-                    self.constraints,
-                    &mut completed,
-                    &mut remaining_support_visits,
-                )
+            if charge_support_visits(support_visits, self.constraint_visits.iter().sum())
+                && seed_bounded_support_vars(self.constraints, &mut completed)
+                && complete_fallback_support_model(self.constraints, &mut completed, support_visits)
             {
                 return Ok(completed);
+            }
+            if *support_visits == 0 {
+                return Err(None);
             }
             // Completion may depend on any searched value.
             return Err(Some(self.searched_vars.clone()));
@@ -574,21 +590,26 @@ impl FallbackSearch<'_> {
         let var = self.vars[index];
         let mut conflict = SymbolicVars::default();
         for candidate in &self.candidates[index] {
-            if *assignments >= self.max_assignments {
+            if *assignments >= self.max_assignments || *support_visits == 0 {
                 return Err(None);
             }
             *assignments += 1;
             model.insert(var, *candidate);
-            if let Some(failed_vars) = fallback_partial_model_failed_constraint_vars(
+            let Ok(failed_vars) = fallback_partial_model_failed_constraint_vars(
                 self.constraints,
                 self.constraint_vars,
+                self.constraint_visits,
                 self.searched_vars,
                 model,
-            ) {
+                check_visits,
+            ) else {
+                return Err(None);
+            };
+            if let Some(failed_vars) = failed_vars {
                 conflict.extend(failed_vars.iter().filter(|failed| **failed != var));
                 continue;
             }
-            match self.model(index + 1, model, assignments) {
+            match self.model(index + 1, model, assignments, check_visits, support_visits) {
                 Ok(model) => return Ok(model),
                 Err(None) => return Err(None),
                 Err(Some(child_conflict)) if !child_conflict.contains(&var) => {
@@ -752,6 +773,24 @@ fn charge_support_constraint(
             ControlFlow::Continue(())
         })
         .is_break()
+}
+
+/// Returns the support visits that `charge_support_constraint` charges for `constraint`.
+fn support_constraint_visits(constraint: &SymBoolExpr) -> usize {
+    let mut remaining_support_visits = usize::MAX;
+    charge_support_constraint(constraint, &mut remaining_support_visits);
+    usize::MAX - remaining_support_visits
+}
+
+/// Charges `visits` support visits, exhausting the budget when it cannot cover them.
+const fn charge_support_visits(remaining_support_visits: &mut usize, visits: usize) -> bool {
+    if let Some(remaining) = remaining_support_visits.checked_sub(visits) {
+        *remaining_support_visits = remaining;
+        true
+    } else {
+        *remaining_support_visits = 0;
+        false
+    }
 }
 
 fn complete_model_with_zeroes(
@@ -931,18 +970,30 @@ const fn support_target_for_known_right(op: SymCmpOp, value: U256) -> Option<U25
 }
 
 /// Returns the variables of the first fully searched and assigned constraint that `model` fails.
+///
+/// Charges `constraint_visits` for every constraint it evaluates and returns `Err(())` once the
+/// check visit budget cannot cover the next one.
 fn fallback_partial_model_failed_constraint_vars<'a>(
     constraints: &[SymBoolExpr],
     constraint_vars: &'a [SymbolicVars],
+    constraint_visits: &[usize],
     searched_vars: &SymbolicVars,
     model: &SymbolicModel,
-) -> Option<&'a SymbolicVars> {
-    constraints.iter().zip(constraint_vars).find_map(|(constraint, vars)| {
-        (vars.is_subset(searched_vars)
-            && vars.iter().all(|var| model.contains_name(*var))
-            && !constraint.eval_model(model).unwrap_or(false))
-        .then_some(vars)
-    })
+    remaining_check_visits: &mut usize,
+) -> Result<Option<&'a SymbolicVars>, ()> {
+    for ((constraint, vars), visits) in
+        constraints.iter().zip(constraint_vars).zip(constraint_visits)
+    {
+        if vars.is_subset(searched_vars) && vars.iter().all(|var| model.contains_name(*var)) {
+            if !charge_support_visits(remaining_check_visits, *visits) {
+                return Err(());
+            }
+            if !constraint.eval_model(model).unwrap_or(false) {
+                return Ok(Some(vars));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn collect_bool_fallback_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
@@ -964,9 +1015,16 @@ fn collect_bool_hard_arith_vars(expr: &SymBoolExpr, vars: &mut SymbolicVars) {
 pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
     let mut vars = SymbolicVars::default();
     let mut constants = HashSet::<U256>::default();
+    let mut nodes = 0usize;
     for constraint in constraints {
         constraint.collect_vars(&mut vars);
-        collect_bool_constants(constraint, &mut constants);
+        let _ = constraint.visit_exprs::<()>(&mut |expr| {
+            nodes += 1;
+            if let SymExprKind::Const(value) = expr.kind() {
+                constants.insert(*value);
+            }
+            ControlFlow::Continue(())
+        });
     }
     let mut constants = constants.into_iter().collect::<Vec<_>>();
     constants.sort_unstable();
@@ -1001,25 +1059,45 @@ pub(crate) fn fallback_single_var_model(constraints: &[SymBoolExpr]) -> Option<S
         }
     }
 
-    let mut candidates = HashSet::<U256>::default();
-    for constant in constants.iter().copied() {
-        push_fallback_candidate(&mut candidates, constant, hints);
-        push_fallback_candidate(&mut candidates, constant.wrapping_add(U256::ONE), hints);
-        push_fallback_candidate(&mut candidates, constant.wrapping_sub(U256::ONE), hints);
+    let max_candidates = FALLBACK_SINGLE_VAR_MAX_NODE_EVALS / nodes;
+    let division = division_chain_candidates(constraints, &constants, hints);
+    let division_count = division.len().min(max_candidates);
+    for candidate in division.into_iter().take(division_count) {
+        let mut model = SymbolicModel::default();
+        model.insert(var, candidate);
+        if eval_model_constraints(constraints, &model) {
+            return Some(model);
+        }
+    }
+    let remaining_candidates = max_candidates - division_count;
+    if remaining_candidates == 0 {
+        return None;
     }
 
+    let mut near = HashSet::<U256>::default();
+    for constant in constants.iter().copied() {
+        push_fallback_candidate(&mut near, constant, hints);
+        push_fallback_candidate(&mut near, constant.wrapping_add(U256::ONE), hints);
+        push_fallback_candidate(&mut near, constant.wrapping_sub(U256::ONE), hints);
+    }
+
+    let mut wide = HashSet::<U256>::default();
     for bit in 0..256 {
         let power = U256::ONE << bit;
-        push_fallback_candidate(&mut candidates, power, hints);
+        push_fallback_candidate(&mut wide, power, hints);
         for constant in constants.iter().copied().take(64) {
-            push_fallback_candidate(&mut candidates, power | constant, hints);
-            push_fallback_candidate(&mut candidates, power.wrapping_add(constant), hints);
+            push_fallback_candidate(&mut wide, power | constant, hints);
+            push_fallback_candidate(&mut wide, power.wrapping_add(constant), hints);
         }
     }
 
-    let mut candidates = candidates.into_iter().collect::<Vec<_>>();
-    candidates.sort_unstable();
-    for candidate in candidates {
+    // Try the values next to the constraints' constants before the power combinations, so a
+    // capped sweep keeps them even when they are large, such as a negative signed bound.
+    let mut wide = wide.difference(&near).copied().collect::<Vec<_>>();
+    wide.sort_unstable();
+    let mut near = near.into_iter().collect::<Vec<_>>();
+    near.sort_unstable();
+    for candidate in near.into_iter().chain(wide).take(remaining_candidates) {
         let mut model = SymbolicModel::default();
         model.insert(var, candidate);
         if eval_model_constraints(constraints, &model) {
@@ -1074,9 +1152,11 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
             vars
         })
         .collect::<Vec<_>>();
+    let constraint_visits = constraints.iter().map(support_constraint_visits).collect::<Vec<_>>();
     let search = FallbackSearch {
         constraints,
         constraint_vars: &constraint_vars,
+        constraint_visits: &constraint_visits,
         searched_vars: &searched_vars,
         vars: &vars,
         candidates: &candidates,
@@ -1084,7 +1164,9 @@ pub(crate) fn fallback_bounded_model(constraints: &[SymBoolExpr]) -> Option<Symb
     };
     let mut model = SymbolicModel::default();
     let mut assignments = 0usize;
-    search.model(0, &mut model, &mut assignments).ok()
+    let mut check_visits = FALLBACK_MODEL_MAX_CHECK_VISITS;
+    let mut support_visits = FALLBACK_MODEL_MAX_SUPPORT_VISITS;
+    search.model(0, &mut model, &mut assignments, &mut check_visits, &mut support_visits).ok()
 }
 
 fn push_fallback_candidate(candidates: &mut HashSet<U256>, candidate: U256, hints: MaskHints) {
@@ -1098,6 +1180,135 @@ fn collect_bool_constants(expr: &SymBoolExpr, constants: &mut HashSet<U256>) {
         }
         ControlFlow::Continue(())
     });
+}
+
+/// Returns multiples of the constant division chains' divisors near the constraints' thresholds.
+///
+/// A loop such as `while (x > 65535) { require(x % 10 == 0); x /= 10; }` compares `x / 10^j`
+/// with a threshold `T` and requires `x` to be a multiple of `10^k`, so the witnesses of its
+/// branches are multiples of `10^k` near `T * 10^j`. For every cumulative divisor `step`, largest
+/// first, every threshold and every cumulative divisor `scale <= step` or one, this yields the
+/// multiples of `step` next to `T * scale`. The caller still validates every candidate.
+fn division_chain_candidates(
+    constraints: &[SymBoolExpr],
+    constants: &[U256],
+    hints: MaskHints,
+) -> Vec<U256> {
+    let mut chain_scales = HashMap::default();
+    let mut scales = HashSet::<U256>::default();
+    for constraint in constraints {
+        collect_bool_division_scales(constraint, &mut chain_scales, &mut scales);
+    }
+    if scales.is_empty() {
+        return Vec::new();
+    }
+    let mut scales = scales.into_iter().collect::<Vec<_>>();
+    scales.sort_unstable_by(|left, right| right.cmp(left));
+    scales.push(U256::ONE);
+
+    let edge = FALLBACK_MODEL_DIVISOR_THRESHOLDS_PER_END;
+    let constants = if constants.len() > 2 * edge {
+        [&constants[..edge], &constants[constants.len() - edge..]].concat()
+    } else {
+        constants.to_vec()
+    };
+    let mut thresholds = constants
+        .iter()
+        .filter(|&&constant| constant > U256::ZERO && constant < U256::from(256))
+        .map(|&shift| U256::ONE << shift.to::<usize>())
+        .chain(constants.iter().copied())
+        .collect::<Vec<_>>();
+    thresholds.sort_unstable();
+    thresholds.dedup();
+
+    let mut seen = HashSet::<U256>::default();
+    let mut candidates = Vec::new();
+    let mut remaining_combinations = FALLBACK_MODEL_MAX_DIVISOR_COMBINATIONS;
+    for (index, &step) in scales[..scales.len() - 1].iter().enumerate() {
+        for &threshold in &thresholds {
+            for &scale in &scales[index..] {
+                if remaining_combinations == 0 {
+                    return candidates;
+                }
+                remaining_combinations -= 1;
+                // `scale <= step`, so the quotient is at most `threshold`.
+                let quotient = SymTernOp::MulDiv.eval(threshold, scale, step);
+                for multiple in [
+                    quotient.checked_sub(U256::ONE),
+                    Some(quotient),
+                    quotient.checked_add(U256::ONE),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let Some(candidate) = multiple.checked_mul(step) else { continue };
+                    let candidate = (candidate | hints.one) & !hints.zero;
+                    if seen.insert(candidate) {
+                        candidates.push(candidate);
+                        if candidates.len() == FALLBACK_MODEL_MAX_DIVISOR_CANDIDATES {
+                            return candidates;
+                        }
+                    }
+                }
+                // Smaller scales give the same zero quotient.
+                if quotient.is_zero() {
+                    break;
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Collects the product of the constant divisors of each unsigned division chain, such as `100`
+/// for both `x / 10 / 10` and `x / 10 % 10`.
+fn collect_bool_division_scales(
+    expr: &SymBoolExpr,
+    chain_scales: &mut HashMap<SymExpr, Option<U256>>,
+    scales: &mut HashSet<U256>,
+) {
+    let _ = expr.visit_exprs::<()>(&mut |expr| {
+        if let SymExprKind::BinOp(SymBinOp::UDiv | SymBinOp::URem, numerator, divisor) = expr.kind()
+            && let Some(divisor) = divisor.as_const()
+            && divisor > U256::ONE
+            && let Some(scale) = division_chain_scale(numerator, chain_scales)
+            && let Some(scale) = scale.checked_mul(divisor)
+        {
+            scales.insert(scale);
+        }
+        ControlFlow::Continue(())
+    });
+}
+
+/// Returns the product of the constant divisors `expr` divides its innermost numerator by, or
+/// `None` when the product overflows.
+///
+/// Memoizes every chain node so that chains shared by many constraints are walked once.
+fn division_chain_scale(
+    expr: &SymExpr,
+    chain_scales: &mut HashMap<SymExpr, Option<U256>>,
+) -> Option<U256> {
+    let mut chain = Vec::new();
+    let mut current = expr;
+    let mut scale = loop {
+        if let Some(scale) = chain_scales.get(current) {
+            break *scale;
+        }
+        if let Some((numerator, divisor)) = current.udiv_operands()
+            && let Some(divisor) = divisor.as_const()
+            && divisor > U256::ONE
+        {
+            chain.push((current, divisor));
+            current = numerator;
+        } else {
+            break Some(U256::ONE);
+        }
+    };
+    for (node, divisor) in chain.into_iter().rev() {
+        scale = scale.and_then(|scale| scale.checked_mul(divisor));
+        chain_scales.insert(node.clone(), scale);
+    }
+    scale
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1132,29 +1343,36 @@ impl MaskHints {
     }
 
     fn apply_equality(&mut self, var: &Symbol, left: &SymExpr, right: &SymExpr, inverted: bool) {
-        if let Some(mask) =
-            zero_mask_equality(var, left, right).or_else(|| zero_mask_equality(var, right, left))
-        {
-            if inverted {
-                if mask.is_power_of_two() {
-                    self.one |= mask;
-                }
-            } else {
-                self.zero |= mask;
-            }
+        let Some((mask, value)) =
+            masked_equality(var, left, right).or_else(|| masked_equality(var, right, left))
+        else {
+            return;
+        };
+        // A value with bits outside the mask makes the equality unsatisfiable and the inequality
+        // trivial. Neither fixes a bit, so the solver decides them.
+        if !(value & !mask).is_zero() {
+            return;
+        }
+        if !inverted {
+            // `var & mask == value` fixes every bit of the mask, so a pinned field of a packed word
+            // keeps its value in every candidate while the other fields vary.
+            self.one |= value;
+            self.zero |= mask & !value;
+        } else if value.is_zero() && mask.is_power_of_two() {
+            // `var & bit != 0` sets the bit.
+            self.one |= mask;
         }
     }
 }
 
-fn zero_mask_equality(var: &Symbol, masked: &SymExpr, zero: &SymExpr) -> Option<U256> {
-    if !zero.as_const().is_some_and(|value| value.is_zero()) {
-        return None;
-    }
+/// Returns the mask and the constant of `var & mask == value`.
+fn masked_equality(var: &Symbol, masked: &SymExpr, value: &SymExpr) -> Option<(U256, U256)> {
+    let value = value.as_const()?;
     match masked.kind() {
         SymExprKind::BinOp(SymBinOp::And, left, right)
             if left.kind().get_var().is_some_and(|name| &name == var) =>
         {
-            right.as_const()
+            Some((right.as_const()?, value))
         }
         _ => None,
     }

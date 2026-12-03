@@ -167,7 +167,8 @@ impl ConstraintContext {
     /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`. A virtual-share
     /// conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant `k` is at
     /// least 1, and `b + k` cannot wrap.
-    /// The next multiple of a nonzero `d` after `n` is above `n` once `n + d` cannot wrap.
+    /// The next multiple of a nonzero `d` after `n` is above `n`, and at most `d` above it, once
+    /// `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
     /// `a <= c`.
     /// A sum minus part of one addend, `(c + y) - p`, is at least `y` once `p <= c` and `c + y`
@@ -551,6 +552,17 @@ impl ConstraintContext {
             // intervals cost nothing and subtractions that share operands would otherwise be walked
             // as a tree. A chain of deductions ends at `large` itself.
             SymExprKind::BinOp(SymBinOp::Sub, a, b) => {
+                // The next multiple of a nonzero `d` after `n` is `n - r + d` for `r = n % d`, so
+                // it is at most `d` above `n` once `n + d` cannot wrap, as in Liquity's loss per
+                // unit staked rounded up.
+                if next_multiple_divisor(a, b) == Some(large)
+                    && self
+                        .interval_cached(large, intervals, remaining)
+                        .is_some_and(|range| !range.min.is_zero())
+                    && self.sum_cannot_wrap(b, large, intervals, remaining)
+                {
+                    return Some(false);
+                }
                 let mut order = |small, large| {
                     if small == large {
                         return Some(false);
