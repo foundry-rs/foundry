@@ -151,6 +151,11 @@ impl CreateArgs {
             self.tx.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE"
         );
+        // A session signs with an access key.
+        eyre::ensure!(
+            self.tx.tempo.session_id()?.is_none(),
+            "--tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE"
+        );
 
         // Resolve chain early so we can dispatch to the correct network type.
         let chain = if let Some(chain) = self.chain_id() {
