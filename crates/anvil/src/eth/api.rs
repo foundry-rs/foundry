@@ -63,7 +63,8 @@ use alloy_primitives::{
 use alloy_rlp::{Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     AccessListResult, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
-    EIP1186AccountProofResponse, FeeHistory, Filter, FilteredParams, Index, Log, Work,
+    EIP1186AccountProofResponse, EIP1186StorageProof, FeeHistory, Filter, FilteredParams, Index,
+    Log, Work,
     anvil::{
         ForkedNetwork, Forking, Metadata, MineOptions, NodeEnvironment, NodeForkConfig, NodeInfo,
     },
@@ -3243,16 +3244,17 @@ impl EthApi<FoundryNetwork> {
             self.backend.prove_account_at(address, slots, Some(block_request)).await?
         };
 
-        // Return each storage key in the form it was requested. A fork upstream can deduplicate
-        // repeated keys, so fall back to matching by slot when positions no longer line up.
-        for (i, storage_proof) in proof.storage_proof.iter_mut().enumerate() {
-            let slot = storage_proof.key.as_b256();
-            let same_slot = |key: &&JsonStorageKey| key.as_b256() == slot;
-            if let Some(key) = keys.get(i).filter(same_slot).or_else(|| keys.iter().find(same_slot))
-            {
-                storage_proof.key = *key;
-            }
-        }
+        // Return one proof per requested key, in request order and in the form it was requested.
+        // A fork upstream can deduplicate repeated slots, so look each key's proof up by slot.
+        let proofs = std::mem::take(&mut proof.storage_proof);
+        proof.storage_proof = keys
+            .iter()
+            .filter_map(|key| {
+                let storage_proof =
+                    proofs.iter().find(|proof| proof.key.as_b256() == key.as_b256());
+                storage_proof.map(|proof| EIP1186StorageProof { key: *key, ..proof.clone() })
+            })
+            .collect();
         Ok(proof)
     }
 

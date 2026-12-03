@@ -250,7 +250,7 @@ async fn can_get_proof_with_quantity_keys() {
     assert_eq!((&quantity.value, &quantity.proof), (&full.value, &full.proof));
 }
 
-// A fork upstream can return one proof per distinct slot, so proofs are matched to keys by slot.
+// A fork upstream can return one proof per distinct slot, which each requested key reuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_proof_from_deduplicating_fork() {
     let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
@@ -287,9 +287,11 @@ async fn can_get_proof_from_deduplicating_fork() {
     let proxy = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
+    // Slot 1 is requested as a quantity and as a hash, which the upstream sees as one key.
+    let slot = B256::with_last_byte(1);
     let proof: EIP1186AccountProofResponse = handle
         .http_provider()
-        .raw_request("eth_getProof".into(), (address, ("0x1", "0x1", "0x2"), "latest"))
+        .raw_request("eth_getProof".into(), (address, ("0x1", slot, "0x2"), "latest"))
         .await
         .unwrap();
     let pairs =
@@ -298,6 +300,7 @@ async fn can_get_proof_from_deduplicating_fork() {
         pairs,
         [
             (JsonStorageKey::Number(U256::ONE), U256::from(7)),
+            (JsonStorageKey::Hash(slot), U256::from(7)),
             (JsonStorageKey::Number(U256::from(2)), U256::from(9)),
         ]
     );
