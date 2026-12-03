@@ -430,13 +430,11 @@ impl EthApi<FoundryNetwork> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let receipt_futs = hashes.iter().map(|hash| self.transaction_receipt(*hash));
-
-        let receipts = join_all(receipt_futs.map(|r| async {
-            if let Ok(Some(r)) = r.await {
-                // Try to get timestamp from receipt's other fields first (set by mined receipts),
-                // fallback to block lookup for fork receipts that may not have it
-                let timestamp = if let Some(ts) = r.block_timestamp() {
+        let receipts = join_all(hashes.iter().zip(&txs).map(|(hash, tx)| async move {
+            if let Ok(Some(r)) = self.transaction_receipt(*hash).await {
+                // Try to get timestamp from the mined transaction first, fallback to block lookup
+                // for fork transactions that may not have it.
+                let timestamp = if let Some(ts) = tx.block_timestamp {
                     ts
                 } else {
                     let block = self.block_by_number(r.block_number().unwrap().into()).await?;

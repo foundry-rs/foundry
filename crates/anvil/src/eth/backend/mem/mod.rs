@@ -149,6 +149,7 @@ use evm2_inspectors::{
 };
 use eyre::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use foundry_common::tempo::configurable_account::{config_from_log, simulation_spec};
 use foundry_evm_core::{
     backend::{DatabaseError, DatabaseResult},
     constants::{DEFAULT_CREATE2_DEPLOYER, DEFAULT_CREATE2_DEPLOYER_RUNTIME_CODE},
@@ -165,6 +166,7 @@ use foundry_primitives::{
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
@@ -183,7 +185,7 @@ use tempo_evm::{FeePaymentError, TempoInvalidTransaction};
 use tempo_hardfork::TempoHardfork;
 use tempo_precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS, configurable_account,
+    TIP_FEE_MANAGER_ADDRESS,
     nonce::NonceManager,
     storage::{Handler, account_config_commitment},
     tip_fee_manager::{IFeeManager, TipFeeManager},
@@ -991,49 +993,25 @@ fn mock_configurable_account_signature(
 }
 
 /// Returns the placeholder owner quorum that the impersonated configurable account `account`
-/// with `config` signs with.
-///
-/// The quorum approves with the first owners that reach the threshold. Its zero secp256k1
-/// approvals stand in for owner keys Anvil does not hold, so the transaction executes in
-/// simulation, which skips owner recovery like impersonation skips the sender's.
+/// with `config` signs with: zero secp256k1 approvals of the fewest owners that reach the
+/// threshold, standing in for owner keys Anvil does not hold.
 fn placeholder_configurable_account_signature(
     account: Address,
-    config: ConfigurableAccountConfig,
+    config: &ConfigurableAccountConfig,
 ) -> Result<ConfigurableAccountSignature, BlockchainError> {
-    // Approvals carry no owner, so only their number matters: the fewest that reach the
-    // threshold, which the heaviest owners give.
-    let mut weights = config.owners.iter().map(|owner| u16::from(owner.weight)).collect::<Vec<_>>();
-    weights.sort_unstable_by(|a, b| b.cmp(a));
+    let mut owners = config.owners.clone();
+    owners.sort_by_key(|owner| std::cmp::Reverse(owner.weight));
     let mut weight = 0;
-    let approvals = weights
+    let approvals = owners
         .iter()
         .take_while(|owner| {
             let below = weight < u16::from(config.threshold);
-            weight += **owner;
+            weight += u16::from(owner.weight);
             below
         })
-        .count();
-    let signatures =
-        vec![mock_primitive_signature(PrimitiveSignatureType::Secp256k1, None, 0); approvals];
-    ConfigurableAccountSignature::try_new(account, config, signatures)
-        .map_err(|err| BlockchainError::Message(err.to_string()))
-}
-
-/// Returns the configuration of `account` that `commitment` names, from the chain `fork` forks at
-/// or before the fork block, for an account whose configuration events predate the fork.
-async fn forked_configurable_account_config(
-    fork: &ClientFork,
-    account: Address,
-    commitment: B256,
-) -> Result<ConfigurableAccountConfig, BlockchainError> {
-    fork.configurable_account_config(account, commitment).await.map_err(|err| {
-        BlockchainError::Message(format!(
-            "cannot impersonate configurable account {account}: no configuration event in this \
-             node's blocks matches its commitment, and the forked chain up to block {} does not \
-             give it: {err:#}",
-            fork.block_number()
-        ))
-    })
+        .map(|owner| (owner.owner, PrimitiveSignatureType::Secp256k1))
+        .collect::<Vec<_>>();
+    mock_configurable_account_signature(&simulation_spec(account, config, &approvals), account)
 }
 
 /// Returns the configurable account signatures of a simulated Tempo request, as a Tempo node
@@ -3076,7 +3054,7 @@ impl<N: Network> Backend<N> {
         pending: &PendingTransaction<FoundryTxEnvelope>,
         execution: EnvelopeExecution<'_>,
     ) -> Result<Executed, BlockchainError> {
-        let tx = PreparedTx::signed(pending.transaction.as_ref().clone(), *pending.sender());
+        let tx = PreparedTx::pending(pending);
         let opts = self.evm_options_at(evm_env, execution.hardfork);
         let context = self.tx_context(execution.monad_context, &tx, execution.protocol_replay);
         self.execute_tx(db, evm_env, &opts, &tx, &context, inspector)
@@ -3175,10 +3153,7 @@ impl<N: Network> Backend<N> {
                 &mut |_pool_tx| {
                     #[cfg(feature = "monad")]
                     if let Some(context) = monad_context.borrow_mut().as_mut() {
-                        let tx = PreparedTx::signed(
-                            _pool_tx.pending_transaction.transaction.as_ref().clone(),
-                            *_pool_tx.pending_transaction.sender(),
-                        );
+                        let tx = PreparedTx::pending(&_pool_tx.pending_transaction);
                         return TxContext {
                             monad: monad::resolve_execution_context(
                                 Some(MonadExecutionContext::Next(context)),
@@ -4569,8 +4544,7 @@ impl<N: Network> Backend<N> {
                 &target_tx,
                 EnvelopeExecution::replay(transaction_context, hardfork),
             )?;
-            let prepared =
-                PreparedTx::signed(target_tx.transaction.as_ref().clone(), *target_tx.sender());
+            let prepared = PreparedTx::pending(&target_tx);
 
             Ok(f(executed, &cache_db, inspector, prepared, evm_env))
         };
@@ -6006,17 +5980,29 @@ where
         let config = match self.configurable_account_config(account, commitment) {
             Some(config) => config,
             None => {
-                let fork = self.configuration_fork(account, commitment)?;
+                let missing = format!(
+                    "cannot impersonate configurable account {account}: no configuration event in \
+                     this node's blocks matches its commitment {commitment}"
+                );
+                let Some(fork) = self.get_fork() else {
+                    return Err(BlockchainError::Message(missing));
+                };
                 // Callers prefetch the configuration before they take the database, so this only
                 // scans the forked chain when that failed or the state's commitment differs. Fork
                 // state reads already block here.
                 tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current()
-                        .block_on(forked_configurable_account_config(&fork, account, commitment))
+                        .block_on(fork.configurable_account_config(account, commitment))
+                })
+                .map_err(|err| {
+                    BlockchainError::Message(format!(
+                        "{missing}, and the forked chain up to block {} does not give it: {err:#}",
+                        fork.block_number()
+                    ))
                 })?
             }
         };
-        placeholder_configurable_account_signature(account, config).map(Some)
+        placeholder_configurable_account_signature(account, &config).map(Some)
     }
 
     /// Returns the configuration commitment of the Tempo account `account` in `state`, or `None`
@@ -6033,21 +6019,6 @@ where
         let commitment = account_config_commitment(&info, self.tempo_hardfork())
             .map_err(|err| BlockchainError::Message(err.to_string()))?;
         Ok((!commitment.is_zero()).then_some(commitment))
-    }
-
-    /// Returns the fork on which to look up the configuration of `account` that `commitment`
-    /// names, when no configuration event in this node's blocks matches it.
-    fn configuration_fork(
-        &self,
-        account: Address,
-        commitment: B256,
-    ) -> Result<ClientFork, BlockchainError> {
-        self.get_fork().ok_or_else(|| {
-            BlockchainError::Message(format!(
-                "cannot impersonate configurable account {account}: no configuration event in \
-                 this node's blocks matches its commitment {commitment}"
-            ))
-        })
     }
 
     /// Returns the configuration of `account` that `commitment` names, from the
@@ -6074,22 +6045,10 @@ where
             }
         }
         logs.iter().find_map(|log| {
-            let config = if let Ok(event) =
-                IConfigurableAccount::ConfigurableAccountConfigUpdated::decode_log_data(log.data())
-            {
-                configurable_account::config(
-                    event.salt,
-                    event.version,
-                    event.threshold,
-                    &event.owners,
-                )
-            } else {
-                let event =
-                    IConfigurableAccount::AccountUpgraded::decode_log_data(log.data()).ok()?;
-                // `upgradeAccount` installs version one.
-                configurable_account::config(event.salt, 1, event.threshold, &event.owners)
-            };
-            (config.commitment().ok()? == commitment).then_some(config)
+            config_from_log(log)
+                .ok()
+                .flatten()
+                .filter(|config| config.commitment().is_ok_and(|config| config == commitment))
         })
     }
 
@@ -8125,7 +8084,8 @@ where
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<AccountProof, BlockchainError> {
         let block_number = block_request.as_ref().map(|r| r.block_number());
-        if !matches!(block_request, Some(BlockRequest::Pending(_))) {
+        let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
+        if !pending {
             let height = self.convert_block_number(block_number);
             if let Some(proof) = self.prove_tempo_account_at(address, &keys, height).await? {
                 return Ok(proof);
@@ -8134,8 +8094,8 @@ where
 
         self.with_database_at(block_request, |block_db, _| {
             trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
-            let db = block_db.maybe_as_full_db().ok_or(BlockchainError::DataUnavailable)?;
-            Ok(prove_account(db, address, &keys))
+            let db = full_accounts(&*block_db, pending)?;
+            Ok(prove_account(&db, address, &keys))
         })
         .await?
     }
@@ -9058,8 +9018,7 @@ where
             blob_gas_used,
         };
 
-        // Include timestamp in receipt to avoid extra block lookups (e.g., in Otterscan API)
-        let mut inner = FoundryTxReceipt::with_timestamp(receipt, block.header.timestamp());
+        let mut inner = FoundryTxReceipt::new(receipt);
         if let FoundryTxEnvelope::Celo(tx) = transaction.as_ref() {
             inner
                 .0
@@ -10869,7 +10828,7 @@ where
         pending: &PendingTransaction<FoundryTxEnvelope>,
         evm_env: &EvmEnv,
     ) -> Result<(), BlockchainError> {
-        let tx = PreparedTx::signed(pending.transaction.as_ref().clone(), *pending.sender());
+        let tx = PreparedTx::pending(pending);
         let evm_env = evm_env.clone();
         let opts = self.evm_options(&evm_env);
         self.with_database_at(None, move |state, _| {
@@ -10918,7 +10877,7 @@ where
         evm_env: &EvmEnv,
         ready_for_execution: bool,
     ) -> Result<(), BlockchainError> {
-        let tx = PreparedTx::signed(pending.transaction.as_ref().clone(), *pending.sender());
+        let tx = PreparedTx::pending(pending);
         let evm_env = evm_env.clone();
         let opts = self.evm_options(&evm_env);
         self.with_database_at(None, move |state, _| {
@@ -11614,6 +11573,22 @@ pub fn prove_storage(
     }
 
     (root, proofs)
+}
+
+/// Returns every account of a state that [`Backend::with_database_at`] provides.
+///
+/// The pending state only holds the accounts the pending block touched on top of the head state,
+/// so it is merged with the head state.
+fn full_accounts(
+    db: &dyn MaybeFullDatabase,
+    pending: bool,
+) -> Result<Cow<'_, AddressMap<DbAccount>>, BlockchainError> {
+    let accounts = if pending {
+        db.maybe_full_db().map(Cow::Owned)
+    } else {
+        db.maybe_as_full_db().map(Cow::Borrowed)
+    };
+    accounts.ok_or(BlockchainError::DataUnavailable)
 }
 
 /// Builds an account and storage proof from one fixed local account set.

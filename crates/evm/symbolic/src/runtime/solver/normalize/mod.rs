@@ -657,6 +657,8 @@ pub(super) struct ConstraintContext {
     order_facts: HashMap<SymExpr, Vec<SymExpr>>,
     /// The `(small, large)` pairs of `order_facts` asserted by a strict `<` conjunct.
     strict_order_facts: HashSet<(SymExpr, SymExpr)>,
+    /// The least signed upper bound each word is asserted to have, by a `<s` conjunct.
+    signed_upper_bounds: HashMap<SymExpr, I256>,
 }
 
 #[derive(Clone, Copy)]
@@ -781,6 +783,10 @@ impl ConstraintContext {
         for fact in &context.facts {
             if let Some((value, divisor)) = Self::exact_multiple_fact(fact) {
                 context.exact_multiples.insert((value.clone(), divisor.clone()));
+            }
+            if let Some((value, max)) = signed_upper_bound(fact) {
+                let bound = context.signed_upper_bounds.entry(value.clone()).or_insert(max);
+                *bound = (*bound).min(max);
             }
             let (small, large) = match fact.kind() {
                 SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
@@ -991,6 +997,14 @@ impl ConstraintContext {
             && !(keep && self.facts.contains(&normalized))
         {
             return if keep { SymBoolExpr::and(cx, vec![expr, normalized]) } else { normalized };
+        }
+        if let Some(ordered) = self.order_guarded_difference_comparison(cx, &expr) {
+            return ordered;
+        }
+        if let SymBoolExprKind::Not(value) = expr.kind()
+            && let Some(ordered) = self.order_guarded_difference_comparison(cx, value)
+        {
+            return ordered.not(cx);
         }
 
         match expr.kind() {
@@ -1844,6 +1858,64 @@ impl ConstraintContext {
         self.order_facts.get(small).map_or(&[], Vec::as_slice)
     }
 
+    /// Returns whether a conjunct of the context itself states `small <= large` or `small <
+    /// large`. Unlike [`Self::asserted_upper_bounds`], this ignores the closure over order chains,
+    /// which a comparison being rewritten may take part in.
+    fn literally_asserts_at_most(&self, small: &SymExpr, large: &SymExpr) -> bool {
+        self.facts.iter().any(|fact| match fact.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
+                left == small && right == large
+            }
+            SymBoolExprKind::Not(inner) => matches!(
+                inner.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if left == large && right == small
+            ),
+            _ => false,
+        })
+    }
+
+    /// Orders the subtrahend and the other operand of `a - b < c`, `c < a - b`, and their `<=`
+    /// forms, once other conjuncts state `b <= a` and `c <= a`. Neither subtraction wraps then,
+    /// so `a - b < c` and `a - c < b` both state `a < b + c` over the integers, and `c < a - b`
+    /// and `b < a - c` both state `b + c < a`. A comparison and the negation of its mirrored form
+    /// then become syntactic opposites instead of a bit-vector problem for the solver.
+    fn order_guarded_difference_comparison(
+        &self,
+        cx: &mut SymCx,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        let SymBoolExprKind::Cmp(op @ (SymCmpOp::Ult | SymCmpOp::Ule), left, right) = expr.kind()
+        else {
+            return None;
+        };
+        let (difference, other, difference_on_left) = match (left.kind(), right.kind()) {
+            (SymExprKind::BinOp(SymBinOp::Sub, _, _), _) => (left, right, true),
+            (_, SymExprKind::BinOp(SymBinOp::Sub, _, _)) => (right, left, false),
+            _ => return None,
+        };
+        let SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) = difference.kind() else {
+            return None;
+        };
+        let (first, _) = SymExpr::ordered_commutative_operands(subtrahend.clone(), other.clone());
+        if first == *subtrahend
+            || !self.literally_asserts_at_most(subtrahend, minuend)
+            || !self.literally_asserts_at_most(other, minuend)
+        {
+            return None;
+        }
+        let difference = SymExpr::binop(cx, SymBinOp::Sub, minuend.clone(), other.clone());
+        let other = subtrahend.clone();
+        let ordered = if difference_on_left {
+            SymBoolExpr::cmp(cx, *op, difference, other)
+        } else {
+            SymBoolExpr::cmp(cx, *op, other, difference)
+        };
+        // Only rewrite towards a conjunct that states the ordered form or its negation: the
+        // solver can find either form of the comparison much harder than the other.
+        let negated = ordered.clone().not(cx);
+        (self.facts.contains(&ordered) || self.facts.contains(&negated)).then_some(ordered)
+    }
+
     fn interval(&self, expr: &SymExpr) -> Option<WordInterval> {
         let mut intervals = HashMap::default();
         let mut remaining = MAX_LOCAL_ANALYSIS_NODES;
@@ -2151,14 +2223,17 @@ impl ConstraintContext {
                 SignedInterval::new(I256::from_raw(mask), I256::MINUS_ONE)
             }
             // A sign extension such as an ABI `int128` selects one of two branches. Bounds recorded
-            // for the selection itself, such as `0 < x`, hold for the selected branch, so clip each
-            // branch by them and join what remains.
+            // for the selection itself, such as `0 < x` or a signed `x <= 0`, hold for the selected
+            // branch, so clip each branch by them and join what remains.
             SymExprKind::Ite(_, a, b) => {
                 let branches = [operand(a, remaining)?, operand(b, remaining)?];
-                let own = self
+                let mut own = self
                     .interval_cached(expr, intervals, remaining)
                     .and_then(SignedInterval::from_unsigned)
                     .unwrap_or(SignedInterval { min: I256::MIN, max: I256::MAX });
+                if let Some(max) = self.signed_upper_bounds.get(expr) {
+                    own.max = own.max.min(*max);
+                }
                 branches
                     .into_iter()
                     .filter_map(|branch| {
@@ -2200,6 +2275,24 @@ fn signed_non_negative_lower_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr
         SymBoolExprKind::Not(value) => match value.kind() {
             SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => {
                 right.as_const().filter(|bound| *bound <= SIGNED_MAX).map(|bound| (left, bound))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `x` and its greatest signed value when `constraint` is `x <s C` or `!(C <s x)` for a
+/// signed constant `C`; normalization already turned `>s` into `<s`.
+fn signed_upper_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr, I256)> {
+    match constraint.kind() {
+        SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => right
+            .as_const()
+            .and_then(|bound| I256::from_raw(bound).checked_sub(I256::ONE))
+            .map(|max| (left, max)),
+        SymBoolExprKind::Not(value) => match value.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => {
+                left.as_const().map(|bound| (right, I256::from_raw(bound)))
             }
             _ => None,
         },

@@ -34,7 +34,6 @@ use clap::{Parser, ValueEnum, ValueHint};
 use dialoguer::{Select, console::Term};
 use evm2::interpreter::opcode::OpCode;
 use eyre::{Context, OptionExt, Result, bail};
-use file_id::{FileId, get_file_id};
 use foundry_cli::{
     opts::{BuildOpts, EvmArgs, GlobalArgs, TracingArgs},
     utils::{self, FoundryPathExt, LoadConfig, parse_uint},
@@ -87,19 +86,13 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc::channel},
     time::{Duration, Instant},
 };
-use tempfile::{TempDir, TempPath};
-use yansi::Paint;
-
-#[cfg(unix)]
-use rustix::fs::{Mode, OFlags, mkdirat, openat};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use tempfile::TempDir;
 
 #[cfg(feature = "base")]
 use foundry_evm::core::evm::BaseEvmNetwork;
@@ -112,8 +105,10 @@ use foundry_evm::core::evm::OpEvmNetwork;
 
 mod evm_profile_server;
 mod filter;
+mod gas_snapshots;
 mod summary;
 use filter::RerunFailures;
+use gas_snapshots::GasSnapshots;
 use summary::{TestSummaryReport, format_invariant_metrics_table};
 
 pub use filter::{FilterArgs, ProjectPathsAwareFilter, RerunFailure};
@@ -331,8 +326,6 @@ impl TestExecutionOptions {
         Self { coverage: true, ..Self::default_run(inline_config) }
     }
 }
-
-type GasSnapshots = BTreeMap<String, BTreeMap<String, String>>;
 
 /// Config and EVM options for one network pass of a multi-network run.
 struct NetworkPass {
@@ -623,7 +616,7 @@ pub struct TestArgs {
 
     /// List tests instead of running them.
     #[arg(long, short, conflicts_with_all = ["show_progress", "decode_internal", "summary"], help_heading = "Display options")]
-    list: bool,
+    pub(super) list: bool,
 
     /// Set seed used to generate randomness during your fuzz runs.
     #[arg(long, value_parser = parse_uint::<U256>)]
@@ -2118,7 +2111,7 @@ impl TestArgs {
                     snapshot_passes.push(pass_snapshots);
                 }
                 // Every pass must check against the original files before replacing a shared group.
-                self.merge_and_write_gas_snapshots(&config_for_mutation, snapshot_passes)?;
+                self.write_gas_snapshots(&config_for_mutation, &filter, &outcome, snapshot_passes)?;
                 if is_multi_pass {
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
@@ -2610,6 +2603,8 @@ impl TestArgs {
             runner.decode_internal = InternalTraceMode::Full;
         }
 
+        let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
+
         // Run tests in a non-streaming fashion and collect results for serialization.
         let serialize_json =
             self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
@@ -2637,23 +2632,14 @@ impl TestArgs {
             };
             sh_println!("{rendered}")?;
 
-            let mut gas_snapshots = GasSnapshots::new();
-            for result in results.values().flat_map(|suite| suite.test_results.values()) {
-                for (group, new_snapshots) in &result.gas_snapshots {
-                    gas_snapshots
-                        .entry(group.clone())
-                        .or_default()
-                        .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-            }
-            self.check_gas_snapshots(&config, &gas_snapshots)?;
             let outcome = TestOutcome::new(
                 Some(runner.known_contracts),
                 results,
                 self.allow_failure,
                 fuzz_seed,
             );
-            return Ok((outcome, gas_snapshots));
+            let snapshots = self.checked_gas_snapshots(&config, &outcome)?;
+            return Ok((outcome, snapshots));
         }
 
         let remote_chain = runner
@@ -2665,10 +2651,6 @@ impl TestArgs {
         let known_contracts = runner.known_contracts.clone();
         let libraries = runner.libraries.clone();
 
-        // Capture multi-pass state before moving `runner` into the spawn task.
-        // In multi-pass mode the per-pass summary is suppressed; the merged summary is
-        // printed once by the caller after all passes complete.
-        let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
         let resolved_hardfork = runner.tcfg.hardfork;
         let networks = runner.tcfg.evm_opts.networks;
         let extra_cheatcode_addresses = runner.tcfg.executor_builder.extra_cheatcode_addresses();
@@ -2721,8 +2703,6 @@ impl TestArgs {
                 extra_cheatcode_addresses.iter().copied(),
             )
         });
-
-        let mut gas_snapshots = GasSnapshots::new();
 
         let mut outcome = TestOutcome::empty(None, self.allow_failure);
         outcome.fuzz_seed = fuzz_seed;
@@ -2921,14 +2901,6 @@ impl TestArgs {
                 }
                 // Clear memory.
                 result.gas_report_traces = Default::default();
-
-                // Collect and merge gas snapshots.
-                for (group, new_snapshots) in &result.gas_snapshots {
-                    gas_snapshots
-                        .entry(group.clone())
-                        .or_default()
-                        .extend(new_snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
             }
 
             // Print suite summary.
@@ -2945,8 +2917,7 @@ impl TestArgs {
             }
         }
 
-        // Check snapshots once all suites are in, since a group can span several suites.
-        self.check_gas_snapshots(&config, &gas_snapshots)?;
+        let snapshots = self.checked_gas_snapshots(&config, &outcome)?;
 
         let regressions =
             self.emit_symbolic_regressions(&config, &known_contracts, &mut outcome.results)?;
@@ -3004,79 +2975,7 @@ impl TestArgs {
             outcome.json_file_results = Some(results);
         }
 
-        Ok((outcome, gas_snapshots))
-    }
-
-    fn gas_snapshot_check_enabled(&self, config: &Config) -> bool {
-        self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check)
-    }
-
-    /// Checks this network pass against the stored snapshots when checking is enabled.
-    fn check_gas_snapshots(&self, config: &Config, gas_snapshots: &GasSnapshots) -> Result<()> {
-        if self.gas_snapshot_check_enabled(config) {
-            let mut differences_found = false;
-            for (group, snapshots) in gas_snapshots {
-                let path = config.snapshots.join(format!("{group}.json"));
-                // If the snapshot file doesn't exist, we can't compare so we skip.
-                if !path.exists() {
-                    continue;
-                }
-                let previous_snapshots: BTreeMap<String, String> = fs::read_json_file(&path)?;
-                let diff = snapshots
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        previous_snapshots
-                            .get(k)
-                            .filter(|previous| *previous != v)
-                            .map(|p| (k, p, v))
-                    })
-                    .collect::<Vec<_>>();
-                if diff.is_empty() {
-                    continue;
-                }
-                let _ = sh_eprintln!(
-                    "{}",
-                    format!("\n[{group}] Failed to match snapshots:").red().bold()
-                );
-                for (key, previous_snapshot, snapshot) in diff {
-                    let _ = sh_eprintln!(
-                        "{}",
-                        format!("- [{key}] {previous_snapshot} → {snapshot}").red()
-                    );
-                }
-                differences_found = true;
-            }
-            if differences_found {
-                sh_eprintln!()?;
-                bail!("Snapshots differ from previous run");
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Merges network passes before writing each physical snapshot group once.
-    fn merge_and_write_gas_snapshots(
-        &self,
-        config: &Config,
-        mut passes: Vec<GasSnapshots>,
-    ) -> Result<()> {
-        if !self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
-            return Ok(());
-        }
-        passes.retain(|pass| !pass.is_empty());
-        let snapshots = if passes.len() == 1 {
-            passes.pop().unwrap()
-        } else {
-            merge_gas_snapshots(&config.snapshots, passes, self.gas_snapshot_check_enabled(config))?
-        };
-        for (group, entries) in snapshots {
-            // Groups may be nested, such as `core/Pool`.
-            let path = config.snapshots.join(format!("{group}.json"));
-            fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-            fs::write_pretty_json_file(&path, &entries)?;
-        }
-        Ok(())
+        Ok((outcome, snapshots))
     }
 
     /// Returns the flattened [`FilterArgs`] arguments merged with [`Config`].
@@ -3572,324 +3471,6 @@ fn matching_fuzz_replay_targets(
         }
     }
     Ok(targets)
-}
-
-/// Merges cross-network snapshots by destination, retaining the first group name for diagnostics.
-fn merge_gas_snapshots(dir: &Path, passes: Vec<GasSnapshots>, check: bool) -> Result<GasSnapshots> {
-    let mut destinations = Vec::with_capacity(passes.len());
-    let mut other_extensions = BTreeSet::new();
-    for pass in passes {
-        let mut resolved = Vec::with_capacity(pass.len());
-        for (group, snapshots) in pass {
-            let dest = snapshot_destination(dir.join(format!("{group}.json")))?;
-            // A dangling link may resolve to a filename with a different extension.
-            if !dest.tail.as_os_str().is_empty()
-                && dest.tail.extension().is_none_or(|ext| ext != "json")
-            {
-                other_extensions.insert(dest.id);
-            }
-            resolved.push((group, snapshots, dest));
-        }
-        destinations.push(resolved);
-    }
-
-    let mut groups = BTreeMap::new();
-    let mut probes = BTreeMap::new();
-    for (pass_index, pass) in destinations.into_iter().enumerate() {
-        for (group, snapshots, SnapshotDestination { id, prefix, tail, dangling }) in pass {
-            let id = if tail.as_os_str().is_empty() {
-                id
-            } else {
-                // Probe on the destination filesystem before writing any baseline.
-                let probe = match probes.entry(id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(SnapshotProbe::new(&prefix, !other_extensions.contains(&id))?)
-                    }
-                };
-                probe.file_id(&prefix, &tail)?
-            };
-            let (first_group, writer, records) = groups.entry(id).or_insert_with(|| {
-                (group.clone(), None, Vec::<(usize, BTreeMap<String, String>)>::new())
-            });
-            // A directly named target can create its missing parent directories on first write.
-            if writer.is_none() && !dangling {
-                *writer = Some(group);
-            }
-            if check {
-                // Compare every spelling from earlier passes before any value is overwritten.
-                for (_, previous) in records.iter().take_while(|(index, _)| *index != pass_index) {
-                    for (name, value) in &snapshots {
-                        if let Some(old) = previous.get(name)
-                            && old != value
-                        {
-                            bail!(
-                                "conflicting gas snapshot [{first_group}][{name}] across networks: {old} and {value}"
-                            );
-                        }
-                    }
-                }
-            }
-            records.push((pass_index, snapshots));
-        }
-    }
-    let mut snapshots = GasSnapshots::new();
-    for (first, writer, records) in groups.into_values() {
-        // When every spelling goes through a dangling link, create its in-root target parent
-        // only after all passes have agreed. Write through the declared group as usual.
-        if writer.is_none() {
-            let target = snapshot_destination(dir.join(format!("{first}.json")))?;
-            if let Some(parent) = target.tail.parent().filter(|path| !path.as_os_str().is_empty()) {
-                let parent = fs::canonicalize_path(&target.prefix)?.join(parent);
-                let root = snapshot_destination(dir.to_path_buf())?;
-                let root = fs::canonicalize_path(root.prefix)?.join(root.tail);
-                if parent.starts_with(root) {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-        }
-        snapshots.insert(
-            writer.unwrap_or(first),
-            records.into_iter().flat_map(|(_, snapshots)| snapshots).collect(),
-        );
-    }
-    Ok(snapshots)
-}
-
-/// Temporary counterparts for missing snapshot paths beneath one existing directory.
-enum SnapshotProbe {
-    Directory(TempDir),
-    #[cfg(unix)]
-    ExactNames(Vec<(PathBuf, std::fs::File, FileId)>),
-    Files {
-        markers: Vec<(TempPath, FileId)>,
-        json_names: bool,
-    },
-}
-
-impl SnapshotProbe {
-    fn new(dir: &Path, json_names: bool) -> Result<Self> {
-        // A dangling link may leave room for fewer than four characters at PATH_MAX.
-        let mut len = 4;
-        let probe = loop {
-            match tempfile::Builder::new().prefix("").rand_bytes(len).tempdir_in(dir) {
-                Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename && len > 1 => {
-                    len -= 1
-                }
-                result => break result,
-            }
-        };
-        match probe {
-            Ok(probe) => Ok(Self::Directory(probe)),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::PermissionDenied
-                    || (len < 4 && err.kind() == std::io::ErrorKind::AlreadyExists) =>
-            {
-                #[cfg(target_os = "macos")]
-                if !json_names {
-                    // Local macOS volumes apply filename comparison rules volume-wide. Keep the
-                    // original leaf names when the output directory cannot host the probe.
-                    let device = std::fs::metadata(dir)?.dev();
-                    let temp = std::env::temp_dir();
-                    for parent in dir.ancestors().skip(1).chain([temp.as_path()]) {
-                        if std::fs::metadata(parent).is_ok_and(|metadata| metadata.dev() == device)
-                            && let Ok(probe) = TempDir::new_in(parent)
-                        {
-                            return Ok(Self::Directory(probe));
-                        }
-                    }
-                }
-                Ok(Self::Files { markers: Vec::new(), json_names })
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    fn file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
-        let result = self.probe_file_id(dir, tail);
-        #[cfg(unix)]
-        if let Self::Files { markers, json_names: false } = self
-            && let Err(err) = &result
-            && let Some(err) = err.downcast_ref::<std::io::Error>()
-            && err.kind() == std::io::Error::from(rustix::io::Errno::NAMETOOLONG).kind()
-        {
-            // Retain the inode IDs already assigned to shorter filenames.
-            let mut names = Vec::with_capacity(markers.len());
-            for (marker, id) in markers.iter() {
-                names.push((PathBuf::from(marker.file_stem().unwrap()), fs::open(marker)?, *id));
-            }
-            *self = Self::ExactNames(names);
-            return self.probe_file_id(dir, tail);
-        }
-        result
-    }
-
-    fn probe_file_id(&mut self, dir: &Path, tail: &Path) -> Result<FileId> {
-        match self {
-            #[cfg(unix)]
-            Self::Directory(probe) => {
-                // Relative lookups keep the temporary prefix out of the path length limit.
-                let mut parent = fs::open(probe.path())?;
-                for name in tail.parent().unwrap() {
-                    match mkdirat(&parent, name, Mode::RWXU) {
-                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                        Err(err) => return Err(err.into()),
-                    }
-                    parent =
-                        openat(&parent, name, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?
-                            .into();
-                }
-                let marker = openat(
-                    parent,
-                    tail.file_name().unwrap(),
-                    OFlags::WRONLY | OFlags::CREATE,
-                    Mode::RUSR | Mode::WUSR,
-                )?;
-                let stat = std::fs::File::from(marker).metadata()?;
-                Ok(FileId::new_inode(stat.dev(), stat.ino()))
-            }
-            #[cfg(not(unix))]
-            Self::Directory(probe) => {
-                let marker = probe.path().join(tail);
-                fs::create_dir_all(marker.parent().unwrap())?;
-                fs::write(&marker, [])?;
-                Ok(get_file_id(marker)?)
-            }
-            #[cfg(unix)]
-            Self::ExactNames(names) => {
-                if tail.parent() != Some(Path::new("")) {
-                    bail!("cannot create snapshot subdirectories in {}", dir.display());
-                }
-                let path = dir.join(tail);
-                if let Some((_, _, id)) = names.iter().find(|(name, _, _)| name == tail) {
-                    return Ok(*id);
-                }
-
-                // The marker has a valid empty baseline before it becomes visible. Readers can
-                // open it, and read-only permissions prevent a concurrent Forge writer from
-                // truncating the marker during the comparison.
-                let mut builder = tempfile::Builder::new();
-                builder.prefix("").rand_bytes(tail.as_os_str().len().min(6));
-                let mut marker = builder.tempfile_in(dir)?;
-                std::io::Write::write_all(marker.as_file_mut(), b"{}")?;
-                let mut permissions = marker.as_file().metadata()?.permissions();
-                permissions.set_readonly(true);
-                marker.as_file().set_permissions(permissions)?;
-                let id = get_file_id(marker.path())?;
-                let mut quarantine = builder.tempfile_in(dir)?.into_temp_path();
-                let file = match marker.persist_noclobber(&path) {
-                    Ok(file) => file,
-                    Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        // A short random scratch name can coincide with the requested leaf.
-                        drop(err);
-                        drop(quarantine);
-                        return match get_file_id(&path) {
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                self.probe_file_id(dir, tail)
-                            }
-                            id => Ok(id?),
-                        };
-                    }
-                    Err(err) => return Err(err.into()),
-                };
-
-                // Move the entry back to a private name before cleanup. A rename by another
-                // writer can replace it while the other spellings are being looked up.
-                let matched = names.iter().try_fold(None, |matched, (name, _, previous)| {
-                    match get_file_id(dir.join(name)) {
-                        Ok(candidate) if candidate == id => Ok(Some(*previous)),
-                        Ok(_) => Ok(matched),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(matched),
-                        Err(err) => Err(err),
-                    }
-                });
-                std::fs::rename(&path, &quarantine)?;
-                quarantine.disable_cleanup(true);
-                let stat = std::fs::symlink_metadata(&quarantine)?;
-                if FileId::new_inode(stat.dev(), stat.ino()) != id {
-                    if let Err(err) = quarantine.persist_noclobber(&path) {
-                        bail!(
-                            "snapshot changed during merge; replacement preserved at {}",
-                            err.path.display()
-                        );
-                    }
-                    bail!("snapshot changed during merge: {}", path.display());
-                }
-                quarantine.disable_cleanup(false);
-                quarantine.close()?;
-                if let Some(previous) = matched? {
-                    return Ok(previous);
-                }
-                // Holding the marker preserves its inode as the identity of this group.
-                names.push((tail.to_owned(), file, id));
-                Ok(id)
-            }
-            Self::Files { markers, json_names } => {
-                // An existing parent may allow creating files but deny creating subdirectories.
-                // Use a random extension per probe so the actual snapshot names stay untouched.
-                if tail.parent() != Some(Path::new("")) {
-                    bail!("cannot create snapshot subdirectories in {}", dir.display());
-                }
-                // When every leaf ends in the same literal suffix, replace it with a tag of
-                // the same length. Keep the separator so the filesystem compares the full stem.
-                let mut prefix = if *json_names { tail.file_stem() } else { tail.file_name() }
-                    .unwrap()
-                    .to_owned();
-                prefix.push(".");
-                for (probe, id) in markers.iter() {
-                    let mut name = prefix.clone();
-                    name.push(probe.extension().unwrap());
-                    let candidate = dir.join(name);
-                    if candidate.try_exists()? && get_file_id(candidate)? == *id {
-                        return Ok(*id);
-                    }
-                }
-                let mut builder = tempfile::Builder::new();
-                if *json_names {
-                    prefix.push("_");
-                    builder.rand_bytes(3);
-                }
-                let file = builder.prefix(&prefix).tempfile_in(dir)?;
-                let id = get_file_id(file.path())?;
-                markers.push((file.into_temp_path(), id));
-                Ok(id)
-            }
-        }
-    }
-}
-
-/// The existing file or directory anchoring a snapshot and its missing path components.
-struct SnapshotDestination {
-    id: FileId,
-    prefix: PathBuf,
-    tail: PathBuf,
-    dangling: bool,
-}
-
-/// Collects missing components while following dangling links anywhere in the path.
-fn snapshot_destination(mut path: PathBuf) -> Result<SnapshotDestination> {
-    let mut missing = Vec::new();
-    let mut dangling = false;
-    loop {
-        match get_file_id(&path) {
-            Ok(id) => {
-                let tail = missing.into_iter().rev().collect();
-                return Ok(SnapshotDestination { id, prefix: path, tail, dangling });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // A missing prefix ending in `..` cannot be traversed through a link target.
-                let Some(name) = path.file_name() else { return Err(err.into()) };
-                if path.is_symlink() {
-                    path = path.with_file_name(fs::read_link(&path)?);
-                    dangling = true;
-                } else {
-                    missing.push(name.to_owned());
-                    path.pop();
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
 }
 
 /// Merges `other` into `base` by extending suite results.
@@ -4617,34 +4198,5 @@ mod tests {
             };
             assert!(ensure_mutation_workspace_safe(&config).is_err());
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn file_only_snapshot_probe_at_name_max() {
-        let dir = TempDir::new().unwrap();
-        let mut probe = SnapshotProbe::Files { markers: Vec::new(), json_names: false };
-        let json = format!("{}.json", "a".repeat(250));
-        let other = "b".repeat(255);
-        let names = [Path::new(&json), Path::new(&other)];
-        let short = Path::new("data");
-        let short_id = probe.file_id(dir.path(), short).unwrap();
-        let first = probe.file_id(dir.path(), names[0]).unwrap();
-        let second = probe.file_id(dir.path(), names[1]).unwrap();
-        assert_ne!(first, second);
-        for (name, id) in names.into_iter().zip([first, second]) {
-            assert_eq!(probe.file_id(dir.path(), name).unwrap(), id);
-            assert!(!dir.path().join(name).exists());
-        }
-        assert_eq!(probe.file_id(dir.path(), short).unwrap(), short_id);
-
-        // Compare a second spelling using the actual directory's case rules.
-        let upper = json.to_uppercase();
-        fs::write(dir.path().join(&json), b"baseline").unwrap();
-        let aliases = dir.path().join(&upper).exists();
-        fs::remove_file(dir.path().join(&json)).unwrap();
-        assert_eq!(probe.file_id(dir.path(), Path::new(&upper)).unwrap() == first, aliases);
-        drop(probe);
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }
