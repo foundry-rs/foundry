@@ -1222,40 +1222,25 @@ fn symbolic_invariant_replay_mismatch_falls_back_to_fuzz(prj: _, cmd: _) {
         r#"
 import "forge-std/Test.sol";
 
-interface ArbitraryStorageVm {
-    function setArbitraryStorage(address target) external;
-}
-
-contract TokenLike {
-    mapping(uint256 => uint256) public balanceOf;
-}
-
-contract MappingBackedTarget {
-    TokenLike token;
+contract MemoryHungryTarget {
     bool public hit;
 
-    constructor(TokenLike token_) {
-        token = token_;
-    }
-
     function useIt(uint256 id) external {
-        require(id < 2 && token.balanceOf(id) == 777);
+        require(id < 2);
+        assembly {
+            mstore(0x2000000, 1)
+        }
         hit = true;
     }
 }
 
-// The read at a symbolic `id` does not see the slots that setUp stores, which replay keeps, so the
-// modeled call does not replay.
+// The model does not charge gas, so the call that expands memory to 32 MiB sets `hit` there, while
+// concrete execution runs out of gas and the modeled call does not replay.
 contract SymbolicInvariantReplayMismatch is Test {
-    TokenLike token;
-    MappingBackedTarget target;
+    MemoryHungryTarget target;
 
     function setUp() public {
-        token = new TokenLike();
-        target = new MappingBackedTarget(token);
-        ArbitraryStorageVm(address(vm)).setArbitraryStorage(address(token));
-        vm.store(address(token), keccak256(abi.encode(uint256(0), uint256(0))), bytes32(uint256(5)));
-        vm.store(address(token), keccak256(abi.encode(uint256(1), uint256(0))), bytes32(uint256(5)));
+        target = new MemoryHungryTarget();
         targetContract(address(target));
     }
 
@@ -2785,8 +2770,8 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     }
 }
 
-// Arbitrary storage keeps slots that setUp wrote with `vm.store`, so replay must not give them the
-// modeled values, which would confirm a handler failure concrete execution cannot reach.
+// Arbitrary storage keeps slots that setUp wrote with `vm.store`, so neither the model nor replay
+// may give them other values, which would report a handler failure concrete execution cannot reach.
 #[forgetest_init]
 fn symbolic_invariant_replay_keeps_stored_arbitrary_slots(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_invariant_replay_keeps_stored_arbitrary_slots");
@@ -2813,6 +2798,7 @@ contract SymbolicStoredSlotReplay is Test {
         vm.store(address(target), keccak256(abi.encode(uint256(0), uint256(0))), bytes32(uint256(5)));
         vm.store(address(target), keccak256(abi.encode(uint256(1), uint256(0))), bytes32(uint256(5)));
         targetContract(address(target));
+        targetSender(address(0x1234));
     }
 
     /// forge-config: default.symbolic.invariant_depth = 1
@@ -2828,7 +2814,8 @@ contract SymbolicStoredSlotReplay is Test {
         .stdout
         .clone();
     let result = json_test_result(&output, "invariant_ok()");
-    assert_eq!(result["symbolic"]["replay"]["status"], "mismatch");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "not_required", "{result}");
 }
 
 // Concrete invariant checks do not commit predicate writes, so `afterInvariant` must see the

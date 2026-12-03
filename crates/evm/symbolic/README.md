@@ -636,8 +636,28 @@ their values. Slots keyed by symbolic calldata are replayed the same way, with o
 without `overwrite`, so a slot that `setUp` fixed keeps its value there too. A
 counterexample whose model needs a different value than concrete execution
 provides replay-filters to `Incomplete` or `mismatch` instead of a confirmed
-counterexample. Symbolic storage reads whose keys resolve to the same slot read
-the same value.
+counterexample.
+
+Arbitrary storage draws one value per slot and keeps it across reverts, so
+symbolic reads that draw at keys resolving to the same slot read the same value.
+A read only takes that value where Forge would draw it. A slot that `vm.store`
+wrote stays explicit, as in Forge, even after a revert or `vm.revertToState`
+drops the write, so later reads return what the restored state holds there: the
+value a read that still stands saved, or else the value from before the run. A
+slot with `overwrite` whose draw a revert dropped reads its value from before
+the run again unless that value is zero, and a write does not keep a slot with
+`overwrite` from drawing where no value is cached for it. `vm.load` draws only
+for a cold zero slot, also with `overwrite`. A copy from `vm.copyStorage` draws
+unless its own slot is explicit, also where its source's slot is, and saves the
+draw in its source only where the source has no value cached for the slot.
+Concrete runs can find a slot of a copy that an earlier call wrote to zero cold
+again and draw for it, so a copy read that may find such a zero reports
+incomplete unless the slot is explicit. Slots that `vm.warmSlot` warmed, and
+storage that the SVM helpers make symbolic again after the run read it, read
+values the model leaves free, or report incomplete for copies and storage with
+`overwrite`, whose draws depend on them.
+`vm.cool`, `vm.coolSlot`, and `vm.accessList` report incomplete while any
+storage is arbitrary.
 
 ## Equivalence Checking
 

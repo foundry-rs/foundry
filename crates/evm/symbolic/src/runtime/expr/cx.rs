@@ -140,6 +140,11 @@ impl SymCx {
         !self.storage_read_keys.is_empty()
     }
 
+    /// Returns whether any path read storage of `address` at an arbitrary value.
+    pub(in crate::runtime) fn has_storage_reads_of(&self, address: Address) -> bool {
+        self.storage_read_keys.values().any(|(read, _)| *read == address)
+    }
+
     /// Returns the memoized solver normalization of `expr`.
     pub(in crate::runtime) fn solver_normalized_word(&self, expr: &SymExpr) -> Option<SymExpr> {
         self.solver_normalized_words.get(expr).cloned()
