@@ -39,11 +39,8 @@ use alloy_signer::{Signature, Signer};
 use eyre::{Context, ContextCompat, Result, bail};
 use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
 use foundry_cheatcodes::Wallets;
-use foundry_cli::{
-    opts::TempoOpts,
-    utils::{
-        apply_gas_estimate_multiplier, gas_cap_hardfork, has_batch_support, has_different_gas_calc,
-    },
+use foundry_cli::utils::{
+    apply_gas_estimate_multiplier, gas_cap_hardfork, has_batch_support, has_different_gas_calc,
 };
 use foundry_common::{
     FoundryTransactionBuilder, TransactionMaybeSigned,
@@ -981,11 +978,9 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 // `--tempo.configurable-account` and `--tempo.config` describe one account: a
                 // sender with its own key that is not that account is only checked against the
                 // chain, and signs with the owners among the wallets and `--tempo.owner`.
-                let own_key_tempo = TempoOpts {
-                    configurable_account: None,
-                    configurable_account_config: None,
-                    ..tempo.clone()
-                };
+                let mut own_key_tempo = tempo.clone();
+                own_key_tempo.configurable.account = None;
+                own_key_tempo.configurable.config = None;
                 let mut own_key_scopes = remaining_transactions
                     .iter()
                     .copied()
@@ -1005,7 +1000,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                         .map(|i| self.sequence.rpc_url(i).to_owned());
                     let account = match rpc_url {
                         Some(rpc_url)
-                            if tempo.configurable_account.is_none_or(|a| a == scope.sender) =>
+                            if tempo.configurable.account.is_none_or(|a| a == scope.sender) =>
                         {
                             let provider = ProviderBuilder::<TempoNetwork>::from_config_with_url(
                                 &self.script_config.config,
@@ -1013,7 +1008,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             )?
                             .build()?;
                             let explicit =
-                                missing || tempo.configurable_account == Some(scope.sender);
+                                missing || tempo.configurable.account == Some(scope.sender);
                             // A sender with its own key signs with it unless the chain says it
                             // is a configurable account, such as an upgraded EOA.
                             let own_key_is_account = !explicit

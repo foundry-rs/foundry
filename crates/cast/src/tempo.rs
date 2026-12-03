@@ -348,7 +348,7 @@ pub(crate) fn ensure_configurable_account_is_from(
     tempo: &TempoOpts,
     from: Option<Address>,
 ) -> Result<()> {
-    if let (Some(account), Some(from)) = (tempo.configurable_account, from) {
+    if let (Some(account), Some(from)) = (tempo.configurable.account, from) {
         eyre::ensure!(
             account == from,
             "--tempo.configurable-account {account} does not match the sender {from}"
@@ -447,7 +447,7 @@ where
     };
     let signers = signer.into_iter().collect::<Vec<_>>();
     // A sender that is the linked keystore's own key was not named with `--from`.
-    let linked = tempo.linked_account(wallet)?;
+    let linked = tempo.configurable.linked_account(wallet)?;
     let from = if tempo.configurable_access_key.is_some() {
         // A configurable access key signs for the account `--from` names, never for its owner.
         wallet.from
@@ -492,11 +492,14 @@ where
         return Ok(sender);
     }
     // Only these change the sender, so other senders cost no lookup.
-    let linked = tempo.linked_account(wallet)?.is_some_and(|(_, owner)| owner == sender.address());
+    let linked = tempo
+        .configurable
+        .linked_account(wallet)?
+        .is_some_and(|(_, owner)| owner == sender.address());
     if !linked && !tempo.has_configurable_account_options() {
         return Ok(sender);
     }
-    let address = tempo.configurable_account.unwrap_or_else(|| sender.address());
+    let address = tempo.configurable.account.unwrap_or_else(|| sender.address());
     // Share the resolved signer with the lookup, so that a keystore is unlocked once.
     let (sender, signer) = match sender {
         SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),

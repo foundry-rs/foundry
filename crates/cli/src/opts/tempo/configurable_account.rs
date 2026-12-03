@@ -3,15 +3,17 @@ use alloy_eips::BlockId;
 use alloy_primitives::Address;
 use alloy_provider::Provider;
 use alloy_signer::Signer;
+use clap::Args;
 use eyre::{Result, WrapErr};
 use foundry_common::{
     provider::ProviderBuilder,
     tempo::{
+        TempoSignerRole,
         configurable_account::{
             ConfigurableAccountOwnerKey, ConfigurableAccountSigner, detect_configurable_account,
             linked_account, parse_config, stored_owner_keys,
         },
-        resolve_tempo_sponsor_signer,
+        resolve_tempo_signer,
     },
 };
 use foundry_config::Config;
@@ -20,17 +22,64 @@ use std::sync::Arc;
 use tempo_alloy::TempoNetwork;
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 
-impl TempoOpts {
-    /// Returns whether the configurable account options select the sender.
-    pub const fn has_configurable_account_options(&self) -> bool {
-        self.configurable_account.is_some()
-            || self.configurable_access_key.is_some()
-            || self.configurable_account_config.is_some()
-            || !self.owners.is_empty()
+/// CLI options that select a Tempo configurable account (T14) signer and its owner keys.
+#[derive(Clone, Debug, Default, Args)]
+pub struct ConfigurableAccountOpts {
+    /// Sign as this Tempo configurable account (T14), failing unless it is one.
+    ///
+    /// Not needed for a sender named with `--from` or `--sender`, or linked to the keystore: a
+    /// configurable account sender is detected from the chain, and the local owner keys (the
+    /// wallet options, `--tempo.owner`, and owner keys in the Tempo Accounts store) sign for it,
+    /// as many as reach the threshold. `cast tempo zone withdraw` only looks a sender up on Tempo
+    /// L1 when `--from` is not the wallet's key, so an EOA upgraded to a configurable account
+    /// names itself here to withdraw.
+    #[arg(
+        long = "tempo.configurable-account",
+        id = "tempo_configurable_account",
+        value_name = "ADDRESS"
+    )]
+    pub account: Option<Address>,
+
+    /// The configuration of the configurable account that signs, instead of rebuilding it from
+    /// the chain.
+    ///
+    /// JSON, inline or in a file, with `salt`, `version`, `threshold` and `owners` (each an
+    /// `owner` and a `weight`), as `cast wallet owners --json` prints it. It is checked against
+    /// the account's configuration commitment. An account that has not sent its first transaction
+    /// yet has none onchain, so it needs this unless it is the 1-of-1 account of a local key.
+    #[arg(long = "tempo.config", id = "tempo_config", value_name = "CONFIG")]
+    pub config: Option<String>,
+
+    /// An owner key of the configurable account that signs, in addition to the wallet options.
+    ///
+    /// Repeat for several owners. Takes the forms of `--tempo.sponsor-signer`: `env://VAR`,
+    /// `keystore://PATH`, `account://NAME`, `ledger://`, `trezor://`, `aws://`, `gcp://`,
+    /// `turnkey://`, or `private-key://KEY`.
+    #[arg(long = "tempo.owner", id = "tempo_owner", value_name = "SIGNER")]
+    pub owners: Vec<String>,
+
+    /// Sign with the key itself instead of the Tempo configurable account linked to its keystore.
+    ///
+    /// On a Tempo chain where T14 is active, a keystore that `cast wallet new` created for a
+    /// configurable account signs as that account unless `--from`, `--sender` or this flag
+    /// names the key.
+    #[arg(
+        long = "tempo.eoa",
+        id = "tempo_eoa",
+        alias = "eoa",
+        conflicts_with = "tempo_configurable_account"
+    )]
+    pub eoa: bool,
+}
+
+impl ConfigurableAccountOpts {
+    /// Returns whether the options select a configurable account.
+    pub const fn is_set(&self) -> bool {
+        self.account.is_some() || self.config.is_some() || !self.owners.is_empty()
     }
 
     /// Returns the configurable account linked to the keystore of `wallet` by `cast wallet new`,
-    /// and its owner key, unless `--from` or `--eoa` selects the key.
+    /// and its owner key, unless `--from` or `--tempo.eoa` selects the key.
     pub fn linked_account(&self, wallet: &WalletOpts) -> Result<Option<(Address, Address)>> {
         if self.eoa || wallet.from.is_some() {
             return Ok(None);
@@ -44,21 +93,37 @@ impl TempoOpts {
         }
     }
 
+    /// Returns whether the signer may be a configurable account, without querying the chain: the
+    /// options select one, `--from` names a sender other than the wallet's key `local`, or the
+    /// wallet's keystore is linked to one.
+    pub fn may_select(&self, wallet: &WalletOpts, local: Option<&WalletSigner>) -> Result<bool> {
+        Ok(self.is_set()
+            || wallet.from.is_some_and(|from| local.is_none_or(|key| key.address() != from))
+            || self.linked_account(wallet)?.is_some())
+    }
+
     /// Resolves the `--tempo.owner` signers.
     pub async fn owner_signers(&self) -> Result<Vec<WalletSigner>> {
         let mut owners = Vec::with_capacity(self.owners.len());
         for spec in &self.owners {
-            owners.push(Box::pin(resolve_tempo_sponsor_signer(spec)).await?);
+            owners.push(Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Owner)).await?);
         }
         Ok(owners)
+    }
+}
+
+impl TempoOpts {
+    /// Returns whether the configurable account options select the sender.
+    pub const fn has_configurable_account_options(&self) -> bool {
+        self.configurable.is_set() || self.configurable_access_key.is_some()
     }
 
     /// Detects a configurable account sender and selects the local owners that sign for it,
     /// taking `signer` when it is one of them.
     ///
     /// The sender is `--tempo.configurable-account`, else `--from`, else the account linked to
-    /// the signer's keystore (see [`Self::linked_account`]) when T14 is active, else the signer's
-    /// address. It is a configurable account when the chain says so (see
+    /// the signer's keystore (see [`ConfigurableAccountOpts::linked_account`]) when T14 is active,
+    /// else the signer's address. It is a configurable account when the chain says so (see
     /// [`detect_configurable_account`]), or `--tempo.config` gives its configuration. Its owners
     /// are taken from `signer`, `--tempo.owner` and the Tempo Accounts store. Fails with `hint`
     /// when the local owners do not reach the threshold.
@@ -77,7 +142,7 @@ impl TempoOpts {
     ) -> Result<Option<ConfigurableAccountSigner>> {
         let provider = ProviderBuilder::<TempoNetwork>::from_config(config)?.build()?;
         let signers = signer.take().map(Arc::new).into_iter().collect::<Vec<_>>();
-        let linked = self.linked_account(wallet)?;
+        let linked = self.configurable.linked_account(wallet)?;
         let owners = self
             .configurable_account_owners(
                 &provider,
@@ -127,7 +192,7 @@ impl TempoOpts {
             }
             None => from,
         };
-        if let (Some(account), Some(from)) = (self.configurable_account, from) {
+        if let (Some(account), Some(from)) = (self.configurable.account, from) {
             eyre::ensure!(
                 account == from,
                 "--tempo.configurable-account {account} does not match the sender {from}"
@@ -137,7 +202,7 @@ impl TempoOpts {
             [signer] => Some(signer.address()),
             _ => None,
         };
-        let explicit = self.configurable_account.or(from);
+        let explicit = self.configurable.account.or(from);
         // A linked account only replaces its own owner key as the implicit sender.
         let linked = linked
             .filter(|(_, owner)| explicit.is_none() && only_signer == Some(*owner))
@@ -150,9 +215,10 @@ impl TempoOpts {
             );
             return Ok(None);
         };
-        let config = self.configurable_account_config.as_deref().map(parse_config).transpose()?;
+        let config = self.configurable.config.as_deref().map(parse_config).transpose()?;
 
-        let owners = self.owner_signers().await?.into_iter().map(Arc::new).collect::<Vec<_>>();
+        let owners =
+            self.configurable.owner_signers().await?.into_iter().map(Arc::new).collect::<Vec<_>>();
         let keys = signers.iter().chain(&owners).map(|signer| signer.address()).collect::<Vec<_>>();
         let required = self.has_configurable_account_options();
         let mut detected = None;
@@ -164,7 +230,7 @@ impl TempoOpts {
                     .wrap_err_with(|| {
                         format!(
                             "could not check the configurable account {linked} linked to the \
-                         keystore; pass --from {account} or --eoa to send from the key"
+                         keystore; pass --from {account} or --tempo.eoa to send from the key"
                         )
                     })?;
             if detected.is_some() {
