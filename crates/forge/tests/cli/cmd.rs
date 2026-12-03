@@ -1638,6 +1638,112 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn snapshot_list_preserves_baseline(prj: _, cmd: _) {
+    prj.add_test("Listed.t.sol", "contract Listed { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Listed:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    cmd.args(["snapshot", "--list", "--json"]).assert_json_stdout(str![[r#"
+{"test/Listed.t.sol":{"Listed":["testGas"]}}
+"#]]);
+    assert_eq!(fs::read(path).unwrap(), baseline);
+}
+
+#[forgetest]
+fn snapshot_list_conflicts_with_comparisons(cmd: _) {
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(["snapshot", "--list", flag]).assert_code(2);
+    }
+}
+
+#[forgetest]
+fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
+    prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
+    prj.add_test(
+        "b/Same.t.sol",
+        "contract Same { uint n; function testGas() public { n = 1; } function testUnique() public {} }",
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"Same:testUnique() (gas: [..])
+test/a/Same.t.sol:Same:testGas() (gas: [..])
+test/b/Same.t.sol:Same:testGas() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--check", "--match-path", "test/a/Same.t.sol"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff", "--match-path", "test/a/Same.t.sol"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ test/a/Same.t.sol:Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+
+    cmd.forge_fuse().args(["snapshot", "--min", "1000", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--snap", "filtered.snap"])
+        .assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join("filtered.snap")),
+        str!["Same:testGas() (gas: [..])"]
+    );
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--check", "filtered.snap"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--min", "1000", "--diff", "filtered.snap"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+
+    prj.create_file("legacy.snap", "Same:testGas() (gas: 1)\nSame:testGas() (gas: 2)");
+    cmd.forge_fuse().args(["snapshot", "--check", "legacy.snap"]).assert_failure().stderr_eq(str![
+        [r#"
+Error: duplicate entry in snapshot file "legacy.snap" at line 2; regenerate it with `forge snapshot`
+
+"#]
+    ]);
+}
+
+#[cfg(unix)]
+#[forgetest]
+fn snapshot_escapes_newlines_in_paths(prj: _, cmd: _) {
+    prj.add_test("a\nb/Same.t.sol", "contract Same { function testGas() public {} }");
+    prj.add_test(
+        "a%0Ab/Same.t.sol",
+        "contract Same { uint n; function testGas() public { n = 1; } }",
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"test/a%0Ab/Same.t.sol:Same:testGas() (gas: [..])
+test/a%250Ab/Same.t.sol:Same:testGas() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--check", "--match-path", "test/a\nb/Same.t.sol"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff", "--match-path", "test/a%0Ab/Same.t.sol"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+━ test/a%250Ab/Same.t.sol:Same::testGas() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+}
+
+#[forgetest]
 fn snapshot_expands_invariant_campaign_predicates(prj: _, cmd: _) {
     prj.add_test(
         "InvariantSnapshot.t.sol",
@@ -4502,6 +4608,84 @@ contract Counter {
 
 "#]],
     );
+}
+
+#[forgetest]
+fn inspect_colliding_event_and_error_signatures(prj: _, cmd: _) {
+    prj.add_source(
+        "Left.sol",
+        "struct Item { uint256 value; } error Rejected(Item item); error Kept(Item item);",
+    );
+    prj.add_source("Right.sol", "struct Item { address value; } error Rejected(Item item);");
+    prj.add_source(
+        "Log.sol",
+        r#"
+import {Item as Left, Rejected as LeftRejected, Kept as LeftKept} from "./Left.sol";
+import {Item as Right, Rejected as RightRejected} from "./Right.sol";
+
+contract Log {
+    event Changed(Left item);
+    event Changed(Right item);
+    event Changed(Left item, bool flag) anonymous;
+
+    // Both declarations of Kept have the same ABI signature.
+    error Kept(Left item);
+    function keep(Left calldata item, bool flag) external pure {
+        if (flag) revert LeftKept(item);
+        revert Kept(item);
+    }
+
+    function failLeft(Left calldata item) external pure { revert LeftRejected(item); }
+    function failRight(Right calldata item) external pure { revert RightRejected(item); }
+}
+"#,
+    );
+
+    cmd.args(["inspect", "Log", "events", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Changed((uint256))": "0x908a38df9654719ff89ceb0c6269d61e3160e7c35f9c9d3ad039983b5a89093a",
+  "Changed((address))": "0xf3981ea7edd832af4a49ee8157b73c908d0206525a16a84fdd875af448026e8d",
+  "Changed(Item,bool)": null
+}
+"#]]);
+    cmd.forge_fuse().args(["inspect", "Log", "errors", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Rejected((uint256))": "bc178a94",
+  "Rejected((address))": "0ec492f3",
+  "Kept(Item)": "9f6021a0"
+}
+"#]]);
+}
+
+#[forgetest]
+fn inspect_anonymous_event_colliding_with_canonical_signature(prj: _, cmd: _) {
+    prj.add_source("Left.sol", "type Item is address; event Changed(Item value);");
+    prj.add_source("Right.sol", "type Item is uint256; event Changed(Item value);");
+    prj.add_source(
+        "Log.sol",
+        r#"
+import * as Left from "./Left.sol";
+import * as Right from "./Right.sol";
+
+contract Log {
+    event Changed(uint256 value) anonymous;
+
+    function record(address a, uint256 n) external {
+        emit Left.Changed(Left.Item.wrap(a));
+        emit Right.Changed(Right.Item.wrap(n));
+        emit Changed(n);
+    }
+}
+"#,
+    );
+
+    cmd.args(["inspect", "Log", "events", "--json"]).assert_json_stdout(str![[r#"
+{
+  "Changed(address)": "0xeb63daa74e21898ac31061df2ff66f5092827dd7c80827d30613275236af58de",
+  "Changed(uint256)": "0x938d2ee5be9cfb0f7270ee2eff90507e94b37625d9d2b3a61c97d30a4560b829",
+  "Changed(uint256) anonymous": null
+}
+"#]]);
 }
 
 #[forgetest]

@@ -157,17 +157,43 @@ impl SendTxArgs {
 
         if network.is_tempo() {
             return self
-                .run_generic_inner::<TempoNetwork>(signer, tempo_access_key, None, chain)
+                .run_generic_inner::<TempoNetwork>(signer, tempo_access_key, None, None, chain)
                 .await;
         }
 
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_generic_inner::<Base>(signer, None, None, chain).await;
+            return self.run_generic_inner::<Base>(signer, None, None, None, chain).await;
         }
 
-        self.run_generic_inner::<Ethereum>(signer, None, None, chain).await
+        self.run_generic_inner::<Ethereum>(signer, None, None, None, chain).await
+    }
+
+    /// Sends hex-encoded calldata `data` to `to` from the Tempo configurable account that `account`
+    /// signs for, as `cast send` sends from one. The caller resolves `account`.
+    pub(crate) async fn send_as_configurable_account(
+        to: Address,
+        data: String,
+        send_tx: SendTxOpts,
+        tx: TransactionOpts,
+        force: bool,
+        account: ConfigurableAccountSigner,
+    ) -> Result<()> {
+        let args = Self {
+            to: Some(NameOrAddress::Address(to)),
+            sig: None,
+            args: Vec::new(),
+            data: Some(data),
+            send_tx,
+            command: None,
+            unlocked: false,
+            force,
+            gas_estimate_multiplier: None,
+            tx,
+            path: None,
+        };
+        args.run_generic_inner::<TempoNetwork>(None, None, None, Some(account), None).await
     }
 
     /// Runs a contract call with an already resolved browser signer.
@@ -181,7 +207,7 @@ impl SendTxArgs {
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
     {
-        self.run_generic_inner::<N>(None, None, Some(browser), None).await
+        self.run_generic_inner::<N>(None, None, Some(browser), None, None).await
     }
 
     pub(crate) async fn run_generic<N: Network>(
@@ -195,7 +221,7 @@ impl SendTxArgs {
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
     {
-        self.run_generic_inner::<N>(pre_resolved_signer, access_key, None, None).await
+        self.run_generic_inner::<N>(pre_resolved_signer, access_key, None, None, None).await
     }
 
     /// Sends the transaction. `chain` is the chain the caller already resolved, which is otherwise
@@ -205,6 +231,7 @@ impl SendTxArgs {
         mut pre_resolved_signer: Option<WalletSigner>,
         mut access_key: Option<TempoAccountsWallet>,
         pre_resolved_browser: Option<BrowserSigner<N>>,
+        pre_resolved_account: Option<ConfigurableAccountSigner>,
         chain: Option<Chain>,
     ) -> Result<()>
     where
@@ -293,10 +320,9 @@ impl SendTxArgs {
         // An unsponsored sender's fee token is resolved while building the transaction, alongside
         // its nonce and fees, unless the request is only rendered as `curl`. A browser wallet send
         // attaches its fee payment after building, which leaves legacy requests without one.
-        let build_resolves_fee_token = !config.eth_rpc_curl
-            && !tx.tempo.is_sponsored()
-            && !send_tx.browser.browser
-            && pre_resolved_browser.is_none();
+        let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
+        let build_resolves_fee_token =
+            !config.eth_rpc_curl && !tx.tempo.is_sponsored() && !browser_wallet;
 
         let resolved_lane = resolve_lane(&mut tx.tempo, &config.root)?;
         let lane = resolved_lane.as_ref();
@@ -310,18 +336,22 @@ impl SendTxArgs {
                     .1;
         }
 
-        // Inject access key ID into TempoOpts so it's set before gas estimation.
+        // An access-key send keeps the account's first unscoped key, which an externally signed
+        // send requires. Without one, wallet preparation selects a key from the encoded call.
+        let externally_signed = unlocked || browser_wallet;
         if let Some(ak) = &access_key {
-            tx.tempo.key_id = Some(ak.key_id()?);
+            if externally_signed {
+                tx.tempo.key_id = Some(ak.key_id()?);
+            } else if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = ak.key_id().ok();
+            }
         }
 
         // A configurable account sender signs with its owners, which the RPC, a browser wallet or
         // an access key cannot do.
-        let (configurable_account, chain) = if access_key.is_some()
-            || unlocked
-            || send_tx.browser.browser
-            || pre_resolved_browser.is_some()
-        {
+        let (configurable_account, chain) = if let Some(account) = pre_resolved_account {
+            (Some(account), get_chain(chain, &provider).await?)
+        } else if access_key.is_some() || externally_signed {
             eyre::ensure!(
                 !tx.tempo.has_configurable_account_options(),
                 "Tempo configurable accounts cannot be combined with --unlocked, --browser or an \
@@ -385,7 +415,11 @@ impl SendTxArgs {
                 (tx, signer.address())
             };
             let hash = tempo::sponsor_hash(fee_provider, &mut tx, from, sponsor_fee_payer).await?;
-            sh_println!("{hash:?}")?;
+            if foundry_common::shell::is_json() {
+                sh_println!("{}", serde_json::json!({ "sponsor_hash": format!("{hash:?}") }))?;
+            } else {
+                sh_println!("{hash:?}")?;
+            }
             return Ok(());
         }
 

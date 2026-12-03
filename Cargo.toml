@@ -367,14 +367,14 @@ evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b1
 ] }
 evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
 # Tempo, using upstream reth and evm2.
-tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88", default-features = false }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88", default-features = false, features = [
+tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false, features = [
     "serde",
     "std",
 ] }
-tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88", default-features = false }
+tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
 # Must match tempoxyz/tempo's reth-evm rev.
-reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "5537d6927c14d0be2d3b1505fd305097014233d0", features = [
+reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "f53574ac72c369c7d3f0a74c5e763722c6c6501c", features = [
     "account-ext",
 ] }
 # Op and Base evm2 type families, on foundry-rs/evm2-networks at `b90cf83`.
@@ -548,12 +548,12 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852
     "reqwest-rustls-tls",
     "ws",
 ] }
-tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88", default-features = false, features = [
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false, features = [
     "serde",
 ] }
-tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88", default-features = false }
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88" }
-tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "6acb2cbdcd2be65b694c1d520711a41cc2f86c88", default-features = false }
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8" }
+tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
 
 # Tempo consensus certificate primitives.
 commonware-codec = { version = "=2026.11.0", default-features = false }
@@ -594,10 +594,10 @@ solar-lsp = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 
 ## foundry-core
-foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "4d183274aed94cccbac20d8871916d7abc1036e2" }
-foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "e0be70939316a8d4e3a7b8658d5249702eb45f01" }
-foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "e0be70939316a8d4e3a7b8658d5249702eb45f01" }
-foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "e0be70939316a8d4e3a7b8658d5249702eb45f01" }
+foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
+foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
+foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
+foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
 
 ## alloy-core
 alloy-dyn-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }

@@ -22,6 +22,7 @@ use alloy_primitives::{
     Address, B256, Bytes, U256,
     map::{AddressMap, AddressSet},
 };
+use anvil_core::eth::transaction::PendingTransaction;
 use evm2::{
     Evm, EvmFeatures, EvmTypesHost, Inspector, PrecompileError,
     env::BlockEnv as NetBlockEnv,
@@ -40,7 +41,6 @@ use foundry_evm_networks::{
 };
 use foundry_primitives::FoundryTxEnvelope;
 use std::{fmt, sync::Arc};
-use tempo_primitives::transaction::PrimitiveSignature;
 
 pub use evm2::evm::precompile::PrecompileOutput;
 pub use foundry_evm_core::evm::{
@@ -133,9 +133,18 @@ pub struct PreparedTx {
 }
 
 impl PreparedTx {
-    /// Prepares a signed or impersonated transaction.
+    /// Prepares a signed transaction.
     pub const fn signed(tx: FoundryTxEnvelope, sender: Address) -> Self {
         Self { tx, sender, payload: TxPayload::Signed, tempo: None, eip8130_sender_actor_id: None }
+    }
+
+    /// Prepares a pending transaction, signed or impersonated.
+    pub fn pending(pending: &PendingTransaction<FoundryTxEnvelope>) -> Self {
+        let mut tx = Self::signed(pending.transaction.as_ref().clone(), *pending.sender());
+        if pending.transaction.is_impersonated() {
+            tx.payload = TxPayload::Impersonated;
+        }
+        tx
     }
 
     /// Prepares a simulated request.
@@ -191,8 +200,8 @@ pub trait AnvilEvmNetwork: FoundryEvmNetwork {
     /// Replaces EIP-7702 authorities by authorization index, see [`authority_overrides`].
     fn apply_authority_overrides(_tx: &mut TxFor<Self>, _overrides: &[(usize, Address)]) {}
 
-    /// Prepares a signed transaction that carries a placeholder signature of an impersonated
-    /// sender which signed execution would reject.
+    /// Prepares a transaction from an impersonated sender, whose placeholder signature signed
+    /// execution would reject.
     fn apply_impersonation(_tx: &mut TxFor<Self>) {}
 
     /// Applies per-transaction context to `evm`.
@@ -407,19 +416,9 @@ impl AnvilEvmNetwork for TempoEvmNetwork {
     }
 
     fn apply_impersonation(tx: &mut tempo_evm::TempoTxEnv) {
-        // Anvil signs for an impersonated configurable account with zero secp256k1 owner
-        // approvals, which no owner key produces and only a simulation accepts. Simulation skips
-        // the quorum recovery and keeps every other check of the signed transaction.
-        let placeholder_quorum = tx
-            .as_aa()
-            .and_then(|aa| aa.signature().as_configurable_account())
-            .is_some_and(|signature| {
-                signature.signatures().iter().all(|approval| {
-                    matches!(approval, PrimitiveSignature::Secp256k1(approval)
-                        if approval.r().is_zero() && approval.s().is_zero())
-                })
-            });
-        if placeholder_quorum {
+        // Placeholder owner approvals only pass as a simulation, which skips the quorum recovery
+        // and keeps every other check of the signed transaction.
+        if tx.as_aa().is_some_and(|aa| aa.signature().as_configurable_account().is_some()) {
             *tx = tx.clone().with_simulation_overrides(tx.unique_tx_identifier(), None, None);
         }
     }
@@ -479,12 +478,21 @@ pub struct EvmOptions {
     pub arbitrum_block_number: Option<u64>,
     /// BSC's `P256VERIFY` on BSC chains: whether it is active, and its Osaka variant.
     pub bsc_p256: Option<Option<bool>>,
-    /// Precompile moves requested by `eth_simulateV1` state overrides.
-    pub precompile_moves: Vec<(Address, Address)>,
+    /// Precompile changes requested by state overrides.
+    pub precompile_overrides: PrecompileOverrides,
     /// Source chain ID of the active fork.
     pub fork_source_chain_id: Option<u64>,
     /// Base activation registry admin.
     pub base_activation_admin: Option<Address>,
+}
+
+/// Precompile changes requested by state overrides.
+#[derive(Clone, Debug, Default)]
+pub struct PrecompileOverrides {
+    /// Precompiles moved from their source to their destination address.
+    pub moves: Vec<(Address, Address)>,
+    /// Addresses with a code override, which replaces a precompile at the address.
+    pub code: Vec<Address>,
 }
 
 impl Default for EvmOptions {
@@ -496,7 +504,7 @@ impl Default for EvmOptions {
             cheats: None,
             arbitrum_block_number: None,
             bsc_p256: None,
-            precompile_moves: Vec::new(),
+            precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: None,
             base_activation_admin: None,
         }
@@ -509,7 +517,7 @@ impl fmt::Debug for EvmOptions {
             .field("hardfork", &self.hardfork)
             .field("celo_transfer", &self.celo_transfer)
             .field("arbitrum_block_number", &self.arbitrum_block_number)
-            .field("precompile_moves", &self.precompile_moves)
+            .field("precompile_overrides", &self.precompile_overrides)
             .finish_non_exhaustive()
     }
 }
@@ -586,13 +594,15 @@ pub fn build_evm<'a, N: AnvilEvmNetwork>(
     let mut evm = factory.new_evm(db, net_env);
     let inner = factory.precompiles(&net_env, evm.ext());
     let mut precompiles = AnvilPrecompiles::new(inner, opts);
-    if !opts.precompile_moves.is_empty() {
-        precompiles.move_precompiles(&opts.precompile_moves).map_err(
+    let PrecompileOverrides { moves, code } = &opts.precompile_overrides;
+    if !moves.is_empty() {
+        precompiles.move_precompiles(moves).map_err(
             |MovePrecompileError::NotAPrecompile(address)| {
                 BlockchainError::Message(format!("account {address} is not a precompile"))
             },
         )?;
     }
+    precompiles.moved_from.extend(code.iter().copied());
     evm.set_precompiles(precompiles);
     Ok(evm)
 }
@@ -607,7 +617,7 @@ pub fn evm_tx<N: AnvilEvmNetwork>(
     let envelope = N::transaction_envelope(tx)?;
     let mut evm_tx = TypesFor::<N>::evm_tx(envelope, sender, payload)
         .map_err(|err| BlockchainError::Message(err.to_string()))?;
-    if !payload.is_simulated() {
+    if payload == TxPayload::Impersonated {
         N::apply_impersonation(evm_tx.inner_mut());
     }
     if let Some(cheats) = cheats {
@@ -728,14 +738,15 @@ enum ExtraPrecompile {
     CeloTransfer,
 }
 
-/// Wraps a network's precompiles with Anvil's extras, cheat ecrecover and simulation moves.
+/// Wraps a network's precompiles with Anvil's extras, cheat ecrecover and state override changes.
 struct AnvilPrecompiles<'a, T: evm2::EvmTypes> {
     inner: Box<dyn PrecompileProvider<T> + 'a>,
     extra: AddressMap<ExtraPrecompile>,
     cheats: Option<CheatsManager>,
     /// Destination to source of moved precompiles.
     moved_to: AddressMap<Address>,
-    /// Sources of moved precompiles, no longer served at their protocol address.
+    /// Precompiles no longer served at their protocol address: the sources of moves and the
+    /// precompiles replaced by code overrides.
     moved_from: AddressSet,
     /// Network precompiles the chain has not activated, such as BSC's `P256VERIFY` before Haber.
     removed: AddressSet,
@@ -786,7 +797,7 @@ impl<'a, T: evm2::EvmTypes> AnvilPrecompiles<'a, T> {
 impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
     /// Returns the protocol precompile addresses.
     ///
-    /// EIP-2929 warms the protocol addresses, so a precompile moved by `eth_simulateV1` stays warm
+    /// EIP-2929 warms the protocol addresses, so a precompile moved by a state override stays warm
     /// at its source and its destination is not warmed.
     fn addresses(&self) -> Vec<Address> {
         let mut addresses = self
@@ -941,10 +952,7 @@ fn execute_extra<T: evm2::EvmTypes>(
                 evm2::precompiles::secp256r1::run(evm.message_input(message), gas)
             }
         }
-        ExtraPrecompile::CeloTransfer => {
-            let input = Bytes::copy_from_slice(evm.message_input(message));
-            celo_transfer(evm, &input, gas)
-        }
+        ExtraPrecompile::CeloTransfer => celo_transfer(evm, message, gas),
     }
 }
 

@@ -146,7 +146,9 @@ impl ConstraintContext {
     /// if `x * y` wraps. With a nonzero `y + z` that cannot wrap, `x * y / (y + z) <= x`, strictly
     /// for nonzero `x` and `z`. The Euclidean sum `(a / d) * d + a % d` is `a`, so each summand is
     /// at most the other's complement. With a nonzero divisor, `a / d <= (a - 1) / d + 1`, also
-    /// when selected by `a != 0`, and `(x * y + c) / d <= x` once `y <= d` and `c < d`, also with
+    /// when selected by `a != 0`, and `(x * y - 1) / d + 1 <= x` once `y <= d` and `x * y` is
+    /// nonzero or selected away when zero, even if `x * y` wraps. With a nonzero divisor,
+    /// `(x * y + c) / d <= x` once `y <= d` and `c < d`, also with
     /// `x * y` rounded down to a multiple `(x * y / t) * t` and with `x` replaced by a factor
     /// proved at most `x`.
     /// Another conjunct's cross-multiplied `x * k <= y * l` also decides `x <= y` once `k` is
@@ -161,10 +163,15 @@ impl ConstraintContext {
     /// `a + (c - a) * t / d` is at most `c`, and a decay `c - (c - a) * t / d` is at least `a`,
     /// once `a <= c` and the quotient is at most `c - a`.
     /// A weighted average `(p * u + q * v) / k` with `u + v <= k` is at most a bound on `p` and
-    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`.
-    /// The next multiple of a nonzero `d` after `n` is above `n` once `n + d` cannot wrap.
+    /// `q`. Another conjunct's `x <= m * d` gives `x / d <= m` for a nonzero `d`. A virtual-share
+    /// conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant `k` is at
+    /// least 1, and `b + k` cannot wrap.
+    /// The next multiple of a nonzero `d` after `n` is above `n`, and at most `d` above it, once
+    /// `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
     /// `a <= c`.
+    /// A sum minus part of one addend, `(c + y) - p`, is at least `y` once `p <= c` and `c + y`
+    /// cannot wrap.
     pub(super) fn division_comparison_value(&self, expr: &SymBoolExpr) -> Option<bool> {
         if let SymBoolExprKind::Not(inner) = expr.kind() {
             return self.division_comparison_value(inner).map(|value| !value);
@@ -233,6 +240,25 @@ impl ConstraintContext {
         {
             return Some(false);
         }
+        // `ceil(x * y / d) <= x` for `y <= d`, as for Balancer's `mulUp` fee on an amount. A
+        // nonzero `p = x * y` is at most `x * d` over the integers, a wrapped product only shrinks,
+        // so `(p - 1) / d + 1 <= x`. The product must be nonzero, or selected away when zero:
+        // `ceil_div_operands` only accepts an `Ite` that selects zero for a zero product.
+        if let Some((product, divisor)) = ceil_div_operands(small)
+            && let SymExprKind::BinOp(SymBinOp::Mul, left, right) = product.kind()
+            && let Some(factor) =
+                (left == large).then_some(right).or((right == large).then_some(left))
+            && (matches!(small.kind(), SymExprKind::Ite(..))
+                || self
+                    .interval_cached(product, intervals, remaining)
+                    .is_some_and(|range| !range.min.is_zero()))
+            && self
+                .interval_cached(divisor, intervals, remaining)
+                .is_some_and(|range| !range.min.is_zero())
+            && self.factor_within_divisor(factor, divisor, intervals, remaining)
+        {
+            return Some(false);
+        }
         // Two shares sum to at most their whole.
         if let SymExprKind::BinOp(SymBinOp::Add, first, second) = small.kind()
             && self.shares_whole(first, second, Some(large), intervals, remaining).is_some()
@@ -241,6 +267,24 @@ impl ConstraintContext {
         }
         if let Some((dividend, divisor)) = small.udiv_operands()
             && self.weighted_within(dividend, divisor, large, intervals, remaining)
+        {
+            return Some(false);
+        }
+        // `x * (a + 1) / (b + k) <= a` once `x <= b`, the constant `k` is at least 1, and `b + k`
+        // cannot wrap, as in Morpho Blue's `toAssetsDown` virtual-share conversion, or an ERC4626
+        // `mulDiv` whose product fits in a word: over the integers
+        // `x * (a + 1) <= b * (a + 1) < (b + k) * (a + 1)`. A wrapped product only shrinks the
+        // dividend, and a wrapped `a + 1` needs `a == MAX`, which bounds every word.
+        if let Some((dividend, divisor)) = small.udiv_operands()
+            && let SymExprKind::BinOp(SymBinOp::Mul, p, q) = dividend.kind()
+            && let SymExprKind::BinOp(SymBinOp::Add, b, k) = divisor.kind()
+            && k.as_const().is_some_and(|k| !k.is_zero())
+            && [(p, q), (q, p)].into_iter().any(|(x, scale)| {
+                matches!(scale.kind(), SymExprKind::BinOp(SymBinOp::Add, a, one)
+                    if a == large && one.as_const() == Some(U256::ONE))
+                    && self.factor_within_divisor(x, b, intervals, remaining)
+            })
+            && self.sum_cannot_wrap(b, k, intervals, remaining)
         {
             return Some(false);
         }
@@ -344,6 +388,14 @@ impl ConstraintContext {
         {
             return Some(false);
         }
+        // A sum minus at most one of its addends is at least the other addend.
+        if let SymExprKind::BinOp(SymBinOp::Sub, sum, part) = large.kind()
+            && self
+                .addends_within_difference(sum, part, intervals, remaining)
+                .contains(&Some(small))
+        {
+            return Some(false);
+        }
         // Linear decay `e <= s - (s - e) * t / d`, as in a Dutch auction price or a descending
         // ramp.
         if let SymExprKind::BinOp(SymBinOp::Sub, start, quotient) = large.kind()
@@ -351,8 +403,8 @@ impl ConstraintContext {
         {
             return Some(false);
         }
-        let mut interval = |expr: &SymExpr| self.interval_cached(expr, intervals, remaining);
         let nonzero = |range: Option<WordInterval>| range.is_some_and(|range| !range.min.is_zero());
+        let mut interval = |expr: &SymExpr| self.interval_cached(expr, intervals, remaining);
         match small.kind() {
             SymExprKind::BinOp(SymBinOp::URem, dividend, divisor) => {
                 if dividend == large {
@@ -380,6 +432,7 @@ impl ConstraintContext {
                 // When `y + z` is nonzero and does not wrap, `x * y / (y + z) <= x`, strictly once
                 // `x` and `z` are nonzero, since `x * y < x * (y + z)`. A wrapped product only
                 // shrinks the dividend. `UDiv` by zero is all ones, so the divisor must be nonzero.
+                // A checked addition's guard rules out the wrap, as in Uniswap V2's `getAmountOut`.
                 if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind()
                     && let SymExprKind::BinOp(SymBinOp::Add, a, b) = divisor.kind()
                     && let Some(other) = [(left, right), (right, left)]
@@ -387,12 +440,13 @@ impl ConstraintContext {
                         .find_map(|(x, y)| (x == large).then_some(y))
                     && let Some(rest) =
                         [(a, b), (b, a)].into_iter().find_map(|(y, z)| (y == other).then_some(z))
-                    && let Some(other) = interval(other)
-                    && let Some(rest) = interval(rest)
-                    && other.max.checked_add(rest.max).is_some()
-                    && nonzero(interval(divisor))
+                    && self.sum_cannot_wrap(other, rest, intervals, remaining)
+                    && nonzero(self.interval_cached(divisor, intervals, remaining))
                 {
-                    return Some(nonzero(interval(large)) && !rest.min.is_zero());
+                    return Some(
+                        nonzero(self.interval_cached(large, intervals, remaining))
+                            && nonzero(self.interval_cached(rest, intervals, remaining)),
+                    );
                 }
                 // Rounding up adds at most `d - 1`, so `(x * y + c) / d <= x` still holds once
                 // `c <= d - 1`; a wrapped product or sum only shrinks the dividend. The quotient is
@@ -494,6 +548,17 @@ impl ConstraintContext {
             // intervals cost nothing and subtractions that share operands would otherwise be walked
             // as a tree. A chain of deductions ends at `large` itself.
             SymExprKind::BinOp(SymBinOp::Sub, a, b) => {
+                // The next multiple of a nonzero `d` after `n` is `n - r + d` for `r = n % d`, so
+                // it is at most `d` above `n` once `n + d` cannot wrap, as in Liquity's loss per
+                // unit staked rounded up.
+                if next_multiple_divisor(a, b) == Some(large)
+                    && self
+                        .interval_cached(large, intervals, remaining)
+                        .is_some_and(|range| !range.min.is_zero())
+                    && self.sum_cannot_wrap(b, large, intervals, remaining)
+                {
+                    return Some(false);
+                }
                 let mut order = |small, large| {
                     if small == large {
                         return Some(false);
@@ -737,7 +802,7 @@ impl ConstraintContext {
 
     /// Returns whether `a + b` cannot wrap, from value ranges or a checked addition's `b <= ~a`
     /// guard.
-    fn sum_cannot_wrap(
+    pub(super) fn sum_cannot_wrap(
         &self,
         a: &SymExpr,
         b: &SymExpr,
@@ -756,9 +821,11 @@ impl ConstraintContext {
             || complement(b, a)
     }
 
-    /// Returns the addends `y` of `sum = c + y` that `sum - part` cannot fall below: once another
-    /// conjunct asserts `part <= c` and `c + y` cannot wrap, `(c + y) - part = y + (c - part)`.
-    /// Both addends qualify once `part` is asserted at most each of them.
+    /// Returns the addends `y` of `sum = c + y` that `sum - part` cannot fall below: once
+    /// `part <= c` and `c + y` cannot wrap, `(c + y) - part = y + (c - part)`. Another conjunct may
+    /// assert `part <= c`, or the division rules may prove it, as for a fee that Morpho Blue takes
+    /// out of the interest it just added to the total supply. Both addends qualify once `part` is
+    /// at most each of them.
     pub(super) fn addends_within_difference<'a>(
         &self,
         sum: &'a SymExpr,
@@ -768,8 +835,12 @@ impl ConstraintContext {
     ) -> [Option<&'a SymExpr>; 2] {
         let SymExprKind::BinOp(SymBinOp::Add, a, b) = sum.kind() else { return [None; 2] };
         [(a, b), (b, a)].map(|(c, y)| {
-            (self.asserted_upper_bounds(part).contains(c)
-                && self.sum_cannot_wrap(c, y, intervals, remaining))
+            (self.sum_cannot_wrap(c, y, intervals, remaining)
+                && (self.asserted_upper_bounds(part).contains(c)
+                    || remaining.checked_sub(1).is_some_and(|left| {
+                        *remaining = left;
+                        self.division_order(part, c, intervals, remaining).is_some()
+                    })))
             .then_some(y)
         })
     }
@@ -777,7 +848,8 @@ impl ConstraintContext {
     /// Returns whether other conjuncts assert `small <= large`, including strict `<`. Once
     /// `s <= t`, a difference `t - s` cannot wrap, so it is at most `t`, and at most `d` once
     /// `t <= d + s`. A wrapped `d + s` would be below `s <= t`, so the two facts cannot both hold.
-    /// It is also at most `u - s` once `t <= u`, as `u - s` cannot wrap either.
+    /// It is also at most `u - r` once `t <= u` is asserted and `r` is `s` or asserted at most
+    /// `s`, as `u - r` cannot wrap either and `t - s <= u - s <= u - r`.
     pub(super) fn asserts_less_or_equal(&self, small: &SymExpr, large: &SymExpr) -> bool {
         if self.asserted_upper_bounds(small).contains(large) {
             return true;
@@ -790,7 +862,8 @@ impl ConstraintContext {
                         if (a == large && b == start) || (a == start && b == large))
                 })
                 || matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Sub, end2, start2)
-                    if start2 == start && self.asserted_upper_bounds(end).contains(end2)))
+                    if (start2 == start || self.asserted_upper_bounds(start2).contains(start))
+                        && self.asserted_upper_bounds(end).contains(end2)))
     }
 
     /// Returns whether `factor <= divisor`, by equality, another conjunct, a divisor that is a sum
