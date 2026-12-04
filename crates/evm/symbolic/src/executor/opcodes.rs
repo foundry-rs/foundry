@@ -1101,12 +1101,14 @@ impl SymbolicExecutor {
                 state.record_sstore(state.storage_address, key.clone());
                 let old_value = if hook.is_some() || mapping.is_some() {
                     let concrete_key = state.constrained_word(&mut self.cx, &key);
+                    let fresh = state.fresh_word(&mut self.cx, "untracked_storage");
                     let value = state.world.sload_untracked(
                         &mut self.cx,
                         executor,
                         state.storage_address,
                         key.clone(),
                         concrete_key,
+                        fresh,
                     )?;
                     state.link_slot_symbols();
                     Some(value)

@@ -906,7 +906,9 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 // source. Reads of a copy or its source at a key the path does not fix are incomplete, since the
 // world does not record whether they draw. A copy read through a key the path fixes to the slot
 // saves nothing either. A source slot that `setUp` stored is explicit, so a source read of it draws
-// nothing and reads its stored value, and a copy read of a value `setUp` drew is incomplete.
+// nothing and reads its stored value, and a copy read of a value `setUp` drew is incomplete. A
+// store hook's old value is what storage holds, which is a drawn value only where a read saved it,
+// so it is not the slot's draw, and a hooked write to a copy writes no source.
 #[forgetest_init]
 fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_copy_read_saves_no_drawn_source_slot");
@@ -1162,7 +1164,11 @@ contract SymbolicCopyReadsHook {
         vm.registerSstoreHook(address(words), this.onStore.selector);
     }
 
-    function onStore(address, bytes32, bytes32, bytes32) external {}
+    uint256 oldValue;
+
+    function onStore(address, bytes32, bytes32 old, bytes32) external {
+        oldValue = uint256(old);
+    }
 
     function storeRevert() external {
         vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
@@ -1188,6 +1194,32 @@ contract SymbolicCopyReadsHook {
         words.writeWord(5, 9);
         copy.readWord(5);
         assert(words.readWord(5) == 9);
+    }
+
+    function checkHookOldValueAfterRevertedRead() public {
+        uint256 seen;
+        try words.readRevert(5) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        words.writeWord(5, 1);
+        assert(oldValue == seen);
+    }
+
+    function hookedOldValueRevert() external {
+        words.writeWord(5, 9);
+        uint256 old = oldValue;
+        assembly {
+            mstore(0, old)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkRevertedHookOldValueIsNoDraw() public {
+        uint256 old;
+        try this.hookedOldValueRevert() {} catch (bytes memory data) {
+            old = abi.decode(data, (uint256));
+        }
+        assert(old == words.readWord(5));
     }
 }
 
@@ -1264,6 +1296,38 @@ contract SymbolicCopyReadsSetUpCopyStore {
         assert(drawn == copied);
     }
 }
+
+contract SymbolicCopyReadsCopyHook {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+    Words immutable copy2 = new Words();
+    uint256 oldValue;
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.copyStorage(address(words), address(copy2));
+        vm.registerSstoreHook(address(copy), this.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32 old, bytes32) external {
+        oldValue = uint256(old);
+    }
+
+    function checkHookedCopyWriteWritesNoSource() public {
+        words.writeWord(5, 9);
+        copy.writeWord(5, 1);
+        uint256 w = words.readWord(5);
+        assert(w == copy2.readWord(5));
+    }
+
+    function checkHookOldValueOfCopyIsNoSourceDraw() public {
+        uint256 drawn = words.readWord(5);
+        copy.writeWord(5, 1);
+        assert(oldValue == drawn);
+    }
+}
 "#,
     );
 
@@ -1322,14 +1386,16 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsHook"]))
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsHook$"]))
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsHook
+Ran 4 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsHook
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterHookedSourceWrite() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookOldValueAfterRevertedRead() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkRevertedHookOldValueIsNoDraw() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedHookedWriteSavesNoDraw() ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
@@ -1365,6 +1431,18 @@ Ran 3 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpStore
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSvmRemarkOfSetUpStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadMatchesSourceReadOfSetUpStore() ([METRICS])
 Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsCopyHook$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsCopyHook
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookOldValueOfCopyIsNoSourceDraw() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCopyWriteWritesNoSource() ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
