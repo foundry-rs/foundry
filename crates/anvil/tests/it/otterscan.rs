@@ -2,7 +2,7 @@
 
 use crate::abi::Multicall;
 use alloy_network::TransactionResponse;
-use alloy_primitives::{Address, Bytes, U256, address};
+use alloy_primitives::{Address, B256, Bytes, U256, address, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
     BlockNumberOrTag, TransactionRequest,
@@ -243,7 +243,7 @@ async fn test_call_ots_trace_transaction() {
             depth: 1,
             from: contract_address,
             to: contract_address,
-            value: Some(U256::ZERO),
+            value: None,
             input: Contract::do_staticcallCall::SELECTOR.into(),
             output: true.abi_encode().into(),
         },
@@ -270,12 +270,68 @@ async fn test_call_ots_trace_transaction() {
             depth: 2,
             from: contract_address,
             to: contract_address,
-            value: Some(U256::ZERO),
+            value: None,
             input: Contract::do_delegatecallCall::SELECTOR.into(),
             output: Bytes::new(),
         },
     ];
     assert_eq!(res, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ots_trace_transaction_create_selfdestruct() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let beneficiary = address!("0xDcDD539DA22bfFAa499dBEa4d37d086Dde196E75");
+    let value = U256::from(1337);
+
+    // PUSH20 beneficiary, SELFDESTRUCT.
+    let child_init = Bytes::from([&[0x73], beneficiary.as_slice(), &[0xff]].concat());
+    // PUSH22 child_init, PUSH1 0, MSTORE, CREATE2(CALLVALUE, 10, 22, 0), RETURN(31, 1).
+    let factory_init = Bytes::from(
+        [&[0x75], child_init.as_ref(), &hex!("60005260006016600a34f56001601ff3")[..]].concat(),
+    );
+
+    let tx = TransactionRequest::default().from(sender).input(factory_init.clone().into());
+    let tx = WithOtherFields::new(tx.value(value).gas_limit(1_000_000));
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let factory = receipt.contract_address.unwrap();
+    let child = factory.create2(B256::ZERO, keccak256(&child_init));
+
+    let res = api.ots_trace_transaction(receipt.transaction_hash).await.unwrap();
+    assert_eq!(
+        res,
+        [
+            TraceEntry {
+                r#type: "CREATE".to_string(),
+                depth: 0,
+                from: sender,
+                to: factory,
+                value: Some(value),
+                input: factory_init,
+                output: Bytes::from_static(&[0xff]),
+            },
+            TraceEntry {
+                r#type: "CREATE2".to_string(),
+                depth: 1,
+                from: factory,
+                to: child,
+                value: Some(value),
+                input: child_init,
+                output: Bytes::new(),
+            },
+            TraceEntry {
+                r#type: "SELFDESTRUCT".to_string(),
+                depth: 2,
+                from: child,
+                to: beneficiary,
+                value: Some(value),
+                input: Bytes::new(),
+                output: Bytes::new(),
+            },
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
