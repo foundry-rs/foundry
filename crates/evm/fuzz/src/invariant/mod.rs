@@ -739,7 +739,12 @@ mod tests {
             warp: None,
             roll: None,
             sender: Address::ZERO,
-            call_details: CallDetails { target, calldata: calldata.into(), value: None },
+            call_details: CallDetails {
+                target,
+                calldata: calldata.into(),
+                value: None,
+                gas_price: None,
+            },
         }
     }
 
