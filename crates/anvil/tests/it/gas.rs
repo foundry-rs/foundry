@@ -1291,3 +1291,20 @@ async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
         assert!(receipt.status());
     }
 }
+
+// A transaction sent without fees is filled with a zero tip when the minimum tip is disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_without_fees_on_zero_fee_chain() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_base_fee(Some(0)).disable_min_priority_fee(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (from, to) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
+}

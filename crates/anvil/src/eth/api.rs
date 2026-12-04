@@ -5560,10 +5560,14 @@ impl EthApi<FoundryNetwork> {
                     .max_fee_per_gas()
                     .is_none()
                     .then(|| request.set_max_fee_per_gas(gas_price()));
-                request
-                    .max_priority_fee_per_gas()
-                    .is_none()
-                    .then(|| request.set_max_priority_fee_per_gas(MIN_SUGGESTED_PRIORITY_FEE));
+                request.max_priority_fee_per_gas().is_none().then(|| {
+                    let tip = if self.backend.is_min_priority_fee_enforced() {
+                        MIN_SUGGESTED_PRIORITY_FEE
+                    } else {
+                        0
+                    };
+                    request.set_max_priority_fee_per_gas(tip)
+                });
             }
             if tx_type.is_eip4844() {
                 request.as_ref().max_fee_per_blob_gas().is_none().then(|| {
