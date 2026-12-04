@@ -1034,15 +1034,8 @@ async fn test_set_nonce_keeps_pooled_deposit() {
     let provider = http_provider(&handle.http_endpoint());
     api.anvil_set_nonce(from, U256::ONE).await.unwrap();
 
-    let other: OtherFields =
-        json!({ "sourceHash": B256::ZERO, "mint": "0x0", "isSystemTx": false }).try_into().unwrap();
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_to(accounts[1].address())
-        .with_value(U256::ONE)
-        .with_gas_limit(21000);
-    let hash =
-        *provider.send_transaction(WithOtherFields { inner: tx, other }).await.unwrap().tx_hash();
+    let deposit = deposit_request(from, accounts[1].address());
+    let hash = *provider.send_transaction(deposit).await.unwrap().tx_hash();
     api.anvil_set_nonce(from, U256::ONE).await.unwrap();
     api.mine_one().await.unwrap();
 
@@ -1058,28 +1051,11 @@ async fn test_set_nonce_rewind_links_promoted_tx_to_deposit() {
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let (from, to) = (accounts[0].address(), accounts[1].address());
     let provider = http_provider(&handle.http_endpoint());
-    let transfer = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_value(U256::ONE)
-        .with_nonce(1)
-        .with_gas_limit(21000);
     let transfer =
-        *provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap().tx_hash();
+        *provider.send_transaction(transfer_request(from, to, 1)).await.unwrap().tx_hash();
     api.anvil_set_nonce(from, U256::ONE).await.unwrap();
 
-    let other: OtherFields =
-        json!({ "sourceHash": B256::ZERO, "mint": "0x0", "isSystemTx": false }).try_into().unwrap();
-    let deposit = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_value(U256::ONE)
-        .with_gas_limit(21000);
-    let deposit = *provider
-        .send_transaction(WithOtherFields { inner: deposit, other })
-        .await
-        .unwrap()
-        .tx_hash();
+    let deposit = *provider.send_transaction(deposit_request(from, to)).await.unwrap().tx_hash();
     api.anvil_set_nonce(from, U256::ZERO).await.unwrap();
     api.mine_one().await.unwrap();
 
