@@ -4571,7 +4571,10 @@ async fn test_memory_reset_restores_selected_blob_schedule_in_both_directions() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_get_account() {
-    let (_api, handle) = spawn(fork_config()).await;
+    // The upstream must serve the fork block's accounts to confirm a dev account's storage.
+    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
     let provider = handle.http_provider();
 
     let accounts = handle.dev_accounts().collect::<Vec<_>>();
@@ -4668,7 +4671,7 @@ async fn test_fork_get_account_from_fork() {
     let err = api.get_account(address, None).await.unwrap_err();
     assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
 
-    // Accounts without code need no account from upstreams that cannot serve the fork block's.
+    // Without the fork's account, even one without code may have storage.
     let endpoint = spawn_failing_fork_probe(
         origin_handle.http_endpoint(),
         "eth_getAccount",
@@ -4677,8 +4680,9 @@ async fn test_fork_get_account_from_fork() {
     )
     .await;
     let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
-    api.anvil_set_balance(new, U256::from(5)).await.unwrap();
-    assert_eq!(api.get_account(new, None).await.unwrap().balance, U256::from(5));
+    api.anvil_set_balance(codeless, U256::from(5)).await.unwrap();
+    let err = api.get_account(codeless, None).await.unwrap_err();
+    assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
 }
 
 // Accounts only read from the fork stay unchanged when a dump with block states is loaded, and
@@ -4708,7 +4712,7 @@ async fn test_fork_get_account_after_loading_block_states() {
     assert!(loaded.anvil_load_state(state.clone().into()).await.unwrap());
     assert_eq!(loaded.get_account(address, Some(block)).await.unwrap(), expected);
 
-    // The cached slot is still read from the dump.
+    // The cached slot is still read from the dump, which holds all of the account's storage.
     let endpoint = spawn_failing_fork_probe(
         origin_handle.http_endpoint(),
         "eth_getStorageAt",
@@ -4720,6 +4724,7 @@ async fn test_fork_get_account_after_loading_block_states() {
     assert!(loaded.anvil_load_state(state.into()).await.unwrap());
     let value = loaded.storage_at(address, U256::ZERO, Some(block)).await.unwrap();
     assert_eq!(value, B256::with_last_byte(7));
+    assert_eq!(loaded.get_account(address, Some(block)).await.unwrap(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
