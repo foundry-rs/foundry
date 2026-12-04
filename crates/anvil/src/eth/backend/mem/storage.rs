@@ -19,7 +19,7 @@ use alloy_primitives::{
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag, TransactionInfo as RethTransactionInfo,
     trace::{
-        otterscan::{InternalOperation, OperationType},
+        otterscan::{InternalOperation, OperationType, TraceEntry},
         parity::LocalizedTransactionTrace,
     },
 };
@@ -690,6 +690,51 @@ impl<N: Network> MinedTransaction<N> {
                 Some(InternalOperation { r#type, from, to, value })
             })
             .collect()
+    }
+
+    /// Returns the trace entries of `ots_traceTransaction`.
+    ///
+    /// Like [`Self::parity_traces`], these omit nested zero-value precompile calls. A selfdestruct
+    /// is a child of the call that ran it, after that call's own children.
+    pub fn ots_trace_entries(&self) -> Vec<TraceEntry> {
+        let mut entries = Vec::with_capacity(self.info.traces.len());
+        let mut selfdestructs = Vec::<TraceEntry>::new();
+        for node in &self.info.traces {
+            let trace = &node.trace;
+            // The precompiles the inspector marks run no calls, so this leaves out no other frames.
+            if node.parent.is_some() && node.is_precompile() && trace.value.is_zero() {
+                continue;
+            }
+            let depth = trace.depth as u32;
+            // The nodes are in call order, so a pending selfdestruct deeper than this call
+            // belongs to a call that has returned.
+            while let Some(entry) = selfdestructs.pop_if(|entry| entry.depth > depth) {
+                entries.push(entry);
+            }
+            if let Some(to) = trace.selfdestruct_refund_target() {
+                selfdestructs.push(TraceEntry {
+                    r#type: "SELFDESTRUCT".to_string(),
+                    depth: depth + 1,
+                    from: trace.selfdestruct_address().unwrap_or(trace.address),
+                    to,
+                    value: trace.selfdestruct_transferred_value(),
+                    input: Bytes::new(),
+                    output: Bytes::new(),
+                });
+            }
+            entries.push(TraceEntry {
+                r#type: trace.kind.to_string(),
+                depth,
+                from: trace.caller,
+                to: trace.address,
+                value: (!matches!(trace.kind, CallKind::StaticCall | CallKind::DelegateCall))
+                    .then_some(trace.value),
+                input: trace.data.clone(),
+                output: trace.output.clone(),
+            });
+        }
+        entries.extend(selfdestructs.into_iter().rev());
+        entries
     }
 }
 
