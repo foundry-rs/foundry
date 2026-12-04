@@ -4072,13 +4072,7 @@ impl EthApi<FoundryNetwork> {
         pending: PendingTransaction<FoundryTxEnvelope>,
     ) -> AnyRpcTransaction {
         let from = *pending.sender();
-        let tx = transaction_build(
-            Some(*pending.hash()),
-            pending.transaction,
-            None,
-            None,
-            Some(self.backend.base_fee()),
-        );
+        let tx = transaction_build(Some(*pending.hash()), pending.transaction, None, None, None);
 
         let WithOtherFields { inner: mut tx, other } = tx.0;
         // we set the from field here explicitly to the set sender of the pending transaction,
@@ -4118,21 +4112,9 @@ impl EthApi<FoundryNetwork> {
             if U256::from(pending_tx.pending_transaction.nonce()) == nonce
                 && *pending_tx.pending_transaction.sender() == sender
             {
-                let tx = transaction_build(
-                    Some(*pending_tx.pending_transaction.hash()),
-                    pending_tx.pending_transaction.transaction.clone(),
-                    None,
-                    None,
-                    Some(self.backend.base_fee()),
-                );
-
-                let WithOtherFields { inner: mut tx, other } = tx.0;
-                // we set the from field here explicitly to the set sender of the pending
-                // transaction, in case the transaction is impersonated.
-                let from = *pending_tx.pending_transaction.sender();
-                tx.inner = Recovered::new_unchecked(tx.inner.into_inner(), from);
-
-                return Ok(Some(AnyRpcTransaction(WithOtherFields { inner: tx, other })));
+                return Ok(Some(
+                    self.build_pool_transaction(pending_tx.pending_transaction.clone()),
+                ));
             }
         }
 
