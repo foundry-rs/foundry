@@ -2086,7 +2086,11 @@ impl EthApi<FoundryNetwork> {
         #[cfg(feature = "base")]
         if self.backend.is_base() && request.is_base() {
             self.backend.ensure_base_eip8130_active_at(block_env.timestamp.saturating_to())?;
-            let gas_limit = call_gas_limit(block_env.gas_limit);
+            let gas_limit = if request.as_ref().gas.is_some() {
+                block_env.gas_limit
+            } else {
+                call_gas_limit(block_env.gas_limit)
+            };
             let result = self
                 .backend
                 .call_with_state_typed_gas_limit(

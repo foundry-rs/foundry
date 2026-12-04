@@ -3776,7 +3776,12 @@ impl<N: Network> Backend<N> {
             #[cfg(feature = "base")]
             FoundryTransactionRequest::Base(request) => {
                 self.ensure_base_eip8130_active_at(block_env.timestamp.saturating_to())?;
-                let gas_limit = call_gas_limit(block_env.gas_limit);
+                // Bounds an explicit gas limit, and is the gas limit of a request without one.
+                let gas_limit = if request.as_ref().gas.is_some() {
+                    block_env.gas_limit
+                } else {
+                    call_gas_limit(block_env.gas_limit)
+                };
                 let (evm_env, _) = self.build_call_env_with_base(
                     request.as_ref(),
                     &fee_details,
