@@ -15527,6 +15527,211 @@ contract SymbolicQuotientMulTest {
 }
 
 #[forgetest_init]
+fn symbolic_proves_checked_mul_monotone(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_checked_mul_monotone");
+
+    prj.add_test(
+        "SymbolicCheckedMulMonotone.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicCheckedMulMonotoneTest is Test {
+    function mul(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+
+    function fits(uint256 a, uint256 b) internal view returns (bool ok) {
+        (ok,) = address(this).staticcall(abi.encodeCall(this.mul, (a, b)));
+    }
+
+    // Both checked products succeeded, so they are the integer products.
+    function checkCheckedProducts(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b = y * p;
+        assert(a <= b);
+    }
+
+    // `x * p <= y * p` over the integers, and the larger product fits.
+    function checkLargerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        uint256 a;
+        unchecked {
+            a = x * p;
+        }
+        assert(a <= b);
+    }
+
+    // Solmate's guard on the larger product.
+    function checkLargerGuarded(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkCheckedFactors(uint256 x, uint256 y, uint256 p, uint256 q) public pure {
+        vm.assume(x <= y && p <= q);
+        uint256 a = x * p;
+        uint256 b = y * q;
+        assert(a <= b);
+    }
+
+    function checkScaledValue(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        assert(x * p / 1e18 <= y * p / 1e18);
+    }
+
+    // The smaller product cannot overflow once the larger one fits.
+    function checkSmallerFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && p <= q);
+        vm.assume(fits(q, y));
+        assert(fits(x, p));
+    }
+
+    // With a positive `p` the overflow check drops its zero test.
+    function checkSmallerFitsPositive(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y && p > 0);
+        vm.assume(fits(y, p));
+        assert(fits(x, p));
+    }
+
+    function checkSmallerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b;
+        unchecked {
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    // The third alternative lets the guard hold while `y * p` wraps.
+    function checkGuardWithThirdAlternative(uint256 x, uint256 y, uint256 p, uint256 z)
+        public
+        pure
+    {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p || z == 1);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkLargerFits(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y);
+        vm.assume(fits(x, p));
+        assert(fits(y, p));
+    }
+
+    // Only one factor of the fitting product is the larger one.
+    function checkCrossedFactorFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && q <= p);
+        vm.assume(fits(y, q));
+        assert(fits(x, p));
+    }
+
+    // EVM division by zero yields zero, so the quotient differs from a nonzero `x`.
+    function checkUncheckedQuotient(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        uint256 q;
+        assembly {
+            q := div(mul(x, p), p)
+        }
+        assert(q == x);
+    }
+
+    // The zero check tests `x`, but the quotient divides by `p`.
+    function checkMismatchedZeroCheck(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        bool ok;
+        assembly {
+            ok := or(iszero(x), eq(div(mul(x, p), p), x))
+        }
+        assert(ok);
+    }
+
+    // Only the exact quotient check forces a wrap when denied; `y * p` may still fit here.
+    function checkDeniedDivisionGuard(uint256 y, uint256 p, uint256 n) public pure {
+        vm.assume(p != 0);
+        vm.assume(!(y <= n / p));
+        uint256 c = y * p;
+        c;
+        assert(false);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicCheckedMulMonotone",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        for test in [
+            "checkCheckedProducts(uint256,uint256,uint256)",
+            "checkLargerChecked(uint256,uint256,uint256)",
+            "checkLargerGuarded(uint256,uint256,uint256)",
+            "checkCheckedFactors(uint256,uint256,uint256,uint256)",
+            "checkScaledValue(uint256,uint256,uint256)",
+            "checkSmallerFits(uint256,uint256,uint256,uint256)",
+            "checkSmallerFitsPositive(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(result["symbolic"]["status"], "pass", "{test} optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{test} optimized={optimized}"
+            );
+        }
+
+        for test in [
+            "checkSmallerChecked(uint256,uint256,uint256)",
+            "checkGuardWithThirdAlternative(uint256,uint256,uint256,uint256)",
+            "checkLargerFits(uint256,uint256,uint256)",
+            "checkCrossedFactorFits(uint256,uint256,uint256,uint256)",
+            "checkUncheckedQuotient(uint256,uint256,uint256)",
+            "checkMismatchedZeroCheck(uint256,uint256,uint256)",
+            "checkDeniedDivisionGuard(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{test} optimized={optimized}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{test} optimized={optimized}"
+            );
+        }
+    }
+}
+
+#[forgetest_init]
 fn symbolic_proves_bounded_complement_comparisons(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_bounded_complement_comparisons");
 

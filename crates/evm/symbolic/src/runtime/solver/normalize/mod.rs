@@ -749,20 +749,23 @@ impl ConstraintContext {
             .enumerate()
             .filter_map(|(i, constraint)| (i != index).then_some(constraint));
         let mut context = Self::from_constraints(supporting.clone(), constraints.len() - 1);
-        // One successful product guard may bound an operand used in another guard.
-        for _ in 0..MAX_CONTEXTUAL_PASSES {
-            let mut changed = false;
-            for constraint in supporting.clone() {
-                changed |= context.record_non_wrapping_product(cx, constraint);
-            }
-            if !changed {
-                break;
-            }
-        }
+        context.record_non_wrapping_products(cx, supporting.clone());
         // Product bounds can then turn scaled zero checks into exact operand facts.
         for constraint in supporting {
             context.record_scaled_zero_fact(cx, constraint);
         }
+        context
+    }
+
+    /// Builds a context for refuting the whole conjunction, which also learns the products that
+    /// its successful overflow guards keep from wrapping.
+    ///
+    /// A guard is then both a conjunct and a fact, which is sound only because every conjunct
+    /// stays asserted. This context must not justify removing or rewriting a conjunct; use
+    /// [`Self::for_rewrite`] for that.
+    pub(super) fn for_refutation(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> Self {
+        let mut context = Self::new(constraints);
+        context.record_non_wrapping_products(cx, constraints.iter());
         context
     }
 
@@ -3147,6 +3150,24 @@ impl ConstraintContext {
         .then_some((divisor, other))
     }
 
+    /// Learns multiplication safety from every retained successful overflow guard.
+    fn record_non_wrapping_products<'a>(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: impl Clone + Iterator<Item = &'a SymBoolExpr>,
+    ) {
+        // One successful product guard may bound an operand used in another guard.
+        for _ in 0..MAX_CONTEXTUAL_PASSES {
+            let mut changed = false;
+            for constraint in constraints.clone() {
+                changed |= self.record_non_wrapping_product(cx, constraint);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     /// Learns multiplication safety from a retained successful overflow guard.
     fn record_non_wrapping_product(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) -> bool {
         let fact = bitwise_bool_word_fact(cx, constraint).unwrap_or_else(|| constraint.clone());
@@ -3226,6 +3247,51 @@ impl ConstraintContext {
     fn has_non_wrapping_product(&self, left: &SymExpr, right: &SymExpr) -> bool {
         self.non_wrapping_products.contains(&(left.clone(), right.clone()))
             || self.non_wrapping_products.contains(&(right.clone(), left.clone()))
+    }
+
+    /// Returns the factor pairs of the products that the context keeps from wrapping, such as
+    /// those of retained overflow guards.
+    pub(super) fn non_wrapping_products(&self) -> impl Iterator<Item = &(SymExpr, SymExpr)> {
+        self.non_wrapping_products.iter()
+    }
+
+    /// Returns the factors `(x, y)` of a product that `constraint` forces to wrap, because it
+    /// denies an exact overflow guard: `x == 0 || (x * y) / x == y`, or `(x * y) / x == y` alone
+    /// for an `x` the context proves nonzero.
+    ///
+    /// For a nonzero `x` the quotient is `y` exactly when the product fits in a word: a wrapped
+    /// product is less than `x * y`, so its quotient is less than `y`. Each zero check that
+    /// [`Self::checked_product_factors`] accepts holds exactly when `x == 0`, so denying it proves
+    /// `x` nonzero. For an `x` that is a bare `UDiv` or `URem`, this relies on the divisor being
+    /// nonzero, which normalization proved before it dropped the EVM zero-divisor selection.
+    /// Denying further alternatives of the guard only adds facts.
+    pub(super) fn wrapping_product_factors(
+        &self,
+        cx: &mut SymCx,
+        constraint: &SymBoolExpr,
+    ) -> Option<(SymExpr, SymExpr)> {
+        let denial = bitwise_bool_word_fact(cx, constraint).unwrap_or_else(|| constraint.clone());
+        // A disjunction `a || b` is `!(!a && !b)`, so its denial asserts each `!a`.
+        let denied = match denial.kind() {
+            SymBoolExprKind::And(terms) => &terms[..],
+            _ => std::slice::from_ref(&denial),
+        };
+        denied.iter().enumerate().find_map(|(index, term)| {
+            // The denial keeps the product check as `!(q == y)`.
+            let SymBoolExprKind::Not(guard) = term.kind() else { return None };
+            if let Some((divisor, other)) = self.checked_product_factors(guard, None)
+                && self.interval(&divisor).is_some_and(|range| !range.min.is_zero())
+            {
+                return Some((divisor, other));
+            }
+            // Another denied alternative `!z` may deny the zero check `z` of the divisor.
+            denied.iter().enumerate().find_map(|(zero_index, zero)| match zero.kind() {
+                SymBoolExprKind::Not(zero) if zero_index != index => {
+                    self.checked_product_factors(guard, Some(zero))
+                }
+                _ => None,
+            })
+        })
     }
 
     /// Returns `(x, d)` for a fact stating `x % d == 0`: `x % d == 0` itself, the exact two-way
