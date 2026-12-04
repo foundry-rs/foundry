@@ -5,6 +5,7 @@ use crate::{FoundryTransactionBuilder, provider::is_rpc_method_not_found};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
+use alloy_rpc_types::BlockId;
 use alloy_sol_types::SolCall;
 use alloy_transport::{TransportError, TransportErrorKind};
 use eyre::Result;
@@ -70,18 +71,20 @@ where
     Ok(())
 }
 
-/// Marks `request`, the gas estimation request of a transaction a fee payer will sponsor, as
-/// sponsored.
+/// Estimates the gas of `request`, a transaction a fee payer will sponsor, at `block`, or at the
+/// node's default block when `None`.
 ///
-/// The request is unpriced: a node caps a priced estimate by the gas the sender's fee token
+/// The estimate is unpriced: a node caps a priced estimate by the gas the sender's fee token
 /// balance pays for, and a sponsored sender need not hold any.
 ///
 /// A node estimates the request as if the sender paid, and the fee token it resolves for that
-/// warms storage the transaction may touch too, so a request naming no fee token is given the one
-/// `sponsor`, when known, pays with: its stored preference, or else the first fallback fee token
-/// of the active hardfork it holds, or the first one when it holds none. The protocol charges the
-/// first whose balance covers the fee. Only the estimate names the fallback token, so the sponsor
-/// digest of the transaction does not depend on balances.
+/// warms storage the transaction may touch too, so a request naming no fee token is estimated with
+/// the one `sponsor`, when known, pays with: its stored preference, or else a fallback fee token of
+/// the active hardfork. The protocol charges the first fallback token whose balance covers the
+/// fee, which an unpriced estimate cannot tell, so the request is estimated with every fallback
+/// token the sponsor holds, or the first one when it holds none, and the largest estimate wins.
+/// Only the estimate names the fallback token, so the sponsor digest of the transaction does not
+/// depend on balances.
 ///
 /// From T14 a fee payer signature costs one cold account access: the fee payer's account is read
 /// to check that its root key is not retired. The sponsor signs after estimation, because its
@@ -89,12 +92,37 @@ where
 /// place, for which a Tempo node adds that access to the estimate. Before T14 nodes do not handle
 /// the marker, so it is not set there and when the hardfork is unknown.
 ///
-/// Returns the hardfork it read from the node, if it read one, so callers can reuse it.
-pub async fn mark_sponsored_gas_estimation<N: Network, P: Provider<N>>(
+/// Also returns the hardfork it read from the node, if it read one, so callers can reuse it.
+pub async fn estimate_sponsored_gas<N: Network, P: Provider<N>>(
+    provider: &P,
+    mut request: N::TransactionRequest,
+    sponsor: Option<Address>,
+    block: Option<BlockId>,
+) -> Result<(u64, Option<TempoHardfork>), TransportError>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    let (hardfork, fee_tokens) =
+        mark_sponsored_gas_estimation(provider, &mut request, sponsor).await;
+    if fee_tokens.is_empty() {
+        return Ok((provider.estimate_gas(request).block_opt(block).await?, hardfork));
+    }
+    let mut gas = 0;
+    for fee_token in fee_tokens {
+        request.set_fee_token(fee_token);
+        gas = gas.max(provider.estimate_gas(request.clone()).block_opt(block).await?);
+    }
+    Ok((gas, hardfork))
+}
+
+/// Prepares `request` for [`estimate_sponsored_gas`]: unprices it, gives it the stored fee token
+/// of `sponsor` and the fee payer signature marker. Returns the hardfork it read and the fallback
+/// fee tokens to estimate with, which is empty when the request keeps its fee token.
+pub(super) async fn mark_sponsored_gas_estimation<N: Network, P: Provider<N>>(
     provider: &P,
     request: &mut N::TransactionRequest,
     sponsor: Option<Address>,
-) -> Option<TempoHardfork>
+) -> (Option<TempoHardfork>, Vec<Address>)
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
@@ -106,27 +134,28 @@ where
         }
         None => None,
     };
-    let Ok(hardfork) = active_tempo_hardfork(provider).await else { return None };
-    if let Some(sponsor) = sponsor_without_token
-        && request.is_tempo_aa()
-        && !keeps_fee_token_unset::<N>(request)
-    {
-        request.set_fee_token(held_fallback_fee_token(provider, hardfork, sponsor).await);
-    }
+    let Ok(hardfork) = active_tempo_hardfork(provider).await else { return (None, Vec::new()) };
+    let fee_tokens = match sponsor_without_token {
+        Some(sponsor) if request.is_tempo_aa() && !keeps_fee_token_unset::<N>(request) => {
+            held_fallback_fee_tokens(provider, hardfork, sponsor).await
+        }
+        _ => Vec::new(),
+    };
     if request.fee_payer_signature().is_none() && hardfork >= TempoHardfork::T14 {
         request.set_fee_payer_signature(FEE_PAYER_SIGNATURE_MARKER);
     }
-    Some(hardfork)
+    (Some(hardfork), fee_tokens)
 }
 
-/// Returns the first fallback fee token of `hardfork` that `account` holds, or the first one when
-/// it holds none or a balance cannot be read.
-pub async fn held_fallback_fee_token<N: Network, P: Provider<N>>(
+/// Returns the fallback fee tokens of `hardfork` that `account` holds, in the order the protocol
+/// tries them, or the first one when it holds none or a balance cannot be read.
+pub async fn held_fallback_fee_tokens<N: Network, P: Provider<N>>(
     provider: &P,
     hardfork: TempoHardfork,
     account: Address,
-) -> Address {
+) -> Vec<Address> {
     let fallback_tokens = hardfork.fallback_fee_tokens();
+    let mut held = Vec::new();
     if fallback_tokens.len() > 1 {
         for &token in fallback_tokens {
             // A fallback token missing from this chain, like OUSD on a devnet, fails the lookup.
@@ -137,11 +166,14 @@ pub async fn held_fallback_fee_token<N: Network, P: Provider<N>>(
                 && let Ok(balance) = ITIP20::balanceOfCall::abi_decode_returns(&output)
                 && balance > U256::ZERO
             {
-                return token;
+                held.push(token);
             }
         }
     }
-    fallback_tokens[0]
+    if held.is_empty() {
+        held.push(fallback_tokens[0]);
+    }
+    held
 }
 
 async fn fork_schedule_hardfork<N: Network, P: Provider<N>>(

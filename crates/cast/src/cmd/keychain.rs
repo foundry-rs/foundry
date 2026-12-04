@@ -34,7 +34,7 @@ use foundry_common::{
     tempo::{
         self, AccountsStoreView, KeyType, active_tempo_hardfork,
         configurable_account::{ca_error, config_commitment},
-        held_fallback_fee_token, is_tempo_hardfork_active, read_tempo_accounts_store,
+        held_fallback_fee_tokens, is_tempo_hardfork_active, read_tempo_accounts_store,
         tempo_accounts_store_path,
     },
 };
@@ -2355,7 +2355,7 @@ async fn payer_fee_token<P: Provider<TempoNetwork>>(
         return preferred;
     }
     let Some(hardfork) = hardfork else { return DEFAULT_FEE_TOKEN };
-    held_fallback_fee_token(provider, hardfork, payer).await
+    held_fallback_fee_tokens(provider, hardfork, payer).await[0]
 }
 
 /// Validate TIP-1009 expiring-nonce options, if supplied.
@@ -4276,7 +4276,11 @@ mod tests {
                 vec![preference(Address::ZERO), balance(0), balance(5)],
                 OUSD_ADDRESS,
             ),
-            (TempoHardfork::T13, vec![preference(Address::ZERO), balance(3)], PATH_USD_ADDRESS),
+            (
+                TempoHardfork::T13,
+                vec![preference(Address::ZERO), balance(3), balance(0)],
+                PATH_USD_ADDRESS,
+            ),
         ];
         for (hardfork, responses, expected) in cases {
             let asserter = alloy_provider::mock::Asserter::new();

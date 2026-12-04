@@ -28,8 +28,8 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active, lane_nonce,
-        mark_sponsored_gas_estimation, resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+        is_tempo_hardfork_active, lane_nonce, resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -1003,25 +1003,32 @@ where
     /// Estimate tx gas from provider call. Tries to decode custom error if execution reverted.
     ///
     /// A transaction a fee payer sponsors is estimated with the fee token `sponsor` pays with, when
-    /// known, see [`mark_sponsored_gas_estimation`].
+    /// known, see [`estimate_sponsored_gas`].
     async fn estimate_gas(
         provider: &P,
-        mut request: N::TransactionRequest,
+        request: N::TransactionRequest,
         multiplier: Option<u64>,
         sponsored: bool,
         sponsor: Option<Address>,
     ) -> Result<u64> {
-        let resolved = if sponsored {
-            mark_sponsored_gas_estimation(provider, &mut request, sponsor).await
-        } else {
-            None
-        };
         let chain_id = request.chain_id();
-        let estimate = async { provider.estimate_gas(request).await };
-        let cap_hardfork =
-            async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, resolved).await) };
-        // The hardfork only caps a successful estimate, so a failed one returns without it.
-        let err = match tokio::try_join!(estimate, cap_hardfork) {
+        let estimated = if sponsored {
+            // The sponsored estimate reads the hardfork, which the cap reuses.
+            match estimate_sponsored_gas(provider, request, sponsor, None).await {
+                Ok((estimated, resolved)) => Ok((
+                    estimated,
+                    gas_cap_hardfork(provider, chain_id, multiplier, resolved).await,
+                )),
+                Err(err) => Err(err),
+            }
+        } else {
+            let estimate = async { provider.estimate_gas(request).await };
+            let cap_hardfork =
+                async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
+            // The hardfork only caps a successful estimate, so a failed one returns without it.
+            tokio::try_join!(estimate, cap_hardfork)
+        };
+        let err = match estimated {
             Ok((estimated, hardfork)) => {
                 return apply_gas_estimate_multiplier(estimated, multiplier, chain_id, hardfork);
             }

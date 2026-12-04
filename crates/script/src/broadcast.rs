@@ -55,7 +55,7 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        is_lane_nonce_key, lane_nonce, mark_sponsored_gas_estimation, maybe_print_fee_token,
+        estimate_sponsored_gas, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
         resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
@@ -2468,15 +2468,14 @@ where
     // set in the request and omit the estimate altogether, so we remove it here
     tx.reset_gas_limit();
 
-    let mut request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
+    let request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
     // The marker's lookup also caps the margin when the caller has no hardfork.
-    let resolved = if sponsored {
-        mark_sponsored_gas_estimation(provider, &mut request, sponsor).await
+    let (estimate, resolved) = if sponsored {
+        estimate_sponsored_gas(provider, request, sponsor, None).await
     } else {
-        None
-    };
-    let estimate =
-        provider.estimate_gas(request).await.wrap_err("Failed to estimate gas for tx")?;
+        provider.estimate_gas(request).await.map(|estimate| (estimate, None))
+    }
+    .wrap_err("Failed to estimate gas for tx")?;
     tx.set_gas_limit(apply_gas_estimate_multiplier(
         estimate,
         Some(estimate_multiplier),

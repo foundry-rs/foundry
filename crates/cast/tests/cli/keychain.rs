@@ -44,7 +44,7 @@ fn path_usd() -> String {
     PATH_USD_ADDRESS.to_string()
 }
 
-fn signed_eip7702_authorization() -> String {
+pub(crate) fn signed_eip7702_authorization() -> String {
     let signer: PrivateKeySigner = accounts::PK2.parse().unwrap();
     let authorization = Authorization {
         chain_id: U256::from(31337),

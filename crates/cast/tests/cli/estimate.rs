@@ -298,3 +298,32 @@ curl -X POST -H 'Content-Type: application/json' --data-raw '{"method":"eth_getB
 "#]])
         .stderr_eq(str![""]);
 }
+
+// An access key estimate sends its authorizations to the RPC too, so declining stops it first.
+#[casttest]
+fn estimate_access_key_eip7702_auth_disclosure_declined(prj: _, cmd: _) {
+    prj.update_config(|config| config.chain = Some(31337.into()));
+
+    let authorization = super::keychain::signed_eip7702_authorization();
+    cmd.args([
+        "estimate",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--auth",
+        &authorization,
+        "--tempo.access-key",
+        "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+        "--tempo.root-account",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+    ])
+    .stdin("n\n")
+    .assert_success()
+    .stdout_eq(str![""])
+    .stderr_eq(str![[r#"
+Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
+
+Continue anyway? [y/N] Aborted.
+
+"#]]);
+}

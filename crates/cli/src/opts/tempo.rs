@@ -149,7 +149,9 @@ pub struct TempoOpts {
     /// Print the sponsor signature hash and exit.
     ///
     /// Computes the `fee_payer_signature_hash` for the transaction so that a sponsor
-    /// knows what hash to sign. The transaction is not sent.
+    /// knows what hash to sign. The transaction is not sent. An estimated gas limit depends on
+    /// the fee token of `--tempo.sponsor`, so pass the same sponsor when sending, or pin
+    /// `--gas-limit`.
     #[arg(
         long = "tempo.print-sponsor-hash",
         conflicts_with_all = &["sponsor_signer", "sponsor_sig", "sponsor_url"]
@@ -349,7 +351,7 @@ impl TempoOpts {
         // gas estimation so that `--tempo.print-sponsor-hash` and
         // `--tempo.sponsor-signature` produce identical gas estimates. Callers
         // should call `set_fee_payer_signature` on the built tx request, and
-        // mark only the estimation request with `mark_sponsored_gas_estimation`.
+        // estimate only with `estimate_sponsored_gas`.
         if self.is_sponsored() && tx.nonce_key().is_none() {
             tx.set_nonce_key(U256::ZERO);
         }

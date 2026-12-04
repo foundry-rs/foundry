@@ -40,8 +40,8 @@ mod tip20;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
-    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, held_fallback_fee_token,
-    is_tempo_hardfork_active, mark_sponsored_gas_estimation,
+    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+    held_fallback_fee_tokens, is_tempo_hardfork_active,
 };
 pub use keystore::*;
 pub use lane::{PaymentLane, PaymentLaneClassification, PaymentLaneReason, classify_payment_lane};
@@ -157,8 +157,9 @@ impl TempoSponsor {
             eyre::bail!(
                 "Tempo sponsor signature recovered {recovered}, expected {}; the signature must \
                  cover this exact transaction's sponsor digest — when signing a digest produced \
-                 with `--tempo.print-sponsor-hash`, pin --nonce, --gas-limit, --gas-price and \
-                 --priority-gas-price on both commands so the digest does not change in between",
+                 with `--tempo.print-sponsor-hash`, pass the same --tempo.sponsor and pin --nonce, \
+                 --gas-limit, --gas-price and --priority-gas-price on both commands so the \
+                 digest does not change in between",
                 self.sponsor
             );
         }
