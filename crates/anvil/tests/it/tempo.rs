@@ -10101,3 +10101,44 @@ async fn test_tempo_init_genesis_without_ousd() {
     let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
 }
+
+// A transaction sent without a gas limit is not estimated after transactions in other nonce lanes,
+// which may be mined after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let slot = NonceManager::new().nonces[from][U256::from(2)].slot();
+    api.anvil_set_storage_at(NONCE_PRECOMPILE_ADDRESS, slot, B256::with_last_byte(1))
+        .await
+        .unwrap();
+    let max_fee = provider.get_gas_price().await.unwrap() * 10;
+    let send = async |nonce_key: u64, nonce: u64, tip: u128, gas: Option<u64>| {
+        let mut request = serde_json::json!({
+            "from": from,
+            "type": "0x76",
+            "nonceKey": U256::from(nonce_key),
+            "nonce": format!("{nonce:#x}"),
+            "maxFeePerGas": format!("{max_fee:#x}"),
+            "maxPriorityFeePerGas": format!("{tip:#x}"),
+            "calls": [{"to": contract, "value": "0x0", "input": "0x"}],
+        });
+        if let Some(gas) = gas {
+            request["gas"] = format!("{gas:#x}").into();
+        }
+        provider.raw_request::<_, B256>("eth_sendTransaction".into(), (request,)).await.unwrap()
+    };
+
+    let low = send(1, 0, 1, Some(1_000_000)).await;
+    // Mined first because of its higher tip, so it writes the empty slot.
+    let high = send(2, 1, 2, None).await;
+    api.mine_one().await.unwrap();
+
+    for hash in [high, low] {
+        assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
+    }
+}

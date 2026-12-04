@@ -7316,11 +7316,15 @@ where
     where
         F: FnOnce(Box<dyn MaybeFullDatabase + '_>, BlockInfo<N>) -> T,
     {
-        self.with_pending_execution(pool_transactions, |state, header, pool, receipts| {
-            let root = state.maybe_state_root().unwrap_or_default();
-            let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
-            f(Box::new(state), block)
-        })
+        self.with_pending_execution(
+            pool_transactions,
+            BlockExecutionKind::Complete,
+            |state, header, pool, receipts| {
+                let root = state.maybe_state_root().unwrap_or_default();
+                let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+                f(Box::new(state), block)
+            },
+        )
         .await
     }
 
@@ -7329,6 +7333,7 @@ where
     async fn with_pending_execution<F, T>(
         &self,
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        kind: BlockExecutionKind,
         f: F,
     ) -> Result<T, BlockchainError>
     where
@@ -7381,7 +7386,7 @@ where
                 parent_hash,
                 self.hardfork(),
                 parent_beacon_block_root,
-                BlockExecutionKind::Complete,
+                kind,
                 &pool_transactions,
                 &gas_config,
                 &inspector_tx_config,
@@ -7878,9 +7883,13 @@ where
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 let result = self
-                    .with_pending_execution(pool_transactions, |state, header, _, _| {
-                        f(Box::new(state), self.block_env_from_header(&header))
-                    })
+                    .with_pending_execution(
+                        pool_transactions,
+                        BlockExecutionKind::Complete,
+                        |state, header, _, _| {
+                            f(Box::new(state), self.block_env_from_header(&header))
+                        },
+                    )
                     .await?;
                 return Ok(result);
             }
@@ -7969,15 +7978,21 @@ where
     {
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
+                // A transaction executed on the pending block runs before its post-block
+                // transitions, such as the request queue drains.
                 return self
-                    .with_pending_execution(pool_transactions, |state, header, pool, _| {
-                        let context = self.active_monad_context_before_mined_transaction(
-                            header.parent_hash,
-                            &pool.txs,
-                            pool.txs.len(),
-                        )?;
-                        f(Box::new(state), self.block_env_from_header(&header), context)
-                    })
+                    .with_pending_execution(
+                        pool_transactions,
+                        BlockExecutionKind::TransactionPrefix,
+                        |state, header, pool, _| {
+                            let context = self.active_monad_context_before_mined_transaction(
+                                header.parent_hash,
+                                &pool.txs,
+                                pool.txs.len(),
+                            )?;
+                            f(Box::new(state), self.block_env_from_header(&header), context)
+                        },
+                    )
                     .await?;
             }
             Some(BlockRequest::Number(number)) => Some(BlockNumber::Number(number)),
