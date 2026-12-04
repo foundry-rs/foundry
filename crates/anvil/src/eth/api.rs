@@ -63,7 +63,8 @@ use alloy_primitives::{
 use alloy_rlp::{Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     AccessListResult, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
-    EIP1186AccountProofResponse, FeeHistory, Filter, FilteredParams, Index, Log, Work,
+    EIP1186AccountProofResponse, EIP1186StorageProof, FeeHistory, Filter, FilteredParams, Index,
+    Log, Work,
     anvil::{
         ForkedNetwork, Forking, Metadata, MineOptions, NodeEnvironment, NodeForkConfig, NodeInfo,
     },
@@ -71,6 +72,7 @@ use alloy_rpc_types::{
     erc4337::TransactionConditional,
     pubsub::TransactionReceiptsParams,
     request::TransactionRequest,
+    serde_helpers::JsonStorageKey,
     simulate::{MAX_SIMULATE_BLOCKS, SimulatePayload, SimulatedBlock},
     state::{AccountOverride, EvmOverrides, StateOverride, StateOverridesBuilder},
     trace::{
@@ -3224,22 +3226,37 @@ impl EthApi<FoundryNetwork> {
     pub async fn get_proof(
         &self,
         address: Address,
-        keys: Vec<B256>,
+        keys: Vec<JsonStorageKey>,
         block_number: Option<BlockId>,
     ) -> Result<EIP1186AccountProofResponse> {
         node_info!("eth_getProof");
         let block_request = self.block_request(block_number).await?;
+        let slots = keys.iter().map(JsonStorageKey::as_b256).collect();
 
         // If we're in forking mode, or still on the forked block (no blocks mined yet) then we can
         // delegate the call.
-        if let BlockRequest::Number(number) = block_request
+        let mut proof = if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
         {
-            return Ok(fork.get_proof(address, keys, Some(number.into())).await?);
-        }
+            fork.get_proof(address, slots, Some(number.into())).await?
+        } else {
+            self.backend.prove_account_at(address, slots, Some(block_request)).await?
+        };
 
-        let proof = self.backend.prove_account_at(address, keys, Some(block_request)).await?;
+        // Return one proof per requested key, in request order and in the form it was requested.
+        // A fork upstream can deduplicate repeated slots, so look each key's proof up by slot.
+        let mut proofs = HashMap::<_, _>::default();
+        for storage_proof in std::mem::take(&mut proof.storage_proof) {
+            proofs.entry(storage_proof.key.as_b256()).or_insert(storage_proof);
+        }
+        proof.storage_proof = keys
+            .iter()
+            .filter_map(|key| {
+                let storage_proof = proofs.get(&key.as_b256())?;
+                Some(EIP1186StorageProof { key: *key, ..storage_proof.clone() })
+            })
+            .collect();
         Ok(proof)
     }
 
@@ -6221,10 +6238,11 @@ impl TryFrom<Result<CallOutcome>> for GasEstimationCallResult {
 
     fn try_from(res: Result<CallOutcome>) -> Result<Self> {
         match res {
-            // Exceptional case: init used too much gas, treated as out of gas error
-            Err(BlockchainError::InvalidTransaction(InvalidTransactionError::GasTooHigh(_))) => {
-                Ok(Self::OutOfGas)
-            }
+            // A gas limit below the intrinsic gas or calldata floor, or above a gas limit cap, is
+            // out of gas.
+            Err(BlockchainError::InvalidTransaction(
+                InvalidTransactionError::GasTooLow | InvalidTransactionError::GasTooHigh(_),
+            )) => Ok(Self::OutOfGas),
             // Tempo intrinsic gas errors come through as Message variants
             Err(BlockchainError::Message(ref msg))
                 if msg.contains("insufficient gas for intrinsic cost") =>

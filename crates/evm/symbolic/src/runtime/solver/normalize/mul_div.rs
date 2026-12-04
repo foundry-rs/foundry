@@ -57,13 +57,72 @@ impl ConstraintContext {
     /// `d != 0`, as `mul_high(a, b) < d` does.
     pub(super) fn full_mul_div(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<SymExpr> {
         let (left, right, denominator) = full_mul_div_operands(expr)?;
-        let high = SymExpr::binop(cx, SymBinOp::MulHigh, left.clone(), right.clone());
-        let below = SymBoolExpr::cmp(cx, SymCmpOp::Ult, high.clone(), denominator.clone());
-        let not_above = SymBoolExpr::cmp(cx, SymCmpOp::Ule, denominator.clone(), high).not(cx);
         let nonzero = self.interval(denominator).is_some_and(|interval| !interval.min.is_zero());
-        (self.facts.contains(&below) || self.facts.contains(&not_above) || nonzero).then(|| {
+        (nonzero || self.mul_div_fits(cx, left, right, denominator)).then(|| {
             SymExpr::ternop(cx, SymTernOp::MulDiv, left.clone(), right.clone(), denominator.clone())
         })
+    }
+
+    /// Returns whether the context proves `mul_high(a, b) < d`, so `d != 0` and `mul_div(a, b, d)`
+    /// is `floor(a * b / d)`, not truncated to a word.
+    fn mul_div_fits(
+        &self,
+        cx: &mut SymCx,
+        left: &SymExpr,
+        right: &SymExpr,
+        denominator: &SymExpr,
+    ) -> bool {
+        let high = SymExpr::binop(cx, SymBinOp::MulHigh, left.clone(), right.clone());
+        let below = SymBoolExpr::cmp(cx, SymCmpOp::Ult, high.clone(), denominator.clone());
+        let not_above =
+            SymBoolExpr::cmp(cx, SymCmpOp::Ule, denominator.clone(), high.clone()).not(cx);
+        self.facts.contains(&below)
+            || self.facts.contains(&not_above)
+            || self
+                .interval(&high)
+                .zip(self.interval(denominator))
+                .is_some_and(|(high, denominator)| high.max < denominator.min)
+    }
+
+    /// Conjoins `mul_high(a, b) == 0 && a * b < d` to `mul_div(a, b, d) == 0`, and its negation to
+    /// `mul_div(a, b, d) != 0`, once the context proves `mul_high(a, b) < d`.
+    ///
+    /// Under that bound the quotient is not truncated, so it is zero exactly when the 512-bit
+    /// product is below `d`: its high word is zero and the wrapping `a * b` is that product.
+    /// Without the bound a truncated quotient is also zero for `a * b = 2**256 * d`. The zero check
+    /// is kept, as later uses of the quotient need its value. Keeping it also leaves the result
+    /// equivalent when the zero check is part of its own context.
+    pub(super) fn normalize_mul_div_zero_check(
+        &self,
+        cx: &mut SymCx,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        let (check, negated) = match expr.kind() {
+            SymBoolExprKind::Not(check) => (check, true),
+            _ => (expr, false),
+        };
+        let SymExprKind::TernOp(SymTernOp::MulDiv, left, right, denominator) =
+            check.zero_check_operand()?.kind()
+        else {
+            return None;
+        };
+        if !self.mul_div_fits(cx, left, right, denominator) {
+            return None;
+        }
+        let high = SymExpr::binop(cx, SymBinOp::MulHigh, left.clone(), right.clone());
+        let zero_high = SymBoolExpr::eq_word_const(cx, &high, U256::ZERO);
+        let low = SymExpr::binop(cx, SymBinOp::Mul, left.clone(), right.clone());
+        let low_below = SymBoolExpr::cmp(cx, SymCmpOp::Ult, low, denominator.clone());
+        // A kept original is revisited, so only add the equivalent form while the context lacks it.
+        if !negated && self.facts.contains(&zero_high) && self.facts.contains(&low_below) {
+            return None;
+        }
+        let below = SymBoolExpr::and(cx, vec![zero_high, low_below]);
+        let derived = if negated { below.not(cx) } else { below };
+        if self.facts.contains(&derived) || self.bounded_bool_value(&derived) == Some(true) {
+            return None;
+        }
+        Some(SymBoolExpr::and(cx, vec![expr.clone(), derived]))
     }
 
     /// Records `mul_high(a, b) == 0` as a non-wrapping product.

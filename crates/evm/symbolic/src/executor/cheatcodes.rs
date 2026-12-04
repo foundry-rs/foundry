@@ -701,8 +701,9 @@ impl SymbolicExecutor {
     /// with the known accounts to fork it over.
     ///
     /// `vm.etch` and the nonce cheatcodes through a free address fork over every known account
-    /// and precompile, since they need concrete code and nonces, and `vm.store` over the
-    /// precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and
+    /// and precompile, since they need concrete code and nonces. `vm.store` also decides arbitrary
+    /// storage targets, where its explicit-slot mark survives a revert, and precompiles, where
+    /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
     /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
@@ -804,12 +805,12 @@ impl SymbolicExecutor {
             }
             let store = selector == storeCall::SELECTOR;
             if store {
-                // `vm.store` writes the target under guards, except on the precompiles, where it
-                // reverts; the other arguments may still be guarded words.
+                // The explicit-slot mark on an arbitrary account survives a revert. Decide
+                // which of those accounts receives it before dispatching the write.
                 first_scanned = 1;
                 let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
                 if state.constrained_word(&mut self.cx, &word).is_none() {
-                    words.push((word, active_precompile_addresses(executor.spec_id)));
+                    words.push((word, state.world.arbitrary_store_candidates(executor)));
                 }
             }
             if [
@@ -1932,6 +1933,7 @@ impl SymbolicExecutor {
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
                 self.resolve_folded_slot(&state.world, None, &slot);
+                let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
@@ -1940,6 +1942,7 @@ impl SymbolicExecutor {
                         state.world.guarded_sstore(address, slot.clone(), value.clone(), condition);
                     }
                 }
+                state.world.mark_cheatcode_stored_slot(target, concrete_slot);
                 state.world.sstore(target, slot, value);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -1950,6 +1953,7 @@ impl SymbolicExecutor {
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                state.link_slot_symbols();
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
             getNonce_0Call::SELECTOR => {
@@ -2165,6 +2169,7 @@ impl SymbolicExecutor {
                 let word = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?
                     .address_operand(&mut self.cx);
                 let exists = if let Some(account) = state.world.resolve_address(&word) {
+                    state.world.record_state_read(account);
                     let exists = state.persistent_accounts.contains(&account);
                     SymExpr::constant(&mut self.cx, U256::from(exists))
                 } else {
@@ -2173,6 +2178,9 @@ impl SymbolicExecutor {
                     let mut accounts =
                         state.persistent_accounts.iter().copied().collect::<Vec<_>>();
                     accounts.sort_unstable();
+                    for &account in &accounts {
+                        state.world.record_state_read(account);
+                    }
                     let conditions = accounts
                         .into_iter()
                         .map(|account| {
