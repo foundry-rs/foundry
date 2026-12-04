@@ -13687,7 +13687,7 @@ dependencies = [
 [[package]]
 name = "tempo-alloy"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -13744,7 +13744,7 @@ dependencies = [
 [[package]]
 name = "tempo-chainspec"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -13762,6 +13762,7 @@ dependencies = [
  "tempo-dkg-onchain-artifacts",
  "tempo-hardfork 1.16.0",
  "tempo-primitives 1.16.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -13780,7 +13781,7 @@ dependencies = [
 [[package]]
 name = "tempo-contracts"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -13797,7 +13798,7 @@ dependencies = [
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -13808,7 +13809,7 @@ dependencies = [
 [[package]]
 name = "tempo-evm"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -13857,7 +13858,7 @@ dependencies = [
 [[package]]
 name = "tempo-hardfork"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -13870,7 +13871,7 @@ dependencies = [
 [[package]]
 name = "tempo-nitro-attestation"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -13885,7 +13886,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -13898,7 +13899,6 @@ dependencies = [
  "paste",
  "scoped-tls",
  "serde",
- "serde_json",
  "tempo-chainspec 1.16.0",
  "tempo-contracts 1.16.0",
  "tempo-nitro-attestation",
@@ -13911,7 +13911,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles-macros"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -13945,7 +13945,7 @@ dependencies = [
 [[package]]
 name = "tempo-primitives"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e25605a694b76c40c8457c096c6aaf2703a87da8#e25605a694b76c40c8457c096c6aaf2703a87da8"
+source = "git+https://github.com/tempoxyz/tempo?rev=bca09c12ee8e12bbde175596eab51019736cf5c8#bca09c12ee8e12bbde175596eab51019736cf5c8"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
