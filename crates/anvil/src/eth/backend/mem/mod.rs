@@ -12,8 +12,9 @@ use crate::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
                 AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, CacheDB, DatabaseRef,
-                Db, DbAccount, EvmDb, MaybeFullDatabase, RevertStateSnapshotAction,
-                SerializableState, StateDb, apply_block_overrides, apply_state_overrides,
+                Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
+                RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
+                apply_state_overrides,
             },
             env::{
                 BlobExcessGasAndPrice, BlockEnv, CfgEnv, EvmEnv, SpecId,
@@ -1193,8 +1194,8 @@ struct StateSnapshot {
     fees: FeeSnapshot,
     time: TimeSnapshot,
     next_block: NextBlockOverrides,
-    /// Local gas limit of the snapshot block, when it is a transaction-hash fork replay block.
-    replayed_gas_limit: Option<u64>,
+    /// The snapshot block, when it is a transaction-hash fork replay block.
+    replayed_block: Option<ForkReplayedBlock>,
 }
 
 #[cfg(test)]
@@ -1263,8 +1264,8 @@ pub struct Backend<N: Network> {
     new_block_listeners: Arc<Mutex<Vec<UnboundedSender<ChainNotification>>>>,
     /// Keeps track of active state snapshots at a specific block.
     active_state_snapshots: Arc<Mutex<HashMap<U256, StateSnapshot>>>,
-    /// Local gas limits that transaction-hash fork replays executed with, by replayed block hash.
-    fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, u64>>>,
+    /// Blocks mined by transaction-hash fork replays, by block hash.
+    fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, ForkReplayedBlock>>>,
     print_logs: bool,
     print_traces: bool,
     /// Recorder used for decoding traces, used together with print_traces.
@@ -2152,7 +2153,7 @@ impl<N: Network> Backend<N> {
                 fees: self.fees.snapshot(),
                 time: self.time.snapshot(),
                 next_block: self.cheats.next_block_overrides(),
-                replayed_gas_limit: self.fork_replayed_blocks.lock().get(&hash).copied(),
+                replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
             },
         );
         id
@@ -2253,7 +2254,16 @@ impl<N: Network> Backend<N> {
         {
             evm_env.cfg_env.chain_id = chain_id;
         }
-        let hardfork = self.hardfork();
+        // Transaction-hash fork replays execute their prefix block with the source hardfork.
+        let replayed_hardfork = self
+            .fork_replayed_blocks
+            .lock()
+            .get(&block.header.hash_slow())
+            .and_then(|block| block.hardfork);
+        let hardfork = replayed_hardfork.unwrap_or_else(|| self.hardfork());
+        if replayed_hardfork.is_some() && !self.is_optimism() && !self.is_tempo() {
+            evm_env.cfg_env.spec = SpecId::from(hardfork);
+        }
         #[cfg(feature = "monad")]
         let hardfork = if self.is_monad() {
             let block_hash = block.header.hash_slow();
@@ -5941,7 +5951,7 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let Some((num, hash, fees, time, next_block, replayed_gas_limit)) =
+        let Some((num, hash, fees, time, next_block, replayed_block)) =
             self.active_state_snapshots.lock().get(&id).map(|snapshot| {
                 (
                     snapshot.block_number,
@@ -5949,15 +5959,15 @@ impl<N: Network> Backend<N> {
                     snapshot.fees,
                     snapshot.time,
                     snapshot.next_block,
-                    snapshot.replayed_gas_limit,
+                    snapshot.replayed_block,
                 )
             })
         else {
             return Ok(false);
         };
         let block = self.block_by_hash(hash).await?.ok_or(BlockchainError::BlockNotFound)?;
-        if let Some(gas_limit) = replayed_gas_limit {
-            self.fork_replayed_blocks.lock().insert(hash, gas_limit);
+        if let Some(replayed_block) = replayed_block {
+            self.fork_replayed_blocks.lock().insert(hash, replayed_block);
         }
         let removed_logs = self.removed_logs_since(num);
         let mut db = self.db.write().await;
@@ -6023,7 +6033,8 @@ impl<N: Network> Backend<N> {
                 // ensures prevrandao is set
                 prevrandao: Some(block.header.mix_hash().unwrap_or_default()),
                 // Keep previous `beneficiary` and `basefee` value
-                gas_limit: replayed_gas_limit.unwrap_or_else(|| block.header.gas_limit()),
+                gas_limit: replayed_block
+                    .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit),
                 beneficiary: env.block_env.beneficiary,
                 basefee: env.block_env.basefee,
                 ..Default::default()
@@ -6640,7 +6651,9 @@ where
 
         evm_env.block_env.difficulty = U256::ZERO;
         *self.evm_env.write() = evm_env;
-        self.fork_replayed_blocks.lock().insert(block_hash, local_gas_limit);
+        self.fork_replayed_blocks
+            .lock()
+            .insert(block_hash, ForkReplayedBlock { local_gas_limit, hardfork: Some(hardfork) });
         self.time.reset(timestamp);
         self.time.set_next_block_timestamp(next_timestamp)?;
 
@@ -8542,8 +8555,11 @@ where
         };
 
         // Acquire the only awaited mutation lock before publishing any part of the rewind.
-        let replayed_gas_limit =
-            self.fork_replayed_blocks.lock().get(&common_block.header.hash_slow()).copied();
+        let replayed_gas_limit = self
+            .fork_replayed_blocks
+            .lock()
+            .get(&common_block.header.hash_slow())
+            .map(|block| block.local_gas_limit);
         let (rollback_gas_limit, rollback_base_fee) = if self
             .get_fork()
             .is_some_and(|fork| fork.block_number() == common_block.header.number())
