@@ -2466,6 +2466,8 @@ pub(crate) struct SymbolicWorld {
     symbolic_account_guard: Option<SymBoolExpr>,
     /// How Forge makes the current storage read, which decides whether it draws.
     read_kind: StorageReadKind,
+    /// While an untracked read runs, the fresh value it reads where arbitrary storage would draw.
+    untracked_value: Option<SymExpr>,
 }
 
 /// How Forge makes a storage read, for whether it draws an arbitrary value.
@@ -3291,6 +3293,12 @@ impl SymbolicWorld {
         } else {
             copied_source?
         };
+        // Forge's untracked read returns what storage holds, which is a drawn value only where a
+        // read saved it, and draws nothing. So it reads a value of its own, writes no copy
+        // source, and records nothing a later read relies on.
+        if self.read_kind == StorageReadKind::Untracked {
+            return Some(self.untracked_value.take().expect("untracked read value"));
+        }
         let mut symbol = symbolic_storage_symbol(cx, symbol_address, key, false);
         // A read through a symbolic address happens only where the address denotes this account.
         // The world's records of drawn and saved values cannot hold that condition, so such a
@@ -3385,11 +3393,8 @@ impl SymbolicWorld {
                 if guard.is_some() && !known {
                     Arc::make_mut(&mut self.state).unsaved_first_symbols.insert(first);
                 }
-                // A copy read saves the value in the copy, not in its source, and an untracked
-                // read saves nothing.
-                let saves = guard.is_none()
-                    && copied_source.is_none()
-                    && self.read_kind != StorageReadKind::Untracked;
+                // A copy read saves the value in the copy, not in its source.
+                let saves = guard.is_none() && copied_source.is_none();
                 if saves && self.unsaved_first_symbols.contains(&first) {
                     Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
                 }
@@ -4005,7 +4010,7 @@ impl SymbolicWorld {
     }
 
     /// Reads storage as Forge does where it draws no arbitrary value, such as for a store hook's
-    /// old value.
+    /// old value. Where arbitrary storage would draw, the read returns `fresh`.
     pub(crate) fn sload_untracked(
         &mut self,
         cx: &mut SymCx,
@@ -4013,10 +4018,13 @@ impl SymbolicWorld {
         address: Address,
         key: SymExpr,
         concrete_key: Option<U256>,
+        fresh: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         self.read_kind = StorageReadKind::Untracked;
+        self.untracked_value = Some(fresh);
         let value = self.sload(cx, executor, address, key, concrete_key);
         self.read_kind = StorageReadKind::Opcode;
+        self.untracked_value = None;
         value
     }
 
