@@ -280,37 +280,27 @@ impl fmt::Display for BaseCounterExample {
             if let Some(roll) = &self.roll {
                 writeln!(f, "\t\tvm.roll(block.number + {roll});")?;
             }
+            // The call reads its gas price through `vm.txGasPrice` inside a block that restores
+            // the price the test read before, so the invariant checks and later calls keep it.
+            let indent = if self.gas_price.is_some() { "\t\t\t" } else { "\t\t" };
             if let Some(gas_price) = &self.gas_price {
-                writeln!(f, "\t\tvm.txGasPrice({gas_price});")?;
+                writeln!(f, "\t\t{{")?;
+                writeln!(f, "{indent}uint256 gasPrice = tx.gasprice;")?;
+                writeln!(f, "{indent}vm.txGasPrice({gas_price});")?;
             }
-            writeln!(f, "\t\tvm.prank({sender});")?;
+            writeln!(f, "{indent}vm.prank({sender});")?;
+            let contract =
+                contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract);
+            write!(f, "{indent}{contract}({address}).{func_name}")?;
             // Use value syntax for payable calls.
             if let Some(value) = &self.value
                 && !value.is_zero()
             {
-                write!(
-                    f,
-                    "\t\t{}({}).{}{{value: {value}}}({});",
-                    contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract),
-                    address,
-                    func_name,
-                    args
-                )?;
-                if self.gas_price.is_some() {
-                    write!(f, "\n\t\tvm.txGasPrice(0); // Restores the configured gas price.")?;
-                }
-                return Ok(());
+                write!(f, "{{value: {value}}}")?;
             }
-            write!(
-                f,
-                "\t\t{}({}).{}({});",
-                contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract),
-                address,
-                func_name,
-                args
-            )?;
+            write!(f, "({args});")?;
             if self.gas_price.is_some() {
-                write!(f, "\n\t\tvm.txGasPrice(0); // Restores the configured gas price.")?;
+                write!(f, "\n{indent}vm.txGasPrice(gasPrice);\n\t\t}}")?;
             }
 
             return Ok(());

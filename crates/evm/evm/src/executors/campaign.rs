@@ -229,11 +229,20 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
         value,
     );
     // Executions are fee-less, so the call reads its fuzzed gas price through the cheatcode
-    // override, which is restored for the invariant checks and later calls.
+    // override, which is restored for the invariant checks and later calls. A `vm.txGasPrice`
+    // override wins, so the call then records no gas price it did not read.
+    let fork_id = executor.backend().active_fork_id();
     let restored_gas_price = tx.call_details.gas_price.and_then(|price| {
         let cheats = executor.inspector_mut().cheatcodes.as_mut()?;
-        Some(cheats.gas_price.replace(price.into()))
+        let overridden = cheats
+            .env_overrides
+            .get(fork_id)
+            .is_some_and(|overrides| overrides.gas_price_override().is_some());
+        (!overridden).then(|| cheats.gas_price.replace(price.into()))
     });
+    if restored_gas_price.is_none() {
+        tx.call_details.gas_price = None;
+    }
     // The network rejects a transaction whose gas limit is below its intrinsic gas or, from
     // Prague, the EIP-7623 calldata floor. Large fuzzed arrays or network-specific charges reach
     // them under a low `call_gas_limit` or project `gas_limit`, and the error would abort the

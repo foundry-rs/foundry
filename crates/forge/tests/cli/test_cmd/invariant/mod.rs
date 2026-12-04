@@ -4249,3 +4249,100 @@ contract GasPriceTest is Test {
 ...
 "#]]);
 }
+
+// Fuzzed gas prices stay within `max_gas_price` even when the configured `gas_price` is higher, a
+// `vm.txGasPrice` override wins over them, and the Solidity repro restores the price it replaced.
+#[forgetest_init]
+fn invariant_max_gas_price_with_configured_and_overridden_prices(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000);
+        config.gas_price = Some(10_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+    bool public called;
+
+    function poke() external {
+        seen = tx.gasprice;
+        called = true;
+    }
+}
+
+contract ConfiguredPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 10 gwei, "fuzzed gas price leaked");
+        require(probe.seen() <= 1 gwei, "gas price above max");
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+
+contract OverriddenPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        vm.txGasPrice(7);
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mc", "OverriddenPriceTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=poke() args=[]
+...
+"#]]);
+
+    prj.update_config(|config| config.invariant.show_solidity = true);
+    cmd.forge_fuse()
+        .args(["test", "--mc", "ConfiguredPriceTest", "--mt", "invariant_never_called"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		{
+			uint256 gasPrice = tx.gasprice;
+			vm.txGasPrice([..]);
+			vm.prank([..]);
+			PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
+			vm.txGasPrice(gasPrice);
+		}
+...
+"#]]);
+}
