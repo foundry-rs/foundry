@@ -6,7 +6,6 @@ use core::{
     fmt,
     hash::{Hash, Hasher},
     mem,
-    ops::Range,
 };
 use evm2::{
     EvmTypesHost, Inspector, InspectorConfig, OpcodeSet,
@@ -16,7 +15,6 @@ use foundry_evm_core::{
     edgecov::{InstrumentedEdgeHit, MAX_CMP_LOG_SITES, MAX_CMP_OBSERVATIONS_PER_SITE},
     utils::opcodes,
 };
-use std::sync::{LazyLock, PoisonError, RwLock};
 
 pub use foundry_evm_core::edgecov::CmpOperands;
 
@@ -66,21 +64,16 @@ impl Default for EdgeCovConfig {
 /// Edges belong to the executing code, not to the account that runs it: the same code deployed
 /// at several addresses, or reached through `DELEGATECALL`, shares its edges, so deploying
 /// another instance of a contract does not count as new coverage. Runtime code that differs
-/// between deployments, such as code with different immutables, still has its own edges. Code is
-/// hashed with the solc CBOR metadata in it zeroed, both its own and that of the contracts it
-/// embeds to deploy them, so an edit that only changes metadata, such as to a comment, keeps its
-/// edges. Bytes that can execute, such as a pushed constant that looks like metadata, are not
-/// zeroed; only a jump into the metadata, which solc never emits, is not counted as executing it.
-/// Vyper's metadata is hashed as code.
+/// between deployments, such as code with different immutables, still has its own edges.
 ///
 /// A constructor is keyed by the hash of its initcode before the lowest offset it copies from it.
 /// Solidity and Vyper constructors copy their arguments and runtime code, which follow their own
 /// code, so deploying a contract with other arguments takes the same edges, while constructors
 /// with different code keep their own. Until a constructor copies from its initcode, such as when
 /// it reverts first, it is keyed by the hash of its initcode up to the end of the last solc
-/// metadata in it, which precedes the arguments, or by the hash of its whole initcode if it has
-/// none. One that reverts before copying its runtime code keeps the key of the lowest offset that
-/// it, or another run of the same initcode in this execution, copied from.
+/// metadata in it, which precedes the arguments, else of its whole initcode. One that
+/// reverts before copying its runtime code keeps the key of the lowest offset that it, or another
+/// run of the same initcode in this execution, copied from.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EdgeKey {
     pub code_hash: B256,
@@ -234,13 +227,10 @@ pub struct EdgeCovInspector {
     code_indices: B256HashMap<usize>,
     /// Index in `codes` of the code hash of the latest hit.
     last_code: usize,
-    /// By the hash of its initcode, the offset below which each constructor of this execution
-    /// is keyed, and its key: the hash of the initcode before that offset. The offset is the
-    /// lowest one the constructor copied from, else the end of the last solc metadata in it, else
-    /// the initcode length.
+    /// By the hash of its initcode, the lowest offset each constructor of this execution copied
+    /// from, else the initcode length, and its key: the hash of the initcode before that offset,
+    /// or before the end of its solc metadata until it copies, see [`EdgeKey`].
     constructors: B256HashMap<(usize, B256)>,
-    /// The latest runtime code hash and its key, see [`runtime_key`].
-    last_runtime: (B256, B256),
     /// Hitcounts of constructor edges by initcode hash, kept apart from those of runtime code and
     /// keyed when the coverage is taken because a constructor's key can change until then.
     constructor_hits: HashMap<EdgeKey, u8>,
@@ -302,7 +292,6 @@ impl EdgeCovInspector {
             code_indices: B256HashMap::default(),
             last_code: 0,
             constructors: B256HashMap::default(),
-            last_runtime: (B256::ZERO, B256::ZERO),
             constructor_hits: HashMap::default(),
             cmp_log: None,
             cmp_site_counts: HashMap::default(),
@@ -513,20 +502,16 @@ impl EdgeCovInspector {
 
     fn do_step<T: EvmTypesHost>(&mut self, interp: &Interpreter<'_, '_, T>) {
         // The hash of the running code, cached by the bytecode: the deployed code of a call or
-        // the initcode of a create. A call's is replaced by its key.
-        let mut code_hash = interp.original_bytecode_hash();
+        // the initcode of a create.
+        let code_hash = interp.original_bytecode_hash();
         let is_create = interp.message().kind.is_create();
-        let code = interp.active_bytecode().original_byte_slice();
-        let constructor = if is_create {
-            let initial = || initial_constructor(code_hash, code);
-            Some(*self.constructors.entry(code_hash).or_insert_with(initial))
-        } else {
-            if self.last_runtime.0 != code_hash {
-                self.last_runtime = (code_hash, runtime_key(code_hash, code));
-            }
-            code_hash = self.last_runtime.1;
-            None
-        };
+        let constructor = is_create.then(|| {
+            let code = interp.active_bytecode().original_byte_slice();
+            *self.constructors.entry(code_hash).or_insert_with(|| {
+                let key = solc_metadata_end(code).map_or(code_hash, |end| keccak256(&code[..end]));
+                (code.len(), key)
+            })
+        });
         // Journal depth of the frame, which counts the top-level frame as 1.
         let depth = usize::from(interp.message().depth) + 1;
         let current_pc = interp.pc();
@@ -563,8 +548,8 @@ impl EdgeCovInspector {
                     && let Ok(offset) = usize::try_from(offset)
                     && (1..bound).contains(&offset)
                 {
-                    self.constructors
-                        .insert(code_hash, (offset, metadata_free_hash(&code[..offset])));
+                    let code = interp.active_bytecode().original_byte_slice();
+                    self.constructors.insert(code_hash, (offset, keccak256(&code[..offset])));
                 }
             }
             _ => {}
@@ -705,112 +690,19 @@ impl CmpSiteKey {
 /// The `solc` key and the header of its 3-byte version value, which end solc's CBOR metadata.
 const SOLC_VERSION_KEY: [u8; 6] = [0x64, b's', b'o', b'l', b'c', 0x43];
 
-/// Runtime code keys by code hash, shared by all inspectors because keying hashes the code.
-static RUNTIME_KEYS: LazyLock<RwLock<B256HashMap<B256>>> = LazyLock::new(Default::default);
-
-/// Number of [`RUNTIME_KEYS`] entries at which it is cleared.
-const MAX_RUNTIME_KEYS: usize = 1 << 16;
-
-/// Returns the key of runtime code with hash `code_hash`, see [`metadata_free_hash`].
-fn runtime_key(code_hash: B256, code: &[u8]) -> B256 {
-    let cached =
-        RUNTIME_KEYS.read().unwrap_or_else(PoisonError::into_inner).get(&code_hash).copied();
-    cached.unwrap_or_else(|| {
-        let key = metadata_free_hash(code);
-        let mut keys = RUNTIME_KEYS.write().unwrap_or_else(PoisonError::into_inner);
-        if keys.len() >= MAX_RUNTIME_KEYS {
-            keys.clear();
-        }
-        keys.insert(code_hash, key);
-        key
-    })
-}
-
-/// Returns the offset below which a constructor with `initcode` is keyed before it copies from
-/// it, and its key: the end of its last solc metadata, which precedes the arguments, else its
-/// length.
-fn initial_constructor(initcode_hash: B256, initcode: &[u8]) -> (usize, B256) {
-    zero_solc_metadata(initcode)
-        .map_or((initcode.len(), initcode_hash), |(code, end)| (end, keccak256(&code[..end])))
-}
-
-/// Returns the hash of `code` with its solc metadata zeroed.
-fn metadata_free_hash(code: &[u8]) -> B256 {
-    zero_solc_metadata(code).map_or_else(|| keccak256(code), |(code, _)| keccak256(code))
-}
-
-/// Returns `code` with each solc metadata in it that cannot execute zeroed, and the end of the
-/// last one, if it has any.
-fn zero_solc_metadata(code: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let metadata = code
+/// Returns the end of the last solc CBOR metadata in `initcode`, which precedes the constructor
+/// arguments: a map that ends with the `solc` version, followed by its length as two big-endian
+/// bytes.
+fn solc_metadata_end(initcode: &[u8]) -> Option<usize> {
+    initcode
         .windows(SOLC_VERSION_KEY.len())
-        .enumerate()
-        .filter(|(_, window)| *window == SOLC_VERSION_KEY)
-        .filter_map(|(key, _)| {
-            // The metadata ends with the 3-byte version and its 2-byte length.
+        .rposition(|window| window == SOLC_VERSION_KEY)
+        .and_then(|key| {
             let end = key + SOLC_VERSION_KEY.len() + 5;
-            Some(solc_metadata_start(code.get(..end)?)?..end)
+            let &[high, low] = initcode.get(end - 2..end)? else { return None };
+            let start = (end - 2).checked_sub(usize::from(u16::from_be_bytes([high, low])))?;
+            (start < key && (0xa1..=0xb7).contains(&initcode[start])).then_some(end)
         })
-        .collect::<Vec<_>>();
-    if metadata.is_empty() {
-        return None;
-    }
-    let executable = executable_bytes(code, &metadata);
-    let mut zeroed = None;
-    for range in metadata.into_iter().filter(|range| !executable[range.clone()].contains(&true)) {
-        let (code, last) = zeroed.get_or_insert_with(|| (code.to_vec(), 0));
-        code[range.clone()].fill(0);
-        *last = range.end;
-    }
-    zeroed
-}
-
-/// Returns which bytes of `code` can execute, opcodes and their immediates: the instructions
-/// reached from its start or from a `JUMPDEST` without passing an instruction that halts or
-/// jumps. A `JUMPDEST` in `metadata` with no executable byte before it in that metadata is not
-/// counted, because solc never jumps into its metadata, but a hash in it often holds one.
-fn executable_bytes(code: &[u8], metadata: &[Range<usize>]) -> Vec<bool> {
-    let mut executable = vec![false; code.len()];
-    let (mut pc, mut falls_through) = (0, true);
-    while let Some(&op) = code.get(pc) {
-        let next = if (opcode::PUSH1..=opcode::PUSH32).contains(&op) {
-            (pc + usize::from(op - opcode::PUSH1) + 2).min(code.len())
-        } else {
-            pc + 1
-        };
-        let reached = falls_through
-            || op == opcode::JUMPDEST
-                && !metadata.iter().any(|range| {
-                    range.contains(&pc) && !executable[range.start..pc].contains(&true)
-                });
-        if reached {
-            executable[pc..next].fill(true);
-        }
-        falls_through = reached
-            && !matches!(
-                op,
-                opcode::STOP
-                    | opcode::JUMP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT
-            );
-        pc = next;
-    }
-    executable
-}
-
-/// Returns the start of the CBOR metadata that solc appends to `code`, if `code` ends with it: a
-/// map that ends with the `solc` version, followed by its length as two big-endian bytes.
-fn solc_metadata_start(code: &[u8]) -> Option<usize> {
-    let &[.., high, low] = code else { return None };
-    let start = code.len().checked_sub(2 + usize::from(u16::from_be_bytes([high, low])))?;
-    let metadata = &code[start..code.len() - 2];
-    let version_key = metadata.len().checked_sub(SOLC_VERSION_KEY.len() + 3)?;
-    ((0xa1..=0xb7).contains(&metadata[0])
-        && metadata[version_key..metadata.len() - 3] == SOLC_VERSION_KEY)
-        .then_some(start)
 }
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -1269,76 +1161,6 @@ mod tests {
         edge_coverage_suite::<foundry_evm_core::evm::MonadEvmNetwork>();
     }
 
-    /// solc metadata with only the `solc` version, `version`.
-    const fn solc_metadata(version: u8) -> [u8; 12] {
-        [0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0, 8, version, 0, 10]
-    }
-
-    #[test]
-    fn runtime_code_is_keyed_without_its_solc_metadata() {
-        let config = EdgeCovConfig::new(EdgeCovKind::CollisionFree, true);
-        // Code that embeds another contract's metadata, then ends with its own.
-        let hits = |embedded, own| {
-            let code = [BRANCH, &solc_metadata(embedded), &solc_metadata(own)].concat();
-            let (_, inspector) = inspect::<EthEvmNetwork, _>(
-                TARGET,
-                &code,
-                U256::ONE,
-                EdgeCovInspector::with_config(config),
-            );
-            inspector.dense_hits()
-        };
-        let code_hash = keccak256([BRANCH, &[0; 24]].concat());
-        let edge = EdgeKey::new(code_hash, 1, 8, U256::from(10), true);
-        assert_eq!(hits(24, 24), [EdgeCovHit { edge, count: 1 }]);
-        assert_eq!(hits(30, 31), hits(24, 24));
-    }
-
-    #[test]
-    fn pushed_constant_resembling_solc_metadata_is_hashed_as_code() {
-        let config = EdgeCovConfig::new(EdgeCovKind::CollisionFree, true);
-        // `BRANCH` up to its jump destination, then `PUSH12` of the metadata and `STOP`.
-        let code = |version| [&BRANCH[..11], &[0x6b], &solc_metadata(version), &[0x00]].concat();
-        for version in [24, 25] {
-            let (_, inspector) = inspect::<EthEvmNetwork, _>(
-                TARGET,
-                &code(version),
-                U256::ONE,
-                EdgeCovInspector::with_config(config),
-            );
-            let edge = EdgeKey::new(keccak256(code(version)), 1, 8, U256::from(10), true);
-            assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
-        }
-    }
-
-    #[test]
-    fn constructor_reverting_before_copying_is_keyed_without_its_arguments() {
-        // Jumps from pc 4 to 6, then reverts.
-        const CONSTRUCTOR: [u8; 11] =
-            [0x60, 0x01, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd];
-        // Deploys `CONSTRUCTOR` and its solc metadata at 9..32 with the input as its argument.
-        let factory = [
-            &[0x76][..],
-            &CONSTRUCTOR,
-            &solc_metadata(24),
-            &[0x60, 0x00, 0x52],                         // MSTORE at 0.
-            &[0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x37], // CALLDATACOPY the input to 32..64.
-            &[0x60, 0x37, 0x60, 0x09, 0x60, 0x00, 0xf0], // CREATE from 9..64.
-            &[0x00],
-        ]
-        .concat();
-        let config = EdgeCovConfig::new(EdgeCovKind::CollisionFree, true);
-        let code_hash = keccak256([&CONSTRUCTOR[..], &[0; 12]].concat());
-        let edge = EdgeKey::new(code_hash, 2, 4, U256::from(6), true);
-        for input in [1, 2] {
-            let inspector = EdgeCovInspector::with_config(config);
-            let (status, inspector) =
-                inspect::<EthEvmNetwork, _>(TARGET, &factory, U256::from(input), inspector);
-            assert!(status);
-            assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
-        }
-    }
-
     #[test]
     fn sub_is_logged_only_when_next_jumpi_branches_on_its_nonzero_result() {
         let mut inspector = EdgeCovInspector::with_cmp_log();
@@ -1362,5 +1184,37 @@ mod tests {
         inspector.store_sub_branch(result, address);
         inspector.store_sub_branch(result, address);
         assert_eq!(inspector.get_cmp_log(), [sub]);
+    }
+
+    const fn solc_metadata(version: u8) -> [u8; 12] {
+        [0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0, 8, version, 0, 10]
+    }
+
+    #[test]
+    fn constructor_reverting_before_copying_is_keyed_without_its_arguments() {
+        // Jumps from pc 4 to 6, then reverts.
+        const CONSTRUCTOR: [u8; 11] =
+            [0x60, 0x01, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x60, 0x00, 0x80, 0xfd];
+        // Deploys `CONSTRUCTOR` and its solc metadata at 9..32 with the input as its argument.
+        let factory = [
+            &[0x76][..],
+            &CONSTRUCTOR,
+            &solc_metadata(24),
+            &[0x60, 0x00, 0x52],                         // MSTORE at 0.
+            &[0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x37], // CALLDATACOPY the input to 32..64.
+            &[0x60, 0x37, 0x60, 0x09, 0x60, 0x00, 0xf0], // CREATE from 9..64.
+            &[0x00],
+        ]
+        .concat();
+        let config = EdgeCovConfig::new(EdgeCovKind::CollisionFree, true);
+        let code_hash = keccak256([&CONSTRUCTOR[..], &solc_metadata(24)].concat());
+        let edge = EdgeKey::new(code_hash, 2, 4, U256::from(6), true);
+        for input in [1, 2] {
+            let inspector = EdgeCovInspector::with_config(config);
+            let (status, inspector) =
+                inspect::<EthEvmNetwork, _>(TARGET, &factory, U256::from(input), inspector);
+            assert!(status);
+            assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
+        }
     }
 }
