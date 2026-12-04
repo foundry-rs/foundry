@@ -2138,6 +2138,34 @@ fn can_compile_dapp_detect_changes_in_file_remapped_imports() {
         cache.files[Path::new("lib/dep/Lib.sol")].imports,
         BTreeSet::from([PathBuf::from("src/Math.sol")])
     );
+
+    // A change to a remapped import that only exists in memory recompiles its importers.
+    project.paths_mut().remappings.push(Remapping::from_str("mem/=lib/mem/").unwrap());
+    project
+        .add_source(
+            "UsesMem",
+            "pragma solidity ^0.8.10; import 'mem/Value.sol'; contract UsesMem { function value() external pure returns (uint256) { return VALUE; } }",
+        )
+        .unwrap();
+    let in_memory = project.root().join("lib/mem/Value.sol");
+    let compile = |value: u32| {
+        let mut sources = project.paths().read_input_files().unwrap();
+        sources.insert(
+            in_memory.clone(),
+            Source::new(format!("pragma solidity ^0.8.10; uint256 constant VALUE = {value};")),
+        );
+        let output =
+            ProjectCompiler::with_sources(project.project(), sources).unwrap().compile().unwrap();
+        output.assert_success();
+        output
+    };
+    let before = compile(1);
+    let after = compile(2);
+    assert!(after.compiled_artifacts().find_first("UsesMem").is_some());
+    assert_ne!(
+        before.find_first("UsesMem").unwrap().get_deployed_bytecode_bytes().unwrap(),
+        after.find_first("UsesMem").unwrap().get_deployed_bytecode_bytes().unwrap()
+    );
 }
 
 #[test]

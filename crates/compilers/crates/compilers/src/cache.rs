@@ -1093,11 +1093,39 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             sources.insert(file.clone(), source);
         }
 
-        // Build a temporary graph for walking imports. We need this because `self.edges`
-        // only contains graph data for in-scope sources but we are operating on cache entries.
-        if let Ok(graph) = Graph::<C::Parser>::resolve_sources(&self.project.paths, sources) {
-            let (sources, edges) = graph.into_sources();
-
+        // `self.edges` only contains graph data for in-scope sources, but we are operating on
+        // cache entries. If every cache entry is in scope, as in a full build, walk imports in
+        // `self.edges` and do not parse the sources again. Otherwise build a temporary graph.
+        let in_scope = sources.keys().all(|file| self.edges.contains(file));
+        let graph = if in_scope {
+            let edges = mem::take(&mut self.edges);
+            // Cache entries can import files that have no cache entry.
+            let mut pending = sources.keys().map(|file| edges.node_id(file)).collect::<Vec<_>>();
+            let mut visited = pending.iter().copied().collect::<HashSet<_>>();
+            while let Some(id) = pending.pop() {
+                for &import in edges.imported_nodes(id) {
+                    if visited.insert(import) {
+                        pending.push(import);
+                        let file = edges.node_path(import);
+                        if !sources.contains_key(file) {
+                            if let Ok(source) = Source::read(file) {
+                                sources.insert(file.to_path_buf(), source);
+                            } else {
+                                // A file that only exists in memory, as with
+                                // `ProjectCompiler::with_sources`, has no cache entry. Mark it
+                                // dirty so that its importers compile again.
+                                self.dirty_sources.insert(file.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((sources, edges))
+        } else {
+            Graph::<C::Parser>::resolve_sources(&self.project.paths, sources)
+                .map(Graph::into_sources)
+        };
+        if let Ok((sources, edges)) = graph {
             // Calculate content hashes for later comparison.
             self.fill_hashes(&sources, edges.parser());
 
@@ -1174,6 +1202,10 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 for file in &self.dirty_sources.clone() {
                     populate_dirty_files(file, &mut self.dirty_sources, &edges);
                 }
+            }
+
+            if in_scope {
+                self.edges = edges;
             }
         } else {
             // Purge all sources on graph resolution error.

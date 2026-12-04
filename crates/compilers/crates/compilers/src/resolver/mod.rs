@@ -214,6 +214,11 @@ impl<P: SourceParser> GraphEdges<P> {
         }
     }
 
+    /// Returns true if the given file is a node of the graph.
+    pub fn contains(&self, file: &Path) -> bool {
+        self.indices.contains_key(file)
+    }
+
     /// Returns the id of the given file
     pub fn node_id(&self, file: &Path) -> usize {
         self.indices[file]
