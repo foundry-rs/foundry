@@ -5,7 +5,7 @@ use clap::Parser;
 use eyre::Result;
 use foundry_common::{
     FoundryTransactionBuilder,
-    tempo::{TempoSponsor, resolve_tempo_sponsor_signer},
+    tempo::{TempoSignerRole, TempoSponsor, resolve_tempo_signer},
 };
 use foundry_evm::hardfork::TempoHardfork;
 use std::{num::NonZeroU64, path::PathBuf, str::FromStr, sync::Arc};
@@ -13,6 +13,8 @@ use std::{num::NonZeroU64, path::PathBuf, str::FromStr, sync::Arc};
 use crate::utils::{now, parse_fee_token_address, parse_uint};
 
 mod configurable_account;
+pub use configurable_account::ConfigurableAccountOpts;
+
 mod session;
 pub use session::TEMPO_SESSION_ID_ENV;
 
@@ -126,6 +128,11 @@ pub struct TempoOpts {
     /// the fully-sponsored transaction, which is then submitted via the regular RPC.
     /// No local sponsor key is required.
     ///
+    /// The service picks the fee token it pays with. When that is not the token the gas was
+    /// estimated for, the transaction is estimated for the service's token and signed again.
+    /// Sponsor services only sign transactions that expire within an hour, so without
+    /// `--tempo.valid-before` or `--tempo.expires` the transaction is valid for five minutes.
+    ///
     /// This option is supported by `cast send` and `cast erc20`. Forge commands currently support
     /// local sponsorship through `--tempo.sponsor` and `--tempo.sponsor-signer` instead.
     ///
@@ -142,7 +149,9 @@ pub struct TempoOpts {
     /// Print the sponsor signature hash and exit.
     ///
     /// Computes the `fee_payer_signature_hash` for the transaction so that a sponsor
-    /// knows what hash to sign. The transaction is not sent.
+    /// knows what hash to sign. The transaction is not sent. An estimated gas limit depends on
+    /// the fee token of `--tempo.sponsor`, so pass the same sponsor when sending, or pin
+    /// `--gas-limit`.
     #[arg(
         long = "tempo.print-sponsor-hash",
         conflicts_with_all = &["sponsor_signer", "sponsor_sig", "sponsor_url"]
@@ -169,51 +178,22 @@ pub struct TempoOpts {
     #[arg(long = "tempo.expiring-nonce", requires = "valid_before", conflicts_with = "expires")]
     pub expiring_nonce: bool,
 
-    /// Upper bound timestamp for Tempo expiring nonce transactions.
+    /// Upper bound timestamp for Tempo transactions.
     ///
-    /// The transaction is only valid before this unix timestamp.
-    /// Requires `--tempo.expiring-nonce`.
+    /// The transaction is only valid before this unix timestamp. Required by
+    /// `--tempo.expiring-nonce`, where it must fall within the expiry window of the active
+    /// hardfork. Defaults to five minutes from now with `--sponsor-url`.
     #[arg(long = "tempo.valid-before", conflicts_with = "expires")]
     pub valid_before: Option<u64>,
 
-    /// Lower bound timestamp for Tempo expiring nonce transactions.
+    /// Lower bound timestamp for Tempo transactions.
     ///
     /// The transaction is only valid after this unix timestamp.
-    /// Requires `--tempo.expiring-nonce`.
     #[arg(long = "tempo.valid-after")]
     pub valid_after: Option<u64>,
 
-    /// Send as this Tempo configurable account (T14), failing unless it is one.
-    ///
-    /// Not needed for a sender named with `--from` or `--sender`: a configurable account sender
-    /// is detected from the chain, and the local owner keys (the wallet options, `--tempo.owner`,
-    /// and owner keys in the Tempo Accounts store) sign its `0x05` signature, as many as reach the
-    /// threshold.
-    #[arg(
-        long = "tempo.configurable-account",
-        id = "tempo_configurable_account",
-        value_name = "ADDRESS"
-    )]
-    pub configurable_account: Option<Address>,
-
-    /// The configuration of the configurable account sender, or of
-    /// `--tempo.configurable-access-key`, instead of rebuilding it from the chain.
-    ///
-    /// JSON, inline or in a file, with `salt`, `version`, `threshold` and `owners` (each an
-    /// `owner` and a `weight`), as `cast wallet owners --json` prints it. It is checked against
-    /// the account's configuration commitment. An account that has not sent its first transaction
-    /// yet has none onchain, so it needs this unless it is the 1-of-1 account of a local key.
-    #[arg(long = "tempo.config", id = "tempo_config", value_name = "CONFIG")]
-    pub configurable_account_config: Option<String>,
-
-    /// An owner key of the configurable account sender, or of `--tempo.configurable-access-key`,
-    /// in addition to the wallet options.
-    ///
-    /// Repeat for several owners. Takes the forms of `--tempo.sponsor-signer`: `env://VAR`,
-    /// `keystore://PATH`, `account://NAME`, `ledger://`, `trezor://`, `aws://`, `gcp://`,
-    /// `turnkey://`, or `private-key://KEY`.
-    #[arg(long = "tempo.owner", id = "tempo_owner", value_name = "SIGNER")]
-    pub owners: Vec<String>,
+    #[command(flatten)]
+    pub configurable: ConfigurableAccountOpts,
 
     /// Sign with this Tempo configurable account as an access key of the sender `--from` (T14,
     /// TIP-1111).
@@ -228,14 +208,6 @@ pub struct TempoOpts {
         conflicts_with_all = ["tempo_configurable_account", "tempo_eoa", "key_id"]
     )]
     pub configurable_access_key: Option<Address>,
-
-    /// Send from the key itself instead of the Tempo configurable account linked to its keystore.
-    ///
-    /// On a Tempo chain where T14 is active, a keystore that `cast wallet new` created for a
-    /// configurable account sends from that account unless `--from`, `--sender` or this flag
-    /// names the key.
-    #[arg(long, id = "tempo_eoa", conflicts_with = "tempo_configurable_account")]
-    pub eoa: bool,
 }
 
 impl TempoOpts {
@@ -275,6 +247,18 @@ impl TempoOpts {
         Some(ts)
     }
 
+    /// Defaults `valid_before` to five minutes from now for a `--sponsor-url` transaction without
+    /// an expiry, since sponsor services only sign transactions that expire within an hour.
+    /// Returns the timestamp it set.
+    pub fn default_sponsor_url_valid_before(&mut self) -> Option<u64> {
+        if self.sponsor_url.is_none() || self.valid_before.is_some() || self.expires.is_some() {
+            return None;
+        }
+        let ts = now().as_secs() + SPONSOR_URL_VALIDITY_SECS;
+        self.valid_before = Some(ts);
+        Some(ts)
+    }
+
     /// Returns `true` if a sponsor signature should be attached before submission.
     pub const fn has_sponsor_submission(&self) -> bool {
         self.sponsor.is_some() || self.sponsor_signer.is_some() || self.sponsor_sig.is_some()
@@ -293,7 +277,7 @@ impl TempoOpts {
         };
 
         let signer = if let Some(spec) = &self.sponsor_signer {
-            Some(Arc::new(Box::pin(resolve_tempo_sponsor_signer(spec)).await?))
+            Some(Arc::new(Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Sponsor)).await?))
         } else {
             None
         };
@@ -367,7 +351,7 @@ impl TempoOpts {
         // gas estimation so that `--tempo.print-sponsor-hash` and
         // `--tempo.sponsor-signature` produce identical gas estimates. Callers
         // should call `set_fee_payer_signature` on the built tx request, and
-        // mark only the estimation request with `mark_sponsored_gas_estimation`.
+        // estimate only with `estimate_sponsored_gas`.
         if self.is_sponsored() && tx.nonce_key().is_none() {
             tx.set_nonce_key(U256::ZERO);
         }
@@ -377,6 +361,9 @@ impl TempoOpts {
 fn parse_signature(s: &str) -> Result<Signature, String> {
     Signature::from_str(s).map_err(|e| format!("invalid signature: {e}"))
 }
+
+/// How long a `--sponsor-url` transaction without an expiry stays valid.
+const SPONSOR_URL_VALIDITY_SECS: u64 = 5 * 60;
 
 /// Largest TIP-1009 validity window accepted by any hardfork. The window was 30 seconds before
 /// T11; the node enforces the limit of its active hardfork.

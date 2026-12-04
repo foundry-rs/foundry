@@ -302,7 +302,12 @@ mod tests {
             warp: None,
             roll: None,
             sender: VICTIM,
-            call_details: CallDetails { target: REENTRANT, calldata: Bytes::new(), value: None },
+            call_details: CallDetails {
+                target: REENTRANT,
+                calldata: Bytes::new(),
+                value: None,
+                gas_price: None,
+            },
         };
         let mut generator = RandomCallGenerator::new(
             Address::with_last_byte(0x7E),

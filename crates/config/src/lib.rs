@@ -2101,6 +2101,7 @@ impl Config {
     pub const FILE_NAME: &'static str = "foundry.toml";
 
     const DEFAULT_SRC: &'static str = "src";
+    const DEFAULT_TEST: &'static str = "test";
 
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";
@@ -2264,6 +2265,7 @@ impl Config {
         allowed.invariant.max_block_delay = self.invariant.max_block_delay;
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
+        allowed.invariant.max_gas_price = self.invariant.max_gas_price;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;
@@ -2395,28 +2397,9 @@ impl Config {
 
         let root = self.root.as_path();
         let profile = Self::selected_profile();
-        let mut figment = Figment::default()
+        let figment = Figment::default()
             .merge(DappHardhatDirProvider { root, detect_src: self.uses_default_src() });
-
-        // merge global foundry.toml file
-        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
-            figment = Self::merge_toml_provider(
-                figment,
-                TomlFileProvider::new(None, global_toml),
-                profile.clone(),
-                !providers.is_dependency(),
-            );
-        }
-        // merge local foundry.toml file
-        figment = Self::merge_toml_provider(
-            figment,
-            TomlFileProvider::new(
-                (!providers.is_dependency()).then_some("FOUNDRY_CONFIG"),
-                root.join(Self::FILE_NAME),
-            ),
-            profile.clone(),
-            !providers.is_dependency(),
-        );
+        let mut figment = self.merge_toml_files(figment, &profile, !providers.is_dependency());
 
         // merge environment variables
         if !providers.is_dependency() {
@@ -4303,6 +4286,49 @@ impl Config {
         }
     }
 
+    /// Returns whether config overrides can exclude tests from the default suite.
+    pub fn has_test_selection_override(&self) -> bool {
+        if !self.skip.is_empty()
+            && ["FOUNDRY_SKIP", "DAPP_TEST_SKIP", "DAPP_SKIP"]
+                .iter()
+                .any(|key| Env::var(key).is_some_and(|value| !value.is_empty()))
+        {
+            return true;
+        }
+        if self.profile == Self::DEFAULT_PROFILE
+            && ["FOUNDRY_TEST", "DAPP_TEST_TEST", "DAPP_TEST"]
+                .iter()
+                .all(|key| Env::var(key).is_none())
+        {
+            return false;
+        }
+
+        let defaults = self.merge_toml_files(Figment::new(), &Self::DEFAULT_PROFILE, true);
+        if self.profile != Self::DEFAULT_PROFILE && !self.skip.is_empty() {
+            let default_skip =
+                defaults.extract_inner::<Vec<GlobMatcher>>("skip").unwrap_or_default();
+            if self.skip.iter().any(|pattern| !default_skip.contains(pattern)) {
+                return true;
+            }
+        }
+        let default_test =
+            defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
+        let default_test = canonic(self.root.join(default_test));
+        let test = canonic(self.root.join(&self.test));
+        !default_test.starts_with(test)
+    }
+
+    fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
+        let merge = |figment, env, path| {
+            let provider = TomlFileProvider::new(env, path, profile.clone());
+            Self::merge_toml_provider(figment, provider, profile.clone(), use_env)
+        };
+        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
+            figment = merge(figment, None, global_toml);
+        }
+        merge(figment, use_env.then_some("FOUNDRY_CONFIG"), self.get_config_path())
+    }
+
     /// Merges `toml_provider` for `profile` into `figment`.
     ///
     /// If `solc_env` is set, `FOUNDRY_SOLC_VERSION` and `DAPP_SOLC_VERSION` override its `solc`.
@@ -4598,7 +4624,7 @@ impl Default for Config {
             root: root_default(),
             extends: None,
             src: Self::DEFAULT_SRC.into(),
-            test: "test".into(),
+            test: Self::DEFAULT_TEST.into(),
             script: "script".into(),
             out: "out".into(),
             libs: vec!["lib".into()],
