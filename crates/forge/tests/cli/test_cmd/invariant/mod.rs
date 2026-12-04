@@ -4173,3 +4173,79 @@ corpus entry [..] failed during replay: invariant `invariant_never_low_gas` brok
 ...
 "#]]);
 }
+
+// With `max_gas_price`, each handler call reads its own fuzzed `tx.gasprice`, the failure shows and
+// replays it, and invariant checks keep reading the configured price.
+#[forgetest_init]
+fn invariant_max_gas_price(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+
+    function poke() external {
+        seen = tx.gasprice;
+    }
+}
+
+contract GasPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 0, "fuzzed gas price leaked");
+    }
+
+    function invariant_handler_price_is_low() public view {
+        require(probe.seen() <= 100 gwei, "high gas price");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "invariant_handler_price_is_low"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: high gas price]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x[..] gasprice=[..] calldata=poke() args=[]
+...
+"#]]);
+
+    // Without fuzzed prices a new campaign cannot break the invariant, so only the persisted
+    // failure, replayed at its recorded price, still does.
+    prj.update_config(|config| config.invariant.max_gas_price = None);
+    cmd.assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: high gas price]
+...
+"#]]);
+    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
+    cmd.assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_handler_price_is_low() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+}

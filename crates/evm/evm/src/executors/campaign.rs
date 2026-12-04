@@ -228,6 +228,12 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
         tx.call_details.calldata.clone(),
         value,
     );
+    // Executions are fee-less, so the call reads its fuzzed gas price through the cheatcode
+    // override, which is restored for the invariant checks and later calls.
+    let restored_gas_price = tx.call_details.gas_price.and_then(|price| {
+        let cheats = executor.inspector_mut().cheatcodes.as_mut()?;
+        Some(cheats.gas_price.replace(price.into()))
+    });
     // The network rejects a transaction whose gas limit is below its intrinsic gas or, from
     // Prague, the EIP-7623 calldata floor. Large fuzzed arrays or network-specific charges reach
     // them under a low `call_gas_limit` or project `gas_limit`, and the error would abort the
@@ -250,6 +256,17 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
         tx_request.set_gas_limit(required);
         evm_env.block.gas_limit = evm_env.block.gas_limit.max(U256::from(required));
         result = executor.call_with_env(evm_env, tx_request.clone());
+    }
+    if let Some(gas_price) = restored_gas_price {
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut() {
+            cheats.gas_price = gas_price;
+        }
+        // A committed call persists the cheatcode state it ran with.
+        if let Ok(result) = &mut result
+            && let Some(cheats) = result.cheatcodes.as_mut()
+        {
+            cheats.gas_price = gas_price;
+        }
     }
     result.map_err(|error| eyre!("Could not make raw evm call: {error}"))
 }

@@ -82,6 +82,7 @@ enum Continuation {
     Initial { fresh_weight: u32 },
 }
 
+#[expect(clippy::large_enum_variant)]
 enum InitialSequence {
     Single(BasicTxDetails),
     Multiple(Vec<BasicTxDetails>),
@@ -806,6 +807,7 @@ mod tests {
                 target: Address::with_last_byte(10),
                 calldata: Bytes::from(vec![sender]),
                 value: Some(U256::from(sender)),
+                gas_price: None,
             },
         }
     }
