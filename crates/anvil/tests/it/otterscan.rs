@@ -652,7 +652,9 @@ async fn ots_search_transactions_start_at_state_history() {
     assert_eq!(result.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [hash]);
     assert!(result.last_page);
 
-    assert_eq!(api.ots_get_contract_creator(Address::random()).await.unwrap(), None);
+    // A block without a parent state may have created the address, so the scan cannot answer.
+    let err = api.ots_get_contract_creator(Address::random()).await.unwrap_err();
+    assert_eq!(err.to_string(), "historical state needed to replay block 1 is not available");
 }
 
 #[tokio::test(flavor = "multi_thread")]

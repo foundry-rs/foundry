@@ -356,13 +356,8 @@ impl EthApi<FoundryNetwork> {
 
         // loop in reverse, since we want the latest deploy to the address
         for n in (from..=to).rev() {
-            let traces = match self.backend.mined_parity_trace_block(n) {
-                Ok(traces) => traces,
-                // Blocks without a parent state cannot be traced, so the history ends here.
-                Err(BlockchainError::HistoricalStateUnavailable(_)) => break,
-                Err(err) => return Err(err),
-            };
-            if let Some(traces) = traces {
+            // A block without a parent state may have created the address, so return its error.
+            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
                 for trace in traces.into_iter().rev() {
                     match (trace.trace.action, trace.trace.result) {
                         (
