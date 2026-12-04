@@ -2480,6 +2480,16 @@ impl SymbolicExecutor {
             lastFrameGasCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.lastFrameGas not modeled"))
             }
+            // Warmth decides whether a read draws an arbitrary value, and with it whether a copy
+            // read writes its source, but the world does not track it.
+            accessListCall::SELECTOR
+            | warmSlotCall::SELECTOR
+            | coolCall::SELECTOR
+            | coolSlotCall::SELECTOR
+                if state.world.has_arbitrary_storage_copies() =>
+            {
+                Err(SymbolicError::Unsupported("symbolic warmth of copied arbitrary storage"))
+            }
             snapshotGasLastCall_0Call::SELECTOR | snapshotGasLastCall_1Call::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.snapshotGasLastCall not modeled"))
             }
