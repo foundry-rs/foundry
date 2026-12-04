@@ -593,10 +593,10 @@ solar-lsp = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 
 ## foundry-core
-foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "05015ec6945266d1c86810fb210572be2705bd0b" }
-foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "05015ec6945266d1c86810fb210572be2705bd0b" }
-foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "05015ec6945266d1c86810fb210572be2705bd0b" }
-foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "05015ec6945266d1c86810fb210572be2705bd0b" }
+foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "0987ae837af5c4469345186f9a9d8d2b0e0c3e6b" }
+foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "0987ae837af5c4469345186f9a9d8d2b0e0c3e6b" }
+foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "0987ae837af5c4469345186f9a9d8d2b0e0c3e6b" }
+foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "0987ae837af5c4469345186f9a9d8d2b0e0c3e6b" }
 
 ## alloy-core
 alloy-dyn-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
