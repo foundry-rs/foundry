@@ -452,10 +452,10 @@ impl<N: Network> BlockchainStorage<N> {
     pub fn remove_block_transactions(&mut self, block_hash: B256) {
         self.block_access_lists.remove(&block_hash);
         if let Some(block) = self.blocks.get_mut(&block_hash) {
-            for tx in &block.body.transactions {
+            // Take the vector to also free its allocation.
+            for tx in std::mem::take(&mut block.body.transactions) {
                 self.transactions.remove(&tx.hash());
             }
-            block.body.transactions.clear();
         }
     }
 
