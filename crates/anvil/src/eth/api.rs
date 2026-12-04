@@ -2894,7 +2894,7 @@ impl EthApi<FoundryNetwork> {
             && let Some(fork) = self.get_fork()
             && fork.predates_fork(number)
         {
-            return Ok(fork.get_account(address, number).await?);
+            return Ok(fork.get_account(address, number.into()).await?);
         }
 
         self.backend.get_account_at_block(address, Some(block_request)).await
