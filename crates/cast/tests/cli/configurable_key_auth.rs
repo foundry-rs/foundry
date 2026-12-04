@@ -872,7 +872,7 @@ async fn tempo_t14_wallet_session_create_for_linked_configurable_account(prj: _,
         .await
         .unwrap();
 
-    let mut create = |root: Address, json: &[&str]| {
+    let create = |cmd: &mut TestCommand, root: Address, json: &[&str]| {
         cmd.cast_fuse().env("HOME", home);
         cmd.env("TEMPO_HOME", &tempo_home);
         cmd.args(json)
@@ -884,10 +884,10 @@ async fn tempo_t14_wallet_session_create_for_linked_configurable_account(prj: _,
         cmd.assert()
     };
     let other = Address::repeat_byte(0x73);
-    create(other, &[])
+    create(&mut cmd, other, &[])
         .failure()
         .stderr_eq(format!("Error: resolved signer {owner} does not match --root {other}\n"));
-    let created = create(account, &["--json"]).success().get_output().stdout_lossy();
+    let created = create(&mut cmd, account, &["--json"]).success().get_output().stdout_lossy();
     let created = parse_json::<serde_json::Value>(created.trim()).unwrap();
     assert_eq!(created["root_account"], account.to_string());
     let session_id = created["session_id"].as_str().unwrap();
@@ -934,6 +934,18 @@ async fn tempo_t14_wallet_session_create_for_linked_configurable_account(prj: _,
         .stderr_eq(format!(
             "Revoked Tempo session {session_id} locally; key was already revoked on-chain\n"
         ));
+
+    // Once the account needs another owner, the linked owner cannot root a session alone.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["wallet", "owners", "add", &account.to_string(), &other.to_string()])
+        .args(["--threshold", "2", "--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+        .args(keystore)
+        .assert_success();
+    create(&mut cmd, account, &[]).failure().stderr_eq(format!(
+        "Error: the owner key linked to the keystore could not authorize a session for the \
+         configurable account {account} on its own\n\nContext:\n- the approvals reach weight 1, \
+         but {account} requires 2\n"
+    ));
 }
 
 /// A keystore linked to a configurable account still roots sessions in its own key: the session
