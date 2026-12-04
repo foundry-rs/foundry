@@ -485,9 +485,13 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_setNonce`
     pub async fn anvil_set_nonce(&self, address: Address, nonce: U256) -> Result<()> {
         node_info!("anvil_setNonce");
+        let _mining = self.backend.lock_mining().await;
         self.backend.set_nonce(address, nonce).await?;
+        // Drop the Base EIP-8130 transactions first, so they do not take the transactions that
+        // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
+        self.pool.set_sender_nonce(address, nonce.saturating_to());
         Ok(())
     }
 
