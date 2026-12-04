@@ -85,6 +85,9 @@ jobs:
       # No rust-cache: the restored target of this full workspace build keeps old dependency
       # artifacts, grew to fill the runner disk, and saved little over sccache.
       - run: cargo build --workspace --no-default-features --locked
+      # TEMP: disk use of a build without a restored target.
+      - if: always()
+        run: df -h / && du -sh target ~/.cargo
 
   touch-id-link:
     name: touch-id link (macOS)
