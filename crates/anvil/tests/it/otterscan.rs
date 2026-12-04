@@ -500,6 +500,41 @@ async fn ots_search_transactions_after_same_block_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ots_search_transactions_start_at_state_history() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    // Without historical states, the loaded block cannot be replayed to trace it.
+    let state = api.anvil_dump_state(None).await.unwrap();
+
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
+    let tx = WithOtherFields::new(tx);
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let hash = receipt.transaction_hash;
+
+    // A full page does not visit older blocks.
+    let result = api.ots_search_transactions_before(sender, 0, 1).await.unwrap();
+    assert_eq!(result.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [hash]);
+    assert!(!result.last_page);
+
+    let block = receipt.block_number.unwrap();
+    let result = api.ots_search_transactions_before(sender, block, 1).await.unwrap();
+    assert!(result.txs.is_empty());
+    assert!(result.last_page);
+
+    let result = api.ots_search_transactions_after(sender, 0, 10).await.unwrap();
+    assert_eq!(result.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [hash]);
+    assert!(result.last_page);
+
+    assert_eq!(api.ots_get_contract_creator(Address::random()).await.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ots_get_transaction_by_sender_and_nonce() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();

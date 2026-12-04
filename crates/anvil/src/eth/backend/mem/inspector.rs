@@ -165,11 +165,12 @@ impl AnvilInspector {
 
     /// Resets per-transaction collectors for the next transaction.
     fn reset_transaction(&mut self) {
-        // Reinstall a fresh tracer for the next tx if one traces this one.
-        if self.tracer.is_some() {
-            self.tracer =
-                Some(TracingInspector::new(TracingInspectorConfig::all().set_steps(false)));
+        // Reuse the installed tracer, with its config, for the next tx.
+        if let Some(tracer) = &mut self.tracer {
+            tracer.fuse();
         }
+        // A failed transaction can stop inside a frame.
+        self.tracer_depth = 0;
 
         // Preserve the installed collector: handling console calls can affect execution even
         // when their output is suppressed. Only the captured logs belong to the finished tx.

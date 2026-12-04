@@ -170,19 +170,27 @@ impl EthApi<FoundryNetwork> {
         let mut res: Vec<_> = vec![];
 
         for n in (to..=from).rev() {
-            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
-                let hashes = traces
-                    .into_iter()
-                    .rev()
-                    .filter(|trace| trace.contains_address(address))
-                    .filter_map(|trace| trace.transaction_hash)
-                    .unique();
+            if res.len() >= page_size {
+                break;
+            }
 
-                if res.len() >= page_size {
+            match self.backend.mined_parity_trace_block(n) {
+                Ok(Some(traces)) => {
+                    let hashes = traces
+                        .into_iter()
+                        .rev()
+                        .filter(|trace| trace.contains_address(address))
+                        .filter_map(|trace| trace.transaction_hash)
+                        .unique();
+                    res.extend(hashes);
+                }
+                Ok(None) => {}
+                // Blocks without a parent state cannot be traced, so the history ends here.
+                Err(BlockchainError::HistoricalStateUnavailable(_)) => {
+                    last_page = true;
                     break;
                 }
-
-                res.extend(hashes);
+                Err(err) => return Err(err),
             }
 
             if n == to {
@@ -221,18 +229,23 @@ impl EthApi<FoundryNetwork> {
                 last_page = true;
             }
 
-            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
-                let hashes = traces
-                    .into_iter()
-                    .filter(|trace| trace.contains_address(address))
-                    .filter_map(|trace| trace.transaction_hash)
-                    .unique();
+            if res.len() >= page_size {
+                break;
+            }
 
-                if res.len() >= page_size {
-                    break;
+            match self.backend.mined_parity_trace_block(n) {
+                Ok(Some(traces)) => {
+                    let hashes = traces
+                        .into_iter()
+                        .filter(|trace| trace.contains_address(address))
+                        .filter_map(|trace| trace.transaction_hash)
+                        .unique();
+                    res.extend(hashes);
                 }
-
-                res.extend(hashes);
+                Ok(None) => {}
+                // Blocks without a parent state cannot be traced, so the history starts later.
+                Err(BlockchainError::HistoricalStateUnavailable(_)) => last_page = true,
+                Err(err) => return Err(err),
             }
 
             if n == to {
@@ -287,7 +300,13 @@ impl EthApi<FoundryNetwork> {
 
         // loop in reverse, since we want the latest deploy to the address
         for n in (from..=to).rev() {
-            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
+            let traces = match self.backend.mined_parity_trace_block(n) {
+                Ok(traces) => traces,
+                // Blocks without a parent state cannot be traced, so the history ends here.
+                Err(BlockchainError::HistoricalStateUnavailable(_)) => break,
+                Err(err) => return Err(err),
+            };
+            if let Some(traces) = traces {
                 for trace in traces.into_iter().rev() {
                     match (trace.trace.action, trace.trace.result) {
                         (

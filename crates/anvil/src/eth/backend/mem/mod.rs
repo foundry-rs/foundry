@@ -2560,11 +2560,16 @@ impl<N: Network> Backend<N> {
         &self,
         block: &Block,
     ) -> Result<Vec<LocalizedTransactionTrace>, BlockchainError> {
+        let block_hash = block.header.hash_slow();
         let traces = self.replay_block_with_tracer(
             block,
             TracingInspectorConfig::default_parity(),
             |hash, tracer, _, _, _| {
-                Ok(self.mined_transaction(hash).map(|tx| tx.parity_traces(tracer)))
+                // A reorg can move the transaction to another block during the replay.
+                Ok(self
+                    .mined_transaction(hash)
+                    .filter(|tx| tx.block_hash == block_hash)
+                    .map(|tx| tx.parity_traces(tracer)))
             },
         )?;
         Ok(traces.into_iter().flatten().flatten().collect())
@@ -4364,14 +4369,15 @@ impl<N: Network> Backend<N> {
         // through to the fork when the local replay fails; that would misreport
         // a local data problem as an upstream transaction lookup.
         let full_trace = if mined {
-            let inspector =
-                TracingInspector::new(TracingInspectorConfig::from_parity_config(&trace_types));
+            let inspector = self
+                .build_replay_inspector()
+                .with_tracing_config(TracingInspectorConfig::from_parity_config(&trace_types));
             self.replay_tx_with_inspector(
                 hash,
                 inspector,
                 |executed, cache_db, inspector, _, env| {
                     parity_trace_results(
-                        inspector,
+                        inspector.tracer.expect("the replay inspector traces"),
                         &executed,
                         &trace_types,
                         cache_db,
