@@ -208,7 +208,7 @@ async fn transaction_prefix_replay_does_not_drain_post_block_queues() {
     let to = wallets.next().unwrap().address();
     let receipt = provider
         .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(from).to(to).value(U256::ONE).gas_limit(21_000),
+            TransactionRequest::default().from(from).to(to).value(U256::ONE),
         ))
         .await
         .unwrap()

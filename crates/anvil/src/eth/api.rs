@@ -4024,8 +4024,8 @@ impl EthApi<FoundryNetwork> {
 
         // Prefill gas limit with estimated gas and bubble up estimation errors directly.
         if request.gas_limit().is_none() {
-            let estimated_gas =
-                self.do_estimate_gas_typed(request.clone(), Some(BlockId::pending())).await?;
+            let block_request = self.block_request(Some(BlockId::pending())).await?;
+            let estimated_gas = self.do_estimate_gas_typed(request.clone(), block_request).await?;
             request.set_gas_limit(estimated_gas as u64);
         }
 
@@ -4904,7 +4904,7 @@ impl EthApi<FoundryNetwork> {
                                 request,
                                 *curr_nonce,
                                 fee_defaults,
-                                Some(common_block.header.number().into()),
+                                BlockRequest::Number(common_block.header.number()),
                             )
                             .await?;
 
@@ -5281,9 +5281,8 @@ impl EthApi<FoundryNetwork> {
     async fn do_estimate_gas_typed(
         &self,
         request: FoundryTransactionRequest,
-        block_number: Option<BlockId>,
+        block_request: BlockRequest<FoundryTxEnvelope>,
     ) -> Result<u128> {
-        let block_request = self.block_request(block_number).await?;
         self.backend.prefetch_impersonated_configurable_accounts([request.from()]).await;
         self.on_blocking_task(|this| async move {
             this.backend
@@ -5472,12 +5471,19 @@ impl EthApi<FoundryNetwork> {
         request: FoundryTransactionRequest,
         nonce: u64,
     ) -> Result<FoundryTypedTx> {
-        // Estimate a missing gas limit on the pending block, unless the transaction replaces a
-        // pooled one, which the pending block would execute first.
+        // Estimate a missing gas limit on the next block after the sender's ready transactions
+        // with lower nonces, the only ones guaranteed to execute before it.
         let from = request.from().or(self.accounts()?.first().copied());
-        let replaces_pooled = from.is_some_and(|from| self.pool.contains_sender_nonce(from, nonce));
-        let gas_estimation_block = (!replaces_pooled).then(BlockId::pending);
-        self.build_tx_request_with_fee_defaults(request, nonce, None, gas_estimation_block).await
+        let prefix = self
+            .pool
+            .ready_transactions()
+            .filter(|tx| {
+                from == Some(*tx.pending_transaction.sender())
+                    && tx.pending_transaction.nonce() < nonce
+            })
+            .collect();
+        self.build_tx_request_with_fee_defaults(request, nonce, None, BlockRequest::Pending(prefix))
+            .await
     }
 
     async fn build_tx_request_with_fee_defaults(
@@ -5485,7 +5491,7 @@ impl EthApi<FoundryNetwork> {
         mut request: FoundryTransactionRequest,
         nonce: u64,
         fee_defaults: Option<TransactionFeeDefaults>,
-        gas_estimation_block: Option<BlockId>,
+        gas_estimation_block: BlockRequest<FoundryTxEnvelope>,
     ) -> Result<FoundryTypedTx> {
         let from = request.from().or(self.accounts()?.first().copied());
         if let Some(from) = from {

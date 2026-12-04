@@ -3,7 +3,10 @@
 use crate::utils::http_provider_with_signer;
 use alloy_chains::NamedChain;
 use alloy_consensus::Transaction;
-use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP;
+use alloy_eips::{
+    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP,
+};
 use alloy_genesis::Genesis;
 use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U64, U256, bytes, uint};
@@ -1207,4 +1210,84 @@ async fn test_send_transaction_replacement_estimates_gas_without_replaced_tx() {
 
     let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
     assert!(receipt.status());
+}
+
+// A transaction from another sender that the pool orders after this one is not executed before
+// estimating it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_without_later_ordered_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (low, high) = (accounts.next().unwrap(), accounts.next().unwrap());
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let tx = |from, gas_price| {
+        TransactionRequest::default().with_from(from).with_to(contract).with_gas_price(gas_price)
+    };
+
+    let low = api.send_transaction(WithOtherFields::new(tx(low, INITIAL_BASE_FEE as u128 * 2)));
+    let low = low.await.unwrap();
+    let high = api.send_transaction(WithOtherFields::new(tx(high, INITIAL_BASE_FEE as u128 * 4)));
+    let high = high.await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [high, low] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction is estimated before the post-block transitions of the block it is mined in, such
+// as the EIP-7002 withdrawal request queue drain.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_before_request_queue_drain() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+            .with_no_mining(true),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // A 48-byte validator public key followed by an 8-byte amount.
+    let request = TransactionRequest::default()
+        .with_from(from)
+        .with_to(WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS)
+        .with_input(Bytes::from(vec![1; 56]))
+        .with_value(U256::ONE);
+
+    let first = api.send_transaction(WithOtherFields::new(request.clone())).await.unwrap();
+    let second = api.send_transaction(WithOtherFields::new(request)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [first, second] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction is estimated after the sender's pending transactions with lower nonces, such as
+// the deployment of the contract it calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // Deploys code that sets slot 0 to 1.
+    let deploy = TransactionRequest::default()
+        .with_from(from)
+        .with_nonce(0)
+        .with_deploy_code(bytes!("6006600c60003960066000f3600160005500"));
+    let call = TransactionRequest::default().with_from(from).with_to(from.create(0));
+
+    let deploy = api.send_transaction(WithOtherFields::new(deploy)).await.unwrap();
+    let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [deploy, call] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
 }
