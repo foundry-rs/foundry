@@ -248,6 +248,11 @@ fn wide_product_operands<'a>(mm: &'a SymExpr, lo: &SymExpr) -> Option<(&'a SymEx
 }
 
 fn is_product_of(expr: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
+    if let Some((value, shift)) = shifted_operands(expr) {
+        return [(left, right), (right, left)]
+            .into_iter()
+            .any(|(factor, power)| factor == value && is_shift_power(power, shift));
+    }
     matches!(
         expr.kind(),
         SymExprKind::BinOp(SymBinOp::Mul, a, b)
@@ -265,6 +270,14 @@ pub(in super::super) fn shifted_operands(expr: &SymExpr) -> Option<(&SymExpr, &S
 pub(in super::super) fn shift_power(cx: &mut SymCx, shift: &SymExpr) -> SymExpr {
     let one = SymExpr::one(cx);
     SymExpr::binop(cx, SymBinOp::Shl, one, shift.clone())
+}
+
+/// Returns whether `power` is the constant `2**n` for the constant shift amount `n`.
+fn is_shift_power(power: &SymExpr, shift: &SymExpr) -> bool {
+    power
+        .as_const()
+        .filter(|power| power.is_power_of_two())
+        .is_some_and(|power| shift.as_const() == Some(U256::from(power.trailing_zeros())))
 }
 
 fn is_less_than_word(word: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
@@ -387,9 +400,10 @@ fn exact_shifted_product_operands<'a>(
 }
 
 /// Returns `(a, b, d)` when `expr * inverse` is the quotient for a constant `d`, whose steps
-/// construction folds: `(a * b - r) >> k` joined with `(high - borrow) << (256 - k)`, or
-/// `a * b - r` alone for an odd `d`, where `r = mulmod(a, b, d)`, `k` counts the trailing zero
-/// bits of `d`, and `inverse` is the inverse of `d >> k` modulo `2**256`.
+/// construction folds: `(a * b - r) >> k` joined with `(high - borrow) << (256 - k)`, `a * b - r`
+/// alone for an odd `d`, or `mul_div(a, d, 2**k)` for `d` a factor, whose remainder is zero, where
+/// `r = mulmod(a, b, d)`, `k` counts the trailing zero bits of `d`, and `inverse` is the inverse
+/// of `d >> k` modulo `2**256`.
 fn constant_shifted_product_operands(
     expr: &SymExpr,
     inverse: U256,
@@ -397,47 +411,57 @@ fn constant_shifted_product_operands(
     let inverts = |value: U256, shift: usize| {
         value.trailing_zeros() == shift && (value >> shift).wrapping_mul(inverse) == U256::ONE
     };
-    let (low, high, shift) = match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::Or, left, right) => {
-            [(left, right), (right, left)].into_iter().find_map(|(low, high)| {
-                let SymExprKind::BinOp(SymBinOp::Shr, low, low_shift) = low.kind() else {
-                    return None;
-                };
-                let SymExprKind::BinOp(SymBinOp::Shl, high, high_shift) = high.kind() else {
-                    return None;
-                };
-                let shift = low_shift.as_const().filter(|shift| *shift < U256::from(256))?;
-                (high_shift.as_const()? == U256::from(256) - shift).then_some((
-                    low,
-                    Some(high),
-                    shift.to::<usize>(),
-                ))
-            })?
-        }
-        _ => (expr, None, 0),
+    if let SymExprKind::TernOp(SymTernOp::MulDiv, a, d, power) = expr.kind() {
+        let shift = power.as_const().filter(|power| power.is_power_of_two())?.trailing_zeros();
+        return d.as_const().is_some_and(|value| inverts(value, shift)).then_some((a, d, d));
+    }
+    let (low, high, shift) = match joined_shift_parts(expr) {
+        Some((low, high, shift)) => (low, Some(high), shift),
+        None => (expr, None, 0),
     };
-    // Construction folds `r` to zero when `d` is a factor, as in `exact_product_parts`.
-    let denominator = match low.kind() {
-        SymExprKind::BinOp(SymBinOp::Sub, _, remainder) => match remainder.kind() {
-            SymExprKind::TernOp(SymTernOp::MulMod, _, _, modulus) => modulus,
-            _ => return None,
-        },
-        SymExprKind::BinOp(SymBinOp::Mul, _, factor) => factor,
-        _ => return None,
+    let SymExprKind::BinOp(SymBinOp::Sub, lo, remainder) = low.kind() else { return None };
+    let SymExprKind::TernOp(SymTernOp::MulMod, a, b, denominator) = remainder.kind() else {
+        return None;
     };
     let value = denominator.as_const().filter(|value| !value.is_zero())?;
     if !inverts(value, shift) {
         return None;
     }
-    let (a, b) = match (high, low.kind()) {
-        (Some(high), _) => exact_product_parts(low, high, denominator)?,
-        (None, SymExprKind::BinOp(SymBinOp::Sub, lo, remainder)) => match remainder.kind() {
-            SymExprKind::TernOp(SymTernOp::MulMod, a, b, _) if is_product_of(lo, a, b) => (a, b),
-            _ => return None,
-        },
-        (None, _) => return None,
+    let exact = match high {
+        Some(high) => exact_product_parts(low, high, denominator).is_some(),
+        None => is_product_of(lo, a, b),
     };
-    Some((a, b, denominator))
+    exact.then_some((a, b, denominator))
+}
+
+/// Returns `(a, b, n)` when `expr` is `(mul_high(a, b) << (256 - n)) | ((a * b) >> n)` for a
+/// constant `n` below 256, which is `a * b / 2**n`.
+pub(super) fn wide_shift_quotient_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr, usize)> {
+    let (low, high, shift) = joined_shift_parts(expr)?;
+    let SymExprKind::BinOp(SymBinOp::MulHigh, a, b) = high.kind() else { return None };
+    is_product_of(low, a, b).then_some((a, b, shift))
+}
+
+/// Returns `(low, high, k)` when `expr` is `(low >> k) | (high << (256 - k))` for a constant `k`
+/// below 256.
+fn joined_shift_parts(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr, usize)> {
+    let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() else {
+        return None;
+    };
+    [(left, right), (right, left)].into_iter().find_map(|(low, high)| {
+        let SymExprKind::BinOp(SymBinOp::Shr, low, low_shift) = low.kind() else {
+            return None;
+        };
+        let SymExprKind::BinOp(SymBinOp::Shl, high, high_shift) = high.kind() else {
+            return None;
+        };
+        let shift = low_shift.as_const().filter(|shift| *shift < U256::from(256))?;
+        (high_shift.as_const()? == U256::from(256) - shift).then_some((
+            low,
+            high,
+            shift.to::<usize>(),
+        ))
+    })
 }
 
 /// Returns `(a, b)` when `low` is `a * b - r` and `high` is `mul_high(a, b) - lt(a * b, r)` for
