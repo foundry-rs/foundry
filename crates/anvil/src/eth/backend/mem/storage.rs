@@ -701,7 +701,7 @@ impl<N: Network> MinedTransaction<N> {
         let mut selfdestructs = Vec::<TraceEntry>::new();
         for node in &self.info.traces {
             let trace = &node.trace;
-            // Precompiles make no calls, so this leaves out no other frames.
+            // The precompiles the inspector marks run no calls, so this leaves out no other frames.
             if node.parent.is_some() && node.is_precompile() && trace.value.is_zero() {
                 continue;
             }
