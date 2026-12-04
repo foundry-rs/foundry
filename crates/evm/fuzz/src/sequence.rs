@@ -82,7 +82,6 @@ enum Continuation {
     Initial { fresh_weight: u32 },
 }
 
-#[expect(clippy::large_enum_variant)]
 enum InitialSequence {
     Single(BasicTxDetails),
     Multiple(Vec<BasicTxDetails>),
