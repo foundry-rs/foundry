@@ -71,6 +71,11 @@ impl EthApi<FoundryNetwork> {
     /// Follows format specified in the [`ots_traceTransaction`](https://docs.otterscan.io/api-docs/ots-api#ots_tracetransaction) spec.
     pub async fn ots_trace_transaction(&self, hash: B256) -> Result<Vec<TraceEntry>> {
         node_info!("ots_traceTransaction");
+        if let Some(tx) = self.backend.mined_transaction(hash) {
+            return Ok(tx.ots_trace_entries());
+        }
+
+        // Transactions before the fork only have the fork's parity traces.
         let traces = self
             .backend
             .trace_transaction(hash)
