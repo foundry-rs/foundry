@@ -385,9 +385,10 @@ impl<N: Network> ClientFork<N> {
             Ok(account) => return Ok(account.unwrap_or_default()),
             Err(err) => err,
         };
-        // Not every client serves `eth_getAccount`, but a proof without keys has the same fields.
-        // Other errors are returned, since a proof may then be just as unavailable or incomplete.
-        if !is_rpc_method_not_found(&err) {
+        // Not every client serves `eth_getAccount`, or historical accounts, but a proof without
+        // keys has the same fields. Other errors are returned, since a proof may then be just as
+        // unavailable or incomplete.
+        if !matches!(err.error_code(), Some(-32601 | -32000)) {
             return Err(err);
         }
         let Ok(proof) = self.get_proof(address, Vec::new(), Some(block)).await else {
