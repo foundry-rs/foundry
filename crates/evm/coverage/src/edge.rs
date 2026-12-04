@@ -514,7 +514,8 @@ impl EdgeCovInspector {
         let current_pc = interp.pc();
         let runtime = (!is_create).then(|| {
             if self.last_runtime.0 != code_hash {
-                self.last_runtime = (code_hash, runtime_key(&self.deployments, code_hash, code));
+                let deployments = self.deployments.read().unwrap_or_else(PoisonError::into_inner);
+                self.last_runtime = (code_hash, deployments.key(code_hash, code));
             }
             self.last_runtime.1
         });
@@ -727,9 +728,6 @@ impl CmpSiteKey {
 /// Number of copied codes at which [`Deployments`] stops recording more.
 const MAX_COPIED_CODES: usize = 1 << 12;
 
-/// Number of runtime keys at which [`Deployments`] forgets them.
-const MAX_RUNTIME_KEYS: usize = 1 << 16;
-
 /// The key of runtime code, and the length of the code it was copied from, below which its
 /// jumps and their destinations must be to take that key, see [`Deployments::key`].
 type RuntimeKey = (B256, usize);
@@ -742,8 +740,6 @@ struct Deployments {
     copied: HashMap<usize, Vec<(B256, usize, Vec<usize>)>>,
     /// Number of entries in `copied`.
     copied_count: usize,
-    /// Key of each runtime code looked up, by its hash.
-    keys: B256HashMap<RuntimeKey>,
 }
 
 impl Deployments {
@@ -754,8 +750,6 @@ impl Deployments {
         if self.copied_count < MAX_COPIED_CODES && !entries.contains(&entry) {
             entries.push(entry);
             self.copied_count += 1;
-            // Code looked up before may differ from this one only in these immutables.
-            self.keys.clear();
         }
     }
 
@@ -776,37 +770,6 @@ impl Deployments {
             .max_by_key(|(key, copied_len, _)| (*copied_len, *key))
             .map_or((code_hash, 0), |&(key, copied_len, _)| (key, copied_len))
     }
-
-    /// Caches `key` as the key of the runtime code with hash `code_hash`.
-    fn insert_key(&mut self, code_hash: B256, key: RuntimeKey) {
-        if self.keys.len() >= MAX_RUNTIME_KEYS {
-            self.keys.clear();
-        }
-        self.keys.insert(code_hash, key);
-    }
-}
-
-/// Returns the key of runtime code `code` with hash `code_hash`, see [`Deployments::key`].
-fn runtime_key(deployments: &RwLock<Deployments>, code_hash: B256, code: &[u8]) -> RuntimeKey {
-    let (key, copied_count) = {
-        let deployments = deployments.read().unwrap_or_else(PoisonError::into_inner);
-        if deployments.copied.is_empty() {
-            return (code_hash, 0);
-        }
-        if let Some(&key) = deployments.keys.get(&code_hash) {
-            return key;
-        }
-        (deployments.key(code_hash, code), deployments.copied_count)
-    };
-    let mut deployments = deployments.write().unwrap_or_else(PoisonError::into_inner);
-    // A deployment recorded meanwhile may change the key.
-    let key = if deployments.copied_count == copied_count {
-        key
-    } else {
-        deployments.key(code_hash, code)
-    };
-    deployments.insert_key(code_hash, key);
-    key
 }
 
 /// Returns the start of each `PUSH32` operand that is zero in `copied` and that `deployed`
