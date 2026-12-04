@@ -694,12 +694,17 @@ impl<N: Network> MinedTransaction<N> {
 
     /// Returns the trace entries of `ots_traceTransaction`.
     ///
-    /// A selfdestruct is a child of the call that ran it, after that call's own children.
+    /// Like [`Self::parity_traces`], these omit nested zero-value precompile calls. A selfdestruct
+    /// is a child of the call that ran it, after that call's own children.
     pub fn ots_trace_entries(&self) -> Vec<TraceEntry> {
         let mut entries = Vec::with_capacity(self.info.traces.len());
         let mut selfdestructs = Vec::<TraceEntry>::new();
         for node in &self.info.traces {
             let trace = &node.trace;
+            // Precompiles make no calls, so this leaves out no other frames.
+            if node.parent.is_some() && node.is_precompile() && trace.value.is_zero() {
+                continue;
+            }
             let depth = trace.depth as u32;
             // The nodes are in call order, so a pending selfdestruct deeper than this call
             // belongs to a call that has returned.

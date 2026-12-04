@@ -353,6 +353,52 @@ async fn ots_trace_transaction_create_selfdestruct() {
     );
 }
 
+// Like `trace_transaction`, nested precompile calls are left out unless they transfer value.
+#[tokio::test(flavor = "multi_thread")]
+async fn ots_trace_transaction_precompile_calls() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let identity = address!("0x0000000000000000000000000000000000000004");
+
+    // CALL(GAS, 4, 0, 0, 0, 0, 0), CALL(GAS, 4, 1, 0, 0, 0, 0).
+    let init = bytes!("0x5f5f5f5f5f60045af1505f5f5f5f600160045af150");
+    let tx = TransactionRequest::default().from(sender).input(init.clone().into()).value(U256::ONE);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let contract = receipt.contract_address.unwrap();
+
+    let res = api.ots_trace_transaction(receipt.transaction_hash).await.unwrap();
+    assert_eq!(
+        res,
+        [
+            TraceEntry {
+                r#type: "CREATE".to_string(),
+                depth: 0,
+                from: sender,
+                to: contract,
+                value: Some(U256::ONE),
+                input: init,
+                output: Bytes::new(),
+            },
+            TraceEntry {
+                r#type: "CALL".to_string(),
+                depth: 1,
+                from: contract,
+                to: identity,
+                value: Some(U256::ONE),
+                input: Bytes::new(),
+                output: Bytes::new(),
+            },
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ots_get_transaction_error() {
     sol!(
