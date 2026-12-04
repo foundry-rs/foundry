@@ -26,7 +26,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, Bytes, TxHash, TxKind, U256, keccak256,
-    map::{AddressHashMap, AddressHashSet, HashMap, HashSet},
+    map::{AddressHashMap, AddressHashSet, Entry, HashMap, HashSet},
     utils::format_units,
 };
 use alloy_provider::{
@@ -55,8 +55,8 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        mark_sponsored_gas_estimation, maybe_print_fee_token, resolve_and_set_fee_token,
-        sets_user_fee_token,
+        is_lane_nonce_key, lane_nonce, mark_sponsored_gas_estimation, maybe_print_fee_token,
+        resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
 use foundry_config::Config;
@@ -132,13 +132,19 @@ where
         reject_access_key_create::<N>(tx, tempo_wallet.is_some())?;
 
         // An expiring nonce is a TIP-1106 discriminator rather than a position in the sender's
-        // nonce sequence, so there is no provider nonce to wait for.
-        if sequential_broadcast && tx.nonce_key() != Some(TEMPO_EXPIRING_NONCE_KEY) {
+        // nonce sequence, so there is no provider nonce to wait for. A 2D nonce lane has its
+        // own counter.
+        let nonce_key = tx.nonce_key().unwrap_or_default();
+        if sequential_broadcast && nonce_key != TEMPO_EXPIRING_NONCE_KEY {
             let from = tx.from().expect("no sender");
 
             let tx_nonce = tx.nonce().expect("no nonce");
             for attempt in 0..5 {
-                let nonce = provider.get_transaction_count(from).await?;
+                let nonce = if is_lane_nonce_key(nonce_key) {
+                    lane_nonce(provider, from, nonce_key).await?
+                } else {
+                    provider.get_transaction_count(from).await?
+                };
                 match nonce.cmp(&tx_nonce) {
                     Ordering::Greater => {
                         bail!(
@@ -254,7 +260,8 @@ where
         })
     }
 
-    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator.
+    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator or a
+    /// 2D nonce lane's nonce that Forge assigned to a transaction it planned.
     async fn validate_expiring_create_nonce(
         &self,
         provider: &RootProvider<N>,
@@ -278,7 +285,10 @@ where
             )
             .nonce_key(),
         };
-        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY) {
+        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY)
+            || (matches!(planned.tx(), TransactionMaybeSigned::Unsigned(_))
+                && nonce_key.is_some_and(is_lane_nonce_key))
+        {
             let sender = planned.tx().from().context("CREATE is missing its planned sender")?;
             let expected = match planned.tx() {
                 TransactionMaybeSigned::Signed { .. } => {
@@ -852,8 +862,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
 
     /// Broadcasts transactions from all sequences.
     pub async fn broadcast(mut self) -> Result<BroadcastedState<FEN>> {
-        if self.script_config.tempo.expiring_nonce {
-            reject_expiring_call_before_create(self.sequence.sequences())?;
+        let tempo = &self.script_config.tempo;
+        let lane = !tempo.expiring_nonce && tempo.nonce_key.is_some_and(is_lane_nonce_key);
+        if tempo.expiring_nonce || lane {
+            reject_expiring_call_before_create(
+                self.sequence.sequences(),
+                lane,
+                |sequence, index| !is_operation_submitted(&self.sequence, sequence, index),
+            )?;
         }
         // Transactions saved for their owners are signed with their approvals before anything is
         // sent, and are sent in order below.
@@ -1292,10 +1308,45 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // Iterate through transactions, matching the `from` field with the associated
                     // wallet. Then send the transaction. Panics if we find a unknown `from`
                     let sequence_chain = sequence.chain;
+                    // The planned nonces count the protocol nonce, which a 2D nonce lane does not
+                    // use: each sender's lane nonce is read once and assigned in order, after the
+                    // lane nonces of transactions signed earlier that may not have landed yet. A
+                    // lane nonce used twice is rejected before anything is sent.
+                    let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
+                    let mut used_lane_nonces = HashSet::<(Address, U256, u64)>::default();
                     let mut transactions = Vec::with_capacity(remaining_indices.len());
                     for index in remaining_indices {
                         let tx_with_metadata = &sequence.transactions[index];
                         let is_fixed_gas_limit = tx_with_metadata.is_fixed_gas_limit;
+
+                        let signed = match (&signed_payloads[index], tx_with_metadata.tx()) {
+                            (Some((payload, _)), _) => Some(
+                                <FEN::Network as Network>::TxEnvelope::decode_2718_exact(payload)?,
+                            ),
+                            (None, TransactionMaybeSigned::Signed { tx, .. }) => Some(tx.clone()),
+                            (None, TransactionMaybeSigned::Unsigned(_)) => None,
+                        };
+                        if let Some(signed) = signed
+                            && let Some(from) = tx_with_metadata.tx().from()
+                            && let request =
+                                <<FEN::Network as Network>::TransactionRequest as From<
+                                    <FEN::Network as Network>::TxEnvelope,
+                                >>::from(signed)
+                            && let Some(key) = request.nonce_key()
+                            && is_lane_nonce_key(key)
+                        {
+                            let nonce = request.nonce().unwrap_or_default();
+                            if !used_lane_nonces.insert((from, key, nonce)) {
+                                bail!(
+                                    "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
+                                );
+                            }
+                            let next = nonce + 1;
+                            lane_nonces
+                                .entry((from, key))
+                                .and_modify(|nonce| *nonce = (*nonce).max(next))
+                                .or_insert(next);
+                        }
 
                         let kind = match (&signed_payloads[index], tx_with_metadata.tx().clone()) {
                             (Some((payload, hash)), _) => {
@@ -1336,6 +1387,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     expiring_nonce_discriminators
                                         .then_some((sequence_offset + index) as u64),
                                 );
+                                if let Some(key) = tx.nonce_key()
+                                    && is_lane_nonce_key(key)
+                                {
+                                    let next = match lane_nonces.entry((from, key)) {
+                                        Entry::Occupied(entry) => entry.into_mut(),
+                                        Entry::Vacant(entry) => entry.insert(
+                                            lane_nonce(provider.as_ref(), from, key).await?,
+                                        ),
+                                    };
+                                    tx.set_nonce(*next);
+                                    used_lane_nonces.insert((from, key, *next));
+                                    *next += 1;
+                                }
 
                                 send_kind.for_sender(sequence_chain, &from, tx)?
                             }
@@ -2114,6 +2178,11 @@ impl BundledState<TempoEvmNetwork> {
             ..Default::default()
         };
         self.script_config.tempo.apply::<TempoNetwork>(&mut batch_tx, None);
+        if let Some(key) = batch_tx.nonce_key
+            && is_lane_nonce_key(key)
+        {
+            batch_tx.set_nonce(lane_nonce(provider.as_ref(), sender, key).await?);
+        }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
             None
@@ -2431,29 +2500,45 @@ where
     }
 }
 
-/// Collection increments the sender's protocol nonce for CALLs, but expiring CALLs do not.
-/// Reject a subsequent CREATE before submitting anything, since its simulated address is stale.
-/// Called only when expiring nonce mode is enabled.
-fn reject_expiring_call_before_create<N: Network>(sequences: &[ScriptSequence<N>]) -> Result<()>
+/// Collection increments the sender's protocol nonce for CALLs, but expiring and 2D nonce lane
+/// CALLs do not. Reject a subsequent CREATE before submitting anything, since its simulated
+/// address is stale. Called only when expiring nonce mode or a nonce `lane` is selected; with a
+/// lane, only the operations `unsent` by an earlier run take this run's lane.
+fn reject_expiring_call_before_create<N: Network>(
+    sequences: &[ScriptSequence<N>],
+    lane: bool,
+    unsent: impl Fn(usize, usize) -> bool,
+) -> Result<()>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
     let mut called = HashSet::new();
-    for sequence in sequences {
-        for transaction in &sequence.transactions {
+    for (sequence_index, sequence) in sequences.iter().enumerate() {
+        for (index, transaction) in sequence.transactions.iter().enumerate() {
             let tx = transaction.tx();
-            if let Some(sender) = tx.from() {
+            if let Some(sender) = tx.from()
+                && (!lane || unsent(sequence_index, index))
+            {
                 let scope = (sequence.chain, sender);
                 if tx.to().is_none() && called.contains(&scope) {
+                    if lane {
+                        bail!(
+                            "Tempo nonce lane scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or the protocol nonce"
+                        );
+                    }
                     bail!(
                         "Tempo expiring nonce scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or disable --tempo.expiring-nonce"
                     );
                 }
                 let expiring = match tx {
                     TransactionMaybeSigned::Unsigned(request) => request.supports_fee_token(),
+                    // A presigned CALL already ran with its own nonce key in simulation, so it
+                    // only desynchronizes the protocol nonce in expiring nonce mode.
                     TransactionMaybeSigned::Signed { tx, .. } => {
-                        <N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone()).nonce_key()
-                            == Some(TEMPO_EXPIRING_NONCE_KEY)
+                        !lane
+                            && <N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone())
+                                .nonce_key()
+                                == Some(TEMPO_EXPIRING_NONCE_KEY)
                     }
                 };
                 if expiring && tx.to().is_some() {
@@ -3022,17 +3107,53 @@ mod tests {
             },
         ];
         assert_eq!(
-            reject_expiring_call_before_create(&sequences).unwrap_err().to_string(),
+            reject_expiring_call_before_create(&sequences, false, |_, _| true)
+                .unwrap_err()
+                .to_string(),
             "Tempo expiring nonce scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or disable --tempo.expiring-nonce"
         );
+        // A lane CALL is rejected the same way, unless an earlier run already sent it.
+        assert_eq!(
+            reject_expiring_call_before_create(&sequences, true, |_, _| true)
+                .unwrap_err()
+                .to_string(),
+            "Tempo nonce lane scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or the protocol nonce"
+        );
+        reject_expiring_call_before_create(&sequences, true, |sequence, _| sequence != 0).unwrap();
+        // A presigned expiring CALL already left the protocol nonce unchanged in simulation, so
+        // only expiring nonce mode counts it.
+        let presigned = sequences[0].transactions[0].clone();
+        let TransactionMaybeSigned::Unsigned(mut request) = presigned.tx().clone() else {
+            unreachable!()
+        };
+        request.inner.nonce = Some(0);
+        request.inner.chain_id = Some(4217);
+        request.inner.gas = Some(100_000);
+        request.inner.max_fee_per_gas = Some(10);
+        request.inner.max_priority_fee_per_gas = Some(1);
+        request.nonce_key = Some(TEMPO_EXPIRING_NONCE_KEY);
+        request.valid_before = NonZeroU64::new(100);
+        let tx = TempoTxEnvelope::AA(
+            request.build_aa().unwrap().into_signed(tempo_primitives::TempoSignature::default()),
+        );
+        let unsigned_call = std::mem::replace(
+            &mut sequences[0].transactions[0],
+            TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::Signed {
+                tx,
+                from: sender,
+            }),
+        );
+        reject_expiring_call_before_create(&sequences, true, |_, _| true).unwrap();
+        assert!(reject_expiring_call_before_create(&sequences, false, |_, _| true).is_err());
+        sequences[0].transactions[0] = unsigned_call;
         sequences[2].chain = 4219;
-        reject_expiring_call_before_create(&sequences).unwrap();
+        reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
         sequences[2].chain = 4217;
         sequences[2].transactions[0] = transaction(Address::with_last_byte(3), None);
-        reject_expiring_call_before_create(&sequences).unwrap();
+        reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
         sequences[2].transactions[0] =
             transaction(sender, Some(TxKind::Call(Address::with_last_byte(2))));
-        reject_expiring_call_before_create(&sequences).unwrap();
+        reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
 
         let mut ethereum = ScriptSequence::<Ethereum> {
             chain: 1,
@@ -3044,7 +3165,7 @@ mod tests {
             .as_unsigned_mut()
             .unwrap()
             .set_to(Address::with_last_byte(2));
-        reject_expiring_call_before_create(&[ethereum]).unwrap();
+        reject_expiring_call_before_create(&[ethereum], false, |_, _| true).unwrap();
     }
 
     #[test]

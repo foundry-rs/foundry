@@ -8,7 +8,6 @@ use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U64, U256, hex};
 use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{AccessList, Authorization, TransactionInputKind};
 use alloy_signer::Signer;
-use alloy_sol_types::SolCall;
 use alloy_transport::TransportError;
 use clap::Args;
 use eyre::{Result, WrapErr};
@@ -29,7 +28,7 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active,
+        ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active, lane_nonce,
         mark_sponsored_gas_estimation, resolve_and_set_fee_token,
     },
 };
@@ -39,7 +38,6 @@ use foundry_wallets::{BrowserWalletOpts, WalletOpts, WalletSigner};
 use itertools::Itertools;
 use std::{fmt::Write, marker::PhantomData, str::FromStr, sync::Mutex, time::Duration};
 use tempo_alloy::{accounts::TempoAccountsWallet, chainspec::hardfork::TempoHardfork};
-use tempo_contracts::precompiles::{INonce, NONCE_PRECOMPILE_ADDRESS};
 use tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY;
 
 #[derive(Debug, Clone, Args)]
@@ -921,14 +919,7 @@ where
             {
                 Ok(0)
             }
-            Some(nonce_key) if !nonce_key.is_zero() => {
-                let call = INonce::getNonceCall { account: from, nonceKey: nonce_key };
-                let request = N::TransactionRequest::default()
-                    .with_to(NONCE_PRECOMPILE_ADDRESS)
-                    .with_input(call.abi_encode());
-                let output = provider.call(request).await?;
-                Ok(INonce::getNonceCall::abi_decode_returns(&output)?)
-            }
+            Some(nonce_key) if !nonce_key.is_zero() => lane_nonce(provider, from, nonce_key).await,
             _ => Ok(provider.get_transaction_count(from).await?),
         }
     }
