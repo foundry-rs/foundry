@@ -2484,7 +2484,8 @@ fn test_default_config(prj: _, cmd: _) {
     "max_time_delay": null,
     "max_block_delay": null,
     "check_interval": 1,
-    "call_gas_limit": null
+    "call_gas_limit": null,
+    "max_gas_price": null
   },
   "symbolic": {
     "enabled": false,

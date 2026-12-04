@@ -139,7 +139,10 @@ use evm2::{
     ethereum::{
         access_list_counts, intrinsic_and_floor_gas, validate_floor_gas, validate_intrinsic_gas,
     },
-    evm::{BalContext, BlockAccessIndex, BlockStateAccumulator, PendingState, StateChangeSource},
+    evm::{
+        BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
+        StateChangeSource,
+    },
     interpreter::InstrStop,
     registry::HandlerError,
 };
@@ -182,15 +185,18 @@ use std::{
 use storage::{Blockchain, DEFAULT_HISTORY_LIMIT, MinedTransaction};
 use tempo_alloy::rpc::{ConfigurableAccountSimulationSpec, PrimitiveSignatureType};
 use tempo_contracts::precompiles::IConfigurableAccount;
-use tempo_evm::{FeePaymentError, TempoInvalidTransaction};
+use tempo_evm::{
+    FeePaymentError, FeeTokenResolver, TempoFeeManager, TempoInvalidTransaction, TempoStateAccess,
+};
 use tempo_hardfork::TempoHardfork;
 use tempo_precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS,
     TIP_FEE_MANAGER_ADDRESS,
+    error::TempoPrecompileError,
     nonce::NonceManager,
-    storage::{Handler, account_config_commitment},
+    storage::{Handler, StorageActions, account_config_commitment},
     tip_fee_manager::{IFeeManager, TipFeeManager},
-    tip20::{ITIP20, TIP20Token},
+    tip20::{ITIP20, TIP20Error, TIP20Token},
     tip20_factory::TIP20Factory,
 };
 use tempo_primitives::{
@@ -198,7 +204,7 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature,
+        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -1227,6 +1233,17 @@ struct StateSnapshot {
     next_block: NextBlockOverrides,
     /// The snapshot block, when it is a transaction-hash fork replay block.
     replayed_block: Option<ForkReplayedBlock>,
+}
+
+/// Where [`Backend::with_account_at`] found an account.
+enum AccountAt<T> {
+    /// In the state, read with the given function.
+    Local(T),
+    /// Unchanged since the fork, to be read from the fork at its state block unless the fork's
+    /// account was already read.
+    Fork(ClientFork, Option<TrieAccount>),
+    /// Changed since the fork except for its storage, with the fork's storage root.
+    ForkStorage(TrieAccount),
 }
 
 #[cfg(test)]
@@ -4068,6 +4085,61 @@ impl<N: Network> Backend<N> {
         )
     }
 
+    /// Returns the gas the fee payer of the Tempo AA `request` pays for at its max fee per gas
+    /// with its balance of the fee token the protocol charges, or `None` when it is unpriced.
+    ///
+    /// A Tempo node caps a gas estimate by this allowance, since estimates charge no fee.
+    pub(crate) fn tempo_fee_payer_gas_allowance(
+        &self,
+        state: &dyn DatabaseRef,
+        request: FoundryTransactionRequest,
+        fee_details: FeeDetails,
+        block_env: BlockEnv,
+    ) -> Result<Option<u64>, BlockchainError>
+    where
+        N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
+    {
+        let PreparedCall { tx, .. } =
+            self.prepare_typed_call_env(state, request, fee_details, block_env)?;
+        let tx = TempoEvmNetwork::prepared_evm_tx(&tx, None)?;
+        let max_fee_per_gas = tx.max_fee_per_gas();
+        if max_fee_per_gas == 0 {
+            return Ok(None);
+        }
+        let fee_payer = tx.fee_payer().map_err(|_| {
+            BlockchainError::Message(format!(
+                "tempo transaction error: {}",
+                TempoInvalidTransaction::InvalidFeePayerSignature
+            ))
+        })?;
+        let hardfork = self.tempo_hardfork();
+        let mut db = EvmDb::for_storage(state);
+        let mut db: &mut dyn DynDatabase = &mut db;
+        let actions = StorageActions::disabled();
+        let balance = match TempoFeeManager::new().resolve_fee_token(
+            &mut db,
+            &tx,
+            fee_payer,
+            hardfork,
+            actions.clone(),
+        ) {
+            Ok(fee_token) => db.get_token_balance(fee_token, fee_payer, hardfork, actions),
+            // No fallback token covers the fee at the request's gas limit; cap by the largest.
+            Err(TempoPrecompileError::TIP20(TIP20Error::InsufficientBalance(error))) => {
+                Ok(error.available)
+            }
+            Err(error) => Err(error),
+        }
+        .map_err(|error| BlockchainError::Message(error.to_string()))?;
+        Ok(Some(
+            balance
+                .saturating_mul(TEMPO_GAS_PRICE_SCALING_FACTOR)
+                .checked_div(U256::from(max_fee_per_gas))
+                .unwrap_or_default()
+                .saturating_to(),
+        ))
+    }
+
     pub(crate) fn call_with_state_typed_access_list(
         &self,
         state: &dyn DatabaseRef,
@@ -5770,6 +5842,8 @@ impl<N: Network> Backend<N> {
         *db = staged_db;
         self.fees.replace_from(&fees);
         *self.evm_env.write() = evm_env;
+        // Readers of a state read the fork while holding it, so no state outlives its fork.
+        self.states.write().clear();
         *self.fork.write() = Some(fork);
         *self.last_fork_cache_source.write() = fork_cache_source;
         self.reset_instance_id();
@@ -5786,7 +5860,6 @@ impl<N: Network> Backend<N> {
             }
             *storage = replacement;
         }
-        self.states.write().clear();
         self.active_state_snapshots.lock().clear();
         self.time.reset(timestamp);
         self.cheats.clear_next_block_overrides();
@@ -5985,6 +6058,8 @@ impl<N: Network> Backend<N> {
         self.fees.replace_from(&fees);
         *self.evm_env.write() = evm_env;
         *self.hardfork.write() = hardfork;
+        // Readers of a state read the fork while holding it, so no state outlives its fork.
+        self.states.write().clear();
         *self.fork.write() = None;
         self.reset_instance_id();
         {
@@ -5995,7 +6070,6 @@ impl<N: Network> Backend<N> {
             }
             *live_storage = storage;
         }
-        self.states.write().clear();
         self.active_state_snapshots.lock().clear();
         self.time.reset(timestamp);
         self.cheats.clear_next_block_overrides();
@@ -7384,11 +7458,15 @@ where
     where
         F: FnOnce(Box<dyn MaybeFullDatabase + '_>, BlockInfo<N>) -> T,
     {
-        self.with_pending_execution(pool_transactions, |state, header, pool, receipts| {
-            let root = state.maybe_state_root().unwrap_or_default();
-            let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
-            f(Box::new(state), block)
-        })
+        self.with_pending_execution(
+            pool_transactions,
+            BlockExecutionKind::Complete,
+            |state, header, pool, receipts| {
+                let root = state.maybe_state_root().unwrap_or_default();
+                let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+                f(Box::new(state), block)
+            },
+        )
         .await
     }
 
@@ -7397,6 +7475,7 @@ where
     async fn with_pending_execution<F, T>(
         &self,
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        kind: BlockExecutionKind,
         f: F,
     ) -> Result<T, BlockchainError>
     where
@@ -7449,7 +7528,7 @@ where
                 parent_hash,
                 self.hardfork(),
                 parent_beacon_block_root,
-                BlockExecutionKind::Complete,
+                kind,
                 &pool_transactions,
                 &gas_config,
                 &inspector_tx_config,
@@ -7949,9 +8028,13 @@ where
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 let result = self
-                    .with_pending_execution(pool_transactions, |state, header, _, _| {
-                        f(Box::new(state), self.block_env_from_header(&header))
-                    })
+                    .with_pending_execution(
+                        pool_transactions,
+                        BlockExecutionKind::Complete,
+                        |state, header, _, _| {
+                            f(Box::new(state), self.block_env_from_header(&header))
+                        },
+                    )
                     .await?;
                 return Ok(result);
             }
@@ -8040,16 +8123,22 @@ where
     {
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
+                // A transaction executed on the pending block runs before its post-block
+                // transitions, such as the request queue drains.
                 return self
-                    .with_pending_execution(pool_transactions, |state, header, pool, _| {
-                        let context = self.active_monad_context_before_mined_transaction(
-                            header.parent_hash,
-                            &pool.txs,
-                            &pool.tx_info,
-                            pool.txs.len(),
-                        )?;
-                        f(Box::new(state), self.block_env_from_header(&header), context)
-                    })
+                    .with_pending_execution(
+                        pool_transactions,
+                        BlockExecutionKind::TransactionPrefix,
+                        |state, header, pool, _| {
+                            let context = self.active_monad_context_before_mined_transaction(
+                                header.parent_hash,
+                                &pool.txs,
+                                &pool.tx_info,
+                                pool.txs.len(),
+                            )?;
+                            f(Box::new(state), self.block_env_from_header(&header), context)
+                        },
+                    )
                     .await?;
             }
             Some(BlockRequest::Number(number)) => Some(BlockNumber::Number(number)),
@@ -8178,22 +8267,84 @@ where
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
+        let account = self
+            .with_account_at(address, block_request, |_, account| {
+                trie_account(&account.info, storage_root(&account.storage))
+            })
+            .await?;
+        match account {
+            AccountAt::Local(account)
+            | AccountAt::Fork(_, Some(account))
+            | AccountAt::ForkStorage(account) => Ok(account),
+            AccountAt::Fork(fork, None) => {
+                Ok(fork.get_account(address, fork.state_block_id()).await?)
+            }
+        }
+    }
+
+    /// Reads `address` from the state at `block_request` with `f`, which also gets the state, or
+    /// tells where to read it.
+    ///
+    /// The states of a fork only hold the accounts read or changed since the fork, with the slots
+    /// read or written locally. An account that is not there is unchanged since the fork. For one
+    /// that is, the fork tells whether its storage is unchanged, and so whether the fork's storage
+    /// root still holds.
+    async fn with_account_at<T>(
+        &self,
+        address: Address,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        f: impl FnOnce(&dyn MaybeFullDatabase, &DbAccount) -> T,
+    ) -> Result<AccountAt<T>, BlockchainError> {
+        // The pending state only shows the accounts the pending block changed.
         let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
-        self.with_database_at(block_request, |block_db, _| {
-            let account = if pending {
-                block_db.maybe_full_account(address)
-            } else {
-                block_db.maybe_as_full_db().map(|db| db.get(&address).cloned().unwrap_or_default())
+        let (value, partial, fork) = self
+            .with_database_at(block_request, |db, _| {
+                // `anvil_reset` replaces the fork together with the state.
+                let fork = self.get_fork();
+                if let Some(account) = db.maybe_full_account(address) {
+                    return (Some(f(&*db, &account)), None, fork);
+                }
+                match db.maybe_as_full_db().and_then(|accounts| accounts.get(&address)) {
+                    Some(account) if !pending => {
+                        (None, Some((f(&*db, account), account.clone())), fork)
+                    }
+                    _ => (None, None, fork),
+                }
+            })
+            .await?;
+        let Some(fork) = fork else {
+            let value = value.or(partial.map(|(value, _)| value));
+            return value.map(AccountAt::Local).ok_or(BlockchainError::DataUnavailable);
+        };
+        let Some((value, account)) = partial else {
+            return match value {
+                Some(value) => Ok(AccountAt::Local(value)),
+                None if pending => Err(BlockchainError::DataUnavailable),
+                None => Ok(AccountAt::Fork(fork, None)),
             };
-            let account = account.ok_or(BlockchainError::DataUnavailable)?;
-            let storage_root = storage_root(&account.storage);
-            let code_hash = account.info.code_hash;
-            let balance = account.info.balance;
-            let nonce = account.info.nonce;
-            Ok(TrieAccount::new(nonce, balance, storage_root, code_hash)
-                .with_extension(AccountExtension::copy_from_slice(&account.info.extension)))
+        };
+        // Any slot written locally is in the account, so its storage is unchanged since the fork if
+        // its slots still have their values there.
+        let remote = match fork
+            .get_account_with_storage(address, &account.storage, fork.state_block_id())
+            .await
+        {
+            Ok(Some(remote)) => remote,
+            Ok(None) => return Err(BlockchainError::DataUnavailable),
+            Err(err) => {
+                debug!(target: "backend", ?err, "fork account unavailable");
+                return Err(BlockchainError::DataUnavailable);
+            }
+        };
+        if remote.storage_root == EMPTY_ROOT_HASH {
+            return Ok(AccountAt::Local(value));
+        }
+        let account = trie_account(&account.info, remote.storage_root);
+        Ok(if account == remote {
+            AccountAt::Fork(fork, Some(remote))
+        } else {
+            AccountAt::ForkStorage(account)
         })
-        .await?
     }
 
     pub async fn get_account_info_at_block(
@@ -8282,6 +8433,8 @@ where
     /// Prove an account's existence or nonexistence in the state trie.
     ///
     /// Returns a merkle proof of the account's trie node, `account_key` == keccak(address)
+    ///
+    /// On a fork, an account unchanged since the fork is proven by the fork at the fork block.
     pub async fn prove_account_at(
         &self,
         address: Address,
@@ -8297,12 +8450,21 @@ where
             }
         }
 
-        self.with_database_at(block_request, |block_db, _| {
-            trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
-            let db = full_accounts(&*block_db, pending)?;
-            Ok(prove_account(&db, address, &keys))
-        })
-        .await?
+        let proof = self
+            .with_account_at(address, block_request, |block_db, _| {
+                trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
+                let db = full_accounts(block_db, pending)?;
+                Ok(prove_account(&db, address, &keys))
+            })
+            .await?;
+        match proof {
+            AccountAt::Local(proof) => proof,
+            AccountAt::Fork(fork, _) => {
+                Ok(fork.get_proof(address, keys, Some(fork.state_block_id())).await?)
+            }
+            // Neither the account nor its storage can be proven locally.
+            AccountAt::ForkStorage(_) => Err(BlockchainError::DataUnavailable),
+        }
     }
 }
 
@@ -12108,6 +12270,12 @@ fn rpc_account_info(account: &AccountInfo, code: Bytes) -> RpcAccountInfo {
         code,
         extension: AccountExtension::copy_from_slice(&account.extension),
     }
+}
+
+/// Returns `account` with `storage_root` as `eth_getAccount` reports it.
+fn trie_account(account: &AccountInfo, storage_root: B256) -> TrieAccount {
+    TrieAccount::new(account.nonce, account.balance, storage_root, account.code_hash)
+        .with_extension(AccountExtension::copy_from_slice(&account.extension))
 }
 
 #[cfg(test)]

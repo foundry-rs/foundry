@@ -485,9 +485,13 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_setNonce`
     pub async fn anvil_set_nonce(&self, address: Address, nonce: U256) -> Result<()> {
         node_info!("anvil_setNonce");
+        let _mining = self.backend.lock_mining().await;
         self.backend.set_nonce(address, nonce).await?;
+        // Drop the Base EIP-8130 transactions first, so they do not take the transactions that
+        // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
+        self.pool.set_sender_nonce(address, nonce.saturating_to());
         Ok(())
     }
 
@@ -2122,11 +2126,10 @@ impl EthApi<FoundryNetwork> {
         // Tempo AA transactions pay fees in ERC-20 tokens, not ETH. Only treat requests as
         // Tempo AA in Tempo mode, otherwise `feeToken` should not bypass ETH funds checks.
         let is_tempo_aa_tx = self.backend.is_tempo() && request.is_tempo();
-        let is_tempo_keychain = matches!(
-            &request,
-            FoundryTransactionRequest::Tempo(request) if request.key_id.is_some()
-        );
-        let disable_fee_charge = is_tempo_keychain || inner.from.is_none();
+        // Like a Tempo node, a Tempo AA estimate charges no fee: charging the sender warms and
+        // dirties its fee token balance, which a sponsored transaction leaves cold. The fee
+        // payer's fee token balance caps the gas instead, below.
+        let disable_fee_charge = is_tempo_aa_tx || inner.from.is_none();
 
         // Requests without a sender historically estimate value transfers without requiring the
         // default caller to hold ETH. Fund only the simulation overlay so the execution probe
@@ -2179,6 +2182,17 @@ impl EthApi<FoundryNetwork> {
                     available_funds.checked_div(U256::from(gas_price)).unwrap_or_default();
                 highest_gas_limit = std::cmp::min(highest_gas_limit, allowance.saturating_to());
             }
+        }
+        if is_tempo_aa_tx
+            && inner.from.is_some()
+            && let Some(allowance) = self.backend.tempo_fee_payer_gas_allowance(
+                state,
+                request.clone(),
+                fees.clone(),
+                block_env.clone(),
+            )?
+        {
+            highest_gas_limit = highest_gas_limit.min(u128::from(allowance));
         }
 
         // If the request is a simple native token transfer we can optimize
@@ -2884,7 +2898,7 @@ impl EthApi<FoundryNetwork> {
             && let Some(fork) = self.get_fork()
             && fork.predates_fork(number)
         {
-            return Ok(fork.get_account(address, number).await?);
+            return Ok(fork.get_account(address, number.into()).await?);
         }
 
         self.backend.get_account_at_block(address, Some(block_request)).await
@@ -3233,8 +3247,7 @@ impl EthApi<FoundryNetwork> {
         let block_request = self.block_request(block_number).await?;
         let slots = keys.iter().map(JsonStorageKey::as_b256).collect();
 
-        // If we're in forking mode, or still on the forked block (no blocks mined yet) then we can
-        // delegate the call.
+        // The fork block and earlier are proven by the fork, matching their published headers.
         let mut proof = if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
@@ -4024,8 +4037,8 @@ impl EthApi<FoundryNetwork> {
 
         // Prefill gas limit with estimated gas and bubble up estimation errors directly.
         if request.gas_limit().is_none() {
-            let estimated_gas =
-                self.do_estimate_gas_typed(request.clone(), Some(BlockId::pending())).await?;
+            let block_request = self.block_request(Some(BlockId::pending())).await?;
+            let estimated_gas = self.do_estimate_gas_typed(request.clone(), block_request).await?;
             request.set_gas_limit(estimated_gas as u64);
         }
 
@@ -4886,7 +4899,7 @@ impl EthApi<FoundryNetwork> {
                                 request,
                                 *curr_nonce,
                                 fee_defaults,
-                                Some(common_block.header.number().into()),
+                                BlockRequest::Number(common_block.header.number()),
                             )
                             .await?;
 
@@ -5263,9 +5276,8 @@ impl EthApi<FoundryNetwork> {
     async fn do_estimate_gas_typed(
         &self,
         request: FoundryTransactionRequest,
-        block_number: Option<BlockId>,
+        block_request: BlockRequest<FoundryTxEnvelope>,
     ) -> Result<u128> {
-        let block_request = self.block_request(block_number).await?;
         self.backend.prefetch_impersonated_configurable_accounts([request.from()]).await;
         self.on_blocking_task(|this| async move {
             this.backend
@@ -5454,7 +5466,37 @@ impl EthApi<FoundryNetwork> {
         request: FoundryTransactionRequest,
         nonce: u64,
     ) -> Result<FoundryTypedTx> {
-        self.build_tx_request_with_fee_defaults(request, nonce, None, None).await
+        // Estimate a missing gas limit on the next block after the ready transactions with lower
+        // nonces in the same nonce lane, the only ones guaranteed to execute before it.
+        let mut prefix = Vec::new();
+        if request.gas_limit().is_none()
+            && let Some(from) = request.from().or(self.accounts()?.first().copied())
+        {
+            let nonce_key = match &request {
+                FoundryTransactionRequest::Tempo(tx) => tx.nonce_key.unwrap_or_default(),
+                _ => U256::ZERO,
+            };
+            // Expiring-nonce transactions do not depend on other transactions.
+            if nonce_key != U256::MAX {
+                let lane_marker = |nonce| {
+                    if nonce_key.is_zero() {
+                        to_marker(nonce, from)
+                    } else {
+                        tempo_nonce_marker(from, nonce_key, nonce)
+                    }
+                };
+                prefix = self
+                    .pool
+                    .ready_transactions()
+                    .filter(|tx| {
+                        let tx_nonce = tx.pending_transaction.nonce();
+                        tx_nonce < nonce && tx.provides == [lane_marker(tx_nonce)]
+                    })
+                    .collect();
+            }
+        }
+        self.build_tx_request_with_fee_defaults(request, nonce, None, BlockRequest::Pending(prefix))
+            .await
     }
 
     async fn build_tx_request_with_fee_defaults(
@@ -5462,7 +5504,7 @@ impl EthApi<FoundryNetwork> {
         mut request: FoundryTransactionRequest,
         nonce: u64,
         fee_defaults: Option<TransactionFeeDefaults>,
-        gas_estimation_block: Option<BlockId>,
+        gas_estimation_block: BlockRequest<FoundryTxEnvelope>,
     ) -> Result<FoundryTypedTx> {
         let from = request.from().or(self.accounts()?.first().copied());
         if let Some(from) = from {

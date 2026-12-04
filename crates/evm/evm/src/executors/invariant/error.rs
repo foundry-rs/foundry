@@ -594,6 +594,7 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
             },
         };
         HandlerAssertionFailure::from_replayed_sequence(
