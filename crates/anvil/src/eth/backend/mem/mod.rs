@@ -8032,22 +8032,70 @@ where
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
+        let fork = self.get_fork();
+        let account = self
+            .with_account_at(address, block_request, fork.as_ref(), |account| {
+                TrieAccount::new(
+                    account.info.nonce,
+                    account.info.balance,
+                    storage_root(&account.storage),
+                    account.info.code_hash,
+                )
+                .with_extension(AccountExtension::copy_from_slice(&account.info.extension))
+            })
+            .await?;
+        match (account, fork) {
+            (Some(account), _) => Ok(account),
+            (None, Some(fork)) => Ok(fork.get_account(address, fork.block_number()).await?),
+            (None, None) => Err(BlockchainError::DataUnavailable),
+        }
+    }
+
+    /// Reads `address` from the state at `block_request` with `f`.
+    ///
+    /// The states of `fork` only hold the accounts changed since the fork, so this returns `None`
+    /// for an unchanged account, which the caller reads from the fork block instead. A changed
+    /// account keeps only the storage written locally, so it is served only if it had no storage
+    /// at the fork block.
+    async fn with_account_at<T>(
+        &self,
+        address: Address,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        fork: Option<&ClientFork>,
+        f: impl FnOnce(&DbAccount) -> T,
+    ) -> Result<Option<T>, BlockchainError> {
+        // The pending state only shows the accounts the pending block changed.
         let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
-        self.with_database_at(block_request, |block_db, _| {
-            let account = if pending {
-                block_db.maybe_full_account(address)
-            } else {
-                block_db.maybe_as_full_db().map(|db| db.get(&address).cloned().unwrap_or_default())
+        let (value, partial) = self
+            .with_database_at(block_request, |db, _| {
+                if let Some(account) = db.maybe_full_account(address) {
+                    return (Some(f(&account)), false);
+                }
+                match db.maybe_as_full_db().and_then(|accounts| accounts.get(&address)) {
+                    Some(account) if !pending => (Some(f(account)), true),
+                    _ => (None, false),
+                }
+            })
+            .await?;
+        if !partial {
+            return match value {
+                Some(value) => Ok(Some(value)),
+                None if pending || fork.is_none() => Err(BlockchainError::DataUnavailable),
+                None => Ok(None),
             };
-            let account = account.ok_or(BlockchainError::DataUnavailable)?;
-            let storage_root = storage_root(&account.storage);
-            let code_hash = account.info.code_hash;
-            let balance = account.info.balance;
-            let nonce = account.info.nonce;
-            Ok(TrieAccount::new(nonce, balance, storage_root, code_hash)
-                .with_extension(AccountExtension::copy_from_slice(&account.info.extension)))
-        })
-        .await?
+        }
+        let Some(fork) = fork else { return Ok(value) };
+        match fork.get_account(address, fork.block_number()).await {
+            Ok(remote) if remote.storage_root != EMPTY_ROOT_HASH => {
+                Err(BlockchainError::DataUnavailable)
+            }
+            Ok(_) => Ok(value),
+            // Keeps the local account if the fork cannot tell, as before forks were consulted.
+            Err(err) => {
+                trace!(target: "backend", ?err, "fork account unavailable, using local account");
+                Ok(value)
+            }
+        }
     }
 
     pub async fn get_account_info_at_block(

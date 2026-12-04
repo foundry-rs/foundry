@@ -40,6 +40,7 @@ use anvil::{
     eth::{
         EthApi,
         backend::env::{BlobExcessGasAndPrice, BlockEnv, SpecId},
+        error::BlockchainError,
         fees::INITIAL_BASE_FEE,
     },
     spawn, try_spawn,
@@ -4595,6 +4596,37 @@ async fn test_fork_get_account() {
     let alice_acc_prev_block = provider.get_account(alice).number(init_block).await.unwrap();
 
     assert_eq!(alice_acc_init, alice_acc_prev_block);
+}
+
+// Accounts unchanged since the fork are read from the fork, locally changed ones only if their
+// storage is fully known.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_get_account_from_fork() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_code(address, bytes!("0x00")).await.unwrap();
+    origin_api.anvil_set_balance(address, U256::from(42)).await.unwrap();
+    origin_api.anvil_set_nonce(address, U256::ONE).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    origin_api.evm_mine(None).await.unwrap();
+    let expected = origin_api.get_account(address, None).await.unwrap();
+
+    let (api, _handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+    let fork_block = BlockId::number(api.block_number().unwrap().to());
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(api.get_account(address, None).await.unwrap(), expected);
+    assert_eq!(api.get_account(address, Some(fork_block)).await.unwrap(), expected);
+
+    // An account without storage on the fork is fully known locally.
+    let new = Address::random();
+    api.anvil_set_balance(new, U256::from(5)).await.unwrap();
+    assert_eq!(api.get_account(new, None).await.unwrap().balance, U256::from(5));
+
+    // Only the written slot is known locally.
+    api.anvil_set_storage_at(address, U256::ONE, B256::with_last_byte(9)).await.unwrap();
+    let err = api.get_account(address, None).await.unwrap_err();
+    assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

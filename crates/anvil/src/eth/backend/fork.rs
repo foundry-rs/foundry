@@ -360,7 +360,15 @@ impl<N: Network> ClientFork<N> {
         blocknumber: u64,
     ) -> Result<TrieAccount, TransportError> {
         trace!(target: "backend::fork", "get_account={:?}", address);
-        self.provider().get_account(address).block_id(blocknumber.into()).await
+        // Some clients return null for an account that does not exist.
+        let account = self
+            .provider()
+            .raw_request::<_, Option<TrieAccount>>(
+                "eth_getAccount".into(),
+                (address, BlockId::from(blocknumber)),
+            )
+            .await?;
+        Ok(account.unwrap_or_default())
     }
 
     pub async fn trace_transaction(
