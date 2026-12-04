@@ -1434,6 +1434,17 @@ impl<N: Network> Backend<N> {
         self.fork.read().is_some()
     }
 
+    /// Whether a call at `block_request` can block its thread on more than its own EVM work.
+    ///
+    /// Fork state reads wait for the remote node, trace printing waits for the trace decoder
+    /// through `block_in_place`, and calls at a past block wait for each other on the `states`
+    /// lock.
+    pub fn call_may_block(&self, block_request: &BlockRequest<FoundryTxEnvelope>) -> bool {
+        self.is_fork()
+            || self.print_traces
+            || matches!(block_request, BlockRequest::Number(number) if *number < self.best_number())
+    }
+
     /// Writes the CREATE2 deployer code directly to the database at the address provided.
     pub async fn set_create2_deployer(&self, address: Address) -> DatabaseResult<()> {
         self.set_code(address, Bytes::from_static(DEFAULT_CREATE2_DEPLOYER_RUNTIME_CODE)).await?;
