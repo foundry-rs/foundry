@@ -12,8 +12,9 @@ use crate::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
                 AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, CacheDB, DatabaseRef,
-                Db, DbAccount, EvmDb, MaybeFullDatabase, RevertStateSnapshotAction,
-                SerializableState, StateDb, apply_block_overrides, apply_state_overrides,
+                Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
+                RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
+                apply_state_overrides,
             },
             env::{
                 BlobExcessGasAndPrice, BlockEnv, CfgEnv, EvmEnv, SpecId,
@@ -1170,6 +1171,7 @@ fn ensure_mined_trace_block(block: BlockNumber) -> Result<(), BlockchainError> {
 }
 
 /// A block request, which includes the Pool Transactions if it's Pending
+#[derive(Clone)]
 pub enum BlockRequest<T> {
     Pending(Vec<Arc<PoolTransaction<T>>>),
     Number(u64),
@@ -1199,8 +1201,8 @@ struct StateSnapshot {
     fees: FeeSnapshot,
     time: TimeSnapshot,
     next_block: NextBlockOverrides,
-    /// Local gas limit of the snapshot block, when it is a transaction-hash fork replay block.
-    replayed_gas_limit: Option<u64>,
+    /// The snapshot block, when it is a transaction-hash fork replay block.
+    replayed_block: Option<ForkReplayedBlock>,
 }
 
 /// Where [`Backend::with_account_at`] found an account.
@@ -1280,8 +1282,8 @@ pub struct Backend<N: Network> {
     new_block_listeners: Arc<Mutex<Vec<UnboundedSender<ChainNotification>>>>,
     /// Keeps track of active state snapshots at a specific block.
     active_state_snapshots: Arc<Mutex<HashMap<U256, StateSnapshot>>>,
-    /// Local gas limits that transaction-hash fork replays executed with, by replayed block hash.
-    fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, u64>>>,
+    /// Blocks mined by transaction-hash fork replays, by block hash.
+    fork_replayed_blocks: Arc<Mutex<BTreeMap<B256, ForkReplayedBlock>>>,
     print_logs: bool,
     print_traces: bool,
     /// Recorder used for decoding traces, used together with print_traces.
@@ -1432,6 +1434,25 @@ impl<N: Network> Backend<N> {
     /// Whether we're forked off some remote client
     pub fn is_fork(&self) -> bool {
         self.fork.read().is_some()
+    }
+
+    /// Whether a call at `block_request` can block its thread on more than its own EVM work.
+    ///
+    /// Fork state reads wait for the remote node, trace printing waits for the trace decoder
+    /// through `block_in_place`, and calls at a past block wait for each other on the `states`
+    /// lock. A pending call builds the pending block from the database before
+    /// [`Self::call_from_runtime`] can check it for a fork.
+    pub(crate) fn call_may_block(
+        &self,
+        block_request: Option<&BlockRequest<FoundryTxEnvelope>>,
+    ) -> bool {
+        self.is_fork()
+            || self.print_traces
+            || match block_request {
+                Some(BlockRequest::Pending(_)) => true,
+                Some(BlockRequest::Number(number)) => *number < self.best_number(),
+                None => false,
+            }
     }
 
     /// Writes the CREATE2 deployer code directly to the database at the address provided.
@@ -2169,7 +2190,7 @@ impl<N: Network> Backend<N> {
                 fees: self.fees.snapshot(),
                 time: self.time.snapshot(),
                 next_block: self.cheats.next_block_overrides(),
-                replayed_gas_limit: self.fork_replayed_blocks.lock().get(&hash).copied(),
+                replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
             },
         );
         id
@@ -2270,7 +2291,16 @@ impl<N: Network> Backend<N> {
         {
             evm_env.cfg_env.chain_id = chain_id;
         }
-        let hardfork = self.hardfork();
+        // Transaction-hash fork replays execute their prefix block with the source hardfork.
+        let replayed_hardfork = self
+            .fork_replayed_blocks
+            .lock()
+            .get(&block.header.hash_slow())
+            .and_then(|block| block.hardfork);
+        let hardfork = replayed_hardfork.unwrap_or_else(|| self.hardfork());
+        if replayed_hardfork.is_some() && !self.is_optimism() && !self.is_tempo() {
+            evm_env.cfg_env.spec = SpecId::from(hardfork);
+        }
         #[cfg(feature = "monad")]
         let hardfork = if self.is_monad() {
             let block_hash = block.header.hash_slow();
@@ -5940,7 +5970,7 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let Some((num, hash, fees, time, next_block, replayed_gas_limit)) =
+        let Some((num, hash, fees, time, next_block, replayed_block)) =
             self.active_state_snapshots.lock().get(&id).map(|snapshot| {
                 (
                     snapshot.block_number,
@@ -5948,15 +5978,15 @@ impl<N: Network> Backend<N> {
                     snapshot.fees,
                     snapshot.time,
                     snapshot.next_block,
-                    snapshot.replayed_gas_limit,
+                    snapshot.replayed_block,
                 )
             })
         else {
             return Ok(false);
         };
         let block = self.block_by_hash(hash).await?.ok_or(BlockchainError::BlockNotFound)?;
-        if let Some(gas_limit) = replayed_gas_limit {
-            self.fork_replayed_blocks.lock().insert(hash, gas_limit);
+        if let Some(replayed_block) = replayed_block {
+            self.fork_replayed_blocks.lock().insert(hash, replayed_block);
         }
         let removed_logs = self.removed_logs_since(num);
         let mut db = self.db.write().await;
@@ -6022,7 +6052,8 @@ impl<N: Network> Backend<N> {
                 // ensures prevrandao is set
                 prevrandao: Some(block.header.mix_hash().unwrap_or_default()),
                 // Keep previous `beneficiary` and `basefee` value
-                gas_limit: replayed_gas_limit.unwrap_or_else(|| block.header.gas_limit()),
+                gas_limit: replayed_block
+                    .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit),
                 beneficiary: env.block_env.beneficiary,
                 basefee: env.block_env.basefee,
                 ..Default::default()
@@ -6639,7 +6670,9 @@ where
 
         evm_env.block_env.difficulty = U256::ZERO;
         *self.evm_env.write() = evm_env;
-        self.fork_replayed_blocks.lock().insert(block_hash, local_gas_limit);
+        self.fork_replayed_blocks
+            .lock()
+            .insert(block_hash, ForkReplayedBlock { local_gas_limit, hardfork: Some(hardfork) });
         self.time.reset(timestamp);
         self.time.set_next_block_timestamp(next_timestamp)?;
 
@@ -7507,31 +7540,89 @@ where
         overrides: EvmOverrides,
     ) -> Result<CallOutcome, BlockchainError> {
         self.prefetch_impersonated_configurable_accounts([request.from]).await;
-        self.with_database_at_and_context(block_request, |state, mut block, monad_context| {
-            let block_number = block.number;
-            let outcome = {
-                let mut cache_db = CacheDB::new(state);
-                if let Some(block_overrides) = overrides.block {
-                    apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
-                }
-                let precompile_overrides =
-                    self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
-                if let Some(state_overrides) = overrides.state {
-                    apply_state_overrides(state_overrides, &mut cache_db)?;
-                }
-                self.call_with_state_and_context(
-                    &cache_db,
-                    request,
-                    fee_details,
-                    block,
-                    monad_context,
-                    &precompile_overrides,
-                )
-            }?;
-            trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
-            Ok(outcome)
+        self.with_database_at_and_context(block_request, |state, block, monad_context| {
+            self.call_with_database(state, block, monad_context, request, fee_details, overrides)
         })
         .await
+    }
+
+    /// Executes the [TransactionRequest] like [`Self::call`], for a caller on a runtime worker.
+    ///
+    /// A call that can only block on its own EVM work runs on this thread, which saves the
+    /// handoff to a blocking thread. Other calls, such as fork state reads
+    /// (<https://github.com/foundry-rs/foundry/issues/6036>), run on a blocking thread.
+    pub async fn call_from_runtime(
+        self: &Arc<Self>,
+        request: WithOtherFields<TransactionRequest>,
+        fee_details: FeeDetails,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        overrides: EvmOverrides,
+    ) -> Result<CallOutcome, BlockchainError> {
+        let (request, fee_details, overrides) = if self.call_may_block(block_request.as_ref()) {
+            (request, fee_details, overrides)
+        } else {
+            let inline = self
+                .with_database_at_and_context(block_request.clone(), |state, block, context| {
+                    // `anvil_reset` installs a fork while it holds the database for writing, so
+                    // this check sees the database that the call reads. Without a fork, the
+                    // configurable account prefetch of `call` has nothing to do.
+                    if self.is_fork() {
+                        return Ok(Err((request, fee_details, overrides)));
+                    }
+                    self.call_with_database(state, block, context, request, fee_details, overrides)
+                        .map(Ok)
+                })
+                .await?;
+            match inline {
+                Ok(outcome) => return Ok(outcome),
+                Err(call) => call,
+            }
+        };
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(this.call(
+                request,
+                fee_details,
+                block_request,
+                overrides,
+            ))
+        })
+        .await
+        .map_err(|_| BlockchainError::Internal("blocking task panicked".to_string()))?
+    }
+
+    /// Executes the [TransactionRequest] on `state` at `block` without writing to the DB.
+    fn call_with_database(
+        &self,
+        state: Box<dyn MaybeFullDatabase + '_>,
+        mut block: BlockEnv,
+        monad_context: Option<MonadReplayContext>,
+        request: WithOtherFields<TransactionRequest>,
+        fee_details: FeeDetails,
+        overrides: EvmOverrides,
+    ) -> Result<CallOutcome, BlockchainError> {
+        let block_number = block.number;
+        let outcome = {
+            let mut cache_db = CacheDB::new(state);
+            if let Some(block_overrides) = overrides.block {
+                apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
+            }
+            let precompile_overrides =
+                self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
+            if let Some(state_overrides) = overrides.state {
+                apply_state_overrides(state_overrides, &mut cache_db)?;
+            }
+            self.call_with_state_and_context(
+                &cache_db,
+                request,
+                fee_details,
+                block,
+                monad_context,
+                &precompile_overrides,
+            )
+        }?;
+        trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
+        Ok(outcome)
     }
 
     pub async fn call_with_tracing(
@@ -8629,8 +8720,11 @@ where
         };
 
         // Acquire the only awaited mutation lock before publishing any part of the rewind.
-        let replayed_gas_limit =
-            self.fork_replayed_blocks.lock().get(&common_block.header.hash_slow()).copied();
+        let replayed_gas_limit = self
+            .fork_replayed_blocks
+            .lock()
+            .get(&common_block.header.hash_slow())
+            .map(|block| block.local_gas_limit);
         let (rollback_gas_limit, rollback_base_fee) = if self
             .get_fork()
             .is_some_and(|fork| fork.block_number() == common_block.header.number())
