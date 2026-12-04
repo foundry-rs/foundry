@@ -20,7 +20,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, B256, Bytes, StorageValue, U256,
-    map::{FbHashMap, HashMap, HashSet},
+    map::{FbHashMap, HashMap, HashSet, U256Map},
 };
 use alloy_provider::{
     Provider,
@@ -57,6 +57,7 @@ use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::AccountFetchPolicy;
 use foundry_primitives::{FoundryHeader, FoundryTxReceipt};
+use futures::{StreamExt, TryStreamExt};
 use parking_lot::{
     RawRwLock, RwLock,
     lock_api::{RwLockReadGuard, RwLockWriteGuard},
@@ -385,13 +386,13 @@ impl<N: Network> ClientFork<N> {
         };
         // Not every client serves `eth_getAccount`, but a proof without keys has the same fields.
         // Other errors are returned, since a proof may then be just as unavailable or incomplete.
-        // Some clients prove a missing account with zero hashes.
-        if !err.as_error_resp().is_some_and(|resp| resp.code == -32601) {
+        if !is_rpc_method_not_found(&err) {
             return Err(err);
         }
         let Ok(proof) = self.get_proof(address, Vec::new(), Some(block)).await else {
             return Err(err);
         };
+        // Some clients prove a missing account with zero hashes.
         let or_empty = |hash: B256, empty| if hash.is_zero() { empty } else { hash };
         Ok(TrieAccount::new(
             proof.nonce,
@@ -399,6 +400,40 @@ impl<N: Network> ClientFork<N> {
             or_empty(proof.storage_hash, EMPTY_ROOT_HASH),
             or_empty(proof.code_hash, KECCAK_EMPTY),
         ))
+    }
+
+    /// Returns the account at `block`, or `None` if it has storage there and a slot in `storage`
+    /// has another value there.
+    ///
+    /// If the fork cannot serve the account at `block`, as some clients cannot for older blocks, an
+    /// account without code there is taken to have no storage and returned as an empty account.
+    pub async fn get_account_with_storage(
+        &self,
+        address: Address,
+        storage: &U256Map<U256>,
+        block: BlockId,
+    ) -> Result<Option<TrieAccount>, TransportError> {
+        let provider = self.provider();
+        let account = match self.get_account(address, block).await {
+            Ok(account) => account,
+            Err(err) if provider.get_code_at(address).block_id(block).await?.is_empty() => {
+                trace!(target: "backend::fork", ?err, "account without code unavailable");
+                TrieAccount::default()
+            }
+            Err(err) => return Err(err),
+        };
+        if account.storage_root == EMPTY_ROOT_HASH {
+            return Ok(Some(account));
+        }
+        let remote = futures::stream::iter(storage.keys().copied())
+            .map(|slot| {
+                let request = provider.get_storage_at(address, slot).block_id(block);
+                async move { request.await }
+            })
+            .buffered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(storage.values().copied().eq(remote).then_some(account))
     }
 
     pub async fn trace_transaction(
