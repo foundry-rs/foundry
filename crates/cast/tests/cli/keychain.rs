@@ -1454,6 +1454,32 @@ fn tempo_import_access_key_writes_accounts_store(prj: _, cmd: _) {
     assert!(keys[0].is_locally_signable());
 }
 
+/// A malformed access key is rejected without echoing the secret value.
+#[casttest]
+fn tempo_import_access_key_rejects_malformed_key_without_echoing_it(prj: _, cmd: _) {
+    // PK2 with its last nibble replaced by a non-hex character.
+    let malformed = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.env("TEMPO_HOME", prj.root().join("tempo-home"));
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", malformed, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
+
+    // An unprefixed input that names an existing env var is not echoed either.
+    let named = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.cast_fuse().env(named, "1");
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", named, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
+}
+
 #[casttest]
 async fn keychain_doctor_json_keeps_report_schema_version(cmd: _) {
     let output = cmd

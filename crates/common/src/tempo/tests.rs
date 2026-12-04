@@ -27,8 +27,8 @@ use tempo_primitives::transaction::{
 
 use super::{
     ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, OUSD_ADDRESS, PATH_USD_ADDRESS, THETA_USD_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS, TempoSponsor, known_fee_token_symbol, maybe_signer,
-    resolve_and_set_fee_token, resolve_fee_token_symbol, resolve_tempo_sponsor_signer,
+    TIP_FEE_MANAGER_ADDRESS, TempoSignerRole, TempoSponsor, known_fee_token_symbol, maybe_signer,
+    resolve_and_set_fee_token, resolve_fee_token_symbol, resolve_tempo_signer,
     verify_browser_key_authorization,
 };
 
@@ -852,18 +852,26 @@ async fn maybe_signer_pins_access_key_wallet_to_chain() {
 async fn unsupported_sponsor_signer_error_omits_key() {
     let key = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
-    let err = resolve_tempo_sponsor_signer(key).await.unwrap_err().to_string();
+    let err = resolve_tempo_signer(key, TempoSignerRole::Sponsor).await.unwrap_err().to_string();
     assert_eq!(
         err,
         "unsupported Tempo sponsor signer value without a scheme; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
     );
 
-    let err = resolve_tempo_sponsor_signer(&format!("pk://{key}")).await.unwrap_err().to_string();
+    let err = resolve_tempo_signer(&format!("pk://{key}"), TempoSignerRole::Owner).await;
     assert_eq!(
-        err,
-        "unsupported Tempo sponsor signer scheme `pk://`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+        err.unwrap_err().to_string(),
+        "unsupported Tempo owner key scheme `pk://`; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
     );
 
-    let err = resolve_tempo_sponsor_signer(&format!("env://{key}")).await.unwrap_err();
+    let err = resolve_tempo_signer("browser://", TempoSignerRole::Sponsor).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "browser:// sponsor signer is not supported by the current browser wallet API; use \
+         --tempo.sponsor-sig or another sponsor signer"
+    );
+
+    let err = resolve_tempo_signer(&format!("env://{key}"), TempoSignerRole::Sponsor).await;
+    let err = err.unwrap_err();
     assert_eq!(format!("{err:#}"), "environment variable named by env:// is not set");
 }

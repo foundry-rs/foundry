@@ -1038,6 +1038,7 @@ impl SymbolicExecutor {
                     key.clone(),
                     concrete_key,
                 )?;
+                state.link_slot_symbols();
                 state.stack.push(value.clone())?;
                 if !state.storage_hook_active
                     && let Some(hook) =
@@ -1099,13 +1100,15 @@ impl SymbolicExecutor {
                 state.record_sstore(state.storage_address, key.clone());
                 let old_value = if hook.is_some() || mapping.is_some() {
                     let concrete_key = state.constrained_word(&mut self.cx, &key);
-                    Some(state.world.sload(
+                    let value = state.world.sload(
                         &mut self.cx,
                         executor,
                         state.storage_address,
                         key.clone(),
                         concrete_key,
-                    )?)
+                    )?;
+                    state.link_slot_symbols();
+                    Some(value)
                 } else {
                     None
                 };

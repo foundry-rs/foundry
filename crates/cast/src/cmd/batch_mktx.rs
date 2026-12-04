@@ -107,11 +107,10 @@ impl BatchMakeTxArgs {
         }
 
         let configurable_account = if raw_unsigned || ethsign || tempo_access_key.is_some() {
-            eyre::ensure!(
-                tx.tempo.configurable_access_key.is_none(),
-                "--tempo.configurable-access-key cannot be combined with --raw-unsigned, \
-                 --ethsign or a Tempo access key"
-            );
+            tempo::ensure_no_configurable_account(
+                &tx.tempo,
+                "--raw-unsigned, --ethsign or a Tempo access key",
+            )?;
             None
         } else {
             tempo::resolve_configurable_account::<TempoNetwork>(

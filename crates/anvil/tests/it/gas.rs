@@ -1057,7 +1057,7 @@ async fn gas_limit_below_calldata_floor() {
     let err = provider.call(tx.clone()).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too high -- GasFloorMoreThanGasLimit");
+    assert_eq!(err.message, "intrinsic gas too low");
 
     let err = provider.estimate_gas(tx.clone()).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
@@ -1067,13 +1067,13 @@ async fn gas_limit_below_calldata_floor() {
     let err = provider.send_transaction(tx.clone()).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too high -- GasFloorMoreThanGasLimit");
+    assert_eq!(err.message, "intrinsic gas too low");
 
     // Below the calldata intrinsic gas, which is lower than the floor.
     let err = provider.send_transaction(tx.with_gas_limit(30_000)).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too high -- CallGasCostMoreThanGasLimit");
+    assert_eq!(err.message, "intrinsic gas too low");
     assert_eq!(provider.get_block_number().await.unwrap(), 0);
 }
 
