@@ -886,7 +886,8 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 // copy slot an earlier call wrote to zero is cold again, so a copy read draws and writes the
 // source. Reads of a copy or its source at a key the path does not fix are incomplete, since the
 // world does not record whether they draw. A copy read through a key the path fixes to the slot
-// saves nothing either.
+// saves nothing either. A source slot that `setUp` stored is explicit, so a source read of it draws
+// nothing and reads its stored value, and a copy read of a value `setUp` drew is incomplete.
 #[forgetest_init]
 fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_copy_read_saves_no_drawn_source_slot");
@@ -903,6 +904,10 @@ interface Vm {
     function setArbitraryStorage(address target, bool overwrite) external;
     function store(address target, bytes32 slot, bytes32 value) external;
     function warmSlot(address target, bytes32 slot) external;
+}
+
+interface Svm {
+    function enableSymbolicStorage(address target) external;
 }
 
 contract Words {
@@ -1166,6 +1171,80 @@ contract SymbolicCopyReadsHook {
         assert(words.readWord(5) == 9);
     }
 }
+
+contract SymbolicCopyReadsSetUpStore {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.store(address(words), bytes32(uint256(5)), bytes32(0));
+    }
+
+    function checkCopyReadAfterSourceReadOfSetUpStore() public {
+        words.readWord(5);
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadAfterSvmRemarkOfSetUpStore() public {
+        Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).enableSymbolicStorage(address(words));
+        words.readWord(5);
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadMatchesSourceReadOfSetUpStore() public view {
+        uint256 stored = words.readWord(5);
+        uint256 copied = copy.readWord(5);
+        assert(stored == copied);
+    }
+}
+
+contract SymbolicCopyReadsSetUpDraw {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        try words.readRevert(5) {} catch {}
+    }
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function checkCopyReadOfSetUpDraw() public {
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+}
+
+contract SymbolicCopyReadsSetUpCopyStore {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.store(address(copy), bytes32(uint256(5)), bytes32(0));
+    }
+
+    function checkStoredCopyReadMatchesSourceRead() public view {
+        uint256 drawn = words.readWord(5);
+        uint256 copied = copy.readWord(5);
+        assert(drawn == copied);
+    }
+}
 "#,
     );
 
@@ -1232,6 +1311,41 @@ Ran 2 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsHook
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterHookedSourceWrite() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedHookedWriteSavesNoDraw() ([METRICS])
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpCopyStore$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpCopyStore
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkStoredCopyReadMatchesSourceRead() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpDraw$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpDraw
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic copy reads of arbitrary values drawn in setUp] checkCopyReadOfSetUpDraw() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpStore$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpStore
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSourceReadOfSetUpStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSvmRemarkOfSetUpStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadMatchesSourceReadOfSetUpStore() ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -2603,7 +2717,7 @@ contract SymbolicStorageReplay {
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLoad() ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMint(uint256,address) ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMintNonZero(uint256,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkPinnedSlot() ([METRICS])
+[PASS] checkPinnedSlot() ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSetUpRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkStorageMadeArbitraryByTest() ([METRICS])
 ...

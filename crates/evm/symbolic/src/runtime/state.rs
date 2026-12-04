@@ -186,6 +186,12 @@ impl PathState {
         for &(target, source) in &executor.arbitrary_storage_copies {
             Arc::make_mut(&mut self.world.state).arbitrary_storage_copies.insert(target, source);
         }
+        for &(address, slot) in &executor.arbitrary_storage_explicit_slots {
+            self.world.mark_setup_stored_slot(address, slot);
+        }
+        for &(address, slot) in &executor.arbitrary_storage_cached_slots {
+            self.world.mark_setup_drawn_slot(cx, address, slot);
+        }
         self.storage_load_hooks.extend(executor.storage_load_hooks.iter().copied());
         self.storage_store_hooks.extend(executor.storage_store_hooks.iter().copied());
         self.mapping_storage_store_hooks
@@ -2430,6 +2436,11 @@ pub(crate) struct SymbolicWorldState {
     /// Where Forge's arbitrary storage holds a drawn value for each slot of a copy source, kept
     /// across reverts like Forge's cache. A copy read writes its source only where it does not.
     copy_source_draws: HashMap<(Address, U256), SymBoolExpr>,
+    /// Slots of copy sources that hold a value `setUp` drew, which a copy read returns without
+    /// drawing. The world does not know that value.
+    setup_drawn_slots: HashSet<(Address, U256)>,
+    /// Slots that `vm.store` wrote before the run, which no read of the run draws.
+    setup_stored_slots: HashSet<(Address, U256)>,
 }
 
 #[derive(Clone, Debug)]
@@ -3240,6 +3251,30 @@ impl SymbolicWorld {
             }
         }
 
+        // Forge reads a slot `vm.store` wrote before the run from storage, and no read of the
+        // run draws there.
+        if let Some(slot) = concrete_key.or_else(|| key.as_const())
+            && !self.arbitrary_storage_all
+            && self.setup_stored_slots.contains(&(address, slot))
+        {
+            return executor
+                .backend
+                .storage(address, slot)
+                .map(|value| Some(SymExpr::constant(cx, value)))
+                .map_err(|err| SymbolicError::Backend(err.to_string()));
+        }
+        // A copy read of a slot whose value `setUp` drew returns that cached value, which the
+        // world does not know.
+        if let Some(slot) = concrete_key.or_else(|| key.as_const())
+            && let Some(source) = self.arbitrary_storage_copies.get(&address)
+            && self.setup_drawn_slots.contains(&(*source, slot))
+            && !self.stored_slots.contains(&(address, Some(slot)))
+            && self.read_kind != StorageReadKind::Untracked
+        {
+            return Err(SymbolicError::Unsupported(
+                "symbolic copy reads of arbitrary values drawn in setUp",
+            ));
+        }
         // Only a read that draws makes later copy reads skip their source write.
         let records_draw = match (self.read_kind, concrete_key.or_else(|| key.as_const())) {
             (StorageReadKind::Opcode, _) => true,
@@ -3464,6 +3499,24 @@ impl SymbolicWorld {
     /// Returns the equalities that reads at fixed symbolic keys made since the last call.
     pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
         std::mem::take(&mut self.slot_symbol_links)
+    }
+
+    /// Marks `slot` of `address` as holding a value that `setUp` drew, so later reads draw
+    /// nothing there.
+    pub(crate) fn mark_setup_drawn_slot(&mut self, cx: &mut SymCx, address: Address, slot: U256) {
+        if !self.arbitrary_storage_copies.values().any(|source| *source == address) {
+            return;
+        }
+        let drawn = SymBoolExpr::constant(cx, true);
+        let state = Arc::make_mut(&mut self.state);
+        state.copy_source_draws.insert((address, slot), drawn);
+        state.setup_drawn_slots.insert((address, slot));
+    }
+
+    /// Marks `slot` of `address` as written by `vm.store` before the run.
+    pub(crate) fn mark_setup_stored_slot(&mut self, address: Address, slot: U256) {
+        self.mark_cheatcode_stored_slot(address, Some(slot));
+        Arc::make_mut(&mut self.state).setup_stored_slots.insert((address, slot));
     }
 
     /// Marks `slot` of `address`, or every slot of it without `slot`, as written by `vm.store`.
