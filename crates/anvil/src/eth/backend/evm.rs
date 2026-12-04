@@ -104,6 +104,9 @@ pub struct ResultExt {
     /// The ecrecover cheat overrides that a transaction mined by
     /// [`AnvilBlockExecutor`](super::executor::AnvilBlockExecutor) used.
     pub recover_overrides: BTreeMap<Bytes, Address>,
+    /// Whether console logs were on when
+    /// [`AnvilBlockExecutor`](super::executor::AnvilBlockExecutor) mined the transaction.
+    pub console_log: bool,
 }
 
 /// Network-neutral transaction result.
@@ -725,6 +728,7 @@ pub fn exec_result<N: AnvilEvmNetwork>(result: TxResult<TypesFor<N>>) -> ExecRes
         eip8130_committed_phases: result.ext.eip8130_committed_phases(),
         charged_gas: N::charged_gas(&result),
         recover_overrides: BTreeMap::new(),
+        console_log: false,
     };
     result.with_ext(ext)
 }

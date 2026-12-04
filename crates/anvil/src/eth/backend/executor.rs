@@ -458,10 +458,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 return Err(err.into());
             }
         };
-        // Replays of the mined transaction apply the same overrides.
+        // Replays of the mined transaction apply the same overrides and console logs.
         if let Some(cheats) = &self.cheats {
             result.ext.recover_overrides = cheats.take_used_recover_overrides();
         }
+        result.ext.console_log = self.inspector.log_collector.is_some();
 
         let gas_used = result.ext.charged_gas;
         self.gas_used += gas_used;
@@ -778,6 +779,7 @@ pub(crate) fn transaction_info(
         gas_used: result.ext.charged_gas,
         chain_id: Some(chain_id),
         recover_overrides: result.ext.recover_overrides.clone(),
+        console_log: Some(result.ext.console_log),
     }
 }
 

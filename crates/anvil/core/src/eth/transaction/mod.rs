@@ -219,6 +219,10 @@ pub struct TransactionInfo {
     /// change later.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recover_overrides: BTreeMap<Bytes, Address>,
+    /// Whether console logs were on when the transaction executed. They revert console calls
+    /// with malformed input, and a node that loads a dump can turn them off.
+    #[serde(default)]
+    pub console_log: Option<bool>,
 }
 
 #[cfg(test)]

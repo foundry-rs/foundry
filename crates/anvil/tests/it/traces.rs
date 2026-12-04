@@ -1871,7 +1871,7 @@ async fn test_debug_trace_older_dump_after_chain_id_change() {
 // Replays revert malformed console calls like mining does.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_malformed_console_call() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
     let tx = TransactionRequest::default()
@@ -1895,8 +1895,20 @@ async fn test_debug_trace_transaction_malformed_console_call() {
     assert!(frame.failed);
     let block_number = receipt.block_number.unwrap().into();
     assert_eq!(
-        provider.debug_trace_block_by_number(block_number, opts).await.unwrap(),
-        [TraceResult::Success { result: trace, tx_hash: Some(receipt.transaction_hash) }]
+        provider.debug_trace_block_by_number(block_number, opts.clone()).await.unwrap(),
+        [TraceResult::Success { result: trace.clone(), tx_hash: Some(receipt.transaction_hash) }]
+    );
+    let traces = provider.trace_transaction(receipt.transaction_hash).await.unwrap();
+
+    // A node that loads the dump with console logs off replays with the console logs of mining.
+    let state = api.serialized_state(true).await.unwrap();
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_print_logs(false).with_init_state(Some(state))).await;
+    let provider = handle.http_provider();
+    assert_eq!(provider.trace_transaction(receipt.transaction_hash).await.unwrap(), traces);
+    assert_eq!(
+        provider.debug_trace_transaction(receipt.transaction_hash, opts).await.unwrap(),
+        trace
     );
 }
 

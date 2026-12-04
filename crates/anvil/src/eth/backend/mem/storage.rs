@@ -524,6 +524,35 @@ impl<N: Network> BlockchainStorage<N> {
             }
         }
     }
+
+    /// Returns the records of the transactions of `block`, which has the hash `block_hash`, or
+    /// `None` if a record is missing or belongs to another block.
+    ///
+    /// Replays read the records with the block. After a reorg, the record of a transaction can
+    /// belong to the replacement block, which can have other execution inputs.
+    pub(crate) fn mined_block_transactions(
+        &self,
+        block: &Block,
+        block_hash: B256,
+    ) -> Option<Vec<MinedTransaction<N>>> {
+        block
+            .body
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(index, tx)| {
+                let hash = tx.hash();
+                self.transactions
+                    .get(&hash)
+                    .filter(|mined| {
+                        mined.block_hash == block_hash
+                            && mined.info.transaction_index as usize == index
+                            && mined.info.transaction_hash == hash
+                    })
+                    .cloned()
+            })
+            .collect()
+    }
 }
 
 impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> BlockchainStorage<N> {
@@ -963,6 +992,7 @@ mod tests {
                 gas_used: 0,
                 chain_id: None,
                 recover_overrides: Default::default(),
+                console_log: None,
             },
             receipt: FoundryReceiptEnvelope::Legacy(Default::default()),
             block_hash: B256::ZERO,
