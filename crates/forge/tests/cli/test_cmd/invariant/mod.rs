@@ -4173,3 +4173,61 @@ corpus entry [..] failed during replay: invariant `invariant_never_low_gas` brok
 ...
 "#]]);
 }
+
+// A reverted handler call leaves no cheatcode state behind, so a prank it set up but did not use
+// does not apply to the next handler call.
+#[forgetest_init]
+fn invariant_reverted_call_does_not_leak_prank(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 20;
+        config.invariant.depth = 20;
+    });
+    prj.add_test(
+        "RevertedPrank.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Probe {
+    address public last;
+
+    function record() external {
+        last = msg.sender;
+    }
+}
+
+contract Handler is Test {
+    Probe public probe = new Probe();
+
+    function leak() external {
+        vm.prank(address(0xdead));
+        revert("before the pranked call");
+    }
+
+    function poke() external {
+        probe.record();
+    }
+}
+
+contract RevertedPrankTest is Test {
+    Handler handler;
+
+    function setUp() public {
+        handler = new Handler();
+        targetContract(address(handler));
+    }
+
+    function invariant_reverted_prank_does_not_leak() public view {
+        require(handler.probe().last() != address(0xdead), "prank leaked");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_reverted_prank_does_not_leak"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_reverted_prank_does_not_leak() (runs: 20, calls: 400, reverts: [..])
+...
+"#]]);
+}

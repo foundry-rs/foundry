@@ -251,6 +251,14 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
         evm_env.block.gas_limit = evm_env.block.gas_limit.max(U256::from(required));
         result = executor.call_with_env(evm_env, tx_request.clone());
     }
+    // A reverted call leaves no cheatcode state behind, so a `vm.prank`, `vm.expectRevert` or
+    // mock it set up but did not use does not apply to the next call. Block changes such as
+    // `vm.warp` still persist through the call's environment.
+    if let Ok(result) = &mut result
+        && result.reverted
+    {
+        result.cheatcodes = executor.inspector().cheatcodes.clone();
+    }
     result.map_err(|error| eyre!("Could not make raw evm call: {error}"))
 }
 
