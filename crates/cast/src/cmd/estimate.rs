@@ -157,8 +157,9 @@ impl EstimateArgs {
                 tx.tempo.key_id = access_key.key_id().ok();
             }
         }
-        let sponsored = tx.tempo.is_sponsored();
-        let sponsor = tx.tempo.sponsor.filter(|_| !config.eth_rpc_curl);
+        // `--curl` prints only the first request, which must be the estimate itself.
+        let sponsored = tx.tempo.is_sponsored() && !config.eth_rpc_curl;
+        let sponsor = tx.tempo.sponsor;
         // Share the resolved signer with the configurable account lookup.
         let (sender, signer) = match sender {
             SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),

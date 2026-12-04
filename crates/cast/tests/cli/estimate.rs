@@ -327,3 +327,27 @@ Continue anyway? [y/N] Aborted.
 
 "#]]);
 }
+
+// `--curl` prints the estimate request of a sponsored transaction, not a sponsor lookup.
+#[casttest]
+fn estimate_sponsored_curl_prints_estimate(prj: _, cmd: _) {
+    prj.update_config(|config| config.chain = Some(4217.into()));
+
+    cmd.args([
+        "estimate",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--from",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "--tempo.sponsor",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+        "--curl",
+    ])
+    .assert_success()
+    .stderr_eq(str![""])
+    .stdout_eq(str![[r#"
+curl -X POST -H 'Content-Type: application/json' --data-raw '{"method":"eth_estimateGas","params":[{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":"0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc","input":"0x","data":"0x","chainId":"0x1079","feeToken":null,"nonceKey":"0x0","calls":[],"keyType":null,"keyData":null},"latest"],"id":0,"jsonrpc":"2.0"}' 'http://127.0.0.1:1/'
+
+"#]]);
+}
