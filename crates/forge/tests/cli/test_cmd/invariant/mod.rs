@@ -4174,86 +4174,12 @@ corpus entry [..] failed during replay: invariant `invariant_never_low_gas` brok
 "#]]);
 }
 
-// With `max_gas_price`, each handler call reads its own fuzzed `tx.gasprice`, the failure shows and
-// replays it, and invariant checks keep reading the configured price.
+// With `max_gas_price`, each handler call reads its own fuzzed `tx.gasprice` within the maximum,
+// even below the configured `gas_price`, while invariant checks keep reading the configured price
+// and a `vm.txGasPrice` override wins. Failures show the price, and the persisted failure replays
+// it after the setting is removed.
 #[forgetest_init]
 fn invariant_max_gas_price(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.invariant.runs = 10;
-        config.invariant.depth = 10;
-        config.invariant.max_gas_price = Some(1_000_000_000_000);
-    });
-    prj.add_test(
-        "GasPrice.t.sol",
-        r#"
-import {Test} from "forge-std/Test.sol";
-
-contract PriceProbe {
-    uint256 public seen;
-
-    function poke() external {
-        seen = tx.gasprice;
-    }
-}
-
-contract GasPriceTest is Test {
-    PriceProbe probe;
-
-    function setUp() public {
-        probe = new PriceProbe();
-        targetContract(address(probe));
-    }
-
-    function invariant_checks_read_configured_price() public view {
-        require(tx.gasprice == 0, "fuzzed gas price leaked");
-    }
-
-    function invariant_handler_price_is_low() public view {
-        require(probe.seen() <= 100 gwei, "high gas price");
-    }
-}
-   "#,
-    );
-
-    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
-        .assert_success()
-        .stdout_eq(str![[r#"
-...
-[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
-...
-"#]]);
-
-    cmd.forge_fuse()
-        .args(["test", "--mt", "invariant_handler_price_is_low"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: high gas price]
-	[Sequence] (original: [..], shrunk: 1)
-		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x[..] gasprice=[..] calldata=poke() args=[]
-...
-"#]]);
-
-    // Without fuzzed prices a new campaign cannot break the invariant, so only the persisted
-    // failure, replayed at its recorded price, still does.
-    prj.update_config(|config| config.invariant.max_gas_price = None);
-    cmd.assert_failure().stdout_eq(str![[r#"
-...
-[FAIL: high gas price]
-...
-"#]]);
-    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
-    cmd.assert_success().stdout_eq(str![[r#"
-...
-[PASS] invariant_handler_price_is_low() (runs: 10, calls: 100, reverts: 0)
-...
-"#]]);
-}
-
-// Fuzzed gas prices stay within `max_gas_price` even when the configured `gas_price` is higher, a
-// `vm.txGasPrice` override wins over them, and the Solidity repro restores the price it replaced.
-#[forgetest_init]
-fn invariant_max_gas_price_with_configured_and_overridden_prices(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.runs = 10;
         config.invariant.depth = 10;
@@ -4288,8 +4214,8 @@ contract ConfiguredPriceTest is Test {
         require(probe.seen() <= 1 gwei, "gas price above max");
     }
 
-    function invariant_never_called() public view {
-        require(!probe.called(), "called");
+    function invariant_handler_reads_configured_price() public view {
+        require(!probe.called() || probe.seen() == 10 gwei, "fuzzed gas price");
     }
 }
 
@@ -4328,13 +4254,26 @@ contract OverriddenPriceTest is Test {
 ...
 "#]]);
 
-    prj.update_config(|config| config.invariant.show_solidity = true);
     cmd.forge_fuse()
-        .args(["test", "--mc", "ConfiguredPriceTest", "--mt", "invariant_never_called"])
+        .args(["test", "--mt", "invariant_handler_reads_configured_price"])
         .assert_failure()
         .stdout_eq(str![[r#"
 ...
-[FAIL: called]
+[FAIL: fuzzed gas price]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x[..] gasprice=[..] calldata=poke() args=[]
+...
+"#]]);
+
+    // Without fuzzed prices a new campaign cannot break the invariant, so only the persisted
+    // failure, replayed at its recorded price, still does.
+    prj.update_config(|config| {
+        config.invariant.max_gas_price = None;
+        config.invariant.show_solidity = true;
+    });
+    cmd.assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: fuzzed gas price]
 	[Sequence] (original: [..], shrunk: 1)
 		{
 			uint256 gasPrice = tx.gasprice;
@@ -4343,6 +4282,12 @@ contract OverriddenPriceTest is Test {
 			PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
 			if (tx.gasprice == [..]) vm.txGasPrice(gasPrice);
 		}
+...
+"#]]);
+    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
+    cmd.assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_handler_reads_configured_price() (runs: 10, calls: 100, reverts: 0)
 ...
 "#]]);
 }
