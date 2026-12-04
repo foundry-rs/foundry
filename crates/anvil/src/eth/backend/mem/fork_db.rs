@@ -292,25 +292,15 @@ impl<N: Network> Db for ForkedDatabase<N> {
         ))
     }
 
-    fn historical_state(&self, mut state_snapshot: StateSnapshot) -> StateDb {
+    fn historical_state(&self, state_snapshot: StateSnapshot) -> StateDb {
         // Fall back to the fork for anything the snapshot did not capture. Snapshots without
         // account states cannot tell cleared storage from uncached storage, so they keep the
         // previous standalone restore.
-        let Some(account_states) = &mut state_snapshot.account_states else {
-            let mut state = StateDb::new(super::in_memory_db::MemDb::default());
-            state.init_from_state_snapshot(state_snapshot);
-            return state;
+        let mut state = if state_snapshot.account_states.is_some() {
+            StateDb::new(CacheDB::new(self.database().db.clone()))
+        } else {
+            StateDb::new(super::in_memory_db::MemDb::default())
         };
-        // Accounts only read from the fork are read from it again, so they stay unchanged.
-        account_states.retain(|address, account_state| {
-            let remote = *account_state == AccountState::None;
-            if remote {
-                state_snapshot.accounts.remove(address);
-                state_snapshot.storage.remove(address);
-            }
-            !remote
-        });
-        let mut state = StateDb::new(CacheDB::new(self.database().db.clone()));
         state.init_from_state_snapshot(state_snapshot);
         state
     }
@@ -455,14 +445,7 @@ impl<N: Network> MaybeFullDatabase for ForkDbStateSnapshot<N> {
         let mut local = CacheDB::new(EmptyDb);
         local.cache = self.local.to_cache();
         let local = local.read_as_state_snapshot();
-        let mut account_states = local.account_states.unwrap_or_default();
-        // Marks the accounts only read from the fork, so a restored state keeps them apart from
-        // local changes.
-        for address in state_snapshot.accounts.keys() {
-            if !local.accounts.contains_key(address) {
-                account_states.insert(*address, AccountState::None);
-            }
-        }
+        let account_states = local.account_states.unwrap_or_default();
         for (address, storage) in local.storage {
             if account_states.get(&address).is_some_and(AccountState::is_storage_cleared) {
                 state_snapshot.storage.insert(address, storage);

@@ -1197,6 +1197,16 @@ struct StateSnapshot {
     replayed_gas_limit: Option<u64>,
 }
 
+/// Where [`Backend::with_account_at`] found an account.
+enum AccountAt<T> {
+    /// In the state, read with the given function.
+    Local(T),
+    /// Unchanged since the fork, to be read from the fork at its state block.
+    Fork(ClientFork),
+    /// Changed since the fork except for its storage, with the fork's storage root.
+    ForkStorage(TrieAccount),
+}
+
 #[cfg(test)]
 #[derive(Clone)]
 struct MiningCommitHook {
@@ -5628,6 +5638,8 @@ impl<N: Network> Backend<N> {
         *db = staged_db;
         self.fees.replace_from(&fees);
         *self.evm_env.write() = evm_env;
+        // Readers of a state read the fork while holding it, so no state outlives its fork.
+        self.states.write().clear();
         *self.fork.write() = Some(fork);
         *self.last_fork_cache_source.write() = fork_cache_source;
         self.reset_instance_id();
@@ -5644,7 +5656,6 @@ impl<N: Network> Backend<N> {
             }
             *storage = replacement;
         }
-        self.states.write().clear();
         self.active_state_snapshots.lock().clear();
         self.time.reset(timestamp);
         self.cheats.clear_next_block_overrides();
@@ -5843,6 +5854,8 @@ impl<N: Network> Backend<N> {
         self.fees.replace_from(&fees);
         *self.evm_env.write() = evm_env;
         *self.hardfork.write() = hardfork;
+        // Readers of a state read the fork while holding it, so no state outlives its fork.
+        self.states.write().clear();
         *self.fork.write() = None;
         self.reset_instance_id();
         {
@@ -5853,7 +5866,6 @@ impl<N: Network> Backend<N> {
             }
             *live_storage = storage;
         }
-        self.states.write().clear();
         self.active_state_snapshots.lock().clear();
         self.time.reset(timestamp);
         self.cheats.clear_next_block_overrides();
@@ -8032,67 +8044,73 @@ where
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
-        let fork = self.get_fork();
         let account = self
-            .with_account_at(address, block_request, fork.as_ref(), |account| {
-                TrieAccount::new(
-                    account.info.nonce,
-                    account.info.balance,
-                    storage_root(&account.storage),
-                    account.info.code_hash,
-                )
-                .with_extension(AccountExtension::copy_from_slice(&account.info.extension))
+            .with_account_at(address, block_request, |account| {
+                trie_account(&account.info, storage_root(&account.storage))
             })
             .await?;
-        match (account, fork) {
-            (Some(account), _) => Ok(account),
-            (None, Some(fork)) => Ok(fork.get_account(address, fork.state_block_id()).await?),
-            (None, None) => Err(BlockchainError::DataUnavailable),
+        match account {
+            AccountAt::Local(account) | AccountAt::ForkStorage(account) => Ok(account),
+            AccountAt::Fork(fork) => Ok(fork.get_account(address, fork.state_block_id()).await?),
         }
     }
 
-    /// Reads `address` from the state at `block_request` with `f`.
+    /// Reads `address` from the state at `block_request` with `f`, or tells where to read it.
     ///
-    /// The states of `fork` only hold the accounts changed since the fork, so this returns `None`
-    /// for an unchanged account, which the caller reads from the fork block instead. A changed
-    /// account keeps only the storage written locally, so it is served only if the fork shows it
-    /// had no storage at the fork block.
+    /// The states of a fork only hold the accounts read or changed since the fork, with the slots
+    /// read or written locally. An account that is not there is unchanged since the fork. For one
+    /// that is, the fork tells whether its storage is unchanged, and so whether the fork's storage
+    /// root still holds.
     async fn with_account_at<T>(
         &self,
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
-        fork: Option<&ClientFork>,
         f: impl FnOnce(&DbAccount) -> T,
-    ) -> Result<Option<T>, BlockchainError> {
+    ) -> Result<AccountAt<T>, BlockchainError> {
         // The pending state only shows the accounts the pending block changed.
         let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
-        let (value, partial) = self
+        let (value, partial, fork) = self
             .with_database_at(block_request, |db, _| {
+                // `anvil_reset` replaces the fork together with the state.
+                let fork = self.get_fork();
                 if let Some(account) = db.maybe_full_account(address) {
-                    return (Some(f(&account)), false);
+                    return (Some(f(&account)), None, fork);
                 }
                 match db.maybe_as_full_db().and_then(|accounts| accounts.get(&address)) {
-                    Some(account) if !pending => (Some(f(account)), true),
-                    _ => (None, false),
+                    Some(account) if !pending => (None, Some((f(account), account.clone())), fork),
+                    _ => (None, None, fork),
                 }
             })
             .await?;
-        if !partial {
+        let Some(fork) = fork else {
+            let value = value.or(partial.map(|(value, _)| value));
+            return value.map(AccountAt::Local).ok_or(BlockchainError::DataUnavailable);
+        };
+        let Some((value, account)) = partial else {
             return match value {
-                Some(value) => Ok(Some(value)),
-                None if pending || fork.is_none() => Err(BlockchainError::DataUnavailable),
-                None => Ok(None),
+                Some(value) => Ok(AccountAt::Local(value)),
+                None if pending => Err(BlockchainError::DataUnavailable),
+                None => Ok(AccountAt::Fork(fork)),
             };
-        }
-        let Some(fork) = fork else { return Ok(value) };
-        match fork.get_account(address, fork.state_block_id()).await {
-            Ok(remote) if remote.storage_root == EMPTY_ROOT_HASH => Ok(value),
-            Ok(_) => Err(BlockchainError::DataUnavailable),
+        };
+        // Any slot written locally is in the account, so its storage is unchanged since the fork if
+        // its slots still have their values there.
+        let remote = match fork
+            .get_account_with_storage(address, &account.storage, fork.state_block_id())
+            .await
+        {
+            Ok(Some(remote)) => remote,
+            Ok(None) => return Err(BlockchainError::DataUnavailable),
             Err(err) => {
-                trace!(target: "backend", ?err, "fork account unavailable");
-                Err(BlockchainError::DataUnavailable)
+                debug!(target: "backend", ?err, "fork account unavailable");
+                return Err(BlockchainError::DataUnavailable);
             }
+        };
+        if remote.storage_root == EMPTY_ROOT_HASH {
+            return Ok(AccountAt::Local(value));
         }
+        let account = trie_account(&account.info, remote.storage_root);
+        Ok(if account == remote { AccountAt::Fork(fork) } else { AccountAt::ForkStorage(account) })
     }
 
     pub async fn get_account_info_at_block(
@@ -12031,6 +12049,12 @@ fn rpc_account_info(account: &AccountInfo, code: Bytes) -> RpcAccountInfo {
         code,
         extension: AccountExtension::copy_from_slice(&account.extension),
     }
+}
+
+/// Returns `account` with `storage_root` as `eth_getAccount` reports it.
+fn trie_account(account: &AccountInfo, storage_root: B256) -> TrieAccount {
+    TrieAccount::new(account.nonce, account.balance, storage_root, account.code_hash)
+        .with_extension(AccountExtension::copy_from_slice(&account.extension))
 }
 
 #[cfg(test)]

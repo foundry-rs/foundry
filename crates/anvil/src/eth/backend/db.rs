@@ -140,8 +140,6 @@ pub struct StateSnapshot {
     pub block_hashes: U256Map<B256>,
     /// Accounts that are [`AccountState::NotExisting`] or [`AccountState::StorageCleared`], whose
     /// storage missing from `storage` is zero rather than read from the underlying database.
-    /// A fork's block state also lists the accounts only read from the fork as
-    /// [`AccountState::None`].
     ///
     /// `None` if the snapshot does not track account states, such as one saved by an older
     /// version.
