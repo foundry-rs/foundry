@@ -29,7 +29,7 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, mark_sponsored_gas_estimation,
+        configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
         maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
@@ -635,28 +635,31 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let mut request = if browser_signer.is_some() {
+            let request = if browser_signer.is_some() {
                 deployer.tx.browser_wallet_gas_estimation_request()
             } else {
                 deployer.tx.clone()
             };
-            let resolved = if self.tx.tempo.is_sponsored() {
-                mark_sponsored_gas_estimation(&provider, &mut request).await
-            } else {
-                None
-            };
-            let estimate = async { provider.estimate_gas(request).await };
-            let cap_hardfork = async {
-                Ok(gas_cap_hardfork(
+            let cap_hardfork = |resolved| {
+                gas_cap_hardfork(
                     provider.as_ref(),
                     Some(chain.id()),
                     self.gas_estimate_multiplier,
                     resolved,
                 )
-                .await)
             };
-            // The hardfork only caps a successful estimate, so a failed one returns without it.
-            let (estimated, hardfork) = tokio::try_join!(estimate, cap_hardfork)?;
+            let (estimated, hardfork) = if self.tx.tempo.is_sponsored() {
+                let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
+                // The sponsored estimate reads the hardfork, which the cap reuses.
+                let (estimated, resolved) =
+                    estimate_sponsored_gas(&provider, request, sponsor, None).await?;
+                (estimated, cap_hardfork(resolved).await)
+            } else {
+                let estimate = async { provider.estimate_gas(request).await };
+                // The hardfork only caps a successful estimate, so a failed one returns without
+                // it.
+                tokio::try_join!(estimate, async { Ok(cap_hardfork(None).await) })?
+            };
             deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
                 estimated,
                 self.gas_estimate_multiplier,
