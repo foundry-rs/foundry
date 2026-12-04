@@ -3191,12 +3191,12 @@ mod tests {
             ])
         );
 
-        // Edge coverage steps jumps, and the script inspector steps `ADDRESS`.
+        // Edge coverage steps jumps and `CODECOPY`, and the script inspector steps `ADDRESS`.
         let mut campaign = InspectorStack::<EthEvmNetwork>::new();
         campaign.collect_edge_coverage(true);
-        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI]));
+        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI, op::CODECOPY]));
         campaign.script(Address::with_last_byte(1));
-        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI, op::ADDRESS]));
+        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI, op::CODECOPY, op::ADDRESS]));
 
         // An inspector without its own config steps every opcode.
         stack.print(true);

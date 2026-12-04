@@ -6019,8 +6019,14 @@ struct InvariantPersistedFailure {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "algorithm", rename_all = "snake_case")]
 enum PersistedFingerprintProvenance {
+    /// Edges keyed by contract address, which the current edge identity cannot reproduce.
     CollisionFreeV1 { include_call_depth: bool },
+    /// Edges keyed by contract address, which the current edge identity cannot reproduce.
     HashV1 { include_call_depth: bool },
+    /// Edges keyed by the hash of the executing code.
+    CollisionFreeV2 { include_call_depth: bool },
+    /// Edges keyed by the hash of the executing code.
+    HashV2 { include_call_depth: bool },
 }
 
 impl PersistedFingerprintProvenance {
@@ -6028,19 +6034,26 @@ impl PersistedFingerprintProvenance {
         config.collect_evm_edge_coverage().then(|| {
             let include_call_depth = config.evm_edge_coverage_include_call_depth();
             if config.evm_edge_coverage_collision_free() {
-                Self::CollisionFreeV1 { include_call_depth }
+                Self::CollisionFreeV2 { include_call_depth }
             } else {
-                Self::HashV1 { include_call_depth }
+                Self::HashV2 { include_call_depth }
             }
         })
     }
 
+    /// Whether fingerprints recorded under this provenance can be recomputed by the current edge
+    /// identity.
+    const fn is_reproducible(self) -> bool {
+        matches!(self, Self::CollisionFreeV2 { .. } | Self::HashV2 { .. })
+    }
+
     const fn edge_config(self) -> EdgeCovConfig {
         match self {
-            Self::CollisionFreeV1 { include_call_depth } => {
+            Self::CollisionFreeV1 { include_call_depth }
+            | Self::CollisionFreeV2 { include_call_depth } => {
                 EdgeCovConfig::new(EdgeCovKind::CollisionFree, include_call_depth)
             }
-            Self::HashV1 { include_call_depth } => {
+            Self::HashV1 { include_call_depth } | Self::HashV2 { include_call_depth } => {
                 EdgeCovConfig::new(EdgeCovKind::Hash, include_call_depth)
             }
         }
@@ -6065,13 +6078,18 @@ fn persisted_call_sequence(
     path: &Path,
     current_settings: &InvariantSettings,
 ) -> Option<InvariantPersistedFailure> {
-    let persisted = foundry_common::fs::read_json_file::<InvariantPersistedFailure>(path).ok()?;
+    let mut persisted =
+        foundry_common::fs::read_json_file::<InvariantPersistedFailure>(path).ok()?;
     if let Some(diff) = persisted.settings.diff(current_settings) {
         let _ = sh_warn!(
             "Failure from {path:?} file was ignored because invariant test settings have changed: {diff}"
         );
         return None;
     }
+    // A fingerprint of an earlier algorithm cannot be verified, so keep it like a legacy one
+    // instead of discarding the failure as a mismatch.
+    persisted.fingerprint_provenance =
+        persisted.fingerprint_provenance.filter(|provenance| provenance.is_reproducible());
     Some(persisted)
 }
 
