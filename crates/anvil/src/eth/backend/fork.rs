@@ -4,6 +4,7 @@ use crate::eth::{
     backend::{
         db::{BlockchainDb, Db},
         env::{BlobExcessGasAndPrice, SpecId},
+        mem::state::storage_root,
     },
     error::BlockchainError,
     tempo_simulate::TempoSimulateV1Response,
@@ -404,27 +405,19 @@ impl<N: Network> ClientFork<N> {
 
     /// Returns the account at `block`, or `None` if it has storage there and a slot in `storage`
     /// has another value there.
-    ///
-    /// If the fork cannot serve the account at `block`, as some clients cannot for older blocks, an
-    /// account without code there is taken to have no storage and returned as an empty account.
     pub async fn get_account_with_storage(
         &self,
         address: Address,
         storage: &U256Map<U256>,
         block: BlockId,
     ) -> Result<Option<TrieAccount>, TransportError> {
-        let provider = self.provider();
-        let account = match self.get_account(address, block).await {
-            Ok(account) => account,
-            Err(err) if provider.get_code_at(address).block_id(block).await?.is_empty() => {
-                trace!(target: "backend::fork", ?err, "account without code unavailable");
-                TrieAccount::default()
-            }
-            Err(err) => return Err(err),
-        };
-        if account.storage_root == EMPTY_ROOT_HASH {
+        let account = self.get_account(address, block).await?;
+        // `storage` is all of the account's storage if it has the same root.
+        if account.storage_root == EMPTY_ROOT_HASH || account.storage_root == storage_root(storage)
+        {
             return Ok(Some(account));
         }
+        let provider = self.provider();
         let remote = futures::stream::iter(storage.keys().copied())
             .map(|slot| {
                 let request = provider.get_storage_at(address, slot).block_id(block);
