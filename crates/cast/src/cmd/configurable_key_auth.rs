@@ -25,7 +25,7 @@ use tempo_primitives::transaction::{
 };
 
 /// Sign a key authorization as a Tempo configurable account's owners (T14, TIP-1111).
-#[derive(Clone, Debug, Args)]
+#[derive(Clone, Debug, Default, Args)]
 #[command(next_help_heading = "Configurable account (T14)")]
 pub struct ConfigurableAccountArgs {
     /// Sign as this configurable account's owners.
