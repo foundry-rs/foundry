@@ -8046,7 +8046,7 @@ where
             .await?;
         match (account, fork) {
             (Some(account), _) => Ok(account),
-            (None, Some(fork)) => Ok(fork.get_account(address, fork.block_number()).await?),
+            (None, Some(fork)) => Ok(fork.get_account(address, fork.state_block_id()).await?),
             (None, None) => Err(BlockchainError::DataUnavailable),
         }
     }
@@ -8055,8 +8055,8 @@ where
     ///
     /// The states of `fork` only hold the accounts changed since the fork, so this returns `None`
     /// for an unchanged account, which the caller reads from the fork block instead. A changed
-    /// account keeps only the storage written locally, so it is served only if it had no storage
-    /// at the fork block.
+    /// account keeps only the storage written locally, so it is served only if the fork shows it
+    /// had no storage at the fork block.
     async fn with_account_at<T>(
         &self,
         address: Address,
@@ -8085,15 +8085,12 @@ where
             };
         }
         let Some(fork) = fork else { return Ok(value) };
-        match fork.get_account(address, fork.block_number()).await {
-            Ok(remote) if remote.storage_root != EMPTY_ROOT_HASH => {
-                Err(BlockchainError::DataUnavailable)
-            }
-            Ok(_) => Ok(value),
-            // Keeps the local account if the fork cannot tell, as before forks were consulted.
+        match fork.get_account(address, fork.state_block_id()).await {
+            Ok(remote) if remote.storage_root == EMPTY_ROOT_HASH => Ok(value),
+            Ok(_) => Err(BlockchainError::DataUnavailable),
             Err(err) => {
-                trace!(target: "backend", ?err, "fork account unavailable, using local account");
-                Ok(value)
+                trace!(target: "backend", ?err, "fork account unavailable");
+                Err(BlockchainError::DataUnavailable)
             }
         }
     }

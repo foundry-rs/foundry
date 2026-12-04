@@ -121,9 +121,10 @@ pub fn fork_config() -> NodeConfig {
 enum ForkProbeFailure {
     Stall,
     RateLimit,
+    MethodNotFound,
 }
 
-/// Stalls or rate-limits a probe after the given number of successful requests.
+/// Stalls, rate-limits or rejects a probe after the given number of successful requests.
 async fn spawn_failing_fork_probe(
     endpoint: String,
     method: &'static str,
@@ -148,6 +149,11 @@ async fn spawn_failing_fork_probe(
                             "jsonrpc": "2.0",
                             "id": request["id"],
                             "error": { "code": -32005, "message": "rate limit exceeded" },
+                        })),
+                        ForkProbeFailure::MethodNotFound => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": -32601, "message": "method not found" },
                         })),
                     };
                 }
@@ -4559,7 +4565,10 @@ async fn test_memory_reset_restores_selected_blob_schedule_in_both_directions() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_get_account() {
-    let (_api, handle) = spawn(fork_config()).await;
+    // The upstream must serve the fork block's accounts to confirm a dev account's storage.
+    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
     let provider = handle.http_provider();
 
     let accounts = handle.dev_accounts().collect::<Vec<_>>();
@@ -4599,7 +4608,7 @@ async fn test_fork_get_account() {
 }
 
 // Accounts unchanged since the fork are read from the fork, locally changed ones only if their
-// storage is fully known.
+// storage is fully known, also from upstreams without `eth_getAccount`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_get_account_from_fork() {
     let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
@@ -4611,8 +4620,14 @@ async fn test_fork_get_account_from_fork() {
     origin_api.evm_mine(None).await.unwrap();
     let expected = origin_api.get_account(address, None).await.unwrap();
 
-    let (api, _handle) =
-        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+    let endpoint = spawn_failing_fork_probe(
+        origin_handle.http_endpoint(),
+        "eth_getAccount",
+        0,
+        ForkProbeFailure::MethodNotFound,
+    )
+    .await;
+    let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
     let fork_block = BlockId::number(api.block_number().unwrap().to());
     api.evm_mine(None).await.unwrap();
     assert_eq!(api.get_account(address, None).await.unwrap(), expected);
@@ -4627,6 +4642,30 @@ async fn test_fork_get_account_from_fork() {
     api.anvil_set_storage_at(address, U256::ONE, B256::with_last_byte(9)).await.unwrap();
     let err = api.get_account(address, None).await.unwrap_err();
     assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
+}
+
+// Accounts only read from the fork stay unchanged when a dump with block states is loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_get_account_after_loading_block_states() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_code(address, bytes!("0x00")).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    origin_api.evm_mine(None).await.unwrap();
+    let expected = origin_api.get_account(address, None).await.unwrap();
+
+    let fork = || NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()));
+    let (api, handle) = spawn(fork()).await;
+    let fork_block = BlockId::number(api.block_number().unwrap().to());
+    // Caches the account from the fork.
+    handle.http_provider().get_code_at(address).await.unwrap();
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(api.get_account(address, Some(fork_block)).await.unwrap(), expected);
+
+    let state = api.serialized_state(true).await.unwrap();
+    let (loaded, _handle) = spawn(fork()).await;
+    assert!(loaded.anvil_load_state(serde_json::to_vec(&state).unwrap().into()).await.unwrap());
+    assert_eq!(loaded.get_account(address, Some(fork_block)).await.unwrap(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
