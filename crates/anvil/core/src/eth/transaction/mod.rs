@@ -12,7 +12,7 @@ use bytes::BufMut;
 use evm2::interpreter::InstrStop;
 use foundry_primitives::FoundryTxEnvelope;
 use serde::{Deserialize, Serialize};
-use std::ops::Deref;
+use std::{collections::BTreeMap, ops::Deref};
 
 /// A wrapper for a transaction envelope that allows impersonating accounts.
 ///
@@ -210,6 +210,10 @@ pub struct TransactionInfo {
     /// The chain ID the transaction executed with, which `anvil_setChainId` can change later.
     #[serde(default)]
     pub chain_id: Option<u64>,
+    /// The `anvil_impersonateSignature` ecrecover overrides the transaction used, which can
+    /// change later.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recover_overrides: BTreeMap<Bytes, Address>,
 }
 
 #[cfg(test)]

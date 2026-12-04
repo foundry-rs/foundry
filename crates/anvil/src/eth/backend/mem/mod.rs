@@ -2352,9 +2352,10 @@ impl<N: Network> Backend<N> {
     /// Returns [`BlockchainError::ReplayMismatch`] if the replayed transaction's success differs
     /// from its mined result.
     ///
-    /// State the replay cannot see, such as a changed signature override, can change the outcome.
-    /// The replay then describes an execution that was never mined, and later transactions of the
-    /// block would replay on a state that was never mined.
+    /// State the replay cannot see, such as a signature override that a transaction loaded from an
+    /// older dump used, can change the outcome. The replay then describes an execution that was
+    /// never mined, and later transactions of the block would replay on a state that was never
+    /// mined.
     fn ensure_replay_matches_mined(
         &self,
         hash: B256,
@@ -3115,7 +3116,15 @@ impl<N: Network> Backend<N> {
         execution: EnvelopeExecution<'_>,
     ) -> Result<Executed, BlockchainError> {
         let tx = PreparedTx::pending(pending);
-        let opts = self.evm_options_at(evm_env, execution.hardfork);
+        let mut opts = self.evm_options_at(evm_env, execution.hardfork);
+        if execution.protocol_replay {
+            // A mined transaction replays with the ecrecover overrides that it used.
+            let cheats =
+                self.blockchain.storage.read().transactions.get(pending.hash()).map(|mined| {
+                    CheatsManager::with_recover_overrides(&mined.info.recover_overrides)
+                });
+            opts.cheats = Some(cheats.unwrap_or_default());
+        }
         let context = self.tx_context(execution.monad_context, &tx, execution.protocol_replay);
         self.execute_tx(db, evm_env, &opts, &tx, &context, inspector)
     }
@@ -3132,13 +3141,19 @@ impl<N: Network> Backend<N> {
         inspector: AnvilInspector,
         max_blob_gas_per_block: u64,
     ) -> Result<AnvilBlockExecutor<'a, E>, BlockchainError> {
-        let evm = build_evm::<E>(db, evm_env, opts)?;
+        // Record the ecrecover overrides that each transaction uses, so its replays apply them.
+        let cheats = self.cheats.recording();
+        let evm = build_evm::<E>(
+            db,
+            evm_env,
+            &EvmOptions { cheats: Some(cheats.clone()), ..opts.clone() },
+        )?;
         let is_cancun = evm_env.cfg_env.spec >= SpecId::CANCUN;
         #[cfg_attr(not(any(feature = "base", feature = "optimism")), allow(unused_mut))]
         let mut executor =
             AnvilBlockExecutor::new(evm, inspector, parent_hash, is_cancun, transitions)
                 .with_max_blob_gas_per_block(max_blob_gas_per_block)
-                .with_cheats(self.cheats.clone());
+                .with_cheats(cheats);
         #[cfg(any(feature = "base", feature = "optimism"))]
         {
             #[cfg(feature = "base")]

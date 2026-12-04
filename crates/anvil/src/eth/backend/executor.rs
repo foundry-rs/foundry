@@ -434,6 +434,10 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             return Err(BlockchainError::Message("block blob gas limit exceeded".to_string()));
         }
 
+        // Drop the ecrecover overrides that a failed transaction used before this one.
+        if let Some(cheats) = &self.cheats {
+            cheats.take_used_recover_overrides();
+        }
         let payload = if impersonated { TxPayload::Impersonated } else { TxPayload::Signed };
         let evm_tx = evm_tx::<N>(tx, sender, payload, self.cheats.as_ref())?;
         N::set_tx_context(&mut self.evm, &evm_tx, context);
@@ -454,6 +458,10 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 return Err(err.into());
             }
         };
+        // Replays of the mined transaction apply the same overrides.
+        if let Some(cheats) = &self.cheats {
+            result.ext.recover_overrides = cheats.take_used_recover_overrides();
+        }
 
         let gas_used = result.ext.charged_gas;
         self.gas_used += gas_used;
@@ -768,6 +776,7 @@ pub(crate) fn transaction_info(
         nonce,
         gas_used: result.ext.charged_gas,
         chain_id: Some(chain_id),
+        recover_overrides: result.ext.recover_overrides.clone(),
     }
 }
 

@@ -4,8 +4,8 @@ use alloy_primitives::{
     Address, B256, Bytes,
     map::{AddressHashSet, foldhash::HashMap},
 };
-use parking_lot::RwLock;
-use std::sync::Arc;
+use parking_lot::{Mutex, RwLock};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Manages user modifications that may affect the node's behavior
 ///
@@ -14,9 +14,25 @@ use std::sync::Arc;
 pub struct CheatsManager {
     /// shareable state
     state: Arc<RwLock<CheatsState>>,
+    /// The ecrecover overrides that lookups returned, if this manager records them.
+    used_recover_overrides: Option<Arc<Mutex<BTreeMap<Bytes, Address>>>>,
 }
 
 impl CheatsManager {
+    /// Returns a manager with only the given ecrecover overrides, such as the ones that a mined
+    /// transaction used.
+    pub(crate) fn with_recover_overrides(overrides: &BTreeMap<Bytes, Address>) -> Self {
+        let cheats = Self::default();
+        cheats.state.write().signature_overrides =
+            overrides.iter().map(|(sig, addr)| (sig.clone(), *addr)).collect();
+        cheats
+    }
+
+    /// Returns a manager over the same state that records the ecrecover overrides it returns.
+    pub(crate) fn recording(&self) -> Self {
+        Self { state: self.state.clone(), used_recover_overrides: Some(Default::default()) }
+    }
+
     /// Sets the account to impersonate
     ///
     /// Returns `true` if the account is already impersonated
@@ -67,12 +83,24 @@ impl CheatsManager {
 
     /// If an override exists for `sig`, returns the address; otherwise `None`.
     pub fn get_recover_override(&self, sig: &Bytes) -> Option<Address> {
-        self.state.read().signature_overrides.get(sig).copied()
+        let addr = self.state.read().signature_overrides.get(sig).copied()?;
+        if let Some(used) = &self.used_recover_overrides {
+            used.lock().insert(sig.clone(), addr);
+        }
+        Some(addr)
     }
 
     /// Returns true if any ecrecover overrides have been registered.
     pub fn has_recover_overrides(&self) -> bool {
         !self.state.read().signature_overrides.is_empty()
+    }
+
+    /// Returns and clears the ecrecover overrides that lookups returned since the last call.
+    pub(crate) fn take_used_recover_overrides(&self) -> BTreeMap<Bytes, Address> {
+        self.used_recover_overrides
+            .as_ref()
+            .map(|used| std::mem::take(&mut *used.lock()))
+            .unwrap_or_default()
     }
 
     /// Sets the `prevrandao` value to use for the next mined block.

@@ -960,6 +960,7 @@ mod tests {
                 nonce: 0,
                 gas_used: 0,
                 chain_id: None,
+                recover_overrides: Default::default(),
             },
             receipt: FoundryReceiptEnvelope::Legacy(Default::default()),
             block_hash: B256::ZERO,
