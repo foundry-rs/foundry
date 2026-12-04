@@ -5471,17 +5471,35 @@ impl EthApi<FoundryNetwork> {
         request: FoundryTransactionRequest,
         nonce: u64,
     ) -> Result<FoundryTypedTx> {
-        // Estimate a missing gas limit on the next block after the sender's ready transactions
-        // with lower nonces, the only ones guaranteed to execute before it.
-        let from = request.from().or(self.accounts()?.first().copied());
-        let prefix = self
-            .pool
-            .ready_transactions()
-            .filter(|tx| {
-                from == Some(*tx.pending_transaction.sender())
-                    && tx.pending_transaction.nonce() < nonce
-            })
-            .collect();
+        // Estimate a missing gas limit on the next block after the ready transactions with lower
+        // nonces in the same nonce lane, the only ones guaranteed to execute before it.
+        let mut prefix = Vec::new();
+        if request.gas_limit().is_none()
+            && let Some(from) = request.from().or(self.accounts()?.first().copied())
+        {
+            let nonce_key = match &request {
+                FoundryTransactionRequest::Tempo(tx) => tx.nonce_key.unwrap_or_default(),
+                _ => U256::ZERO,
+            };
+            // Expiring-nonce transactions do not depend on other transactions.
+            if nonce_key != U256::MAX {
+                let lane_marker = |nonce| {
+                    if nonce_key.is_zero() {
+                        to_marker(nonce, from)
+                    } else {
+                        tempo_nonce_marker(from, nonce_key, nonce)
+                    }
+                };
+                prefix = self
+                    .pool
+                    .ready_transactions()
+                    .filter(|tx| {
+                        let tx_nonce = tx.pending_transaction.nonce();
+                        tx_nonce < nonce && tx.provides == [lane_marker(tx_nonce)]
+                    })
+                    .collect();
+            }
+        }
         self.build_tx_request_with_fee_defaults(request, nonce, None, BlockRequest::Pending(prefix))
             .await
     }
