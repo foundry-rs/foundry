@@ -63,9 +63,10 @@ impl Default for EdgeCovConfig {
 ///
 /// Edges belong to the code, not the account, so redeploying a contract takes the same edges.
 /// Runtime code that a constructor wrote immutables into, as solc `PUSH32` operands or appended as
-/// Vyper does, is keyed by the code it copied, except for jumps in or into appended bytes. A
-/// constructor is keyed by its initcode before the lowest offset it copies from, or until it
-/// copies, before the end of its solc metadata, else by its whole initcode.
+/// Vyper does, is keyed by the code it copied, except for jumps in or into appended bytes, unless
+/// it first ran before such a deployment. A constructor is keyed by its initcode before the lowest
+/// offset it copies from, or until it copies, before the end of its solc metadata, else by its
+/// whole initcode.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EdgeKey {
     pub code_hash: B256,
@@ -727,7 +728,7 @@ impl CmpSiteKey {
 /// Number of copied codes at which [`Deployments`] stops recording more.
 const MAX_COPIED_CODES: usize = 1 << 12;
 
-/// Number of runtime keys at which [`Deployments`] forgets them.
+/// Number of runtime keys at which [`Deployments`] stops recording more.
 const MAX_RUNTIME_KEYS: usize = 1 << 16;
 
 /// The key of runtime code, and the length of the code it was copied from, below which its
@@ -742,7 +743,7 @@ struct Deployments {
     copied: HashMap<usize, Vec<(B256, usize, Vec<usize>)>>,
     /// Number of entries in `copied`.
     copied_count: usize,
-    /// Key of each runtime code looked up, by its hash.
+    /// Key of each runtime code looked up, by its hash, which later deployments do not change.
     keys: B256HashMap<RuntimeKey>,
 }
 
@@ -754,8 +755,6 @@ impl Deployments {
         if self.copied_count < MAX_COPIED_CODES && !entries.contains(&entry) {
             entries.push(entry);
             self.copied_count += 1;
-            // Code looked up before may differ from this one only in these immutables.
-            self.keys.clear();
         }
     }
 
@@ -776,36 +775,25 @@ impl Deployments {
             .max_by_key(|(key, copied_len, _)| (*copied_len, *key))
             .map_or((code_hash, 0), |&(key, copied_len, _)| (key, copied_len))
     }
-
-    /// Caches `key` as the key of the runtime code with hash `code_hash`.
-    fn insert_key(&mut self, code_hash: B256, key: RuntimeKey) {
-        if self.keys.len() >= MAX_RUNTIME_KEYS {
-            self.keys.clear();
-        }
-        self.keys.insert(code_hash, key);
-    }
 }
 
-/// Returns the key of runtime code `code` with hash `code_hash`, see [`Deployments::key`].
+/// Returns the key of runtime code `code` with hash `code_hash`, see [`Deployments::key`]. The
+/// first key of a code is kept, so that code running before a deployment of its template keeps
+/// its edges, unless [`MAX_RUNTIME_KEYS`] codes are kept already.
 fn runtime_key(deployments: &RwLock<Deployments>, code_hash: B256, code: &[u8]) -> RuntimeKey {
-    let (key, copied_count) = {
-        let deployments = deployments.read().unwrap_or_else(PoisonError::into_inner);
-        if deployments.copied.is_empty() {
-            return (code_hash, 0);
-        }
-        if let Some(&key) = deployments.keys.get(&code_hash) {
-            return key;
-        }
-        (deployments.key(code_hash, code), deployments.copied_count)
-    };
+    if let Some(&key) =
+        deployments.read().unwrap_or_else(PoisonError::into_inner).keys.get(&code_hash)
+    {
+        return key;
+    }
     let mut deployments = deployments.write().unwrap_or_else(PoisonError::into_inner);
-    // A deployment recorded meanwhile may change the key.
-    let key = if deployments.copied_count == copied_count {
-        key
-    } else {
-        deployments.key(code_hash, code)
-    };
-    deployments.insert_key(code_hash, key);
+    if let Some(&key) = deployments.keys.get(&code_hash) {
+        return key;
+    }
+    let key = deployments.key(code_hash, code);
+    if deployments.keys.len() < MAX_RUNTIME_KEYS {
+        deployments.keys.insert(code_hash, key);
+    }
     key
 }
 
@@ -1403,6 +1391,10 @@ mod tests {
             [EdgeCovHit { edge, count: 1 }]
         };
 
+        // Runtime code that runs before a deployment of its template keeps its key afterwards.
+        let early = [&runtime[..1], &U256::from(3).to_be_bytes::<32>(), &runtime[33..]].concat();
+        assert_eq!(hits(&early, U256::ZERO), hit(&early, 1));
+
         let mut other = runtime.clone();
         other[39] = 0xfe;
         let immutable = U256::from(2).to_be_bytes::<32>();
@@ -1418,6 +1410,7 @@ mod tests {
             // same.
             assert_eq!(hits(&deployed, U256::ZERO), hit(&runtime, 1));
         }
+        assert_eq!(hits(&early, U256::ZERO), hit(&early, 1));
         // Appended data takes the key of the copied code even when it holds a `JUMPDEST`.
         assert_eq!(hits(&factory(&APPENDING, &runtime), U256::from(0x5b)), hit(&runtime, 2));
 
