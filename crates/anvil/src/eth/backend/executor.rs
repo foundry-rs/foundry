@@ -334,6 +334,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         Ok(self.evm.state_mut().storage_slot_untracked(&address, &slot)?)
     }
 
+    /// Returns the ecrecover cheat overrides that the block executes with.
+    #[cfg_attr(not(feature = "monad"), allow(dead_code))]
+    pub(crate) const fn cheats(&self) -> Option<&CheatsManager> {
+        self.cheats.as_ref()
+    }
+
     /// Executes and commits a system call without checking its outcome.
     ///
     /// A failed call commits no state, as evm2 rolls it back.

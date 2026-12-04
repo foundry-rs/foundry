@@ -1654,17 +1654,17 @@ impl<N: Network> Backend<N> {
         self.networks.execution_profile_name()
     }
 
-    /// Reconstructs a locally mined transaction using its authoritative stored sender.
+    /// Reconstructs a locally mined transaction, using on Monad the authoritative sender that its
+    /// stored record `mined` keeps.
+    #[cfg_attr(not(feature = "monad"), allow(unused_variables))]
     fn pending_mined_transaction(
         &self,
         transaction: MaybeImpersonatedTransaction<FoundryTxEnvelope>,
+        mined: &TransactionInfo,
     ) -> Result<PendingTransaction<FoundryTxEnvelope>, BlockchainError> {
         #[cfg(feature = "monad")]
         if self.is_monad() {
-            return Self::monad_pending_mined_transaction_from_storage(
-                &self.blockchain.storage.read(),
-                transaction,
-            );
+            return Ok(PendingTransaction::with_sender(transaction, mined.from));
         }
         Ok(PendingTransaction::from_maybe_impersonated(transaction)?)
     }
@@ -1673,15 +1673,17 @@ impl<N: Network> Backend<N> {
     fn active_monad_context_for_mined_block(
         &self,
         _block: &Block,
+        _mined: &[MinedTransaction<N>],
     ) -> Result<Option<MonadReplayContext>, BlockchainError> {
         Ok(None)
     }
 
     #[cfg(not(feature = "monad"))]
-    fn active_monad_context_before_mined_transaction(
+    fn active_monad_context_before_mined_transaction<'a>(
         &self,
         _parent_hash: B256,
         _transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
+        _mined: impl IntoIterator<Item = &'a TransactionInfo>,
         _current_tx_index: usize,
     ) -> Result<Option<MonadReplayContext>, BlockchainError> {
         Ok(None)
@@ -2379,11 +2381,11 @@ impl<N: Network> Backend<N> {
         mined: &[MinedTransaction<N>],
         end: usize,
     ) -> Result<(), BlockchainError> {
-        let monad_context = self.active_monad_context_for_mined_block(block)?;
+        let monad_context = self.active_monad_context_for_mined_block(block, mined)?;
         for (index, (transaction, mined)) in
             block.body.transactions[..end].iter().zip(mined).enumerate()
         {
-            let pending = self.pending_mined_transaction(transaction.clone())?;
+            let pending = self.pending_mined_transaction(transaction.clone(), &mined.info)?;
             let mut inspector = self.build_replay_inspector(&mined.info);
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -3296,6 +3298,10 @@ impl<N: Network> Backend<N> {
                 gas_config.max_blob_gas_per_block,
             )?;
             executor.apply_pre_execution_changes()?;
+            // The Monad context recovers authorities with the overrides that the block executes
+            // with.
+            #[cfg(feature = "monad")]
+            let cheats = executor.cheats().cloned().unwrap_or_default();
             #[cfg(feature = "monad")]
             let monad_context = std::cell::RefCell::new(monad_context.take());
             let pool = executor.execute_pool_transactions(
@@ -3311,7 +3317,7 @@ impl<N: Network> Backend<N> {
                             monad: monad::resolve_execution_context(
                                 Some(MonadExecutionContext::Next(context)),
                                 &tx,
-                                self.cheats(),
+                                &cheats,
                             ),
                             // Only forced historical replays are trusted protocol history; pool
                             // admission keeps rejecting protocol envelopes.
@@ -4621,14 +4627,15 @@ impl<N: Network> Backend<N> {
         let mut replay = |parent_state: &StateDb| -> Result<Vec<T>, BlockchainError> {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
-            let monad_context = self.active_monad_context_for_mined_block(block)?;
+            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
             let mut results = Vec::with_capacity(block.body.transactions.len());
             for (index, (tx_envelope, mined)) in
                 block.body.transactions.iter().zip(&mined).enumerate()
             {
                 let mut inspector =
                     self.build_replay_inspector(&mined.info).with_tracing_config(trace_config);
-                let pending_tx = self.pending_mined_transaction(tx_envelope.clone())?;
+                let pending_tx =
+                    self.pending_mined_transaction(tx_envelope.clone(), &mined.info)?;
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
@@ -4716,8 +4723,8 @@ impl<N: Network> Backend<N> {
             )?;
 
             let target_tx = block.body.transactions[index].clone();
-            let target_tx = self.pending_mined_transaction(target_tx)?;
-            let monad_context = self.active_monad_context_for_mined_block(block)?;
+            let target_tx = self.pending_mined_transaction(target_tx, target)?;
+            let monad_context = self.active_monad_context_for_mined_block(block, mined)?;
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let mut inspector = inspector(self.build_replay_inspector(target));
             let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -6559,13 +6566,7 @@ where
             source_hardfork(self.networks.execution_network(), source_chain_id, timestamp);
         #[cfg(feature = "monad")]
         let mut monad_replay = self
-            .prepare_monad_fork_replay(
-                source_chain_id,
-                execution_chain_id,
-                timestamp,
-                best_hash,
-                &transactions,
-            )
+            .prepare_monad_fork_replay(source_chain_id, execution_chain_id, timestamp, best_hash)
             .await?;
         #[cfg(feature = "monad")]
         let hardfork = monad_replay
@@ -6674,12 +6675,14 @@ where
                 storage.total_difficulty =
                     storage.total_difficulty.saturating_add(header.difficulty);
             }
+            #[cfg(feature = "monad")]
+            if let Some(replay) = &monad_replay {
+                let participants =
+                    monad::mined_block_participants(&block.body.transactions, &transactions);
+                replay.store_metadata(&mut storage, block_hash, participants);
+            }
             storage.blocks.insert(block_hash, block);
             storage.hashes.insert(block_number, block_hash);
-            #[cfg(feature = "monad")]
-            if let Some(replay) = &mut monad_replay {
-                replay.store_metadata(&mut storage, block_hash);
-            }
             for (info, receipt) in transactions.into_iter().zip(receipts) {
                 let mined_tx = MinedTransaction { info, receipt, block_hash, block_number };
                 storage.transactions.insert(mined_tx.info.transaction_hash, mined_tx);
@@ -6778,6 +6781,10 @@ where
             executor
                 .apply_pre_execution_changes()
                 .wrap_err("failed to apply replay block-start transitions")?;
+            // The Monad context recovers authorities with the overrides that the block executes
+            // with.
+            #[cfg(feature = "monad")]
+            let cheats = executor.cheats().cloned().unwrap_or_default();
             let (stored_transactions, transaction_infos) = execute_historical_replay(
                 &mut executor,
                 transactions,
@@ -6793,7 +6800,7 @@ where
                             monad: monad::resolve_execution_context(
                                 Some(MonadExecutionContext::Next(context)),
                                 &tx,
-                                self.cheats(),
+                                &cheats,
                             ),
                             // The source block is trusted history; only envelopes the source
                             // attributes to the system sender are prepared with it.
@@ -7178,12 +7185,9 @@ where
 
             let header = block.header.clone();
             #[cfg(feature = "monad")]
-            let monad_participants = self.is_monad().then(|| {
-                monad::block_participants(
-                    included.iter().map(|pool_tx| &pool_tx.pending_transaction),
-                    self.cheats(),
-                )
-            });
+            let monad_participants = self
+                .is_monad()
+                .then(|| monad::mined_block_participants(&block.body.transactions, &transactions));
 
             if let Some(parent_state) = parent_state {
                 self.states.write().insert(best_hash, parent_state);
@@ -7734,6 +7738,7 @@ where
                 self.active_monad_context_before_mined_transaction(
                     block.header.parent_hash,
                     &block.body.transactions,
+                    mined.iter().map(|tx| &tx.info),
                     tx_index,
                 )?,
                 Some((evm_env, hardfork)),
@@ -8040,6 +8045,7 @@ where
                         let context = self.active_monad_context_before_mined_transaction(
                             header.parent_hash,
                             &pool.txs,
+                            &pool.tx_info,
                             pool.txs.len(),
                         )?;
                         f(Box::new(state), self.block_env_from_header(&header), context)
@@ -8376,11 +8382,12 @@ where
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let mut transactions = Vec::with_capacity(block.body.transactions.len());
-            let monad_context = self.active_monad_context_for_mined_block(block)?;
+            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
 
             for (tx_envelope, mined) in block.body.transactions.iter().zip(&mined) {
                 let mut inspector = OpcodeGasInspector::new();
-                let pending_tx = self.pending_mined_transaction(tx_envelope.clone())?;
+                let pending_tx =
+                    self.pending_mined_transaction(tx_envelope.clone(), &mined.info)?;
                 let transaction_context =
                     monad_execution_context_at(monad_context.as_ref(), transactions.len());
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -8910,13 +8917,13 @@ where
         let trace = |parent_state: &StateDb| -> Result<Vec<TraceResult>, BlockchainError> {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
-            let monad_context = self.active_monad_context_for_mined_block(block)?;
+            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
             let mut traces = Vec::with_capacity(block.body.transactions.len());
             for (index, (tx, mined)) in block.body.transactions.iter().zip(&mined).enumerate() {
                 let mined = &mined.info;
                 let mut inspector =
                     self.build_replay_inspector(mined).with_tracing_config(tracing_config);
-                let pending = self.pending_mined_transaction(tx.clone())?;
+                let pending = self.pending_mined_transaction(tx.clone(), mined)?;
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
@@ -10704,6 +10711,7 @@ impl Backend<FoundryNetwork> {
                     let monad_context = self.active_monad_context_before_mined_transaction(
                         block.block.header.parent_hash,
                         &block.block.body.transactions,
+                        &block.transactions,
                         block.block.body.transactions.len(),
                     )?;
                     #[cfg(feature = "monad")]
