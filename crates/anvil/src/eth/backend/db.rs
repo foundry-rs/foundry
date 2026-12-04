@@ -294,7 +294,8 @@ pub trait DatabaseRef: Debug {
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256>;
 }
 
-/// The empty backing database of local state: every account exists and is empty.
+/// The empty backing database of local state: every account exists and is empty, and no block
+/// hash is known.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmptyDb;
 
@@ -311,8 +312,8 @@ impl DatabaseRef for EmptyDb {
         Ok(U256::ZERO)
     }
 
-    fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256> {
-        Ok(keccak256(number.to_string().as_bytes()))
+    fn block_hash_ref(&self, _number: u64) -> DatabaseResult<B256> {
+        Ok(B256::ZERO)
     }
 }
 
