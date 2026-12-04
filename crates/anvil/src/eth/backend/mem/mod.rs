@@ -8122,7 +8122,7 @@ where
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
     ) -> Result<TrieAccount, BlockchainError> {
         let account = self
-            .with_account_at(address, block_request, |account| {
+            .with_account_at(address, block_request, |_, account| {
                 trie_account(&account.info, storage_root(&account.storage))
             })
             .await?;
@@ -8136,7 +8136,8 @@ where
         }
     }
 
-    /// Reads `address` from the state at `block_request` with `f`, or tells where to read it.
+    /// Reads `address` from the state at `block_request` with `f`, which also gets the state, or
+    /// tells where to read it.
     ///
     /// The states of a fork only hold the accounts read or changed since the fork, with the slots
     /// read or written locally. An account that is not there is unchanged since the fork. For one
@@ -8146,7 +8147,7 @@ where
         &self,
         address: Address,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
-        f: impl FnOnce(&DbAccount) -> T,
+        f: impl FnOnce(&dyn MaybeFullDatabase, &DbAccount) -> T,
     ) -> Result<AccountAt<T>, BlockchainError> {
         // The pending state only shows the accounts the pending block changed.
         let pending = matches!(block_request, Some(BlockRequest::Pending(_)));
@@ -8155,10 +8156,12 @@ where
                 // `anvil_reset` replaces the fork together with the state.
                 let fork = self.get_fork();
                 if let Some(account) = db.maybe_full_account(address) {
-                    return (Some(f(&account)), None, fork);
+                    return (Some(f(&*db, &account)), None, fork);
                 }
                 match db.maybe_as_full_db().and_then(|accounts| accounts.get(&address)) {
-                    Some(account) if !pending => (None, Some((f(account), account.clone())), fork),
+                    Some(account) if !pending => {
+                        (None, Some((f(&*db, account), account.clone())), fork)
+                    }
                     _ => (None, None, fork),
                 }
             })
@@ -8284,6 +8287,8 @@ where
     /// Prove an account's existence or nonexistence in the state trie.
     ///
     /// Returns a merkle proof of the account's trie node, `account_key` == keccak(address)
+    ///
+    /// On a fork, an account unchanged since the fork is proven by the fork at the fork block.
     pub async fn prove_account_at(
         &self,
         address: Address,
@@ -8299,12 +8304,21 @@ where
             }
         }
 
-        self.with_database_at(block_request, |block_db, _| {
-            trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
-            let db = full_accounts(&*block_db, pending)?;
-            Ok(prove_account(&db, address, &keys))
-        })
-        .await?
+        let proof = self
+            .with_account_at(address, block_request, |block_db, _| {
+                trace!(target: "backend", "get proof for {:?} at {:?}", address, block_number);
+                let db = full_accounts(block_db, pending)?;
+                Ok(prove_account(&db, address, &keys))
+            })
+            .await?;
+        match proof {
+            AccountAt::Local(proof) => proof,
+            AccountAt::Fork(fork, _) => {
+                Ok(fork.get_proof(address, keys, Some(fork.state_block_id())).await?)
+            }
+            // Neither the account nor its storage can be proven locally.
+            AccountAt::ForkStorage(_) => Err(BlockchainError::DataUnavailable),
+        }
     }
 }
 
