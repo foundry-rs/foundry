@@ -233,6 +233,68 @@ async fn set_nonce_keeps_fifo_order_of_ready_transactions() {
     assert!(provider.get_transaction_receipt(hashes[2]).await.unwrap().is_none());
 }
 
+// Fast-forwarding past queued transactions releases them so they are pruned as stale instead of
+// running after a later rewind.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_nonce_fast_forward_prunes_skipped_queued_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let sender = accounts[0].address();
+    api.anvil_set_nonce(sender, U256::ONE).await.unwrap();
+
+    let mut hashes = Vec::new();
+    for nonce in 1..=2 {
+        let tx = TransactionRequest::default()
+            .with_to(accounts[1].address())
+            .with_from(sender)
+            .with_nonce(nonce)
+            .with_gas_limit(21_000);
+        hashes.push(*provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash());
+    }
+    api.anvil_set_nonce(sender, U256::ZERO).await.unwrap();
+    api.anvil_set_nonce(sender, U256::from(2)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    assert!(provider.get_transaction_receipt(hashes[1]).await.unwrap().is_some());
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 0));
+
+    api.anvil_set_nonce(sender, U256::ONE).await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(provider.get_transaction_receipt(hashes[0]).await.unwrap().is_none());
+}
+
+// A stale nonce 0 transaction provides the same pool marker as a deposit, but must not stand in
+// for the predecessor of a rewound transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_nonce_rewind_ignores_stale_nonce_zero_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let sender = accounts[0].address();
+    let transfer = |nonce| {
+        WithOtherFields::new(
+            TransactionRequest::default()
+                .with_to(accounts[1].address())
+                .with_from(sender)
+                .with_nonce(nonce)
+                .with_gas_limit(21_000),
+        )
+    };
+
+    provider.send_transaction(transfer(0)).await.unwrap().tx_hash();
+    api.anvil_set_nonce(sender, U256::from(3)).await.unwrap();
+    let hash = *provider.send_transaction(transfer(3)).await.unwrap().tx_hash();
+    api.anvil_set_nonce(sender, U256::from(2)).await.unwrap();
+    api.mine_one().await.unwrap();
+    provider.send_transaction(transfer(2)).await.unwrap().tx_hash();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn can_debug_clear_txpool() {
     let (api, handle) = spawn(NodeConfig::test()).await;
