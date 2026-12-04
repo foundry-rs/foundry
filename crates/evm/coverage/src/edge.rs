@@ -9,12 +9,13 @@ use core::{
 };
 use evm2::{
     EvmTypesHost, Inspector, InspectorConfig, OpcodeSet,
-    interpreter::{Interpreter, op as opcode},
+    interpreter::{Interpreter, Message, MessageResult, op as opcode},
 };
 use foundry_evm_core::{
     edgecov::{InstrumentedEdgeHit, MAX_CMP_LOG_SITES, MAX_CMP_OBSERVATIONS_PER_SITE},
     utils::opcodes,
 };
+use std::sync::{Arc, PoisonError, RwLock};
 
 pub use foundry_evm_core::edgecov::CmpOperands;
 
@@ -63,8 +64,13 @@ impl Default for EdgeCovConfig {
 ///
 /// Edges belong to the executing code, not to the account that runs it: the same code deployed
 /// at several addresses, or reached through `DELEGATECALL`, shares its edges, so deploying
-/// another instance of a contract does not count as new coverage. Runtime code that differs
-/// between deployments, such as code with different immutables, still has its own edges.
+/// another instance of a contract does not count as new coverage. Runtime code that a constructor
+/// deployed with immutables is keyed by the code it copied them into, so deploying a contract
+/// with other immutables takes the same edges: when a constructor returns code that differs from
+/// the code it copied from its initcode only in `PUSH32` operands that are zero there, which is
+/// how solc leaves room for immutables, that code and any other code that differs from it only
+/// in those operands are keyed by the hash of the copied code. Other runtime code that differs
+/// between deployments still has its own edges.
 ///
 /// A constructor is keyed by the hash of its initcode before the lowest offset it copies from it.
 /// Solidity and Vyper constructors copy their arguments and runtime code, which follow their own
@@ -234,6 +240,11 @@ pub struct EdgeCovInspector {
     /// Hitcounts of constructor edges by initcode hash, kept apart from those of runtime code and
     /// keyed when the coverage is taken because a constructor's key can change until then.
     constructor_hits: HashMap<EdgeKey, u8>,
+    /// The code that deployments patched immutables into, shared by the clones of this inspector
+    /// so that a contract deployed in one call keeps its key in later ones.
+    deployments: Arc<RwLock<Deployments>>,
+    /// The latest runtime code hash and its key.
+    last_runtime: (B256, B256),
     /// Comparison operand log for CmpLog-style guided fuzzing.
     cmp_log: Option<Vec<CmpOperands>>,
     cmp_site_counts: HashMap<CmpSiteKey, u8>,
@@ -293,6 +304,8 @@ impl EdgeCovInspector {
             last_code: 0,
             constructors: B256HashMap::default(),
             constructor_hits: HashMap::default(),
+            deployments: Arc::default(),
+            last_runtime: (B256::ZERO, B256::ZERO),
             cmp_log: None,
             cmp_site_counts: HashMap::default(),
             last_sub: None,
@@ -512,6 +525,15 @@ impl EdgeCovInspector {
                 (code.len(), key)
             })
         });
+        let code_hash = if is_create {
+            code_hash
+        } else {
+            if self.last_runtime.0 != code_hash {
+                let code = interp.active_bytecode().original_byte_slice();
+                self.last_runtime = (code_hash, runtime_key(&self.deployments, code_hash, code));
+            }
+            self.last_runtime.1
+        };
         // Journal depth of the frame, which counts the top-level frame as 1.
         let depth = usize::from(interp.message().depth) + 1;
         let current_pc = interp.pc();
@@ -647,6 +669,28 @@ impl<T: EvmTypesHost> Inspector<T> for EdgeCovInspector {
             self.do_cmp_step(interp);
         }
     }
+
+    /// Records the code a constructor patched immutables into, see [`EdgeKey`].
+    fn create_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        if !self.collect_edges || !result.is_success() {
+            return;
+        }
+        let deployed = &result.output[..];
+        if let Some(&(offset, _)) = self.constructors.get(&message.code.hash_slow())
+            && let Some(copied) =
+                message.code.original_byte_slice().get(offset..offset + deployed.len())
+            && let Some(immutables) = immutables(copied, deployed)
+        {
+            let mut deployments = self.deployments.write().unwrap_or_else(PoisonError::into_inner);
+            deployments.insert(copied, immutables);
+            self.last_runtime = (B256::ZERO, B256::ZERO);
+        }
+    }
 }
 
 /// The instructions at which the inspector records an edge, or re-keys a constructor.
@@ -685,6 +729,117 @@ impl CmpSiteKey {
     const fn new(cmp: &CmpOperands) -> Self {
         Self { address: cmp.address, pc: cmp.pc, opcode: cmp.opcode }
     }
+}
+
+/// Number of copied codes at which [`Deployments`] stops recording more.
+const MAX_COPIED_CODES: usize = 1 << 12;
+
+/// Number of runtime keys at which [`Deployments`] forgets them.
+const MAX_RUNTIME_KEYS: usize = 1 << 16;
+
+/// The code that deployments patched immutables into, see [`EdgeKey`].
+#[derive(Debug, Default)]
+struct Deployments {
+    /// By length, the hash of each code that a deployment patched immutables into, and the starts
+    /// of the `PUSH32` operands it patched.
+    copied: HashMap<usize, Vec<(B256, Vec<usize>)>>,
+    /// Number of entries in `copied`.
+    copied_count: usize,
+    /// Key of each runtime code looked up, by its hash.
+    keys: B256HashMap<B256>,
+}
+
+impl Deployments {
+    /// Records that a deployment patched the `PUSH32` operands at `immutables` in `copied`.
+    fn insert(&mut self, copied: &[u8], immutables: Vec<usize>) {
+        let key = keccak256(copied);
+        let entries = self.copied.entry(copied.len()).or_default();
+        if self.copied_count < MAX_COPIED_CODES
+            && !entries.iter().any(|entry| entry.0 == key && entry.1 == immutables)
+        {
+            entries.push((key, immutables));
+            self.copied_count += 1;
+            // Code looked up before may differ from this one only in these immutables.
+            self.keys.clear();
+        }
+    }
+
+    /// Returns the key of runtime code `code` with hash `code_hash`: the hash of the code it was
+    /// copied from if it differs from it only in the immutables of a deployment, else its hash.
+    fn key(&self, code_hash: B256, code: &[u8]) -> B256 {
+        self.copied
+            .get(&code.len())
+            .into_iter()
+            .flatten()
+            .find_map(|(key, immutables)| {
+                let mut code = code.to_vec();
+                for &start in immutables {
+                    code[start..start + 32].fill(0);
+                }
+                (keccak256(&code) == *key).then_some(*key)
+            })
+            .unwrap_or(code_hash)
+    }
+
+    /// Caches `key` as the key of the runtime code with hash `code_hash`.
+    fn insert_key(&mut self, code_hash: B256, key: B256) {
+        if self.keys.len() >= MAX_RUNTIME_KEYS {
+            self.keys.clear();
+        }
+        self.keys.insert(code_hash, key);
+    }
+}
+
+/// Returns the key of runtime code `code` with hash `code_hash`, see [`Deployments::key`].
+fn runtime_key(deployments: &RwLock<Deployments>, code_hash: B256, code: &[u8]) -> B256 {
+    let (key, copied_count) = {
+        let deployments = deployments.read().unwrap_or_else(PoisonError::into_inner);
+        if deployments.copied.is_empty() {
+            return code_hash;
+        }
+        if let Some(&key) = deployments.keys.get(&code_hash) {
+            return key;
+        }
+        (deployments.key(code_hash, code), deployments.copied_count)
+    };
+    let mut deployments = deployments.write().unwrap_or_else(PoisonError::into_inner);
+    // A deployment recorded meanwhile may change the key.
+    let key = if deployments.copied_count == copied_count {
+        key
+    } else {
+        deployments.key(code_hash, code)
+    };
+    deployments.insert_key(code_hash, key);
+    key
+}
+
+/// Returns the start of each `PUSH32` operand that is zero in `copied` and that `deployed`
+/// changes, if `deployed` differs from `copied` only in such operands and in at least one.
+fn immutables(copied: &[u8], deployed: &[u8]) -> Option<Vec<usize>> {
+    let mut immutables = Vec::new();
+    // The end of the last immutable, before which `deployed` is checked.
+    let mut checked = 0;
+    let mut pc = 0;
+    while let Some(&op) = copied.get(pc) {
+        let next = if (opcode::PUSH1..=opcode::PUSH32).contains(&op) {
+            pc + usize::from(op - opcode::PUSH1) + 2
+        } else {
+            pc + 1
+        };
+        if op == opcode::PUSH32
+            && let Some(operand) = copied.get(pc + 1..next)
+            && operand == [0; 32]
+            && deployed[pc + 1..next] != *operand
+        {
+            if copied[checked..pc + 1] != deployed[checked..pc + 1] {
+                return None;
+            }
+            immutables.push(pc + 1);
+            checked = next;
+        }
+        pc = next;
+    }
+    (!immutables.is_empty() && copied[checked..] == deployed[checked..]).then_some(immutables)
 }
 
 /// The `solc` key and the header of its 3-byte version value, which end solc's CBOR metadata.
@@ -1216,5 +1371,64 @@ mod tests {
             assert!(status);
             assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
         }
+    }
+
+    #[test]
+    fn runtime_code_is_keyed_without_its_immutables() {
+        // `PUSH32` of an immutable at 1..33, then a jump from pc 38 to 40.
+        const RUNTIME: [u8; 42] = {
+            let mut runtime = [0; 42];
+            runtime[0] = 0x7f;
+            let tail = [0x50, 0x60, 0x01, 0x60, 0x28, 0x57, 0x00, 0x5b, 0x00];
+            let mut i = 0;
+            while i < tail.len() {
+                runtime[33 + i] = tail[i];
+                i += 1;
+            }
+            runtime
+        };
+        // Copies the runtime code at 19..61 to memory, writes its argument at 61..93 into the
+        // immutable, and returns it.
+        const CONSTRUCTOR: [u8; 19] = [
+            0x60, 0x2a, 0x60, 0x13, 0x60, 0x00, 0x39, // CODECOPY 19..61 to 0.
+            0x60, 0x20, 0x60, 0x3d, 0x60, 0x01, 0x39, // CODECOPY 61..93 to 1.
+            0x60, 0x2a, 0x60, 0x00, 0xf3, // RETURN 0..42.
+        ];
+        // Deploys the constructor and runtime code at 34..95 with the input as its argument,
+        // then calls the deployed contract.
+        let factory = |runtime: &[u8]| {
+            [
+                &[0x60, 0x3d, 0x60, 0x22, 0x60, 0x00, 0x39][..], // CODECOPY 34..95 to 0.
+                &[0x60, 0x00, 0x35, 0x60, 0x3d, 0x52],           // MSTORE the input at 61.
+                &[0x60, 0x5d, 0x60, 0x00, 0x60, 0x00, 0xf0],     // CREATE from 0..93.
+                &[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x85, 0x5a, 0xf1],
+                &[0x00],
+                &CONSTRUCTOR,
+                runtime,
+            ]
+            .concat()
+        };
+        let template =
+            EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, true));
+        let hits = |code: &[u8], input| {
+            let (status, inspector) =
+                inspect::<EthEvmNetwork, _>(TARGET, code, U256::from(input), template.clone());
+            assert!(status);
+            inspector.dense_hits()
+        };
+        let hit = |runtime: &[u8], depth| {
+            let edge = EdgeKey::new(keccak256(runtime), depth, 38, U256::from(40), true);
+            [EdgeCovHit { edge, count: 1 }]
+        };
+
+        assert_eq!(hits(&factory(&RUNTIME), 1), hit(&RUNTIME, 2));
+        assert_eq!(hits(&factory(&RUNTIME), 2), hit(&RUNTIME, 2));
+        // Other runtime code deployed by the same constructor keeps its own key.
+        let mut other = RUNTIME;
+        other[39] = 0xfe;
+        assert_eq!(hits(&factory(&other), 1), hit(&other, 2));
+        // A later call, through another clone of the inspector, keys the deployed code the same.
+        let deployed = [&RUNTIME[..1], &U256::from(2).to_be_bytes::<32>(), &RUNTIME[33..]].concat();
+        assert_eq!(hits(&deployed, 0), hit(&RUNTIME, 1));
     }
 }

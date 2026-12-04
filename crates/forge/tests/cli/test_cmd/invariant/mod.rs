@@ -1484,6 +1484,67 @@ contract CoveragePrefixTest is Test {
     assert_eq!(sequence.len(), 1);
 }
 
+// Deploying a contract with another immutable takes the same edges, in the deploying call and in
+// later ones, so the corpus does not admit a run for each new value.
+#[forgetest_init]
+fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 300;
+        config.invariant.depth = 5;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    prj.add_test(
+        "ImmutableChildTest.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Child {
+    uint256 immutable X;
+
+    constructor(uint256 x) {
+        X = x;
+    }
+
+    function poke(uint256 y) external view returns (bool) {
+        if (y > X) return true;
+        return false;
+    }
+}
+
+contract ChildFactory {
+    Child public last;
+    bool public poked;
+
+    function deployAndPoke(uint256 x, uint256 y) external {
+        last = new Child(x);
+        poked = last.poke(y);
+    }
+
+    function pokeLast(uint256 y) external {
+        if (address(last) != address(0)) poked = last.poke(y);
+    }
+}
+
+contract ImmutableChildTest is Test {
+    function setUp() public {
+        targetContract(address(new ChildFactory()));
+    }
+
+    function invariant_ok() public pure {}
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "ImmutableChildTest", "--fuzz-seed", "7"]).assert_success();
+
+    let corpus_dir = prj.root().join("invariant_corpus/ImmutableChildTest/worker0/corpus");
+    let entries = std::fs::read_dir(corpus_dir).unwrap().count();
+    assert!(entries < 20, "{entries} corpus entries");
+}
+
 #[forgetest_init]
 fn invariant_corpus_reuses_comparison_hints(prj: _, cmd: _) {
     prj.update_config(|config| {

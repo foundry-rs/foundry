@@ -1314,6 +1314,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 Inspector::<TypesFor<FEN>>::create_end(&mut **printer, interp, message, result);
             }
         }
+        // Sees the code the create finally deploys.
+        if let Some(edge_coverage) = &mut self.inner.edge_coverage {
+            Inspector::<TypesFor<FEN>>::create_end(&mut **edge_coverage, interp, message, result);
+        }
     }
 
     /// Executes `message` on a frame EVM with the spec and chain ID requested while the
