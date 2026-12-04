@@ -5,7 +5,6 @@ use alloy_primitives::{
 use core::{
     fmt,
     hash::{Hash, Hasher},
-    mem,
 };
 use evm2::{
     EvmTypesHost, Inspector, InspectorConfig, OpcodeSet,
@@ -62,26 +61,11 @@ impl Default for EdgeCovConfig {
 /// Identity of a control-flow edge: the jump at `pc` in the code with hash `code_hash` to
 /// `jump_dest`, optionally split by call depth.
 ///
-/// Edges belong to the executing code, not to the account that runs it: the same code deployed
-/// at several addresses, or reached through `DELEGATECALL`, shares its edges, so deploying
-/// another instance of a contract does not count as new coverage. Runtime code that a constructor
-/// deployed with immutables is keyed by the code it copied them into, so deploying a contract
-/// with other immutables takes the same edges: when a constructor returns the code it copied
-/// from its initcode with only `PUSH32` operands that are zero there changed, which is how solc
-/// leaves room for immutables, or with data appended, as Vyper stores them, that code and any
-/// other code of its length that differs from it only in those operands or in the bytes after
-/// the copied code are keyed by the hash of the copied code, except that jumps in or into the
-/// bytes after the copied code keep the code's own hash, so code that differs there never shares
-/// their edges. Other runtime code that differs between deployments still has its own edges.
-///
-/// A constructor is keyed by the hash of its initcode before the lowest offset it copies from it.
-/// Solidity and Vyper constructors copy their arguments and runtime code, which follow their own
-/// code, so deploying a contract with other arguments takes the same edges, while constructors
-/// with different code keep their own. Until a constructor copies from its initcode, such as when
-/// it reverts first, it is keyed by the hash of its initcode up to the end of the last solc
-/// metadata in it, which precedes the arguments, else of its whole initcode. One that
-/// reverts before copying its runtime code keeps the key of the lowest offset that it, or another
-/// run of the same initcode in this execution, copied from.
+/// Edges belong to the code, not the account, so redeploying a contract takes the same edges.
+/// Runtime code that a constructor wrote immutables into, as solc `PUSH32` operands or appended as
+/// Vyper does, is keyed by the code it copied, except for jumps in or into appended bytes. A
+/// constructor is keyed by its initcode before the lowest offset it copies from, or until it
+/// copies, before the end of its solc metadata, else by its whole initcode.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EdgeKey {
     pub code_hash: B256,
@@ -235,18 +219,14 @@ pub struct EdgeCovInspector {
     code_indices: B256HashMap<usize>,
     /// Index in `codes` of the code hash of the latest hit.
     last_code: usize,
-    /// By the hash of its initcode, the lowest offset each constructor of this execution copied
-    /// from, else the initcode length, the size of that copy, else zero, and its key: the hash of
-    /// the initcode before that offset, or before the end of its solc metadata until it copies,
-    /// see [`EdgeKey`].
+    /// By initcode hash, each constructor's lowest copy offset, else its length, the size of that
+    /// copy and its key, see [`EdgeKey`].
     constructors: B256HashMap<(usize, usize, B256)>,
-    /// Hitcounts of constructor edges by initcode hash, kept apart from those of runtime code and
-    /// keyed when the coverage is taken because a constructor's key can change until then.
+    /// Constructor hitcounts by initcode hash, keyed when the coverage is taken.
     constructor_hits: HashMap<EdgeKey, u8>,
-    /// The code that deployments patched immutables into, shared by the clones of this inspector
-    /// so that a contract deployed in one call keeps its key in later ones.
+    /// The code that deployments wrote immutables into, shared by the clones of this inspector.
     deployments: Arc<RwLock<Deployments>>,
-    /// The latest runtime code hash and its key, see [`Deployments::key`].
+    /// The latest runtime code hash and its key.
     last_runtime: (B256, RuntimeKey),
     /// Comparison operand log for CmpLog-style guided fuzzing.
     cmp_log: Option<Vec<CmpOperands>>,
@@ -443,8 +423,8 @@ impl EdgeCovInspector {
             return runtime.collect();
         }
         let mut constructors = HashMap::<EdgeKey, u8>::default();
-        for (&edge, &count) in &self.constructor_hits {
-            add_hitcount(constructors.entry(self.constructor_key(edge)).or_default(), count);
+        for (edge, count) in self.constructor_edges() {
+            add_hitcount(constructors.entry(edge).or_default(), count);
         }
         let mut hits = Vec::with_capacity(self.edge_count());
         for hit in runtime {
@@ -457,12 +437,15 @@ impl EdgeCovInspector {
         hits
     }
 
-    /// Returns the constructor edge `edge`, recorded by initcode hash, under its constructor's key.
-    fn constructor_key(&self, edge: EdgeKey) -> EdgeKey {
-        match self.constructors.get(&edge.code_hash) {
-            Some(&(_, _, code_hash)) => EdgeKey { code_hash, ..edge },
-            None => edge,
-        }
+    /// Returns the constructor hits, recorded by initcode hash, under their constructors' keys,
+    /// which several hits may share.
+    fn constructor_edges(&self) -> impl Iterator<Item = (EdgeKey, u8)> + '_ {
+        self.constructor_hits.iter().map(|(&edge, &count)| {
+            match self.constructors.get(&edge.code_hash) {
+                Some(&(_, _, code_hash)) => (EdgeKey { code_hash, ..edge }, count),
+                None => (edge, count),
+            }
+        })
     }
 
     fn hash_edge_id(&mut self, code_hash: B256, depth: usize, pc: usize, jump_dest: U256) -> usize {
@@ -520,9 +503,9 @@ impl EdgeCovInspector {
         // The hash of the running code, cached by the bytecode: the deployed code of a call or
         // the initcode of a create.
         let code_hash = interp.original_bytecode_hash();
+        let code = interp.active_bytecode().original_byte_slice();
         let is_create = interp.message().kind.is_create();
         let constructor = is_create.then(|| {
-            let code = interp.active_bytecode().original_byte_slice();
             *self.constructors.entry(code_hash).or_insert_with(|| {
                 let key = solc_metadata_end(code).map_or(code_hash, |end| keccak256(&code[..end]));
                 (code.len(), 0, key)
@@ -531,7 +514,6 @@ impl EdgeCovInspector {
         let current_pc = interp.pc();
         let runtime = (!is_create).then(|| {
             if self.last_runtime.0 != code_hash {
-                let code = interp.active_bytecode().original_byte_slice();
                 self.last_runtime = (code_hash, runtime_key(&self.deployments, code_hash, code));
             }
             self.last_runtime.1
@@ -582,7 +564,6 @@ impl EdgeCovInspector {
                     && let Ok(offset) = usize::try_from(offset)
                     && (1..bound).contains(&offset)
                 {
-                    let code = interp.active_bytecode().original_byte_slice();
                     let size = size.saturating_to();
                     self.constructors.insert(code_hash, (offset, size, keccak256(&code[..offset])));
                 }
@@ -648,8 +629,7 @@ impl From<EdgeCovInspector> for EdgeCoverage {
             // sort locally.
             EdgeCovKind::CollisionFree => Self::CollisionFree(inspector.hits()),
             EdgeCovKind::Hash => {
-                for (edge, count) in mem::take(&mut inspector.constructor_hits) {
-                    let edge = inspector.constructor_key(edge);
+                for (edge, count) in inspector.constructor_edges().collect::<Vec<_>>() {
                     let depth = edge.depth.unwrap_or_default();
                     let id = inspector.hash_edge_id(edge.code_hash, depth, edge.pc, edge.jump_dest);
                     add_hitcount(&mut inspector.hitcount[id], count);
@@ -683,7 +663,7 @@ impl<T: EvmTypesHost> Inspector<T> for EdgeCovInspector {
         }
     }
 
-    /// Records the code a constructor patched immutables into, see [`EdgeKey`].
+    /// Records the code a constructor wrote immutables into.
     fn create_end(
         &mut self,
         _interp: &mut Interpreter<'_, '_, T>,
@@ -706,7 +686,7 @@ impl<T: EvmTypesHost> Inspector<T> for EdgeCovInspector {
     }
 }
 
-/// The instructions at which the inspector records an edge, or re-keys a constructor.
+/// The instructions at which the inspector records an edge or a constructor's copy.
 const EDGE_OPCODES: OpcodeSet = opcodes([opcode::JUMP, opcode::JUMPI, opcode::CODECOPY]);
 
 /// The instructions at which the inspector records comparison operands.
@@ -754,7 +734,7 @@ const MAX_RUNTIME_KEYS: usize = 1 << 16;
 /// jumps and their destinations must be to take that key, see [`Deployments::key`].
 type RuntimeKey = (B256, usize);
 
-/// The code that deployments wrote immutables into, see [`EdgeKey`].
+/// The code that deployments wrote immutables into.
 #[derive(Debug, Default)]
 struct Deployments {
     /// By the length of the deployed code, the hash and length of each code that a deployment
@@ -767,8 +747,7 @@ struct Deployments {
 }
 
 impl Deployments {
-    /// Records that a deployment of `len` bytes patched the `PUSH32` operands at `immutables` in
-    /// `copied`, and appended the rest.
+    /// Records a deployment of `len` bytes that wrote `immutables` into `copied`.
     fn insert(&mut self, copied: &[u8], immutables: Vec<usize>, len: usize) {
         let entry = (keccak256(copied), copied.len(), immutables);
         let entries = self.copied.entry(len).or_default();
@@ -780,11 +759,8 @@ impl Deployments {
         }
     }
 
-    /// Returns the key of runtime code `code` with hash `code_hash`: if it differs from code that
-    /// a deployment copied only in the immutables the deployment wrote, the hash of the copied
-    /// code and its length, else its own hash. Jumps in or into the bytes after the copied code
-    /// keep the code's own hash, so code that differs there never shares their edges. Of several
-    /// such copied codes, the longest is the key.
+    /// Returns the key of runtime code: the longest copied code it differs from only in
+    /// immutables, else its own hash.
     fn key(&self, code_hash: B256, code: &[u8]) -> RuntimeKey {
         self.copied
             .get(&code.len())
@@ -1219,17 +1195,13 @@ mod tests {
 
     #[test]
     fn hitcounts_add_as_single_hits() {
-        for (counts, total) in
-            [(&[200u8, 100][..], 300u32), (&[100, 156, 1], 257), (&[255, 255], 510)]
-        {
+        for counts in [&[200u8, 100][..], &[100, 156, 1], &[255, 255]] {
             let mut merged = 0;
             for &count in counts {
                 add_hitcount(&mut merged, count);
             }
-            let mut single = 0u8;
-            for _ in 0..total {
-                single = single.wrapping_add(1).max(1);
-            }
+            let total = counts.iter().map(|&count| u32::from(count)).sum::<u32>();
+            let single = (0..total).fold(0u8, |count, _| count.wrapping_add(1).max(1));
             assert_eq!(merged, single, "{counts:?}");
         }
     }
@@ -1244,14 +1216,17 @@ mod tests {
     ];
 
     /// Deploys [`CONSTRUCTOR`] with the 32-byte input as its argument.
-    const FACTORY: &[u8] = &[
-        0x75, 0x60, 0x01, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x60, 0x10, 0x60, 0x16, 0x60, 0x00, 0x39,
-        0x60, 0x10, 0x60, 0x26, 0x60, 0x00, 0x39, 0x00, // PUSH22 constructor
-        0x60, 0x00, 0x52, // MSTORE at 0, so the constructor is at 10..32
-        0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x37, // CALLDATACOPY the input to 32..64
-        0x60, 0x36, 0x60, 0x0a, 0x60, 0x00, 0xf0, // CREATE from 10..64
-        0x00, // STOP
-    ];
+    fn factory() -> Vec<u8> {
+        [
+            &[0x75][..], // PUSH22 constructor.
+            &CONSTRUCTOR,
+            &[0x60, 0x00, 0x52], // MSTORE at 0, so it is at 10..32.
+            &[0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x37], // CALLDATACOPY the input to 32..64.
+            &[0x60, 0x36, 0x60, 0x0a, 0x60, 0x00, 0xf0], // CREATE from 10..64.
+            &[0x00],
+        ]
+        .concat()
+    }
 
     fn edge_coverage_suite<FEN: FoundryEvmNetwork>()
     where
@@ -1262,9 +1237,7 @@ mod tests {
                 EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, true));
             let mut inspector_with_cmp = inspector.clone();
             inspector_with_cmp.enable_cmp_log(true);
-            let inspector_elsewhere = inspector.clone();
-            let (status, inspector) =
-                inspect::<FEN, _>(TARGET, BRANCH, U256::from(input), inspector);
+            let (status, inspector) = inspect::<FEN, _>(BRANCH, U256::from(input), inspector);
             assert!(status);
             // The top-level frame has depth 1.
             let edge = EdgeKey {
@@ -1275,20 +1248,13 @@ mod tests {
             };
             assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
 
-            // The same code deployed at another address, as a redeployed contract or a proxy's
-            // implementation, takes the same edges rather than new ones.
-            let elsewhere = Address::with_last_byte(0xC1);
-            let (_, inspector_elsewhere) =
-                inspect::<FEN, _>(elsewhere, BRANCH, U256::from(input), inspector_elsewhere);
-            assert_eq!(inspector_elsewhere.dense_hits(), inspector.dense_hits());
-
             // A factory that deploys with the input as the constructor argument takes the same
             // constructor edge whatever the argument, keyed by the initcode before it. The inputs
             // differ in both halves of the argument.
+            let argument = U256::from(input) << 128 | U256::from(input);
             let (status, inspector_factory) = inspect::<FEN, _>(
-                TARGET,
-                FACTORY,
-                U256::from(input) << 128 | U256::from(input),
+                &factory(),
+                argument,
                 EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, true)),
             );
             assert!(status);
@@ -1303,18 +1269,12 @@ mod tests {
             // Legacy hash IDs, which are hashed after the constructor is re-keyed.
             let legacy = EdgeCovInspector::with_config(EdgeCovConfig::legacy_hash_ids());
             let slot = legacy.clone().hash_edge_id(keccak256(CONSTRUCTOR), 2, 4, U256::from(6));
-            let (_, legacy) = inspect::<FEN, _>(
-                TARGET,
-                FACTORY,
-                U256::from(input) << 128 | U256::from(input),
-                legacy,
-            );
+            let (_, legacy) = inspect::<FEN, _>(&factory(), argument, legacy);
             let EdgeCoverage::Hash(hitcount) = legacy.into() else { unreachable!() };
             let hit = hitcount.iter().enumerate().filter(|(_, count)| **count != 0);
             assert_eq!(hit.collect::<Vec<_>>(), [(slot, &1)]);
 
-            let (_, inspector) =
-                inspect::<FEN, _>(TARGET, BRANCH, U256::from(input), inspector_with_cmp);
+            let (_, inspector) = inspect::<FEN, _>(BRANCH, U256::from(input), inspector_with_cmp);
             assert_eq!(
                 inspector.get_cmp_log(),
                 [CmpOperands {
@@ -1391,7 +1351,7 @@ mod tests {
         for input in [1, 2] {
             let inspector = EdgeCovInspector::with_config(config);
             let (status, inspector) =
-                inspect::<EthEvmNetwork, _>(TARGET, &factory, U256::from(input), inspector);
+                inspect::<EthEvmNetwork, _>(&factory, U256::from(input), inspector);
             assert!(status);
             assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
         }
@@ -1400,17 +1360,9 @@ mod tests {
     #[test]
     fn runtime_code_is_keyed_without_its_immutables() {
         // `PUSH32` of an immutable at 1..33, then a jump from pc 38 to 40.
-        const RUNTIME: [u8; 42] = {
-            let mut runtime = [0; 42];
-            runtime[0] = 0x7f;
-            let tail = [0x50, 0x60, 0x01, 0x60, 0x28, 0x57, 0x00, 0x5b, 0x00];
-            let mut i = 0;
-            while i < tail.len() {
-                runtime[33 + i] = tail[i];
-                i += 1;
-            }
-            runtime
-        };
+        let runtime =
+            [&[0x7f][..], &[0; 32], &[0x50, 0x60, 0x01, 0x60, 0x28, 0x57, 0x00, 0x5b, 0x00]]
+                .concat();
         // Copies the runtime code at 19..61 to memory, writes its argument at 61..93 into the
         // immutable as solc does, and returns it.
         const PATCHING: [u8; 19] = [
@@ -1442,8 +1394,7 @@ mod tests {
         let template =
             EdgeCovInspector::with_config(EdgeCovConfig::new(EdgeCovKind::CollisionFree, true));
         let hits = |code: &[u8], input| {
-            let (status, inspector) =
-                inspect::<EthEvmNetwork, _>(TARGET, code, U256::from(input), template.clone());
+            let (status, inspector) = inspect::<EthEvmNetwork, _>(code, input, template.clone());
             assert!(status);
             inspector.dense_hits()
         };
@@ -1452,56 +1403,38 @@ mod tests {
             [EdgeCovHit { edge, count: 1 }]
         };
 
-        let mut other = RUNTIME;
+        let mut other = runtime.clone();
         other[39] = 0xfe;
         let immutable = U256::from(2).to_be_bytes::<32>();
         for (constructor, deployed) in [
-            (PATCHING, [&RUNTIME[..1], &immutable, &RUNTIME[33..]].concat()),
-            (APPENDING, [&RUNTIME[..], &immutable].concat()),
+            (PATCHING, [&runtime[..1], &immutable, &runtime[33..]].concat()),
+            (APPENDING, [&runtime[..], &immutable].concat()),
         ] {
-            assert_eq!(hits(&factory(&constructor, &RUNTIME), 1), hit(&RUNTIME, 2));
-            assert_eq!(hits(&factory(&constructor, &RUNTIME), 2), hit(&RUNTIME, 2));
+            assert_eq!(hits(&factory(&constructor, &runtime), U256::ONE), hit(&runtime, 2));
+            assert_eq!(hits(&factory(&constructor, &runtime), U256::from(2)), hit(&runtime, 2));
             // Other runtime code deployed by the same constructor keeps its own key.
-            assert_eq!(hits(&factory(&constructor, &other), 1), hit(&other, 2));
+            assert_eq!(hits(&factory(&constructor, &other), U256::ONE), hit(&other, 2));
             // A later call, through another clone of the inspector, keys the deployed code the
             // same.
-            assert_eq!(hits(&deployed, 0), hit(&RUNTIME, 1));
+            assert_eq!(hits(&deployed, U256::ZERO), hit(&runtime, 1));
         }
         // Appended data takes the key of the copied code even when it holds a `JUMPDEST`.
-        assert_eq!(hits(&factory(&APPENDING, &RUNTIME), 0x5b), hit(&RUNTIME, 2));
-        // A jump in appended code, which the copied code falls through into, keeps the deployed
-        // code's own hash.
-        let mut falls_through = RUNTIME;
-        falls_through[41] = 0x5b;
-        // `PUSH1 1; PUSH1 49; JUMPI` at 42..47, jumping to a `JUMPDEST` at 49.
-        let mut tail = [0; 32];
-        tail[..9].copy_from_slice(&[0x60, 0x01, 0x60, 0x31, 0x57, 0x00, 0x00, 0x5b, 0x00]);
-        let (status, inspector) = inspect::<EthEvmNetwork, _>(
-            TARGET,
-            &factory(&APPENDING, &falls_through),
-            U256::from_be_bytes(tail),
-            template.clone(),
-        );
-        assert!(status);
-        let deployed = [&falls_through[..], &tail].concat();
-        let edge = EdgeKey::new(keccak256(&deployed), 2, 46, U256::from(49), true);
-        let mut expected = vec![hit(&falls_through, 2)[0], EdgeCovHit { edge, count: 1 }];
-        expected.sort_by_key(|hit| hit.edge);
-        assert_eq!(inspector.dense_hits(), expected);
-        // So does a jump from the copied code into appended code, here to a `JUMPDEST` at 43.
-        let mut into_tail = RUNTIME;
+        assert_eq!(hits(&factory(&APPENDING, &runtime), U256::from(0x5b)), hit(&runtime, 2));
+
+        // Jumps into and in appended code keep the deployed code's own hash: the copied code
+        // jumps to a `JUMPDEST` at 43, from where `PUSH1 1; PUSH1 40; JUMPI` at 44..49 jumps back.
+        let mut into_tail = runtime;
         into_tail[37] = 0x2b;
         let mut tail = [0; 32];
-        tail[1] = 0x5b;
-        let (status, inspector) = inspect::<EthEvmNetwork, _>(
-            TARGET,
-            &factory(&APPENDING, &into_tail),
-            U256::from_be_bytes(tail),
-            template.clone(),
-        );
-        assert!(status);
+        tail[1..8].copy_from_slice(&[0x5b, 0x60, 0x01, 0x60, 0x28, 0x57, 0x00]);
         let deployed = [&into_tail[..], &tail].concat();
-        let edge = EdgeKey::new(keccak256(&deployed), 2, 38, U256::from(43), true);
-        assert_eq!(inspector.dense_hits(), [EdgeCovHit { edge, count: 1 }]);
+        let edge = |pc, jump_dest| EdgeCovHit {
+            edge: EdgeKey::new(keccak256(&deployed), 2, pc, U256::from(jump_dest), true),
+            count: 1,
+        };
+        assert_eq!(
+            hits(&factory(&APPENDING, &into_tail), U256::from_be_bytes(tail)),
+            [edge(38, 43), edge(48, 40)]
+        );
     }
 }

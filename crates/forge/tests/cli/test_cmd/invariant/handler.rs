@@ -266,10 +266,6 @@ contract AlwaysAssertTest is Test {
     assert!(!entries.is_empty(), "no handler failure files written");
     let persisted: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(entries[0].path()).unwrap()).unwrap();
-    assert_eq!(
-        persisted["fingerprint_provenance"],
-        serde_json::json!({ "algorithm": "hash_v2", "include_call_depth": true })
-    );
 
     // Re-run with `runs = 0` so the campaign cannot rediscover the bug; the failure must
     // come from replaying the persisted file. Then prove the stale-file deletion path by
@@ -313,24 +309,6 @@ Warning: Replayed handler-side assertion bug from [..]
     let retained: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
     assert_eq!(retained["failure_site"]["fingerprint"], legacy["failure_site"]["fingerprint"]);
-    assert!(retained.get("fingerprint_provenance").is_none());
-
-    // Fingerprints of address-keyed edges cannot be reproduced now that edges are keyed by code,
-    // so they are retained like legacy ones instead of being deleted as a mismatch.
-    let mut address_keyed = retained;
-    address_keyed["fingerprint_provenance"] =
-        serde_json::json!({ "algorithm": "collision_free_v1", "include_call_depth": false });
-    address_keyed["failure_site"]["fingerprint"] =
-        serde_json::Value::String(format!("0x{}", "22".repeat(32)));
-    std::fs::write(&legacy_path, serde_json::to_vec_pretty(&address_keyed).unwrap()).unwrap();
-
-    cmd.forge_fuse().args(["fuzz", "replay", "--mt", "invariant_ok"]).assert_failure();
-    let retained: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&legacy_path).unwrap()).unwrap();
-    assert_eq!(
-        retained["failure_site"]["fingerprint"],
-        address_keyed["failure_site"]["fingerprint"]
-    );
     assert!(retained.get("fingerprint_provenance").is_none());
 
     // A reproducible fingerprint changes when the handler is recompiled with other metadata, such

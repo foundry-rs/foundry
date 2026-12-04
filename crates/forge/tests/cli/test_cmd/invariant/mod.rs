@@ -1489,6 +1489,7 @@ contract CoveragePrefixTest is Test {
 #[forgetest_init]
 fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
     prj.update_config(|config| {
+        config.vyper.path = Some(foundry_test_utils::util::get_vyper().path);
         config.invariant.runs = 300;
         config.invariant.depth = 5;
         // The Vyper deployment must succeed for the test to cover it.
@@ -1503,18 +1504,14 @@ fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
         r#"
 X: immutable(uint256)
 
-
 @deploy
 def __init__(x: uint256):
     X = x
 
-
 @external
 @view
 def poke(y: uint256) -> bool:
-    if y > X:
-        return True
-    return False
+    return y > X
 "#,
     );
     prj.add_test(
@@ -1522,11 +1519,7 @@ def poke(y: uint256) -> bool:
         r#"
 import {Test} from "forge-std/Test.sol";
 
-interface IChild {
-    function poke(uint256 y) external view returns (bool);
-}
-
-contract Child is IChild {
+contract Child {
     uint256 immutable X;
 
     constructor(uint256 x) {
@@ -1534,15 +1527,14 @@ contract Child is IChild {
     }
 
     function poke(uint256 y) external view returns (bool) {
-        if (y > X) return true;
-        return false;
+        return y > X;
     }
 }
 
 contract ChildFactory {
     bytes vyperChild;
-    IChild public last;
-    bool public poked;
+    Child last;
+    bool poked;
 
     constructor(bytes memory vyperChild_) {
         vyperChild = vyperChild_;
@@ -1555,12 +1547,12 @@ contract ChildFactory {
 
     function deployVyperAndPoke(uint256 x, uint256 y) external {
         bytes memory initcode = abi.encodePacked(vyperChild, x);
-        address child;
+        Child child;
         assembly {
             child := create(0, add(initcode, 0x20), mload(initcode))
         }
-        require(child != address(0));
-        last = IChild(child);
+        require(address(child) != address(0));
+        last = child;
         poked = last.poke(y);
     }
 

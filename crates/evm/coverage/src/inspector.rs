@@ -116,10 +116,9 @@ pub(crate) mod tests {
     pub(crate) const BRANCH: &[u8] =
         &[0x60, 0x00, 0x35, 0x60, 0x01, 0x14, 0x60, 0x0a, 0x57, 0x00, 0x5b, 0x00];
 
-    /// Calls `target` running `code` with `input` on `FEN`'s default spec, returning the
+    /// Calls `TARGET` running `code` with `input` on `FEN`'s default spec, returning the
     /// transaction status and the inspector.
     pub(crate) fn inspect<FEN: FoundryEvmNetwork, I: Inspector<TypesFor<FEN>> + 'static>(
-        target: Address,
         code: &[u8],
         input: U256,
         inspector: I,
@@ -132,7 +131,7 @@ pub(crate) mod tests {
         let mut db = InMemoryDB::default();
         db.insert_account_info(&caller, AccountInfo::default().with_balance(U256::from(1e18)));
         db.insert_account_info(
-            &target,
+            &TARGET,
             AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::copy_from_slice(code))),
         );
         let factory = EvmFactoryFor::<FEN>::default();
@@ -142,7 +141,7 @@ pub(crate) mod tests {
         evm.set_inspector(inspector);
         let request = TransactionRequestFor::<FEN>::default()
             .with_from(caller)
-            .with_to(target)
+            .with_to(TARGET)
             .with_input(input.to_be_bytes::<32>())
             .with_nonce(0)
             .with_chain_id(chain_id)
@@ -160,12 +159,8 @@ pub(crate) mod tests {
     {
         for (input, pcs) in [(1, &[0, 2, 3, 5, 6, 8, 10, 11][..]), (2, &[0, 2, 3, 5, 6, 8, 9][..])]
         {
-            let (status, collector) = inspect::<FEN, _>(
-                TARGET,
-                BRANCH,
-                U256::from(input),
-                LineCoverageCollector::default(),
-            );
+            let (status, collector) =
+                inspect::<FEN, _>(BRANCH, U256::from(input), LineCoverageCollector::default());
             assert!(status);
             let maps = collector.finish();
             let map = &maps[&keccak256(BRANCH)];
@@ -179,7 +174,6 @@ pub(crate) mod tests {
 
         // A successful `create(0, 0, 1)` of the init code `STOP` counts one creation.
         let (status, collector) = inspect::<FEN, _>(
-            TARGET,
             &[0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00],
             U256::ZERO,
             LineCoverageCollector::default(),
