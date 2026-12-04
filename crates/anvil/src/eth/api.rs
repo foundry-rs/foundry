@@ -3233,11 +3233,10 @@ impl EthApi<FoundryNetwork> {
         let block_request = self.block_request(block_number).await?;
         let slots = keys.iter().map(JsonStorageKey::as_b256).collect();
 
-        // If we're in forking mode, or still on the forked block (no blocks mined yet) then we can
-        // delegate the call.
+        // Blocks before the fork are only known to the fork.
         let mut proof = if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
-            && fork.predates_fork_inclusive(number)
+            && fork.predates_fork(number)
         {
             fork.get_proof(address, slots, Some(number.into())).await?
         } else {

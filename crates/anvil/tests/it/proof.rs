@@ -10,7 +10,11 @@ use alloy_rpc_types::{
 };
 use alloy_serde::WithOtherFields;
 use alloy_trie::{Nibbles, proof::verify_proof};
-use anvil::{NodeConfig, eth::EthApi, spawn};
+use anvil::{
+    NodeConfig,
+    eth::{EthApi, error::BlockchainError},
+    spawn,
+};
 use axum::{Json, Router, routing::post};
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_primitives::FoundryNetwork;
@@ -315,4 +319,48 @@ async fn can_get_proof_from_deduplicating_fork() {
         ]
     );
     proxy.abort();
+}
+
+// Accounts unchanged since the fork are proven by the fork, locally changed ones locally if their
+// storage is fully known.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_proof_on_fork() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_code(address, bytes!("0x00")).await.unwrap();
+    origin_api.anvil_set_balance(address, U256::from(42)).await.unwrap();
+    origin_api.anvil_set_nonce(address, U256::ONE).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    let dev = origin_handle.dev_accounts().next().unwrap();
+    origin_api.anvil_set_balance(dev, U256::ONE).await.unwrap();
+    origin_api.evm_mine(None).await.unwrap();
+    let slot = vec![JsonStorageKey::Number(U256::ZERO)];
+    let expected = origin_api.get_proof(address, slot.clone(), None).await.unwrap();
+
+    let (api, _handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+    let fork_block = BlockId::number(api.block_number().unwrap().to());
+    // The fork block is served by the head before a block is mined and by its state after.
+    for blocks in [vec![Some(fork_block)], vec![None, Some(fork_block)]] {
+        for block in blocks {
+            let proof = api.get_proof(address, slot.clone(), block).await.unwrap();
+            assert_eq!(
+                (proof.balance, proof.nonce, proof.code_hash, proof.storage_hash),
+                (expected.balance, expected.nonce, expected.code_hash, expected.storage_hash)
+            );
+            assert_eq!(proof.storage_proof[0].value, U256::from(7));
+        }
+
+        // The fork funds its dev accounts locally at the fork block.
+        let proof = api.get_proof(dev, Vec::new(), Some(fork_block)).await.unwrap();
+        assert_eq!(proof.balance, api.balance(dev, Some(fork_block)).await.unwrap());
+        assert_ne!(proof.balance, U256::ONE);
+
+        api.evm_mine(None).await.unwrap();
+    }
+
+    // Only the written slot is known locally.
+    api.anvil_set_storage_at(address, U256::ONE, B256::with_last_byte(9)).await.unwrap();
+    let err = api.get_proof(address, slot, None).await.unwrap_err();
+    assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
 }
