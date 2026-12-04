@@ -3233,12 +3233,14 @@ impl EthApi<FoundryNetwork> {
         let block_request = self.block_request(block_number).await?;
         let slots = keys.iter().map(JsonStorageKey::as_b256).collect();
 
-        // Blocks before the fork are only known to the fork.
+        // The fork block and earlier are proven by the fork, matching their published headers.
         let mut proof = if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
+            && fork.predates_fork_inclusive(number)
         {
-            fork.get_proof(address, slots, Some(number.into())).await?
+            let block =
+                if fork.predates_fork(number) { number.into() } else { fork.state_block_id() };
+            fork.get_proof(address, slots, Some(block)).await?
         } else {
             self.backend.prove_account_at(address, slots, Some(block_request)).await?
         };

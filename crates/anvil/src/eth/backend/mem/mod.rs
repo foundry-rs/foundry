@@ -8209,7 +8209,7 @@ where
         match (proof, fork) {
             (Some(proof), _) => proof,
             (None, Some(fork)) => {
-                Ok(fork.get_proof(address, keys, Some(fork.block_number().into())).await?)
+                Ok(fork.get_proof(address, keys, Some(fork.state_block_id())).await?)
             }
             (None, None) => Err(BlockchainError::DataUnavailable),
         }
