@@ -3238,9 +3238,7 @@ impl EthApi<FoundryNetwork> {
             && let Some(fork) = self.get_fork()
             && fork.predates_fork_inclusive(number)
         {
-            let block =
-                if fork.predates_fork(number) { number.into() } else { fork.state_block_id() };
-            fork.get_proof(address, slots, Some(block)).await?
+            fork.get_proof(address, slots, Some(number.into())).await?
         } else {
             self.backend.prove_account_at(address, slots, Some(block_request)).await?
         };
