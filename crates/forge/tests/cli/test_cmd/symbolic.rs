@@ -14535,8 +14535,8 @@ library FixedPointMathLib {
 // Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
 // power of two, built as right shifts, but not right shifts of a product that wraps or by
 // different amounts.
-// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
-// still wraps.
+// Constant denominators, odd, even, a power of two or a factor, prove too, and without the guard
+// their quotient still wraps.
 // A quotient of a product that does not wrap, by its factors' ranges, solc's checked
 // multiplication or `x <= MAX / y`, is its floor and orders as a quotient; a guard on another
 // product sharing one factor says nothing.
@@ -14882,6 +14882,100 @@ contract FullPrecisionMulDivTest {
         assert(FixedPointMathLib.fullMulDivUnchecked(x1, z, d) <= FixedPointMathLib.fullMulDivUnchecked(x2, z, d));
     }
 
+    function proveSoladyUncheckedPow2Floor(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveSoladyUncheckedPow2Monotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2 || high(x2, y) >= 2 ** 96) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveSoladyUncheckedPow2UnguardedMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveOtherShiftedFactorHighWord(uint256 x, uint256 y) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(96, y)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveOtherShiftedPowerHighWord(uint256 x) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(95, x)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveUnevenWideShiftIsTheQuotient(uint256 x, uint256 y) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 uneven;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            uneven := or(shl(161, hi), shr(96, lo))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(uneven == quotient);
+    }
+
+    function proveOtherProductWideShiftIsTheQuotient(uint256 x, uint256 y, uint256 z) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 other;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            other := or(shl(160, hi), shr(96, mul(x, z)))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(other == quotient);
+    }
+
+    function proveFactorWideShiftByOtherInverseIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 1e18);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(or(shr(18, lo), shl(238, hi)), 3)
+        }
+        assert(z == x);
+    }
+
+    function proveFactorWideShiftByOtherTrailingZerosIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 28);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(
+                or(shr(3, lo), shl(253, hi)),
+                0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab
+            )
+        }
+        assert(z == x);
+    }
+
+    function proveSoladyUncheckedPow2Ceiling(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertCeiling(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveOzConstantIdentityAntitone(uint256 x1, uint256 x2) external pure {
+        if (x1 > x2) return;
+        assert(Math.mulDiv(x1, 1e18, 1e18) >= Math.mulDiv(x2, 1e18, 1e18));
+    }
+
     function proveSoladyMulDivPow2DenominatorMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
         if (x1 > x2) return;
         assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 96) <= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
@@ -14988,6 +15082,8 @@ contract FullPrecisionMulDivTest {
             ("proveSoladyUncheckedNarrowProductQuotient", "uint128,uint128,uint256"),
             ("proveSoladyUncheckedCheckedProductQuotient", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedDivisionGuardedProductQuotient", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedPow2Floor", "uint256,uint256"),
+            ("proveSoladyUncheckedPow2Monotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
@@ -15027,6 +15123,15 @@ contract FullPrecisionMulDivTest {
             ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedNarrowProductAntitone", "uint128,uint128,uint128,uint256"),
             ("proveOtherGuardedProductMonotone", "uint256,uint256,uint256,uint256,uint256"),
+            ("proveSoladyUncheckedPow2UnguardedMonotone", "uint256,uint256,uint256"),
+            ("proveOtherShiftedFactorHighWord", "uint256,uint256"),
+            ("proveOtherShiftedPowerHighWord", "uint256"),
+            ("proveUnevenWideShiftIsTheQuotient", "uint256,uint256"),
+            ("proveOtherProductWideShiftIsTheQuotient", "uint256,uint256,uint256"),
+            ("proveFactorWideShiftByOtherInverseIsTheFactor", "uint256"),
+            ("proveFactorWideShiftByOtherTrailingZerosIsTheFactor", "uint256"),
+            ("proveSoladyUncheckedPow2Ceiling", "uint256,uint256"),
+            ("proveOzConstantIdentityAntitone", "uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorAntitone", "uint256,uint256,uint256"),
             ("proveWrappingProductShiftMonotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivUnevenPow2DenominatorMonotone", "uint256,uint256,uint256"),
@@ -15572,6 +15677,211 @@ contract SymbolicQuotientMulTest {
         let result = json_test_result(&output, "checkDivideFirstFeeAboveFull(uint256,uint16)");
         assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
         assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
+#[forgetest_init]
+fn symbolic_proves_checked_mul_monotone(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_checked_mul_monotone");
+
+    prj.add_test(
+        "SymbolicCheckedMulMonotone.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicCheckedMulMonotoneTest is Test {
+    function mul(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+
+    function fits(uint256 a, uint256 b) internal view returns (bool ok) {
+        (ok,) = address(this).staticcall(abi.encodeCall(this.mul, (a, b)));
+    }
+
+    // Both checked products succeeded, so they are the integer products.
+    function checkCheckedProducts(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b = y * p;
+        assert(a <= b);
+    }
+
+    // `x * p <= y * p` over the integers, and the larger product fits.
+    function checkLargerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        uint256 a;
+        unchecked {
+            a = x * p;
+        }
+        assert(a <= b);
+    }
+
+    // Solmate's guard on the larger product.
+    function checkLargerGuarded(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkCheckedFactors(uint256 x, uint256 y, uint256 p, uint256 q) public pure {
+        vm.assume(x <= y && p <= q);
+        uint256 a = x * p;
+        uint256 b = y * q;
+        assert(a <= b);
+    }
+
+    function checkScaledValue(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        assert(x * p / 1e18 <= y * p / 1e18);
+    }
+
+    // The smaller product cannot overflow once the larger one fits.
+    function checkSmallerFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && p <= q);
+        vm.assume(fits(q, y));
+        assert(fits(x, p));
+    }
+
+    // With a positive `p` the overflow check drops its zero test.
+    function checkSmallerFitsPositive(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y && p > 0);
+        vm.assume(fits(y, p));
+        assert(fits(x, p));
+    }
+
+    function checkSmallerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b;
+        unchecked {
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    // The third alternative lets the guard hold while `y * p` wraps.
+    function checkGuardWithThirdAlternative(uint256 x, uint256 y, uint256 p, uint256 z)
+        public
+        pure
+    {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p || z == 1);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkLargerFits(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y);
+        vm.assume(fits(x, p));
+        assert(fits(y, p));
+    }
+
+    // Only one factor of the fitting product is the larger one.
+    function checkCrossedFactorFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && q <= p);
+        vm.assume(fits(y, q));
+        assert(fits(x, p));
+    }
+
+    // EVM division by zero yields zero, so the quotient differs from a nonzero `x`.
+    function checkUncheckedQuotient(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        uint256 q;
+        assembly {
+            q := div(mul(x, p), p)
+        }
+        assert(q == x);
+    }
+
+    // The zero check tests `x`, but the quotient divides by `p`.
+    function checkMismatchedZeroCheck(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        bool ok;
+        assembly {
+            ok := or(iszero(x), eq(div(mul(x, p), p), x))
+        }
+        assert(ok);
+    }
+
+    // Only the exact quotient check forces a wrap when denied; `y * p` may still fit here.
+    function checkDeniedDivisionGuard(uint256 y, uint256 p, uint256 n) public pure {
+        vm.assume(p != 0);
+        vm.assume(!(y <= n / p));
+        uint256 c = y * p;
+        c;
+        assert(false);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicCheckedMulMonotone",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        for test in [
+            "checkCheckedProducts(uint256,uint256,uint256)",
+            "checkLargerChecked(uint256,uint256,uint256)",
+            "checkLargerGuarded(uint256,uint256,uint256)",
+            "checkCheckedFactors(uint256,uint256,uint256,uint256)",
+            "checkScaledValue(uint256,uint256,uint256)",
+            "checkSmallerFits(uint256,uint256,uint256,uint256)",
+            "checkSmallerFitsPositive(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(result["symbolic"]["status"], "pass", "{test} optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{test} optimized={optimized}"
+            );
+        }
+
+        for test in [
+            "checkSmallerChecked(uint256,uint256,uint256)",
+            "checkGuardWithThirdAlternative(uint256,uint256,uint256,uint256)",
+            "checkLargerFits(uint256,uint256,uint256)",
+            "checkCrossedFactorFits(uint256,uint256,uint256,uint256)",
+            "checkUncheckedQuotient(uint256,uint256,uint256)",
+            "checkMismatchedZeroCheck(uint256,uint256,uint256)",
+            "checkDeniedDivisionGuard(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{test} optimized={optimized}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{test} optimized={optimized}"
+            );
+        }
     }
 }
 

@@ -13113,9 +13113,9 @@ dependencies = [
 
 [[package]]
 name = "soldb-core"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17d9179daa521411b1b1b82928aeed4d9f1ba3ba8b206f191276b32695507e85"
+checksum = "3aa9318c173edbf3924786bcdf93536f07d8cfe33b3d79ddc22f52389f0c5290"
 dependencies = [
  "bytes",
  "serde",
@@ -13124,9 +13124,9 @@ dependencies = [
 
 [[package]]
 name = "soldb-debugger"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd50524b5e057a8141a7241ce919df365c22b77d16c5b028292141d0057fe45"
+checksum = "147e12d0a8c64905eb57064db415636002e1cfce81a7287a995cba831e084875"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -13137,9 +13137,9 @@ dependencies = [
 
 [[package]]
 name = "soldb-ethdebug"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57ecddbde71ce9469bfc7a12781a21e3a35c404074dcd20290ba1544dcfb1705"
+checksum = "438598d1302a1e0abb1187f84ee80143376f16e85cc9ceebc798b5d4c2e88609"
 dependencies = [
  "serde",
  "serde_json",
@@ -13148,9 +13148,9 @@ dependencies = [
 
 [[package]]
 name = "soldb-repl"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a036fedf04effdbf9959ecad88ac4f58e1ad0d3749602194fa30f01d5cae867"
+checksum = "b9d81d17541fd2c1d92788a4b38c13e4e1734d70ef93124cbc89f87c640e52eb"
 dependencies = [
  "serde",
  "serde_json",
@@ -13160,9 +13160,9 @@ dependencies = [
 
 [[package]]
 name = "soldb-tui"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e4d353303f88b8ec4fa4da6039beba8ec7a3e1c1f61f535e780a3f6317e1cdf"
+checksum = "4e7efbdc61e62aa7f1e0f8f8b0c79db5f59dfaaea0bcf6ae6cce186f1160c5c6"
 dependencies = [
  "crossterm",
  "ratatui",
