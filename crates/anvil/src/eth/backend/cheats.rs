@@ -28,9 +28,18 @@ impl CheatsManager {
         cheats
     }
 
-    /// Returns a manager over the same state that records the ecrecover overrides it returns.
+    /// Returns a manager with a copy of the current ecrecover overrides that records the overrides
+    /// it returns.
+    ///
+    /// A block executor uses the copy, so an `anvil_impersonateSignature` call during mining
+    /// cannot give one signature two addresses in a block.
     pub(crate) fn recording(&self) -> Self {
-        Self { state: self.state.clone(), used_recover_overrides: Some(Default::default()) }
+        let signature_overrides = self.state.read().signature_overrides.clone();
+        let state = CheatsState { signature_overrides, ..Default::default() };
+        Self {
+            state: Arc::new(RwLock::new(state)),
+            used_recover_overrides: Some(Default::default()),
+        }
     }
 
     /// Sets the account to impersonate
@@ -225,5 +234,20 @@ mod tests {
         let addr = Address::repeat_byte(1u8);
         assert!(!mgr.impersonate(addr));
         assert!(mgr.impersonate(addr));
+    }
+
+    #[test]
+    fn recording_keeps_the_overrides_from_its_start() {
+        let cheats = CheatsManager::default();
+        let sig = Bytes::from_static(&[1]);
+        let (first, second) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        cheats.add_recover_override(sig.clone(), first);
+        let recording = cheats.recording();
+
+        // A block executor keeps its overrides when an RPC call changes them during mining.
+        cheats.add_recover_override(sig.clone(), second);
+        assert_eq!(recording.get_recover_override(&sig), Some(first));
+        assert_eq!(recording.take_used_recover_overrides(), BTreeMap::from([(sig.clone(), first)]));
+        assert_eq!(cheats.get_recover_override(&sig), Some(second));
     }
 }

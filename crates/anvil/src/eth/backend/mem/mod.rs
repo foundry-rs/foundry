@@ -3184,7 +3184,8 @@ impl<N: Network> Backend<N> {
         inspector: AnvilInspector,
         max_blob_gas_per_block: u64,
     ) -> Result<AnvilBlockExecutor<'a, E>, BlockchainError> {
-        // Record the ecrecover overrides that each transaction uses, so its replays apply them.
+        // Execute the block on a copy of the ecrecover overrides, and record the ones that each
+        // transaction uses, so its replays apply them.
         let cheats = self.cheats.recording();
         let evm = build_evm::<E>(
             db,
