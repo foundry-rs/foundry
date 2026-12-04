@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Read},
-    process::{Child, ChildStdin, Output},
+    process::{Child, ChildStdin},
     sync::{
         OnceLock,
         mpsc::{Receiver, RecvTimeoutError},
@@ -757,9 +757,6 @@ impl SmtLibSubprocessSolver {
             self.int_encoding_races += 1;
         }
         let int_smt = int_smt.map(|(_, int_smt)| int_smt);
-        let smt_bytes = smt.len().try_into().unwrap_or(u64::MAX);
-        self.smt_input_bytes = self.smt_input_bytes.saturating_add(smt_bytes);
-        self.smt_max_query_bytes = self.smt_max_query_bytes.max(smt_bytes);
         self.smt_build_time += build_started.elapsed();
         if self.dump_smt {
             let query = self.queries;
@@ -797,6 +794,23 @@ impl SmtLibSubprocessSolver {
                 raced,
             )
         };
+        // Count the queries that reached a solver: an integer query that wins before the staged
+        // bit-vector launch is the only one sent.
+        let sent = if result.summaries.is_empty() {
+            texts.first().map(|text| text.len()).into_iter().collect::<Vec<_>>()
+        } else {
+            result
+                .summaries
+                .iter()
+                .filter(|summary| summary.started_after.is_some())
+                .filter_map(|summary| summary.index.map(|index| texts[index].len()))
+                .collect()
+        };
+        for bytes in sent {
+            let bytes = bytes.try_into().unwrap_or(u64::MAX);
+            self.smt_input_bytes = self.smt_input_bytes.saturating_add(bytes);
+            self.smt_max_query_bytes = self.smt_max_query_bytes.max(bytes);
+        }
         let query_time = started.elapsed();
         self.solver_time += query_time;
         self.smt_max_query_time = self.smt_max_query_time.max(query_time);
@@ -1796,6 +1810,19 @@ fn run_solver_process(
         Ok(child) => child,
         Err(err) => return SolverProcessOutcome::Error(err),
     };
+    // Drain the output while the solver runs: a model larger than the pipe buffer would otherwise
+    // block it until the timeout. Killing the solver closes the pipes and ends the readers.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
+    let stdout = drain(child.child_mut().stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr = drain(child.child_mut().stderr.take().map(|pipe| Box::new(pipe) as _));
 
     if let Some(mut stdin) = child.child_mut().stdin.take()
         && let Err(err) = stdin.write_all(smt.as_bytes())
@@ -1806,7 +1833,7 @@ fn run_solver_process(
     let started_at = Instant::now();
     let timeout =
         timeout.filter(|seconds| *seconds > 0).map(|seconds| Duration::from_secs(seconds.into()));
-    loop {
+    let status = loop {
         if cancel.load(Ordering::SeqCst) {
             return SolverProcessOutcome::Cancelled;
         }
@@ -1816,7 +1843,7 @@ fn run_solver_process(
         };
 
         match child.child_mut().wait_timeout(wait) {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
                 return SolverProcessOutcome::Error(format!(
@@ -1824,23 +1851,15 @@ fn run_solver_process(
                 ));
             }
         }
-    }
-
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(err) => {
-            return SolverProcessOutcome::Error(format!("failed to read solver output: {err}"));
-        }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return SolverProcessOutcome::Error(solver_exit_error(
-            command,
-            output.status,
-            &stdout,
-            &stderr,
-        ));
+    let (Ok(stdout), Ok(stderr)) = (stdout.join(), stderr.join()) else {
+        return SolverProcessOutcome::Error("failed to read solver output".to_string());
+    };
+    // A query that asks for a model after `check-sat` makes z3 report an error and exit nonzero
+    // when the answer is `unsat` or `unknown`; the answer still stands.
+    let answer = stdout.lines().next().unwrap_or_default().trim();
+    if !status.success() && !matches!(answer, "unsat" | "unknown") {
+        return SolverProcessOutcome::Error(solver_exit_error(command, status, &stdout, &stderr));
     }
     SolverProcessOutcome::Output(stdout)
 }
@@ -1864,10 +1883,6 @@ impl SolverChild {
 
     const fn child_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("solver child exists")
-    }
-
-    fn wait_with_output(mut self) -> std::io::Result<Output> {
-        self.child.take().expect("solver child exists").wait_with_output()
     }
 
     fn terminate(&mut self) {
