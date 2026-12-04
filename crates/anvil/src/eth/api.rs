@@ -127,6 +127,7 @@ use tempo_primitives::{
     transaction::{FEE_PAYER_SIGNATURE_MARKER, calc_gas_balance_spending},
 };
 use tokio::{
+    runtime::{Handle, RuntimeFlavor},
     sync::mpsc::{self, UnboundedReceiver, unbounded_channel},
     try_join,
 };
@@ -826,7 +827,7 @@ impl<N: Network> EthApi<N> {
         let this = self.clone();
         let f = c(this);
         tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(async move {
+            Handle::current().block_on(async move {
                 let res = f.await;
                 let _ = tx.send(res);
             })
@@ -3695,16 +3696,23 @@ impl EthApi<FoundryNetwork> {
             request.max_fee_per_blob_gas,
         )?
         .or_zero_fees();
-        // this can be blocking for a bit, especially in forking mode
-        // <https://github.com/foundry-rs/foundry/issues/6036>
-        self.on_blocking_task(|this| async move {
-            let CallOutcome { exit, output, gas_used, .. } =
-                this.backend.call(request, fees, Some(block_request), overrides).await?;
-            trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
+        // Fork state reads can block on the remote node, so a forked node runs the call on a
+        // blocking thread: <https://github.com/foundry-rs/foundry/issues/6036>. Without a fork, the
+        // call is CPU work and runs here, which saves the handoff and two thread wake-ups. Trace
+        // printing uses `block_in_place`, which needs a multi-thread runtime.
+        let outcome =
+            if self.is_fork() || Handle::current().runtime_flavor() != RuntimeFlavor::MultiThread {
+                self.on_blocking_task(|this| async move {
+                    this.backend.call(request, fees, Some(block_request), overrides).await
+                })
+                .await
+            } else {
+                self.backend.call(request, fees, Some(block_request), overrides).await
+            };
+        let CallOutcome { exit, output, gas_used, .. } = outcome?;
+        trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
 
-            ensure_return_ok(exit, output)
-        })
-        .await
+        ensure_return_ok(exit, output)
     }
 
     pub async fn call_many(
@@ -6493,6 +6501,16 @@ mod tests {
             assert_eq!(result.is_ok(), to == succeeds);
             assert_eq!(std::fs::read_to_string(file.path()).unwrap(), expected);
         }
+    }
+
+    // Trace printing uses `block_in_place`, which a current-thread runtime does not support, so a
+    // call keeps the blocking task there.
+    #[tokio::test]
+    async fn call_prints_traces_on_current_thread_runtime() {
+        let (api, handle) = spawn(NodeConfig::test().with_print_traces(true)).await;
+        let from = handle.dev_accounts().next().unwrap();
+        let request = TransactionRequest::default().from(from).to(Address::repeat_byte(0x42));
+        api.call(WithOtherFields::new(request), None, Default::default()).await.unwrap();
     }
 
     // The pending block executes the queued transactions again for every request that reads it.
