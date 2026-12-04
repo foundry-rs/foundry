@@ -45,10 +45,11 @@ pub const HYPERLIQUID_SYSTEM_ADDRESS: Address = Address::repeat_byte(0x22);
 
 /// First byte of the HyperEVM system address of a linked HyperCore spot token.
 ///
-/// Every other token than HYPE has the system address `0x20` followed by zeros and the token
-/// index in big-endian, e.g. `0x20000000000000000000000000000000000000c8` for token 200. Like
+/// A linked spot token's system address is `0x20` followed by zeros and the token index in
+/// big-endian, e.g. `0x20000000000000000000000000000000000000c8` for token 200. Like
 /// [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, it sends the `gasPrice = 0` system transactions that
-/// credit HyperCore -> HyperEVM transfers of that token.
+/// credit most HyperCore -> HyperEVM transfers of that token. USDC (token 0) credits also come
+/// from other senders, see [HYPERLIQUID_USDC_SYSTEM_SENDERS].
 ///
 /// See: <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/hypercore-less-than-greater-than-hyperevm-transfers>
 pub const HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX: u8 = 0x20;
@@ -60,6 +61,21 @@ pub fn is_hyperliquid_token_system_address(address: Address) -> bool {
     // non-zero.
     address[0] == HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX && address[1..12].iter().all(|&b| b == 0)
 }
+
+/// Senders of HyperEVM USDC credit system transactions outside the `0x20` range.
+///
+/// USDC (HyperCore token 0) is linked to Circle's `CoreDepositWallet`
+/// (`0x6b9e773128f453f5c2c60935ee2de2cbc5390a24`, the token's `evmContract` in `spotMeta`), and
+/// HyperCore -> HyperEVM USDC credits include `gasPrice = 0` legacy system transactions that call
+/// `transfer` on native USDC from the `CoreDepositWallet` itself or from
+/// `0xc20699185c15d0a2fd65779bb5d69f5b0b113c00` (no code; observed in
+/// `eth_getSystemTxsByBlockNumber`, e.g. block `0x32800af`).
+///
+/// See: <https://developers.circle.com/cctp/references/hypercore-contract-addresses>
+pub const HYPERLIQUID_USDC_SYSTEM_SENDERS: [Address; 2] = [
+    address!("0x6b9e773128f453f5c2c60935ee2de2cbc5390a24"),
+    address!("0xc20699185c15d0a2fd65779bb5d69f5b0b113c00"),
+];
 
 /// MegaETH system address for `Set Slots` in the MegaETH oracle.
 ///
@@ -83,7 +99,7 @@ pub const TYPE_BINDING_PREFIX: &str = "string constant schema_";
 ///
 /// See: [ARBITRUM_SENDER], [OPTIMISM_SYSTEM_ADDRESS], [MONAD_SYSTEM_ADDRESS],
 /// [MEGA_SYSTEM_ADDRESS], [HYPERLIQUID_SYSTEM_ADDRESS], the HyperEVM token system addresses (see
-/// [is_hyperliquid_token_system_address]) and [Address::ZERO]
+/// [is_hyperliquid_token_system_address]), [HYPERLIQUID_USDC_SYSTEM_SENDERS] and [Address::ZERO]
 pub fn is_known_system_sender(sender: Address) -> bool {
     [
         ARBITRUM_SENDER,
@@ -95,6 +111,7 @@ pub fn is_known_system_sender(sender: Address) -> bool {
     ]
     .contains(&sender)
         || is_hyperliquid_token_system_address(sender)
+        || HYPERLIQUID_USDC_SYSTEM_SENDERS.contains(&sender)
 }
 
 /// EIP-1967 proxy implementation slot:
@@ -136,6 +153,11 @@ mod tests {
         ] {
             assert!(is_hyperliquid_token_system_address(token), "{token}");
             assert!(is_known_system_sender(token), "{token}");
+        }
+        // USDC credits from outside the `0x20` range.
+        for sender in HYPERLIQUID_USDC_SYSTEM_SENDERS {
+            assert!(!is_hyperliquid_token_system_address(sender), "{sender}");
+            assert!(is_known_system_sender(sender), "{sender}");
         }
         for other in [
             address!("0x2100000000000000000000000000000000000001"),
