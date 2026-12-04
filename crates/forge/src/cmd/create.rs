@@ -641,7 +641,8 @@ impl CreateArgs {
                 deployer.tx.clone()
             };
             let resolved = if self.tx.tempo.is_sponsored() {
-                mark_sponsored_gas_estimation(&provider, &mut request).await
+                let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
+                mark_sponsored_gas_estimation(&provider, &mut request, sponsor).await
             } else {
                 None
             };

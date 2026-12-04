@@ -34,7 +34,8 @@ use foundry_common::{
     tempo::{
         self, AccountsStoreView, KeyType, active_tempo_hardfork,
         configurable_account::{ca_error, config_commitment},
-        is_tempo_hardfork_active, read_tempo_accounts_store, tempo_accounts_store_path,
+        held_fallback_fee_token, is_tempo_hardfork_active, read_tempo_accounts_store,
+        tempo_accounts_store_path,
     },
 };
 use foundry_config::Config;
@@ -2353,17 +2354,8 @@ async fn payer_fee_token<P: Provider<TempoNetwork>>(
     {
         return preferred;
     }
-    let Some(hardfork) = hardfork.filter(|hardfork| hardfork.is_t13()) else {
-        return DEFAULT_FEE_TOKEN;
-    };
-    for &token in hardfork.fallback_fee_tokens() {
-        // A fallback token missing from this chain, like OUSD on a devnet, fails the lookup.
-        let balance = ITIP20::new(token, provider).balanceOf(payer).call().await;
-        if balance.is_ok_and(|balance| !balance.is_zero()) {
-            return token;
-        }
-    }
-    DEFAULT_FEE_TOKEN
+    let Some(hardfork) = hardfork else { return DEFAULT_FEE_TOKEN };
+    held_fallback_fee_token(provider, hardfork, payer).await
 }
 
 /// Validate TIP-1009 expiring-nonce options, if supplied.
