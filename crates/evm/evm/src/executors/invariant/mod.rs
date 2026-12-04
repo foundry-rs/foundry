@@ -2571,7 +2571,12 @@ mod tests {
             warp: Some(U256::from(10)),
             roll: Some(U256::from(5)),
             sender: Address::ZERO,
-            call_details: CallDetails { target, calldata: Bytes::new(), value: None },
+            call_details: CallDetails {
+                target,
+                calldata: Bytes::new(),
+                value: None,
+                gas_price: None,
+            },
         };
         let mut state = (executor, tx);
         let campaign = FuzzCampaign::new(FuzzCampaignMode::Invariant {

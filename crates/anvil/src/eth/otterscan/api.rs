@@ -16,7 +16,7 @@ use alloy_rpc_types::{
             BlockDetails, ContractCreator, InternalOperation, OtsBlock, OtsBlockTransactions,
             OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry, TransactionsWithReceipts,
         },
-        parity::{Action, CreateAction, CreateOutput, TraceOutput},
+        parity::{Action, CallType, CreateAction, CreateOutput, CreationMethod, TraceOutput},
     },
 };
 use foundry_primitives::FoundryNetwork;
@@ -71,13 +71,67 @@ impl EthApi<FoundryNetwork> {
     /// Follows format specified in the [`ots_traceTransaction`](https://docs.otterscan.io/api-docs/ots-api#ots_tracetransaction) spec.
     pub async fn ots_trace_transaction(&self, hash: B256) -> Result<Vec<TraceEntry>> {
         node_info!("ots_traceTransaction");
+        if let Some(tx) = self.backend.mined_transaction(hash) {
+            return Ok(tx.ots_trace_entries());
+        }
+
+        // Transactions before the fork only have the fork's parity traces.
         let traces = self
             .backend
             .trace_transaction(hash)
             .await?
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|trace| TraceEntry::from_transaction_trace(&trace.trace))
+            .filter_map(|trace| {
+                let trace = trace.trace;
+                let depth = trace.trace_address.len() as u32;
+                let output = trace.result.as_ref().map(|out| out.output().clone());
+                let entry = match trace.action {
+                    Action::Call(call) => TraceEntry {
+                        r#type: call.call_type.to_string(),
+                        depth,
+                        from: call.from,
+                        to: call.to,
+                        value: (!matches!(
+                            call.call_type,
+                            CallType::StaticCall | CallType::DelegateCall
+                        ))
+                        .then_some(call.value),
+                        input: call.input,
+                        output: output.unwrap_or_default(),
+                    },
+                    Action::Create(create) => TraceEntry {
+                        r#type: if create.creation_method == CreationMethod::Create2 {
+                            "CREATE2"
+                        } else {
+                            "CREATE"
+                        }
+                        .to_string(),
+                        depth,
+                        from: create.from,
+                        // Parity results of failed creates carry no address.
+                        to: trace
+                            .result
+                            .as_ref()
+                            .and_then(TraceOutput::created_contract)
+                            .unwrap_or_default(),
+                        value: Some(create.value),
+                        input: create.init,
+                        output: output.unwrap_or_default(),
+                    },
+                    Action::Selfdestruct(selfdestruct) => TraceEntry {
+                        r#type: "SELFDESTRUCT".to_string(),
+                        depth,
+                        from: selfdestruct.address,
+                        to: selfdestruct.refund_address,
+                        value: Some(selfdestruct.balance),
+                        input: Bytes::new(),
+                        output: Bytes::new(),
+                    },
+                    Action::Reward(_) => return None,
+                };
+                Some(entry)
+            })
             .collect();
         Ok(traces)
     }

@@ -1657,6 +1657,7 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
             },
         }
     }
@@ -1670,6 +1671,7 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::from(vec![byte]),
                 value: None,
+                gas_price: None,
             },
         }
     }

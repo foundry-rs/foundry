@@ -1709,6 +1709,17 @@
       "description": "Gas limit for every call the invariant campaign makes after `setUp` and target selection.\n\nIt applies to handler calls, invariant checks, `afterInvariant`, and their replays and\nshrinks. When unset, the campaign uses the project `gas_limit`. The setting never raises\nthe limit above `gas_limit`, and `setUp` always runs under `gas_limit`. A handler call\nwhose minimum gas is above the limit runs with that minimum instead: at the intrinsic\ncharge, network charges included, it has no gas left and reverts; at an EIP-7623 calldata\nfloor above the intrinsic charge, it keeps the difference and can still run, so large\nfuzzed arrays do not stop the campaign.\n\nSet it when a handler loops over a fuzzed bound: under a very large `gas_limit`, one such\ncall can run until the campaign timeout and the whole budget is lost. Echidna and Medusa\ndefault to 12,500,000 gas per transaction.\n\n```toml\n[invariant]\ncall_gas_limit = 30_000_000\n```"
     },
     {
+      "key": "invariant.max_gas_price",
+      "section": "invariant",
+      "type": "integer",
+      "table": false,
+      "default": null,
+      "env": [
+        "FOUNDRY_INVARIANT_MAX_GAS_PRICE"
+      ],
+      "description": "Maximum `tx.gasprice`, in wei, of generated handler calls.\n\nWhen set above 0, each generated call reads a random gas price, up to this value, through\nthe `GASPRICE` opcode, like Echidna's `maxGasprice`. Calls still run without fees, so\nsenders need no balance for gas. The price applies only to that call: invariant checks\nand later calls read the configured `gas_price`. A price set with `vm.txGasPrice` takes\nprecedence. Counterexamples, persisted failures, and the corpus record each call's price\nand replay it, even after this setting is removed.\n\n```toml\n[invariant]\nmax_gas_price = 1_000_000_000_000\n```"
+    },
+    {
       "key": "symbolic",
       "section": "symbolic",
       "type": "table",

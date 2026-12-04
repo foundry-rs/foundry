@@ -2122,11 +2122,10 @@ impl EthApi<FoundryNetwork> {
         // Tempo AA transactions pay fees in ERC-20 tokens, not ETH. Only treat requests as
         // Tempo AA in Tempo mode, otherwise `feeToken` should not bypass ETH funds checks.
         let is_tempo_aa_tx = self.backend.is_tempo() && request.is_tempo();
-        let is_tempo_keychain = matches!(
-            &request,
-            FoundryTransactionRequest::Tempo(request) if request.key_id.is_some()
-        );
-        let disable_fee_charge = is_tempo_keychain || inner.from.is_none();
+        // Like a Tempo node, a Tempo AA estimate charges no fee: charging the sender warms and
+        // dirties its fee token balance, which a sponsored transaction leaves cold. The fee
+        // payer's fee token balance caps the gas instead, below.
+        let disable_fee_charge = is_tempo_aa_tx || inner.from.is_none();
 
         // Requests without a sender historically estimate value transfers without requiring the
         // default caller to hold ETH. Fund only the simulation overlay so the execution probe
@@ -2179,6 +2178,17 @@ impl EthApi<FoundryNetwork> {
                     available_funds.checked_div(U256::from(gas_price)).unwrap_or_default();
                 highest_gas_limit = std::cmp::min(highest_gas_limit, allowance.saturating_to());
             }
+        }
+        if is_tempo_aa_tx
+            && inner.from.is_some()
+            && let Some(allowance) = self.backend.tempo_fee_payer_gas_allowance(
+                state,
+                request.clone(),
+                fees.clone(),
+                block_env.clone(),
+            )?
+        {
+            highest_gas_limit = highest_gas_limit.min(u128::from(allowance));
         }
 
         // If the request is a simple native token transfer we can optimize
@@ -4071,13 +4081,7 @@ impl EthApi<FoundryNetwork> {
         pending: PendingTransaction<FoundryTxEnvelope>,
     ) -> AnyRpcTransaction {
         let from = *pending.sender();
-        let tx = transaction_build(
-            Some(*pending.hash()),
-            pending.transaction,
-            None,
-            None,
-            Some(self.backend.base_fee()),
-        );
+        let tx = transaction_build(Some(*pending.hash()), pending.transaction, None, None, None);
 
         let WithOtherFields { inner: mut tx, other } = tx.0;
         // we set the from field here explicitly to the set sender of the pending transaction,
@@ -4117,21 +4121,9 @@ impl EthApi<FoundryNetwork> {
             if U256::from(pending_tx.pending_transaction.nonce()) == nonce
                 && *pending_tx.pending_transaction.sender() == sender
             {
-                let tx = transaction_build(
-                    Some(*pending_tx.pending_transaction.hash()),
-                    pending_tx.pending_transaction.transaction.clone(),
-                    None,
-                    None,
-                    Some(self.backend.base_fee()),
-                );
-
-                let WithOtherFields { inner: mut tx, other } = tx.0;
-                // we set the from field here explicitly to the set sender of the pending
-                // transaction, in case the transaction is impersonated.
-                let from = *pending_tx.pending_transaction.sender();
-                tx.inner = Recovered::new_unchecked(tx.inner.into_inner(), from);
-
-                return Ok(Some(AnyRpcTransaction(WithOtherFields { inner: tx, other })));
+                return Ok(Some(
+                    self.build_pool_transaction(pending_tx.pending_transaction.clone()),
+                ));
             }
         }
 
