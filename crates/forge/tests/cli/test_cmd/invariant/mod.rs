@@ -1484,24 +1484,49 @@ contract CoveragePrefixTest is Test {
     assert_eq!(sequence.len(), 1);
 }
 
-// Deploying a contract with another immutable takes the same edges, in the deploying call and in
-// later ones, so the corpus does not admit a run for each new value.
+// Deploying a Solidity or Vyper contract with another immutable takes the same edges, in the
+// deploying call and in later ones, so the corpus does not admit a run for each new value.
 #[forgetest_init]
 fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.runs = 300;
         config.invariant.depth = 5;
+        // The Vyper deployment must succeed for the test to cover it.
+        config.invariant.fail_on_revert = true;
         config.invariant.workers =
             foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
         config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
         config.invariant.corpus.corpus_gzip = false;
     });
+    prj.add_raw_source(
+        "VyperChild.vy",
+        r#"
+X: immutable(uint256)
+
+
+@deploy
+def __init__(x: uint256):
+    X = x
+
+
+@external
+@view
+def poke(y: uint256) -> bool:
+    if y > X:
+        return True
+    return False
+"#,
+    );
     prj.add_test(
         "ImmutableChildTest.t.sol",
         r#"
 import {Test} from "forge-std/Test.sol";
 
-contract Child {
+interface IChild {
+    function poke(uint256 y) external view returns (bool);
+}
+
+contract Child is IChild {
     uint256 immutable X;
 
     constructor(uint256 x) {
@@ -1515,11 +1540,27 @@ contract Child {
 }
 
 contract ChildFactory {
-    Child public last;
+    bytes vyperChild;
+    IChild public last;
     bool public poked;
+
+    constructor(bytes memory vyperChild_) {
+        vyperChild = vyperChild_;
+    }
 
     function deployAndPoke(uint256 x, uint256 y) external {
         last = new Child(x);
+        poked = last.poke(y);
+    }
+
+    function deployVyperAndPoke(uint256 x, uint256 y) external {
+        bytes memory initcode = abi.encodePacked(vyperChild, x);
+        address child;
+        assembly {
+            child := create(0, add(initcode, 0x20), mload(initcode))
+        }
+        require(child != address(0));
+        last = IChild(child);
         poked = last.poke(y);
     }
 
@@ -1530,7 +1571,7 @@ contract ChildFactory {
 
 contract ImmutableChildTest is Test {
     function setUp() public {
-        targetContract(address(new ChildFactory()));
+        targetContract(address(new ChildFactory(vm.getCode("VyperChild.vy"))));
     }
 
     function invariant_ok() public pure {}
