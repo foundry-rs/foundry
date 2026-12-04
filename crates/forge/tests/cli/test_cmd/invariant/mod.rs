@@ -4217,6 +4217,10 @@ contract ConfiguredPriceTest is Test {
     function invariant_handler_reads_configured_price() public view {
         require(!probe.called() || probe.seen() == 10 gwei, "fuzzed gas price");
     }
+
+    function invariant_checks_read_unset_price() public view {
+        require(tx.gasprice == 0, "fuzzed gas price leaked");
+    }
 }
 
 contract OverriddenPriceTest is Test {
@@ -4242,6 +4246,18 @@ contract OverriddenPriceTest is Test {
 [PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
 ...
 "#]]);
+
+    // Without a configured `gas_price`, checks read the default price again after each call.
+    prj.update_config(|config| config.gas_price = None);
+    cmd.forge_fuse()
+        .args(["test", "--mt", "invariant_checks_read_unset_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_unset_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+    prj.update_config(|config| config.gas_price = Some(10_000_000_000));
 
     cmd.forge_fuse()
         .args(["test", "--mc", "OverriddenPriceTest"])
