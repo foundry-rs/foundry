@@ -1658,6 +1658,22 @@ fn snapshot_list_conflicts_with_comparisons(cmd: _) {
 }
 
 #[forgetest]
+fn snapshot_debug_preserves_baseline(prj: _, cmd: _) {
+    prj.add_test("Debugged.t.sol", "contract Debugged { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Debugged:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    cmd.args(["snapshot", "--debug", "--mt", "testGas", "--dump"])
+        .arg(prj.root().join("soldb"))
+        .assert_success();
+    assert_eq!(fs::read(path).unwrap(), baseline);
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(["snapshot", "--debug", flag]).assert_code(2);
+    }
+}
+
+#[forgetest]
 fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
     prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
     prj.add_test(

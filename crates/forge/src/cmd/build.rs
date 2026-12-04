@@ -8,10 +8,11 @@ use forge_lint::{
 };
 use foundry_cli::{
     opts::{BuildOpts, configure_pcx_from_solc, get_solar_sources_from_compile_output},
-    utils::{Git, LoadConfig, cache_local_signatures},
+    utils::{FoundryPathExt, Git, LoadConfig, cache_local_signatures},
 };
 use foundry_common::{
     compile::{ContractSizeLimits, ProjectCompiler},
+    fs::canonicalize_path,
     shell,
 };
 use foundry_compilers::{
@@ -35,7 +36,10 @@ use solar::{
     sema::Compiler,
 };
 use soldeer_core::install::DependencyStatus;
-use std::{fmt::Write, path::PathBuf};
+use std::{
+    fmt::Write,
+    path::{Path, PathBuf},
+};
 
 foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 
@@ -54,6 +58,8 @@ foundry_config::merge_impl_figment_convert!(BuildArgs, build);
 #[command(next_help_heading = "Build options", about = None, long_about = None)] // override doc
 pub struct BuildArgs {
     /// Build source files from specified paths.
+    ///
+    /// Only explicitly named files override `lint.ignore` for post-build linting.
     #[serde(skip)]
     pub paths: Option<Vec<PathBuf>>,
 
@@ -124,8 +130,8 @@ impl BuildArgs {
         let mut output = ProjectCompiler::new()
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
-            .files(files)
-            .selected_paths(selected_paths)
+            .files(files.iter().cloned())
+            .selected_paths(selected_paths.iter().cloned())
             .dynamic_test_linking(config.dynamic_test_linking)
             .print_compiler_settings(shell::verbosity() >= 2)
             .print_names(self.names)
@@ -149,7 +155,7 @@ impl BuildArgs {
         if !self.no_lint
             && config.lint.lint_on_build
             && !output.output().errors.iter().any(|e| e.is_error())
-            && let Err(err) = self.lint(&project, &config, self.paths.as_deref(), &mut output)
+            && let Err(err) = Self::lint(&project, &config, files, &selected_paths, &mut output)
         {
             if err.downcast_ref::<DeniedLintDiagnostics>().is_none() {
                 emit_lint_failure_notice();
@@ -161,10 +167,10 @@ impl BuildArgs {
     }
 
     fn lint(
-        &self,
         project: &Project,
         config: &Config,
-        files: Option<&[PathBuf]>,
+        files: Vec<PathBuf>,
+        selected_paths: &[PathBuf],
         output: &mut ProjectCompileOutput,
     ) -> Result<()> {
         let format_json = shell::is_json();
@@ -191,25 +197,44 @@ impl BuildArgs {
                 })
                 .with_lint_specific(&config.lint.lint_specific);
 
-            // Expand ignore globs and canonicalize from the get go
-            let ignored = expand_globs(&config.root, config.lint.ignore.iter())?
-                .iter()
-                .flat_map(foundry_common::fs::canonicalize_path)
-                .collect::<Vec<_>>();
+            // Directory builds can discover files through either spelling of an ignored symlink.
+            let mut ignored = Vec::new();
+            for path in expand_globs(&config.root, config.lint.ignore.iter())? {
+                if let Ok(resolved) = canonicalize_path(&path)
+                    && resolved != path
+                {
+                    ignored.push(resolved);
+                }
+                ignored.push(path);
+            }
 
             let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
             let curr_dir = std::env::current_dir()?;
-            let input_files = config
-                .project_paths::<SolcLanguage>()
-                .input_files_iter()
-                .filter(|p| {
-                    // Lint only specified build files, if any.
-                    if let Some(files) = files {
-                        return files.iter().any(|file| &curr_dir.join(file) == p);
+            let input_files = if selected_paths.is_empty() {
+                config
+                    .project_paths::<SolcLanguage>()
+                    .input_files_iter()
+                    .filter(|p| skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir))
+                    .collect()
+            } else {
+                let mut targets = Vec::new();
+                for file in files.into_iter().filter(|p| p.is_sol() && skip.is_match(p)) {
+                    // Keep the compilation source name so relative imports resolve through it.
+                    let path = curr_dir.join(&file);
+                    if !ignored.is_empty()
+                        && !selected_paths.contains(&file)
+                        && is_ignored_build_entry(&path, &ignored, &curr_dir)?
+                    {
+                        continue;
                     }
-                    skip.is_match(p) && !is_ignored_path(p, &ignored, &curr_dir)
-                })
-                .collect::<Vec<_>>();
+                    targets.push(path);
+                }
+                // An empty target list would load the entire compilation graph.
+                if targets.is_empty() {
+                    return Ok(());
+                }
+                targets
+            };
 
             let solar_sources =
                 get_solar_sources_from_compile_output(config, output, Some(&input_files), None)?;
@@ -315,6 +340,24 @@ impl BuildArgs {
         }
         Err(eyre::eyre!(message))
     }
+}
+
+/// A directory entry can pass through an ignored directory before a symlink leads outside it.
+fn is_ignored_build_entry(path: &Path, ignored: &[PathBuf], curr_dir: &Path) -> Result<bool> {
+    if is_ignored_path(path, ignored, curr_dir) {
+        return Ok(true);
+    }
+    for entry in path.ancestors() {
+        let resolved = canonicalize_path(entry)?;
+        if is_ignored_path(&resolved, ignored, curr_dir) {
+            return Ok(true);
+        }
+        // A canonical prefix has no aliases left. A trailing `..` leaves its lexical parent.
+        if resolved == entry || entry.ends_with("..") {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 fn contract_size_limits(config: &Config) -> ContractSizeLimits {

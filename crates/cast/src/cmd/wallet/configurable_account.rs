@@ -3,17 +3,15 @@
 
 use crate::{
     cmd::{
-        auth::confirm_and_build,
         confirm_continue,
         keychain::{KeychainRootSigner, send_precompile_tx_with_root_signer},
-        send::{SendOptions, cast_send_with_configurable_account},
+        send::SendTxArgs,
     },
-    tempo::{apply_fee_payment, print_expires, tempo_provider},
-    tx::{CastTxBuilder, SendTxOpts, apply_poll_interval},
+    tempo::tempo_provider,
+    tx::SendTxOpts,
 };
 use alloy_chains::Chain;
 use alloy_eips::{BlockId, Decodable2718, Encodable2718};
-use alloy_ens::NameOrAddress;
 use alloy_primitives::{Address, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_signer::Signer;
@@ -23,7 +21,7 @@ use eyre::{Context, Result};
 use foundry_cli::{
     json::print_json_success,
     opts::{RpcOpts, TransactionOpts},
-    utils::{LoadConfig, now, resolve_lane},
+    utils::{LoadConfig, now},
 };
 use foundry_common::{
     provider::ProviderBuilder,
@@ -32,8 +30,8 @@ use foundry_common::{
         active_tempo_hardfork,
         configurable_account::{
             ConfigurableAccountSigner, abi_owners, ca_error, combine_approvals, current_config,
-            current_config_with_witness, decode_unsigned_tx, parse_config, parse_owner_signature,
-            simulation_spec,
+            current_config_with_witness, decode_unsigned_tx, initial_approvers, parse_config,
+            parse_owner_signature, simulation_spec,
         },
     },
 };
@@ -46,7 +44,7 @@ use tempo_alloy::{
 use tempo_contracts::precompiles::{CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount};
 use tempo_primitives::transaction::{
     CONFIGURABLE_ACCOUNT_UPGRADE_DOMAIN, ConfigurableAccountConfig, ConfigurableAccountOwner,
-    TempoSignature, TempoTxEnvelope, configurable_account_digest,
+    TempoSignature, TempoTxEnvelope,
 };
 
 /// Decides whether `cast wallet new` creates a configurable account.
@@ -332,10 +330,6 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
         | OwnersSubcommand::Set { account, send, .. } => (*account, send.clone()),
     };
     eyre::ensure!(
-        tx.tempo.sponsor_url.is_none() && !tx.tempo.print_sponsor_hash,
-        "--sponsor-url and --tempo.print-sponsor-hash are not supported for configurable accounts"
-    );
-    eyre::ensure!(
         tx.tempo.session_id()?.is_none(),
         "configuration updates need an owner key; Tempo Accounts sessions cannot sign them"
     );
@@ -343,7 +337,7 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
         !send_tx.browser.browser,
         "browser wallets cannot approve as a configurable account owner"
     );
-    let (config, provider) = tempo_provider(&send_tx.eth)?;
+    let (_, provider) = tempo_provider(&send_tx.eth)?;
     // The positional account is the sender. Resolve the wallet separately as an owner key.
     let mut wallet = send_tx.eth.wallet.clone();
     wallet.from = None;
@@ -353,7 +347,7 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
         "configuration updates must be signed by the account's owners"
     );
     let signer = signer.map(Arc::new);
-    tx.tempo.configurable_account.get_or_insert(account);
+    tx.tempo.configurable.account.get_or_insert(account);
     let (_, current, keys) = tx
         .tempo
         .configurable_account_owners(
@@ -413,41 +407,15 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
          P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`"
     );
     let signer = ConfigurableAccountSigner::new(account, current, keys, &hint)?;
-
-    let print_expires_at = tx.tempo.resolve_expires();
-    let tempo_sponsor = tx.tempo.sponsor_config().await?;
-    let resolved_lane = resolve_lane(&mut tx.tempo, &config.root)?;
-    let mut builder = CastTxBuilder::new(&provider, tx, &config)
-        .await?
-        .with_to(Some(NameOrAddress::Address(CONFIGURABLE_ACCOUNT_ADDRESS)))
-        .await?
-        .with_code_sig_and_args(None, Some(calldata), vec![])
-        .await?;
-    apply_poll_interval(&provider, send_tx.poll_interval, builder.chain().id());
-    // The node models the owner quorum and, on the first transaction, the registration.
-    signer.prepare_request::<TempoNetwork>(builder.tx_mut());
-    let Some(mut request) =
-        confirm_and_build(builder, account, force, resolved_lane.as_ref(), false).await?
-    else {
-        return Ok(());
-    };
-    print_expires(print_expires_at)?;
-    apply_fee_payment::<TempoNetwork, _>(
-        tempo_sponsor.as_ref(),
-        Some(&provider),
-        &mut request,
-        account,
+    SendTxArgs::send_as_configurable_account(
+        CONFIGURABLE_ACCOUNT_ADDRESS,
+        calldata,
+        send_tx,
+        tx,
+        force,
+        signer,
     )
-    .await?;
-
-    cast_send_with_configurable_account(
-        &provider,
-        request,
-        &signer,
-        &SendOptions::new(&send_tx, &config),
-    )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// `cast wallet upgrade`: converts an EOA into a configurable account in place (TIP-1113).
@@ -566,7 +534,8 @@ pub struct AssembleArgs {
     #[arg(long, value_name = "ACCOUNT")]
     from: Address,
 
-    /// The current configuration (JSON or file). Supply it for an unregistered multisig.
+    /// The current configuration (JSON or file). Supply it for an unregistered configurable
+    /// account.
     #[arg(long = "tempo.config", value_name = "CONFIG", value_parser = parse_config)]
     config: Option<ConfigurableAccountConfig>,
 
@@ -592,11 +561,7 @@ impl AssembleArgs {
         let inner = tx.signature_hash();
         // Without a witness, try the 1-of-1, salt-zero account of each recovered owner.
         let keys = if config.is_none() {
-            let initial_digest = configurable_account_digest(inner, account, 0);
-            approvals
-                .iter()
-                .filter_map(|approval| approval.recover_signer(&initial_digest).ok())
-                .collect()
+            initial_approvers(account, inner, &approvals)
         } else {
             Vec::new()
         };
@@ -628,7 +593,7 @@ pub(crate) async fn digest_context(
     account: Address,
     tx: &TransactionOpts,
 ) -> Result<(u64, Option<ConfigurableAccountSimulationSpec>)> {
-    let config = tx.tempo.configurable_account_config.as_deref().map(parse_config).transpose()?;
+    let config = tx.tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     let (_, provider) = tempo_provider(eth)?;
     match current_config_with_witness(&provider, account, &[], config).await? {
         Some(config) => Ok((config.version, Some(simulation_spec(account, &config, &[])))),

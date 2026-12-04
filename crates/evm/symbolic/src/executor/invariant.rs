@@ -362,7 +362,7 @@ impl SymbolicExecutor {
                 })
             })
             .collect::<Result<Vec<_>, SymbolicError>>()?;
-        let storage = state.world.replay_storage_assignments(&model, false)?;
+        let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
         Ok((sequence, storage))
     }
 }

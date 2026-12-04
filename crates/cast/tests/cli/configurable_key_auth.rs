@@ -369,7 +369,7 @@ Error: --tempo.configurable-access-key needs the account it signs for: pass --fr
             &["mktx", "--raw-unsigned"],
             [&call[..], &from].concat(),
             str![[r#"
-Error: --tempo.configurable-access-key cannot be combined with --raw-unsigned, --ethsign, --signature or a Tempo access key
+Error: Tempo configurable accounts cannot be combined with --raw-unsigned, --ethsign, --signature or a Tempo access key
 
 "#]],
         ),
@@ -726,4 +726,123 @@ async fn tempo_t14_fresh_multisig_authorizes_first_send(prj: _, cmd: _) {
         ));
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 1);
     assert_eq!(token.allowance(account, key.address()).call().await.unwrap(), U256::ZERO);
+}
+
+/// A configurable account's owners manage the access keys it authorized: `cast keychain revoke`
+/// sends `revokeKey` from the account, named with `--tempo.configurable-account` or linked to the
+/// owner's keystore by `cast wallet new`, rather than from the owner's EOA.
+// HOME does not override the default keystore directory on Windows.
+#[cfg(not(windows))]
+#[casttest]
+async fn tempo_t14_configurable_account_revokes_access_keys(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let fee_token = PATH_USD_ADDRESS.to_string();
+    let home = prj.root();
+    let password = home.join("password");
+    std::fs::write(&password, "secret").unwrap();
+    let is_revoked = |cmd: &mut TestCommand, account: Address, key: Address| {
+        let check = cmd
+            .cast_fuse()
+            .args(["keychain", "check", &account.to_string(), &key.to_string(), "--rpc-url", &rpc])
+            .arg("--json")
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        parse_json::<serde_json::Value>(check.trim()).unwrap()["data"]["is_revoked"] == true
+    };
+
+    let owner = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
+    let explicit = single_owner_account(owner.address()).unwrap();
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["wallet", "new", "linked", "--unsafe-password", "secret", "--rpc-url", &rpc]);
+    let stdout = cmd.assert_success().get_output().stdout_lossy();
+    let (linked, linked_owner) = stdout.trim().split_once('\t').unwrap();
+    let (linked, linked_owner) = (linked.parse().unwrap(), linked_owner.parse().unwrap());
+    for account in [explicit, linked, linked_owner] {
+        api.anvil_deal_tip20(account, PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+            .await
+            .unwrap();
+    }
+
+    let explicit_args = [
+        "--tempo.configurable-account".to_string(),
+        explicit.to_string(),
+        "--private-key".into(),
+        hex::encode_prefixed(owner.to_bytes()),
+    ];
+    let linked_args =
+        ["--account", "linked", "--password-file", password.to_str().unwrap()].map(String::from);
+    for (byte, account, args) in
+        [(0x41, explicit, &explicit_args[..]), (0x42, linked, &linked_args[..])]
+    {
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(byte)).unwrap().address();
+        let keychain = |cmd: &mut TestCommand, command: &str| {
+            cmd.cast_fuse().env("HOME", home);
+            cmd.args(["keychain", command, &key.to_string(), "--force"])
+                .args(args)
+                .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+                .assert_success();
+        };
+        keychain(&mut cmd, "authorize");
+        assert!(is_provisioned(&mut cmd, &rpc, account, key));
+        keychain(&mut cmd, "revoke");
+        assert!(is_revoked(&mut cmd, account, key), "{key} of {account} is not revoked");
+    }
+
+    // `--json --tempo.print-sponsor-hash` keeps printing the keychain JSON object.
+    cmd.cast_fuse().env("HOME", home);
+    let printed = cmd
+        .args(["--json", "keychain", "authorize", &Address::repeat_byte(0x43).to_string()])
+        .args(&linked_args)
+        .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token, "--tempo.print-sponsor-hash"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let printed = parse_json::<serde_json::Value>(printed.trim()).unwrap();
+    assert!(printed["sponsor_hash"].as_str().is_some_and(|hash| hash.len() == 66), "{printed}");
+
+    // A key that the keystore's own key authorized, as before it sent from its account, is
+    // managed from that key: the linked account points to `--eoa`.
+    let key = Address::repeat_byte(0x44).to_string();
+    let keychain = |cmd: &mut TestCommand, args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["keychain"]).args(args).arg(&key).args(&linked_args).args([
+            "--rpc-url",
+            &rpc,
+            "--tempo.fee-token",
+            &fee_token,
+        ]);
+    };
+    keychain(&mut cmd, &["authorize", "--eoa"]);
+    cmd.assert_success();
+    keychain(&mut cmd, &["revoke"]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+Sending as Tempo configurable account [..]
+Error: the keystore sends from its linked configurable account [..], but its key holds this access key; pass --eoa to send from its key
+
+Context:
+- Failed to estimate gas: [..]KeyNotFound
+
+"#]]);
+    assert!(!is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
+
+    // Once the linked account revokes its own copy of the key, a retried revoke keeps the
+    // account instead of pointing to the EOA's copy.
+    keychain(&mut cmd, &["authorize"]);
+    cmd.assert_success();
+    keychain(&mut cmd, &["revoke"]);
+    cmd.assert_success();
+    keychain(&mut cmd, &["revoke"]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+Sending as Tempo configurable account [..]
+Error: Failed to estimate gas: [..]KeyNotFound
+
+"#]]);
+    assert!(is_revoked(&mut cmd, linked, key.parse().unwrap()));
+    assert!(!is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
+    keychain(&mut cmd, &["revoke", "--eoa"]);
+    cmd.assert_success();
+    assert!(is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
 }

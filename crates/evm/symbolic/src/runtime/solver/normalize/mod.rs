@@ -906,10 +906,16 @@ impl ConstraintContext {
                         || Self::mul_div_identity_operands(right, left).is_some()
                         || Self::masked_word_side_eq_self_shape(left, right).is_some()
                         || Self::masked_word_side_eq_self_shape(right, left).is_some()
+                        || expr.zero_check_operand().is_some_and(|word| {
+                            matches!(word.kind(), SymExprKind::TernOp(SymTernOp::MulDiv, ..))
+                        })
                 }
                 SymCmpOp::Ult | SymCmpOp::Ule => {
                     Self::udiv_comparison_operands(*op, left, right).is_some()
                         || Self::addend_difference_shape(left, right)
+                        || Self::weighted_floor_shape(left, right)
+                        || Self::capped_multiple_shape(left, right)
+                        || Self::capped_multiple_shape(right, left)
                 }
                 SymCmpOp::Slt | SymCmpOp::Sgt => true,
                 SymCmpOp::Ugt | SymCmpOp::Uge => false,
@@ -921,13 +927,20 @@ impl ConstraintContext {
                     true
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right)
-                    if Self::addend_difference_shape(right, left) =>
+                    if Self::addend_difference_shape(right, left)
+                        || Self::weighted_floor_shape(right, left)
+                        || Self::capped_multiple_shape(left, right)
+                        || Self::capped_multiple_shape(right, left) =>
                 {
                     true
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Slt | SymCmpOp::Sgt, _, _) => true,
                 _ => value.zero_check_operand().is_some_and(|word| {
-                    matches!(word.kind(), SymExprKind::BinOp(SymBinOp::Or, _, _))
+                    matches!(
+                        word.kind(),
+                        SymExprKind::BinOp(SymBinOp::Or, _, _)
+                            | SymExprKind::TernOp(SymTernOp::MulDiv, ..)
+                    )
                 }),
             },
             SymBoolExprKind::Const(_) | SymBoolExprKind::And(_) => false,
@@ -951,6 +964,31 @@ impl ConstraintContext {
                 if a == small || b == small))
     }
 
+    /// Returns whether `small` is a product and `large` is a sum of two products, as for `b * k`
+    /// against a weighted sum `p * u + q * (k - u)`, whose narrow weights are still masked here.
+    /// Such a comparison is decided from neither product nor the sum wrapping, which a bound
+    /// recorded from the comparison itself could otherwise supply.
+    fn weighted_floor_shape(small: &SymExpr, large: &SymExpr) -> bool {
+        let is_product =
+            |expr: &SymExpr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::Mul, _, _));
+        is_product(small)
+            && matches!(large.kind(), SymExprKind::BinOp(SymBinOp::Add, first, second)
+                if is_product(first) && is_product(second))
+    }
+
+    /// Returns whether `small` is `x * m` and `large` is `(x * c + 1) * k` for constants `c` and
+    /// `k`. Such a comparison is decided from `x * c` not wrapping, which a bound recorded from the
+    /// comparison itself could otherwise supply. Callers check both operand orders, since `a <= b`
+    /// arrives as `!(b < a)`.
+    fn capped_multiple_shape(small: &SymExpr, large: &SymExpr) -> bool {
+        let SymExprKind::BinOp(SymBinOp::Mul, p, q) = large.kind() else { return false };
+        [(p, q), (q, p)].into_iter().any(|(multiplier, scale)| {
+            matches!(multiplier.kind(), SymExprKind::BinOp(SymBinOp::Add, bound, one)
+                if one.as_const() == Some(U256::ONE)
+                    && Self::capped_multiple_operands(small, bound, scale).is_some())
+        })
+    }
+
     fn normalize_bool(
         &self,
         cx: &mut SymCx,
@@ -970,6 +1008,9 @@ impl ConstraintContext {
             expr
         };
         if let Some(normalized) = self.normalize_signed_add_comparison(cx, &expr) {
+            return normalized;
+        }
+        if let Some(normalized) = self.normalize_mul_div_zero_check(cx, &expr) {
             return normalized;
         }
         if let Some(value) = self.rounding_comparison_value(&expr) {
@@ -997,6 +1038,14 @@ impl ConstraintContext {
             && !(keep && self.facts.contains(&normalized))
         {
             return if keep { SymBoolExpr::and(cx, vec![expr, normalized]) } else { normalized };
+        }
+        if let Some(ordered) = self.order_guarded_difference_comparison(cx, &expr) {
+            return ordered;
+        }
+        if let SymBoolExprKind::Not(value) = expr.kind()
+            && let Some(ordered) = self.order_guarded_difference_comparison(cx, value)
+        {
+            return ordered.not(cx);
         }
 
         match expr.kind() {
@@ -1136,6 +1185,16 @@ impl ConstraintContext {
             if let Some(condition) = self.normalize_signed_add_comparison(cx, condition) {
                 return SymExpr::ite(cx, condition, then_value.clone(), else_value.clone());
             }
+            // A sign extension of a value that already fits the narrower signed type, such as a
+            // checked `int128` result, is the value itself.
+            if let Some((value, sign_bit)) = sign_extension_operands(&expr)
+                && self.signed_interval(value).is_some_and(|range| {
+                    let half = I256::from_raw(sign_bit);
+                    range.min >= -half && range.max < half
+                })
+            {
+                return value.clone();
+            }
         }
         if let Some(value) = self.quotient_of_rounded_product(&expr) {
             return value.clone();
@@ -1230,6 +1289,22 @@ impl ConstraintContext {
                         return Some(false);
                     }
                 }
+                // Solc's checked signed `c * y` guard `sdiv(c * y, c) == y` holds without its
+                // `c == 0` disjunct once the signed range of `c` excludes zero, as for Morpho's
+                // `ADJUSTMENT_SPEED.wMulToZero(err)` with a constant left factor.
+                if *op == SymCmpOp::Eq
+                    && [(left, right), (right, left)].into_iter().any(|(quotient, expected)| {
+                        self.exact_signed_quotient_divisor(quotient, expected).is_some_and(
+                            |divisor| {
+                                self.signed_interval(divisor).is_some_and(|interval| {
+                                    interval.min > I256::ZERO || interval.max < I256::ZERO
+                                })
+                            },
+                        )
+                    })
+                {
+                    return Some(true);
+                }
                 let left = self.interval(left)?;
                 let right = self.interval(right)?;
                 if *op == SymCmpOp::Eq {
@@ -1277,7 +1352,8 @@ impl ConstraintContext {
         }
     }
 
-    /// Simplifies signed addition guards once the signs of the summands are established.
+    /// Simplifies signed addition and subtraction guards once the operand ranges rule out
+    /// overflow or establish their signs.
     fn normalize_signed_add_comparison(
         &self,
         cx: &mut SymCx,
@@ -1289,6 +1365,22 @@ impl ConstraintContext {
             SymCmpOp::Sgt => (right, left),
             _ => return None,
         };
+        // `a <s a - d` is `d <s 0`, and `a - d <s a` is `0 <s d`, when the difference cannot
+        // overflow, as in the overflow guard of a checked `int256` subtraction.
+        if let SymExprKind::BinOp(SymBinOp::Sub, minuend, decrement) = base.kind()
+            && minuend == sum
+            && self.signed_difference_fits(minuend, decrement)
+        {
+            let zero = SymExpr::zero(cx);
+            return Some(self.signed_comparison(cx, decrement.clone(), zero));
+        }
+        if let SymExprKind::BinOp(SymBinOp::Sub, minuend, decrement) = sum.kind()
+            && minuend == base
+            && self.signed_difference_fits(minuend, decrement)
+        {
+            let zero = SymExpr::zero(cx);
+            return Some(self.signed_comparison(cx, zero, decrement.clone()));
+        }
         // `base <s base + inc` is `0 <s inc` when the sum cannot overflow.
         if let Some((_, increment)) = base.add_with_operand(sum)
             && self.signed_sum_fits(sum, increment)
@@ -1341,6 +1433,15 @@ impl ConstraintContext {
                 }
             }
         }
+        // Likewise `a - b <s 0` iff `a < b` for a,b in [0, int256::MAX], as for the sign of a
+        // reward `accumulated - rewardDebt` of non-negative products.
+        if base.as_const() == Some(U256::ZERO)
+            && let SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) = sum.kind()
+            && self.interval(minuend).is_some_and(|range| range.max <= SIGNED_MAX)
+            && self.interval(subtrahend).is_some_and(|range| range.max <= SIGNED_MAX)
+        {
+            return Some(SymBoolExpr::cmp(cx, SymCmpOp::Ult, minuend.clone(), subtrahend.clone()));
+        }
         // Use the sum's canonical operand order for both the overflow guard and a subsequent
         // signed-to-unsigned cast. Their conditions must normalize to the same predicate.
         let SymExprKind::BinOp(SymBinOp::Add, increment, base) = sum.kind() else {
@@ -1360,6 +1461,13 @@ impl ConstraintContext {
     fn signed_sum_fits(&self, a: &SymExpr, b: &SymExpr) -> bool {
         self.signed_interval(a).zip(self.signed_interval(b)).is_some_and(|(a, b)| {
             a.min.checked_add(b.min).is_some() && a.max.checked_add(b.max).is_some()
+        })
+    }
+
+    /// Returns whether `a - b` cannot overflow, by the signed ranges of its operands.
+    fn signed_difference_fits(&self, a: &SymExpr, b: &SymExpr) -> bool {
+        self.signed_interval(a).zip(self.signed_interval(b)).is_some_and(|(a, b)| {
+            a.min.checked_sub(b.max).is_some() && a.max.checked_sub(b.min).is_some()
         })
     }
 
@@ -1850,6 +1958,64 @@ impl ConstraintContext {
         self.order_facts.get(small).map_or(&[], Vec::as_slice)
     }
 
+    /// Returns whether a conjunct of the context itself states `small <= large` or `small <
+    /// large`. Unlike [`Self::asserted_upper_bounds`], this ignores the closure over order chains,
+    /// which a comparison being rewritten may take part in.
+    fn literally_asserts_at_most(&self, small: &SymExpr, large: &SymExpr) -> bool {
+        self.facts.iter().any(|fact| match fact.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
+                left == small && right == large
+            }
+            SymBoolExprKind::Not(inner) => matches!(
+                inner.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if left == large && right == small
+            ),
+            _ => false,
+        })
+    }
+
+    /// Orders the subtrahend and the other operand of `a - b < c`, `c < a - b`, and their `<=`
+    /// forms, once other conjuncts state `b <= a` and `c <= a`. Neither subtraction wraps then,
+    /// so `a - b < c` and `a - c < b` both state `a < b + c` over the integers, and `c < a - b`
+    /// and `b < a - c` both state `b + c < a`. A comparison and the negation of its mirrored form
+    /// then become syntactic opposites instead of a bit-vector problem for the solver.
+    fn order_guarded_difference_comparison(
+        &self,
+        cx: &mut SymCx,
+        expr: &SymBoolExpr,
+    ) -> Option<SymBoolExpr> {
+        let SymBoolExprKind::Cmp(op @ (SymCmpOp::Ult | SymCmpOp::Ule), left, right) = expr.kind()
+        else {
+            return None;
+        };
+        let (difference, other, difference_on_left) = match (left.kind(), right.kind()) {
+            (SymExprKind::BinOp(SymBinOp::Sub, _, _), _) => (left, right, true),
+            (_, SymExprKind::BinOp(SymBinOp::Sub, _, _)) => (right, left, false),
+            _ => return None,
+        };
+        let SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend) = difference.kind() else {
+            return None;
+        };
+        let (first, _) = SymExpr::ordered_commutative_operands(subtrahend.clone(), other.clone());
+        if first == *subtrahend
+            || !self.literally_asserts_at_most(subtrahend, minuend)
+            || !self.literally_asserts_at_most(other, minuend)
+        {
+            return None;
+        }
+        let difference = SymExpr::binop(cx, SymBinOp::Sub, minuend.clone(), other.clone());
+        let other = subtrahend.clone();
+        let ordered = if difference_on_left {
+            SymBoolExpr::cmp(cx, *op, difference, other)
+        } else {
+            SymBoolExpr::cmp(cx, *op, other, difference)
+        };
+        // Only rewrite towards a conjunct that states the ordered form or its negation: the
+        // solver can find either form of the comparison much harder than the other.
+        let negated = ordered.clone().not(cx);
+        (self.facts.contains(&ordered) || self.facts.contains(&negated)).then_some(ordered)
+    }
+
     fn interval(&self, expr: &SymExpr) -> Option<WordInterval> {
         let mut intervals = HashMap::default();
         let mut remaining = MAX_LOCAL_ANALYSIS_NODES;
@@ -2064,6 +2230,15 @@ impl ConstraintContext {
                 let shift = shift.to::<usize>();
                 Some(WordInterval { min: value.min >> shift, max: value.max >> shift })
             }
+            // `x << s` is `x * 2**s`, as `SymExpr::binop` writes a power-of-two product, and keeps
+            // its order once no set bit shifts out.
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift) => {
+                let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?;
+                let shift = shift.to::<usize>();
+                let value = self.interval_cached(value, intervals, remaining)?;
+                (value.max.leading_zeros() >= shift)
+                    .then(|| WordInterval { min: value.min << shift, max: value.max << shift })
+            }
             SymExprKind::Ite(_, left, right) => {
                 let left = self.interval_cached(left, intervals, remaining)?;
                 let right = self.interval_cached(right, intervals, remaining)?;
@@ -2097,10 +2272,22 @@ impl ConstraintContext {
                 self.structural_signed_interval(expr, signed, intervals, remaining)
             }
             None => None,
-        }
-        .or_else(|| {
-            SignedInterval::from_unsigned(self.interval_cached(expr, intervals, remaining)?)
-        });
+        };
+        let interval = match interval {
+            // Bounds a conjunct asserts on the word itself also hold, so they narrow the
+            // structural range, as for a capped span `end - now`.
+            Some(interval) => WordInterval::new(
+                self.lower_bounds.get(expr).copied().unwrap_or(U256::ZERO),
+                self.upper_bounds.get(expr).copied().unwrap_or(U256::MAX),
+            )
+            .and_then(SignedInterval::from_unsigned)
+            .map_or(Some(interval), |explicit| {
+                SignedInterval::new(interval.min.max(explicit.min), interval.max.min(explicit.max))
+            }),
+            None => self
+                .interval_cached(expr, intervals, remaining)
+                .and_then(SignedInterval::from_unsigned),
+        };
         signed.insert(expr.clone(), interval);
         interval
     }
@@ -2875,24 +3062,37 @@ impl ConstraintContext {
             }
             _ => (quotient, None),
         };
+        self.exact_signed_quotient_divisor(quotient, expected).is_some_and(|divisor| {
+            self.signed_zero_check(zero_condition, divisor)
+                && branch_condition
+                    .is_none_or(|condition| self.signed_zero_check(condition, divisor))
+        })
+    }
+
+    /// Returns `x` when `quotient` is `sdiv(x * y, x)` with `y` equal to `expected` and the signed
+    /// ranges of `x` and `y` rule out overflow, so the quotient is `y` whenever `x` is nonzero.
+    fn exact_signed_quotient_divisor<'a>(
+        &self,
+        quotient: &'a SymExpr,
+        expected: &SymExpr,
+    ) -> Option<&'a SymExpr> {
         let SymExprKind::BinOp(SymBinOp::SDiv, product, divisor) = quotient.kind() else {
-            return false;
+            return None;
         };
-        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = product.kind() else { return false };
+        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = product.kind() else { return None };
         let other = if a == divisor {
             b
         } else if b == divisor {
             a
         } else {
-            return false;
+            return None;
         };
-        other == expected
-            && self.signed_zero_check(zero_condition, divisor)
-            && branch_condition.is_none_or(|condition| self.signed_zero_check(condition, divisor))
+        (other == expected
             && self
                 .signed_interval(divisor)
                 .zip(self.signed_interval(other))
-                .is_some_and(|(x, y)| x.checked_mul(y).is_some())
+                .is_some_and(|(x, y)| x.checked_mul(y).is_some()))
+        .then_some(divisor)
     }
 
     /// Checks a zero predicate against a divisor, also when the divisor is a sign extension
@@ -3110,12 +3310,25 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        // `(a / d) * k <= a` once `k <= d`, so it never wraps.
+        // `(a / d) * k <= a` once `k <= d`, so it never wraps. Likewise `(n / d + 1) * d <= n + d`,
+        // so the next multiple of `d` never wraps once `n + d` does not. A zero `d` wraps
+        // `n / d + 1` to zero, so the product is zero.
         if self.has_non_wrapping_product(left, right)
             || [(left, right), (right, left)].into_iter().any(|(quotient, factor)| {
                 quotient.udiv_operands().is_some_and(|(_, divisor)| {
                     self.factor_within_divisor(factor, divisor, intervals, remaining)
                 })
+            })
+            || [(left, right), (right, left)].into_iter().any(|(successor, factor)| {
+                if let SymExprKind::BinOp(SymBinOp::Add, floor, one) = successor.kind()
+                    && one.as_const() == Some(U256::ONE)
+                    && let Some((n, divisor)) = floor.udiv_operands()
+                    && divisor == factor
+                {
+                    self.sum_cannot_wrap(n, factor, intervals, remaining)
+                } else {
+                    false
+                }
             })
         {
             return true;

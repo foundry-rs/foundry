@@ -129,6 +129,8 @@ pub(crate) struct SmtLibSubprocessSolver {
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
+    /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
+    hard_arith_fallback_misses: HashSet<Vec<SymBoolExpr>>,
     sat_queries: usize,
     model_queries: usize,
     sat_cache_hits: usize,
@@ -157,6 +159,7 @@ impl SmtLibSubprocessSolver {
             normalization_cache: NormalizationCache::default(),
             sat_cache: HashMap::default(),
             model_cache: HashMap::default(),
+            hard_arith_fallback_misses: HashSet::default(),
             sat_queries: 0,
             model_queries: 0,
             sat_cache_hits: 0,
@@ -199,6 +202,7 @@ impl SmtLibSubprocessSolver {
         self.normalization_cache.clear();
         self.sat_cache.clear();
         self.model_cache.clear();
+        self.hard_arith_fallback_misses.clear();
     }
 
     /// Verifies that a configured solver can be invoked before exploration starts.
@@ -411,8 +415,7 @@ impl SmtLibSubprocessSolver {
             return Ok(model);
         }
         if hard_arith_fallback_first_vars(cx, smt_constraints).is_some()
-            && let Some(model) =
-                validated_hard_arith_fallback_model(cx, smt_constraints, constraints)
+            && let Some(model) = self.hard_arith_fallback_witness(cx, smt_constraints, constraints)
         {
             self.heuristic_witnesses += 1;
             trace!("model: validated hard arithmetic fallback model before solver");
@@ -597,7 +600,7 @@ impl SmtLibSubprocessSolver {
             return Ok(BranchFeasibility::Sat);
         }
         if let Some(vars) = hard_arith_fallback_first_vars(cx, smt_constraints) {
-            if validated_hard_arith_fallback_model(cx, smt_constraints, constraints).is_some() {
+            if self.hard_arith_fallback_witness(cx, smt_constraints, constraints).is_some() {
                 self.heuristic_witnesses += 1;
                 trace!("is_sat: validated hard arithmetic fallback model before solver");
                 self.cache_sat_result(cache_key, true);
@@ -646,6 +649,31 @@ impl SmtLibSubprocessSolver {
 
     fn cache_model_result(&mut self, key: Vec<SymBoolExpr>, model: SymbolicModel) {
         cache_result(&mut self.model_cache, key, model, SYMBOLIC_SOLVER_MODEL_CACHE_MAX_ENTRIES);
+    }
+
+    /// Returns a validated hard-arithmetic witness, without repeating a search that already found
+    /// none for the same normalized constraints.
+    ///
+    /// A miss decides nothing: the caller still defers the branch or asks the solver.
+    fn hard_arith_fallback_witness(
+        &mut self,
+        cx: &SymCx,
+        smt_constraints: &[SymBoolExpr],
+        constraints: &[SymBoolExpr],
+    ) -> Option<SymbolicModel> {
+        if self.hard_arith_fallback_misses.contains(smt_constraints) {
+            trace!("skipping repeated hard arithmetic witness search miss");
+            return None;
+        }
+        if let Some(model) = hard_arith_fallback_model(cx, smt_constraints) {
+            // Different original constraints can normalize to the same search key. Only the
+            // search is reusable across them; validate each candidate against this caller.
+            return eval_model_constraints(constraints, &model).then_some(model);
+        }
+        if self.hard_arith_fallback_misses.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.hard_arith_fallback_misses.insert(smt_constraints.to_vec());
+        }
+        None
     }
 
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
@@ -918,16 +946,6 @@ fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> boo
     }
 
     visit_bool(constraint, vars)
-}
-
-/// Returns a hard-arithmetic fallback model only after validating it against original constraints.
-fn validated_hard_arith_fallback_model(
-    cx: &SymCx,
-    normalized_constraints: &[SymBoolExpr],
-    original_constraints: &[SymBoolExpr],
-) -> Option<SymbolicModel> {
-    let model = hard_arith_fallback_model(cx, normalized_constraints)?;
-    eval_model_constraints(original_constraints, &model).then_some(model)
 }
 
 #[derive(Clone, Debug, Default)]
