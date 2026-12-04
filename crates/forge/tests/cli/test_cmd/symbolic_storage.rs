@@ -675,9 +675,10 @@ Suite result: FAILED. 10 passed; 5 failed; 0 skipped; [ELAPSED]
 // that a reverted `vm.store` marked no longer reads that value. Loading another slot, loading
 // after the store, loading first, or not loading at all must fail the same way, and a loaded value
 // still replays. Where the address is the account, the load saves the value in Forge, but the
-// read cannot save it only there, so that claim is incomplete rather than proven. A copy read
-// draws a value into its source even after the source wrote the slot, but draws nothing at a slot
-// of the copy that `vm.store` wrote.
+// read cannot save it only there, so that claim is incomplete rather than proven. A load of the
+// account itself made in reverted code saves nothing either, so a reverted store still hides it.
+// A copy read draws a value into its source even after the source wrote the slot, but draws
+// nothing at a slot of the copy that `vm.store` wrote.
 #[forgetest_init]
 fn symbolic_load_at_symbolic_address_saves_no_slot(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_load_at_symbolic_address_saves_no_slot");
@@ -775,6 +776,23 @@ contract SymbolicLoadSaves is LoadBase {
         if (t == address(words)) assert(seen == words.readWord(5));
     }
 
+    function loadRevert(address t) external view {
+        uint256 value = uint256(vm.load(t, bytes32(uint256(5))));
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkRevertedLoadOfWordsBeforeRevertedStore(address t) public {
+        uint256 seen;
+        try this.loadRevert(t) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        try this.storeRevert() {} catch {}
+        if (t == address(words)) assert(seen == words.readWord(5));
+    }
+
     function checkLoadValue(address t) public view {
         assert(uint256(vm.load(t, bytes32(uint256(5)))) != 42);
     }
@@ -837,7 +855,7 @@ contract SymbolicLoadSavesCopy is LoadBase {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSaves
+Ran 10 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSaves
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadAfterRevertedStore(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertToState(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStore(address) ([METRICS])
@@ -847,7 +865,8 @@ Ran 9 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSaves
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadOtherSlot(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadValue(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoLoad() ([METRICS])
-Suite result: FAILED. 0 passed; 9 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedLoadOfWordsBeforeRevertedStore(address) ([METRICS])
+Suite result: FAILED. 0 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 

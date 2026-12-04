@@ -3394,14 +3394,14 @@ impl SymbolicWorld {
             } else {
                 // Other reads of this key term, such as one made before the path fixed it, drew
                 // its own value, so keep it and equate it with the slot's first value.
-                let first = if guard.is_some() {
-                    self.concrete_slot_symbols
-                        .get(&(symbol_address, slot))
-                        .copied()
-                        .unwrap_or(symbol)
-                } else {
-                    self.concrete_slot_symbol(symbol_address, slot, symbol)
-                };
+                // A read through a symbolic address saves its value only where the address
+                // denotes this account, so a first read it makes stays unsaved, and a stored slot
+                // reads it only once an unguarded read saves it.
+                let known = self.concrete_slot_symbols.contains_key(&(symbol_address, slot));
+                let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
+                if guard.is_some() && !known {
+                    Arc::make_mut(&mut self.state).unsaved_first_symbols.insert(first);
+                }
                 // A copy read saves the value in the copy, not in its source, and an untracked
                 // read saves nothing.
                 let saves = guard.is_none()
