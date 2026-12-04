@@ -1140,8 +1140,9 @@ async fn test_mined_precompile_traces_survive_chain_id_changes() {
             before
         );
 
-        // The execution marker must also survive serialization into a fresh node.
-        let state = api.anvil_dump_state(None).await.unwrap();
+        // The traces must also survive serialization into a fresh node. Mined transactions do
+        // not keep their traces, so the replay needs the historical states.
+        let state = api.anvil_dump_state(Some(true)).await.unwrap();
         let (restored_api, restored_handle) = spawn(config.with_chain_id(Some(replacement))).await;
         assert!(restored_api.anvil_load_state(state).await.unwrap());
         assert_eq!(restored_handle.http_provider().trace_transaction(hash).await.unwrap(), before);

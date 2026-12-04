@@ -13,12 +13,14 @@ use alloy_rpc_types::{
     Block, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
     trace::{
         otterscan::{
-            BlockDetails, ContractCreator, InternalOperation, OtsBlock, OtsBlockTransactions,
-            OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry, TransactionsWithReceipts,
+            BlockDetails, ContractCreator, InternalOperation, OperationType, OtsBlock,
+            OtsBlockTransactions, OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry,
+            TransactionsWithReceipts,
         },
         parity::{Action, CreateAction, CreateOutput, TraceOutput},
     },
 };
+use evm2_inspectors::tracing::{TracingInspector, types::CallKind};
 use foundry_primitives::FoundryNetwork;
 use futures::future::join_all;
 use itertools::Itertools;
@@ -53,9 +55,8 @@ impl EthApi<FoundryNetwork> {
         node_info!("ots_getInternalOperations");
 
         self.backend
-            .mined_transaction(hash)
-            .map(|tx| tx.ots_internal_operations())
-            .ok_or_else(|| BlockchainError::DataUnavailable)
+            .trace_mined_transaction(hash, |_, tracer| ots_internal_operations(tracer))?
+            .ok_or(BlockchainError::DataUnavailable)
     }
 
     /// Check if an ETH address contains code at a certain block number.
@@ -169,7 +170,7 @@ impl EthApi<FoundryNetwork> {
         let mut res: Vec<_> = vec![];
 
         for n in (to..=from).rev() {
-            if let Some(traces) = self.backend.mined_parity_trace_block(n) {
+            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
                 let hashes = traces
                     .into_iter()
                     .rev()
@@ -220,7 +221,7 @@ impl EthApi<FoundryNetwork> {
                 last_page = true;
             }
 
-            if let Some(traces) = self.backend.mined_parity_trace_block(n) {
+            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
                 let hashes = traces
                     .into_iter()
                     .filter(|trace| trace.contains_address(address))
@@ -286,7 +287,7 @@ impl EthApi<FoundryNetwork> {
 
         // loop in reverse, since we want the latest deploy to the address
         for n in (from..=to).rev() {
-            if let Some(traces) = self.backend.mined_parity_trace_block(n) {
+            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
                 for trace in traces.into_iter().rev() {
                     match (trace.trace.action, trace.trace.result) {
                         (
@@ -452,4 +453,33 @@ impl EthApi<FoundryNetwork> {
 
         Ok(TransactionsWithReceipts { txs, receipts, first_page, last_page })
     }
+}
+
+/// Returns the internal ETH transfers, contract creations, and self-destructs of a traced
+/// transaction.
+fn ots_internal_operations(tracer: TracingInspector) -> Vec<InternalOperation> {
+    tracer
+        .into_traces()
+        .into_nodes()
+        .into_iter()
+        .filter_map(|node| {
+            let r#type = match node.trace.kind {
+                _ if node.is_selfdestruct() => OperationType::OpSelfDestruct,
+                CallKind::Call if !node.trace.value.is_zero() => OperationType::OpTransfer,
+                CallKind::Create => OperationType::OpCreate,
+                CallKind::Create2 => OperationType::OpCreate2,
+                _ => return None,
+            };
+            let (from, to, value) = if node.is_selfdestruct() {
+                (
+                    node.trace.address,
+                    node.trace.selfdestruct_refund_target().unwrap_or_default(),
+                    node.trace.selfdestruct_transferred_value().unwrap_or_default(),
+                )
+            } else {
+                (node.trace.caller, node.trace.address, node.trace.value)
+            };
+            Some(InternalOperation { r#type, from, to, value })
+        })
+        .collect()
 }

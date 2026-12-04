@@ -8,7 +8,7 @@ use evm2::{
     interpreter::{GasTracker, InstrStop, Interpreter, Message, MessageKind, MessageResult},
 };
 use evm2_inspectors::{
-    tracing::{TracingInspector, TracingInspectorConfig, types::CallTraceNode},
+    tracing::{TracingInspector, TracingInspectorConfig},
     transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER},
 };
 use foundry_common::{ErrorExt, fmt::ConsoleFmt};
@@ -144,15 +144,10 @@ pub struct InspectorTxConfig {
 }
 
 impl AnvilInspector {
-    /// Finish a transaction: print traces/logs, drain the tracer, and reset for the next tx.
+    /// Finish a transaction: print traces/logs and reset for the next tx.
     ///
-    /// Returns the collected call trace nodes from the finished transaction.
-    pub fn finish_transaction(
-        &mut self,
-        config: &InspectorTxConfig,
-        is_precompile: impl Fn(&Address) -> bool,
-    ) -> Vec<CallTraceNode> {
-        // Print before draining so the tracer is still populated.
+    /// Mined transactions do not keep their traces: trace requests replay them.
+    pub fn finish_transaction(&mut self, config: &InspectorTxConfig) {
         if config.print_traces {
             self.print_traces(config.call_trace_decoder.clone());
         }
@@ -160,19 +155,7 @@ impl AnvilInspector {
             self.print_logs();
         }
 
-        let mut traces =
-            self.tracer.take().map(|t| t.into_traces().into_nodes()).unwrap_or_default();
-        // Record inclusion using the executing EVM's map, while retaining the full Geth graph.
-        for node in &mut traces {
-            if node.parent.is_some() && !node.trace.kind.is_any_create() {
-                node.trace.maybe_precompile =
-                    Some(node.trace.value.is_zero() && is_precompile(&node.trace.address));
-            }
-        }
-
         self.reset_transaction();
-
-        traces
     }
 
     /// Discards a transaction's traces/logs and resets the inspector without printing them.
@@ -182,8 +165,11 @@ impl AnvilInspector {
 
     /// Resets per-transaction collectors for the next transaction.
     fn reset_transaction(&mut self) {
-        // Reinstall tracer for next tx.
-        self.tracer = Some(TracingInspector::new(TracingInspectorConfig::all().set_steps(false)));
+        // Reinstall a fresh tracer for the next tx if one traces this one.
+        if self.tracer.is_some() {
+            self.tracer =
+                Some(TracingInspector::new(TracingInspectorConfig::all().set_steps(false)));
+        }
 
         // Preserve the installed collector: handling console calls can affect execution even
         // when their output is suppressed. Only the captured logs belong to the finished tx.
@@ -214,12 +200,6 @@ impl AnvilInspector {
         if let Some(a) = self.tracer.clone() {
             print_traces(a, decoder);
         }
-    }
-
-    /// Configures the `Tracer` [`evm2::Inspector`].
-    pub fn with_tracing(mut self) -> Self {
-        self.tracer = Some(TracingInspector::new(TracingInspectorConfig::all().set_steps(false)));
-        self
     }
 
     /// Configures the `TracingInspector` [`evm2::Inspector`].

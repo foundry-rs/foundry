@@ -18,16 +18,13 @@ use alloy_primitives::{
 };
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag, TransactionInfo as RethTransactionInfo,
-    trace::{
-        otterscan::{InternalOperation, OperationType},
-        parity::LocalizedTransactionTrace,
-    },
+    trace::parity::LocalizedTransactionTrace,
 };
 use anvil_core::eth::{
     block::{Block, create_block},
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
 };
-use evm2_inspectors::tracing::{ParityTraceBuilder, PrecompileExclusion, types::CallKind};
+use evm2_inspectors::tracing::TracingInspector;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use parking_lot::RwLock;
 use std::{collections::VecDeque, fmt, path::PathBuf, sync::Arc, time::Duration};
@@ -650,46 +647,19 @@ pub struct MinedTransaction<N: Network> {
 }
 
 impl<N: Network> MinedTransaction<N> {
-    /// Returns the traces of the transaction for `trace_transaction`.
+    /// Returns the traces of the transaction for `trace_transaction` from a replay of it.
     ///
     /// Like simulated traces, these omit nested zero-value precompile calls identified during
-    /// execution, regardless of subsequent changes to the node configuration.
-    pub fn parity_traces(&self) -> Vec<LocalizedTransactionTrace> {
-        ParityTraceBuilder::new(self.info.traces.clone(), PrecompileExclusion::ZeroValue)
-            .into_localized_transaction_traces(RethTransactionInfo {
-                hash: Some(self.info.transaction_hash),
-                index: Some(self.info.transaction_index),
-                block_hash: Some(self.block_hash),
-                block_number: Some(self.block_number),
-                base_fee: None,
-                block_timestamp: None,
-            })
-    }
-
-    pub fn ots_internal_operations(&self) -> Vec<InternalOperation> {
-        self.info
-            .traces
-            .iter()
-            .filter_map(|node| {
-                let r#type = match node.trace.kind {
-                    _ if node.is_selfdestruct() => OperationType::OpSelfDestruct,
-                    CallKind::Call if !node.trace.value.is_zero() => OperationType::OpTransfer,
-                    CallKind::Create => OperationType::OpCreate,
-                    CallKind::Create2 => OperationType::OpCreate2,
-                    _ => return None,
-                };
-                let (from, to, value) = if node.is_selfdestruct() {
-                    (
-                        node.trace.address,
-                        node.trace.selfdestruct_refund_target().unwrap_or_default(),
-                        node.trace.selfdestruct_transferred_value().unwrap_or_default(),
-                    )
-                } else {
-                    (node.trace.caller, node.trace.address, node.trace.value)
-                };
-                Some(InternalOperation { r#type, from, to, value })
-            })
-            .collect()
+    /// execution.
+    pub fn parity_traces(&self, tracer: TracingInspector) -> Vec<LocalizedTransactionTrace> {
+        tracer.into_parity_builder().into_localized_transaction_traces(RethTransactionInfo {
+            hash: Some(self.info.transaction_hash),
+            index: Some(self.info.transaction_index),
+            block_hash: Some(self.block_hash),
+            block_number: Some(self.block_number),
+            base_fee: None,
+            block_timestamp: None,
+        })
     }
 }
 
@@ -985,7 +955,6 @@ mod tests {
                 from: Address::ZERO,
                 to: None,
                 contract_address: None,
-                traces: Vec::new(),
                 exit: InstrStop::Stop,
                 out: None,
                 nonce: 0,

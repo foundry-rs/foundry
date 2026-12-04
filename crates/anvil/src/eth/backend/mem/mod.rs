@@ -2382,18 +2382,6 @@ impl<N: Network> Backend<N> {
         inspector
     }
 
-    /// Builds an inspector configured for block mining (tracing always enabled).
-    fn build_mining_inspector(&self) -> AnvilInspector {
-        let mut inspector = AnvilInspector::default().with_tracing();
-        if self.print_logs {
-            inspector = inspector.with_log_collector();
-        }
-        if self.print_traces {
-            inspector = inspector.with_trace_printer();
-        }
-        inspector
-    }
-
     /// Builds an inspector that replays a mined transaction along the path mining took.
     ///
     /// The log collector reverts console calls with malformed input, so replays install it
@@ -2532,28 +2520,54 @@ impl<N: Network> Backend<N> {
         }
     }
 
+    /// Replays a mined transaction with a call tracer, or returns `None` if it is unknown.
+    ///
+    /// Mined transactions do not keep their traces, so this needs the state of the parent block.
+    pub(crate) fn trace_mined_transaction<T>(
+        &self,
+        hash: B256,
+        f: impl FnOnce(&MinedTransaction<N>, TracingInspector) -> T,
+    ) -> Result<Option<T>, BlockchainError> {
+        let Some(tx) = self.mined_transaction(hash) else { return Ok(None) };
+        let inspector = self
+            .build_replay_inspector()
+            .with_tracing_config(TracingInspectorConfig::default_parity());
+        self.replay_tx_with_inspector(hash, inspector, |_, _, inspector, _, _| {
+            f(&tx, inspector.tracer.expect("the replay inspector traces"))
+        })
+        .map(Some)
+    }
+
     /// Returns the traces for the given transaction
     pub(crate) fn mined_parity_trace_transaction(
         &self,
         hash: B256,
-    ) -> Option<Vec<LocalizedTransactionTrace>> {
-        self.blockchain.storage.read().transactions.get(&hash).map(|tx| tx.parity_traces())
+    ) -> Result<Option<Vec<LocalizedTransactionTrace>>, BlockchainError> {
+        self.trace_mined_transaction(hash, |tx, tracer| tx.parity_traces(tracer))
     }
 
     /// Returns the traces for the given block
     pub(crate) fn mined_parity_trace_block(
         &self,
         block: u64,
-    ) -> Option<Vec<LocalizedTransactionTrace>> {
-        let block = self.get_block(block)?;
-        let mut traces = vec![];
-        let storage = self.blockchain.storage.read();
-        for tx in block.body.transactions {
-            if let Some(mined_tx) = storage.transactions.get(&tx.hash()) {
-                traces.extend(mined_tx.parity_traces());
-            }
-        }
-        Some(traces)
+    ) -> Result<Option<Vec<LocalizedTransactionTrace>>, BlockchainError> {
+        let Some(block) = self.get_block(block) else { return Ok(None) };
+        self.parity_trace_block(&block).map(Some)
+    }
+
+    /// Replays a mined block and returns the traces of its stored transactions.
+    fn parity_trace_block(
+        &self,
+        block: &Block,
+    ) -> Result<Vec<LocalizedTransactionTrace>, BlockchainError> {
+        let traces = self.replay_block_with_tracer(
+            block,
+            TracingInspectorConfig::default_parity(),
+            |hash, tracer, _, _, _| {
+                Ok(self.mined_transaction(hash).map(|tx| tx.parity_traces(tracer)))
+            },
+        )?;
+        Ok(traces.into_iter().flatten().flatten().collect())
     }
 
     /// Returns the mined transaction for the given hash
@@ -3184,7 +3198,7 @@ impl<N: Network> Backend<N> {
                 &opts,
                 parent_hash,
                 transitions,
-                self.build_mining_inspector(),
+                self.build_inspector(),
                 gas_config.max_blob_gas_per_block,
             )?;
             executor.apply_pre_execution_changes()?;
@@ -4216,7 +4230,7 @@ impl<N: Network> Backend<N> {
         &self,
         hash: B256,
     ) -> Result<Option<Vec<LocalizedTransactionTrace>>, BlockchainError> {
-        if let Some(traces) = self.mined_parity_trace_transaction(hash) {
+        if let Some(traces) = self.mined_parity_trace_transaction(hash)? {
             return Ok(Some(traces));
         }
 
@@ -4233,7 +4247,7 @@ impl<N: Network> Backend<N> {
         hash: B256,
         indices: Vec<Index>,
     ) -> Result<Option<LocalizedTransactionTrace>, BlockchainError> {
-        if let Some(traces) = self.mined_parity_trace_transaction(hash) {
+        if let Some(traces) = self.mined_parity_trace_transaction(hash)? {
             let trace_address = indices.iter().copied().map(usize::from).collect::<Vec<_>>();
             return Ok(traces.into_iter().find(|trace| trace.trace.trace_address == trace_address));
         }
@@ -4252,7 +4266,7 @@ impl<N: Network> Backend<N> {
     ) -> Result<Vec<LocalizedTransactionTrace>, BlockchainError> {
         ensure_mined_trace_block(block)?;
         let number = self.convert_block_number(Some(block));
-        if let Some(traces) = self.mined_parity_trace_block(number) {
+        if let Some(traces) = self.mined_parity_trace_block(number)? {
             return Ok(traces);
         }
 
@@ -4475,78 +4489,73 @@ impl<N: Network> Backend<N> {
         trace_types: &HashSet<TraceType>,
     ) -> Result<Option<Vec<TraceResultsWithTransactionHash>>, BlockchainError> {
         let Some(block) = self.get_block(block_number) else { return Ok(None) };
-
-        // Blocks without transactions, such as genesis, have nothing to replay.
-        if block.body.transactions.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-
-        // Execute this in the context of the parent state
-        let parent_hash = block.header.parent_hash;
         let trace_config = TracingInspectorConfig::from_parity_config(trace_types);
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&parent_hash) {
-            self.replay_block_transactions_with_inspector(&block, state, trace_config, trace_types)
-                .map(Some)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let Some(state) = write_guard.get_on_disk_state(&parent_hash) else {
-                return Err(BlockchainError::HistoricalStateUnavailable(block.header.number()));
-            };
-            self.replay_block_transactions_with_inspector(&block, state, trace_config, trace_types)
-                .map(Some)
-        }
+        self.replay_block_with_tracer(
+            &block,
+            trace_config,
+            |transaction_hash, tracer, executed, db, spec| {
+                let full_trace = parity_trace_results(tracer, executed, trace_types, db, spec)?;
+                Ok(TraceResultsWithTransactionHash { transaction_hash, full_trace })
+            },
+        )
+        .map(Some)
     }
 
-    /// Replays all transactions in a block with the tracing inspector to generate TraceResults
-    fn replay_block_transactions_with_inspector(
+    /// Replays the transactions of a mined block on the parent state and traces each of them.
+    ///
+    /// `f` receives the hash, tracer, and result of each transaction, and the state before it.
+    fn replay_block_with_tracer<T>(
         &self,
         block: &Block,
-        parent_state: &StateDb,
         trace_config: TracingInspectorConfig,
-        trace_types: &HashSet<TraceType>,
-    ) -> Result<Vec<TraceResultsWithTransactionHash>, BlockchainError> {
-        let (mut cache_db, evm_env, hardfork) = self.prepare_block_replay(block, parent_state)?;
-        let mut results = Vec::new();
-        let monad_context = self.active_monad_context_for_mined_block(block)?;
-
-        // Execute each transaction in the block with tracing
-        for tx_envelope in &block.body.transactions {
-            let tx_hash = tx_envelope.hash();
-
-            // Create a fresh inspector for this transaction
-            let mut inspector = TracingInspector::new(trace_config);
-
-            // Prepare transaction environment and execute
-            let pending_tx = self.pending_mined_transaction(tx_envelope.clone())?;
-            let transaction_context =
-                monad_execution_context_at(monad_context.as_ref(), results.len());
-            let executed = self.replay_envelope_with_inspector_ref_and_context(
-                &cache_db,
-                &evm_env,
-                &mut inspector,
-                &pending_tx,
-                EnvelopeExecution::replay(transaction_context, hardfork),
-            )?;
-            self.ensure_replay_matches_mined(tx_hash, &executed)?;
-
-            // Build TraceResults from the inspector and execution result
-            let full_trace = parity_trace_results(
-                inspector,
-                &executed,
-                trace_types,
-                &cache_db,
-                evm_env.cfg_env.spec,
-            )?;
-
-            results.push(TraceResultsWithTransactionHash { transaction_hash: tx_hash, full_trace });
-
-            // Commit the state changes for the next transaction
-            commit_pending(&mut cache_db, &executed.state);
+        mut f: impl FnMut(
+            B256,
+            TracingInspector,
+            &Executed,
+            &dyn DatabaseRef,
+            SpecId,
+        ) -> Result<T, BlockchainError>,
+    ) -> Result<Vec<T>, BlockchainError> {
+        // Blocks without transactions, such as genesis, have nothing to replay.
+        if block.body.transactions.is_empty() {
+            return Ok(Vec::new());
         }
 
-        Ok(results)
+        let mut replay = |parent_state: &StateDb| -> Result<Vec<T>, BlockchainError> {
+            let (mut cache_db, evm_env, hardfork) =
+                self.prepare_block_replay(block, parent_state)?;
+            let monad_context = self.active_monad_context_for_mined_block(block)?;
+            let mut results = Vec::with_capacity(block.body.transactions.len());
+            for (index, tx_envelope) in block.body.transactions.iter().enumerate() {
+                let tx_hash = tx_envelope.hash();
+                let mut inspector = self.build_replay_inspector().with_tracing_config(trace_config);
+                let pending_tx = self.pending_mined_transaction(tx_envelope.clone())?;
+                let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
+                let executed = self.replay_envelope_with_inspector_ref_and_context(
+                    &cache_db,
+                    &evm_env,
+                    &mut inspector,
+                    &pending_tx,
+                    EnvelopeExecution::replay(transaction_context, hardfork),
+                )?;
+                self.ensure_replay_matches_mined(tx_hash, &executed)?;
+                let tracer = inspector.tracer.expect("the replay inspector traces");
+                results.push(f(tx_hash, tracer, &executed, &cache_db, evm_env.cfg_env.spec)?);
+                commit_pending(&mut cache_db, &executed.state);
+            }
+            Ok(results)
+        };
+
+        let read_guard = self.states.upgradable_read();
+        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
+            replay(state)
+        } else {
+            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+            let state = write_guard
+                .get_on_disk_state(&block.header.parent_hash)
+                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
+            replay(state)
+        }
     }
 
     fn replay_tx_with_inspector<I, F, T>(
@@ -4619,8 +4628,8 @@ impl<N: Network> Backend<N> {
         let matcher = filter.matcher();
         let traces = match block_option {
             TraceFilterBlockOption::AtBlockHash(hash) => {
-                // Resolve canonicality and collect the traces in the same chain view.
-                let traces = {
+                // Resolve canonicality and check the stored transactions in the same chain view.
+                let block = {
                     let storage = self.blockchain.storage.read();
                     if let Some(block) = storage.blocks.get(&hash) {
                         let number = block.header.number();
@@ -4634,7 +4643,6 @@ impl<N: Network> Backend<N> {
                         {
                             return Err(BlockchainError::DataUnavailable);
                         }
-                        let mut traces = Vec::new();
                         for tx in &block.body.transactions {
                             let mined = storage
                                 .transactions
@@ -4643,15 +4651,14 @@ impl<N: Network> Backend<N> {
                             if mined.block_hash != hash {
                                 return Err(BlockchainError::DataUnavailable);
                             }
-                            traces.extend(mined.parity_traces());
                         }
-                        Some(traces)
+                        Some(block.clone())
                     } else {
                         None
                     }
                 };
-                if let Some(traces) = traces {
-                    traces
+                if let Some(block) = block {
+                    self.parity_trace_block(&block)?
                 } else if let Some(fork) = self.get_fork() {
                     fork.trace_block_by_hash(hash).await?
                 } else {
@@ -6634,7 +6641,7 @@ where
                 &opts,
                 parent_hash,
                 transitions,
-                self.build_mining_inspector(),
+                self.build_inspector(),
                 u64::MAX,
             )?;
             executor
