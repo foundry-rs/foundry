@@ -24,7 +24,7 @@ use anvil_core::eth::{
     block::{Block, create_block},
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
 };
-use evm2_inspectors::tracing::TracingInspector;
+use evm2_inspectors::tracing::{ParityTraceBuilder, PrecompileExclusion, types::CallTraceNode};
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use parking_lot::RwLock;
 use std::{collections::VecDeque, fmt, path::PathBuf, sync::Arc, time::Duration};
@@ -647,19 +647,20 @@ pub struct MinedTransaction<N: Network> {
 }
 
 impl<N: Network> MinedTransaction<N> {
-    /// Returns the traces of the transaction for `trace_transaction` from a replay of it.
+    /// Returns the traces of the transaction for `trace_transaction` from its call traces.
     ///
     /// Like simulated traces, these omit nested zero-value precompile calls identified during
     /// execution.
-    pub fn parity_traces(&self, tracer: TracingInspector) -> Vec<LocalizedTransactionTrace> {
-        tracer.into_parity_builder().into_localized_transaction_traces(RethTransactionInfo {
-            hash: Some(self.info.transaction_hash),
-            index: Some(self.info.transaction_index),
-            block_hash: Some(self.block_hash),
-            block_number: Some(self.block_number),
-            base_fee: None,
-            block_timestamp: None,
-        })
+    pub fn parity_traces(&self, traces: Vec<CallTraceNode>) -> Vec<LocalizedTransactionTrace> {
+        ParityTraceBuilder::new(traces, PrecompileExclusion::ZeroValue)
+            .into_localized_transaction_traces(RethTransactionInfo {
+                hash: Some(self.info.transaction_hash),
+                index: Some(self.info.transaction_index),
+                block_hash: Some(self.block_hash),
+                block_number: Some(self.block_number),
+                base_fee: None,
+                block_timestamp: None,
+            })
     }
 }
 
@@ -955,6 +956,7 @@ mod tests {
                 from: Address::ZERO,
                 to: None,
                 contract_address: None,
+                traces: Vec::new(),
                 exit: InstrStop::Stop,
                 out: None,
                 nonce: 0,

@@ -145,7 +145,7 @@ use evm2::{
 use evm2_inspectors::{
     access_list::AccessListInspector,
     opcode::OpcodeGasInspector,
-    tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig},
+    tracing::{FourByteInspector, TracingInspector, TracingInspectorConfig, types::CallTraceNode},
 };
 use eyre::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -2521,27 +2521,33 @@ impl<N: Network> Backend<N> {
         }
     }
 
-    /// Replays a mined transaction with a call tracer, or returns `None` if it is unknown.
+    /// Returns the call traces of a mined transaction, or `None` if it is unknown.
     ///
-    /// Mined transactions do not keep their traces, so this needs the state of the parent block.
+    /// Mined transactions do not keep their traces, so this replays the transaction on the state of
+    /// the parent block. Transactions loaded from older dumps keep the traces that they saved.
     pub(crate) fn trace_mined_transaction<T>(
         &self,
         hash: B256,
-        f: impl FnOnce(&MinedTransaction<N>, TracingInspector) -> T,
+        f: impl FnOnce(&MinedTransaction<N>, Vec<CallTraceNode>) -> T,
     ) -> Result<Option<T>, BlockchainError> {
         // Read the block in the same chain view, so a reorg cannot move the transaction between the
         // reads.
-        let (tx, block) = {
+        let (mut tx, block) = {
             let storage = self.blockchain.storage.read();
             let Some(tx) = storage.transactions.get(&hash) else { return Ok(None) };
-            let block = storage.blocks.get(&tx.block_hash).ok_or(BlockchainError::BlockNotFound)?;
-            (tx.clone(), block.clone())
+            (tx.clone(), storage.blocks.get(&tx.block_hash).cloned())
         };
+        if !tx.info.traces.is_empty() {
+            let traces = std::mem::take(&mut tx.info.traces);
+            return Ok(Some(f(&tx, traces)));
+        }
+        let block = block.ok_or(BlockchainError::BlockNotFound)?;
         let inspector = self
             .build_replay_inspector()
             .with_tracing_config(TracingInspectorConfig::default_parity());
         self.replay_block_tx_with_inspector(&block, hash, inspector, |_, _, inspector, _, _| {
-            f(&tx, inspector.tracer.expect("the replay inspector traces"))
+            let tracer = inspector.tracer.expect("the replay inspector traces");
+            f(&tx, tracer.into_traces().into_nodes())
         })
         .map(Some)
     }
@@ -2551,7 +2557,7 @@ impl<N: Network> Backend<N> {
         &self,
         hash: B256,
     ) -> Result<Option<Vec<LocalizedTransactionTrace>>, BlockchainError> {
-        self.trace_mined_transaction(hash, |tx, tracer| tx.parity_traces(tracer))
+        self.trace_mined_transaction(hash, |tx, traces| tx.parity_traces(traces))
     }
 
     /// Returns the traces for the given block
@@ -2563,11 +2569,31 @@ impl<N: Network> Backend<N> {
         self.parity_trace_block(&block).map(Some)
     }
 
-    /// Replays a mined block and returns the traces of its stored transactions.
+    /// Returns the traces of the stored transactions of a mined block.
+    ///
+    /// Blocks loaded from older dumps keep the traces that they saved. Other blocks replay on the
+    /// state of the parent block.
     fn parity_trace_block(
         &self,
         block: &Block,
     ) -> Result<Vec<LocalizedTransactionTrace>, BlockchainError> {
+        let saved = {
+            let storage = self.blockchain.storage.read();
+            block
+                .body
+                .transactions
+                .iter()
+                .map(|tx| {
+                    let mined = storage.transactions.get(&tx.hash())?;
+                    (!mined.info.traces.is_empty())
+                        .then(|| mined.parity_traces(mined.info.traces.clone()))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        if let Some(traces) = saved {
+            return Ok(traces.into_iter().flatten().collect());
+        }
+
         let block_hash = block.header.hash_slow();
         let traces = self.replay_block_with_tracer(
             block,
@@ -2577,7 +2603,7 @@ impl<N: Network> Backend<N> {
                 Ok(self
                     .mined_transaction(hash)
                     .filter(|tx| tx.block_hash == block_hash)
-                    .map(|tx| tx.parity_traces(tracer)))
+                    .map(|tx| tx.parity_traces(tracer.into_traces().into_nodes())))
             },
         )?;
         Ok(traces.into_iter().flatten().flatten().collect())

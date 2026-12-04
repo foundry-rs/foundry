@@ -771,6 +771,7 @@ pub(crate) fn transaction_info(
         from: sender,
         to: transaction.to(),
         contract_address,
+        traces: Vec::new(),
         exit: result.stop,
         out: (!result.stop.is_halt()).then(|| result.output.clone()),
         nonce,

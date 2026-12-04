@@ -20,7 +20,7 @@ use alloy_rpc_types::{
         parity::{Action, CallType, CreateAction, CreateOutput, CreationMethod, TraceOutput},
     },
 };
-use evm2_inspectors::tracing::{TracingInspector, types::CallKind};
+use evm2_inspectors::tracing::types::{CallKind, CallTraceNode};
 use foundry_primitives::FoundryNetwork;
 use futures::future::join_all;
 use itertools::Itertools;
@@ -55,7 +55,7 @@ impl EthApi<FoundryNetwork> {
         node_info!("ots_getInternalOperations");
 
         self.backend
-            .trace_mined_transaction(hash, |_, tracer| ots_internal_operations(tracer))?
+            .trace_mined_transaction(hash, |_, traces| ots_internal_operations(traces))?
             .ok_or(BlockchainError::DataUnavailable)
     }
 
@@ -73,7 +73,7 @@ impl EthApi<FoundryNetwork> {
     pub async fn ots_trace_transaction(&self, hash: B256) -> Result<Vec<TraceEntry>> {
         node_info!("ots_traceTransaction");
         if let Some(entries) =
-            self.backend.trace_mined_transaction(hash, |_, tracer| ots_trace_entries(tracer))?
+            self.backend.trace_mined_transaction(hash, |_, traces| ots_trace_entries(traces))?
         {
             return Ok(entries);
         }
@@ -527,10 +527,8 @@ impl EthApi<FoundryNetwork> {
 
 /// Returns the internal ETH transfers, contract creations, and self-destructs of a traced
 /// transaction.
-fn ots_internal_operations(tracer: TracingInspector) -> Vec<InternalOperation> {
-    tracer
-        .into_traces()
-        .into_nodes()
+fn ots_internal_operations(traces: Vec<CallTraceNode>) -> Vec<InternalOperation> {
+    traces
         .into_iter()
         .filter_map(|node| {
             let r#type = match node.trace.kind {
@@ -558,11 +556,10 @@ fn ots_internal_operations(tracer: TracingInspector) -> Vec<InternalOperation> {
 ///
 /// Like parity traces, these omit nested zero-value precompile calls. A selfdestruct is a child of
 /// the call that ran it, after that call's own children.
-fn ots_trace_entries(tracer: TracingInspector) -> Vec<TraceEntry> {
-    let nodes = tracer.into_traces().into_nodes();
-    let mut entries = Vec::with_capacity(nodes.len());
+fn ots_trace_entries(traces: Vec<CallTraceNode>) -> Vec<TraceEntry> {
+    let mut entries = Vec::with_capacity(traces.len());
     let mut selfdestructs = Vec::<TraceEntry>::new();
-    for node in nodes {
+    for node in traces {
         // The precompiles the inspector marks run no calls, so this leaves out no other frames.
         if node.parent.is_some() && node.is_precompile() && node.trace.value.is_zero() {
             continue;

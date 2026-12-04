@@ -16,6 +16,7 @@ workspace = true
 foundry-common.workspace = true
 foundry-primitives = { workspace = true, default-features = false }
 evm2 = { workspace = true, features = ["serde"] }
+evm2-inspectors.workspace = true
 
 alloy-primitives = { workspace = true, features = ["serde", "rlp"] }
 alloy-rpc-types = { workspace = true, features = ["anvil", "trace"] }

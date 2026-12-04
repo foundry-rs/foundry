@@ -10,6 +10,7 @@ use alloy_primitives::{Address, B256, Bytes, TxHash};
 use alloy_rlp::{Decodable, Encodable};
 use bytes::BufMut;
 use evm2::interpreter::InstrStop;
+use evm2_inspectors::tracing::types::CallTraceNode;
 use foundry_primitives::FoundryTxEnvelope;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Deref};
@@ -203,6 +204,10 @@ pub struct TransactionInfo {
     pub from: Address,
     pub to: Option<Address>,
     pub contract_address: Option<Address>,
+    /// Call traces that dumps of older versions saved. Trace requests replay transactions
+    /// without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traces: Vec<CallTraceNode>,
     pub exit: InstrStop,
     pub out: Option<Bytes>,
     pub nonce: u64,

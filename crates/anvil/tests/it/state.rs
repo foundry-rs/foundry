@@ -11,6 +11,7 @@ use alloy_provider::Provider;
 use alloy_rpc_types::{
     BlockId, TransactionRequest,
     state::{AccountOverride, EvmOverrides, StateOverride},
+    trace::parity::Action,
 };
 use alloy_serde::WithOtherFields;
 use anvil::{
@@ -564,6 +565,21 @@ async fn can_load_existing_state() {
 
     let block_number = api.block_number().unwrap();
     assert_eq!(block_number, Uint::from(2));
+
+    // The dump has no historical states to replay its transactions, so the traces it saved answer
+    // trace requests. The saved trace has a gas limit of 1, which a replay does not report.
+    let hash = b256!("0xf8d5fb22350f52ae8c30cd7f6969eb73de849c8dc010f4215d4c5c24824fe2b3");
+    let traces = api.trace_transaction(hash).await.unwrap().unwrap();
+    let [trace] = &traces[..] else { panic!("expected one trace: {traces:?}") };
+    let Action::Call(call) = &trace.trace.action else { panic!("expected a call: {trace:?}") };
+    assert_eq!(call.gas, 1);
+    assert_eq!(api.trace_block(BlockNumberOrTag::Number(1)).await.unwrap(), traces);
+
+    // A new dump keeps the saved traces.
+    let state = api.anvil_dump_state(None).await.unwrap();
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    assert_eq!(api.trace_transaction(hash).await.unwrap().unwrap(), traces);
 }
 
 #[tokio::test(flavor = "multi_thread")]

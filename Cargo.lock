@@ -1382,6 +1382,7 @@ dependencies = [
  "bytes",
  "ephyra",
  "evm2",
+ "evm2-inspectors",
  "foundry-common",
  "foundry-primitives",
  "rand 0.9.5",
