@@ -2529,11 +2529,18 @@ impl<N: Network> Backend<N> {
         hash: B256,
         f: impl FnOnce(&MinedTransaction<N>, TracingInspector) -> T,
     ) -> Result<Option<T>, BlockchainError> {
-        let Some(tx) = self.mined_transaction(hash) else { return Ok(None) };
+        // Read the block in the same chain view, so a reorg cannot move the transaction between the
+        // reads.
+        let (tx, block) = {
+            let storage = self.blockchain.storage.read();
+            let Some(tx) = storage.transactions.get(&hash) else { return Ok(None) };
+            let block = storage.blocks.get(&tx.block_hash).ok_or(BlockchainError::BlockNotFound)?;
+            (tx.clone(), block.clone())
+        };
         let inspector = self
             .build_replay_inspector()
             .with_tracing_config(TracingInspectorConfig::default_parity());
-        self.replay_tx_with_inspector(hash, inspector, |_, _, inspector, _, _| {
+        self.replay_block_tx_with_inspector(&block, hash, inspector, |_, _, inspector, _, _| {
             f(&tx, inspector.tracer.expect("the replay inspector traces"))
         })
         .map(Some)
@@ -4582,7 +4589,7 @@ impl<N: Network> Backend<N> {
     fn replay_tx_with_inspector<I, F, T>(
         &self,
         hash: B256,
-        mut inspector: I,
+        inspector: I,
         f: F,
     ) -> Result<T, BlockchainError>
     where
@@ -4596,7 +4603,21 @@ impl<N: Network> Backend<N> {
 
             storage.blocks.get(block_hash).cloned().ok_or(BlockchainError::BlockNotFound)?
         };
+        self.replay_block_tx_with_inspector(&block, hash, inspector, f)
+    }
 
+    /// Replays the transaction `hash` of a mined block on the parent state with `inspector`.
+    fn replay_block_tx_with_inspector<I, F, T>(
+        &self,
+        block: &Block,
+        hash: B256,
+        mut inspector: I,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        I: AnyInspector,
+        F: FnOnce(Executed, &dyn DatabaseRef, I, PreparedTx, EvmEnv) -> T,
+    {
         let index = block
             .body
             .transactions
@@ -4606,12 +4627,12 @@ impl<N: Network> Backend<N> {
 
         let trace = |parent_state: &StateDb| -> Result<T, BlockchainError> {
             let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(&block, parent_state)?;
-            self.replay_mined_transaction_prefix(&mut cache_db, &evm_env, hardfork, &block, index)?;
+                self.prepare_block_replay_with_db(block, parent_state)?;
+            self.replay_mined_transaction_prefix(&mut cache_db, &evm_env, hardfork, block, index)?;
 
             let target_tx = block.body.transactions[index].clone();
             let target_tx = self.pending_mined_transaction(target_tx)?;
-            let monad_context = self.active_monad_context_for_mined_block(&block)?;
+            let monad_context = self.active_monad_context_for_mined_block(block)?;
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
                 &cache_db,
