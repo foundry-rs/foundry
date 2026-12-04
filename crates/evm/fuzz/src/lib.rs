@@ -281,7 +281,8 @@ impl fmt::Display for BaseCounterExample {
                 writeln!(f, "\t\tvm.roll(block.number + {roll});")?;
             }
             // The call reads its gas price through `vm.txGasPrice` inside a block that restores
-            // the price the test read before, so the invariant checks and later calls keep it.
+            // the price the test read before, so the invariant checks and later calls keep it. A
+            // price the handler set itself with `vm.txGasPrice` persists, as in the campaign.
             let indent = if self.gas_price.is_some() { "\t\t\t" } else { "\t\t" };
             if let Some(gas_price) = &self.gas_price {
                 writeln!(f, "\t\t{{")?;
@@ -299,8 +300,11 @@ impl fmt::Display for BaseCounterExample {
                 write!(f, "{{value: {value}}}")?;
             }
             write!(f, "({args});")?;
-            if self.gas_price.is_some() {
-                write!(f, "\n{indent}vm.txGasPrice(gasPrice);\n\t\t}}")?;
+            if let Some(gas_price) = &self.gas_price {
+                write!(
+                    f,
+                    "\n{indent}if (tx.gasprice == {gas_price}) vm.txGasPrice(gasPrice);\n\t\t}}"
+                )?;
             }
 
             return Ok(());

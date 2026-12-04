@@ -4341,7 +4341,7 @@ contract OverriddenPriceTest is Test {
 			vm.txGasPrice([..]);
 			vm.prank([..]);
 			PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
-			vm.txGasPrice(gasPrice);
+			if (tx.gasprice == [..]) vm.txGasPrice(gasPrice);
 		}
 ...
 "#]]);
