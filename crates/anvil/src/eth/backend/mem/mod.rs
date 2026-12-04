@@ -541,6 +541,8 @@ const fn next_monad_context(_context: &mut MonadReplayContext) -> MonadExecution
 
 /// Maximum cumulative gas available to one `eth_simulateV1` request.
 const SIMULATE_GAS_CAP: u64 = 50_000_000;
+/// Gas of a call without a gas limit while the block gas limit is unlimited.
+const UNLIMITED_BLOCK_CALL_GAS_CAP: u64 = 1 << 30;
 const SEPOLIA_DEPOSIT_CONTRACT_ADDRESS: Address =
     address!("7f02c3e3c98b133055b8b348b2ac625669ed295d");
 const HOLESKY_DEPOSIT_CONTRACT_ADDRESS: Address = Address::repeat_byte(0x42);
@@ -735,6 +737,12 @@ fn uses_protocol_call_nonce(tx: &FoundryTxEnvelope) -> bool {
         FoundryTxEnvelope::Eip8130(_) => false,
         tx => tx.kind().is_call(),
     }
+}
+
+/// Returns the gas limit of a call that sets none: the block gas limit, capped when it is
+/// unlimited (`--disable-block-gas-limit`) so a call that never stops still ends.
+pub(crate) const fn call_gas_limit(block_gas_limit: u64) -> u64 {
+    if block_gas_limit == u64::MAX { UNLIMITED_BLOCK_CALL_GAS_CAP } else { block_gas_limit }
 }
 
 /// Describes an exceptional halt with Anvil's RPC halt messages.
@@ -2080,7 +2088,7 @@ impl<N: Network> Backend<N> {
     }
 
     pub(crate) fn fallback_tx_gas_limit(&self, evm_env: &EvmEnv) -> u64 {
-        let block_gas_limit = evm_env.block_env.gas_limit;
+        let block_gas_limit = call_gas_limit(evm_env.block_env.gas_limit);
         self.enforced_tx_gas_limit_cap(evm_env)
             .map_or(block_gas_limit, |cap| block_gas_limit.min(cap))
     }
@@ -3367,7 +3375,7 @@ impl<N: Network> Backend<N> {
             gas_price,
             max_priority_fee_per_gas: max_priority_fee_per_gas.unwrap_or_default(),
             max_fee_per_blob_gas,
-            gas_limit: request.gas.unwrap_or(evm_env.block_env.gas_limit),
+            gas_limit: request.gas.unwrap_or_else(|| call_gas_limit(evm_env.block_env.gas_limit)),
             chain_id: request.chain_id.unwrap_or(evm_env.cfg_env.chain_id),
         };
         (evm_env, fees)
@@ -3768,7 +3776,7 @@ impl<N: Network> Backend<N> {
             #[cfg(feature = "base")]
             FoundryTransactionRequest::Base(request) => {
                 self.ensure_base_eip8130_active_at(block_env.timestamp.saturating_to())?;
-                let gas_limit = block_env.gas_limit;
+                let gas_limit = call_gas_limit(block_env.gas_limit);
                 let (evm_env, _) = self.build_call_env_with_base(
                     request.as_ref(),
                     &fee_details,

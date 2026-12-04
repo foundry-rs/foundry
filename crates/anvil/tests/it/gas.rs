@@ -45,6 +45,30 @@ async fn test_gas_limit_disabled_from_config() {
     assert_eq!(api.gas_limit(), U256::from(U64::MAX));
 }
 
+// Calls without a gas limit run out of gas instead of forever when the block gas limit is
+// disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gas_limit_disabled_caps_calls_without_gas() {
+    let (api, handle) = spawn(NodeConfig::test().disable_block_gas_limit(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // JUMPDEST PUSH1 0 JUMP: loops until it runs out of gas.
+    let looping = Address::random();
+    api.anvil_set_code(looping, bytes!("5b600056")).await.unwrap();
+    // Calldata keeps the send off the plain transfer gas fallback.
+    let tx =
+        TransactionRequest::default().with_from(from).with_to(looping).with_input(bytes!("00"));
+
+    assert!(provider.call(tx.clone().into()).await.is_err());
+    assert!(provider.estimate_gas(tx.clone().into()).await.is_err());
+
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(!receipt.status());
+    assert_eq!(receipt.gas_used, 1 << 30);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_basefee_full_block() {
     let (_api, handle) = spawn(
