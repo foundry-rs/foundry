@@ -1201,8 +1201,9 @@ struct StateSnapshot {
 enum AccountAt<T> {
     /// In the state, read with the given function.
     Local(T),
-    /// Unchanged since the fork, to be read from the fork at its state block.
-    Fork(ClientFork),
+    /// Unchanged since the fork, to be read from the fork at its state block unless the fork's
+    /// account was already read.
+    Fork(ClientFork, Option<TrieAccount>),
     /// Changed since the fork except for its storage, with the fork's storage root.
     ForkStorage(TrieAccount),
 }
@@ -8050,8 +8051,12 @@ where
             })
             .await?;
         match account {
-            AccountAt::Local(account) | AccountAt::ForkStorage(account) => Ok(account),
-            AccountAt::Fork(fork) => Ok(fork.get_account(address, fork.state_block_id()).await?),
+            AccountAt::Local(account)
+            | AccountAt::Fork(_, Some(account))
+            | AccountAt::ForkStorage(account) => Ok(account),
+            AccountAt::Fork(fork, None) => {
+                Ok(fork.get_account(address, fork.state_block_id()).await?)
+            }
         }
     }
 
@@ -8090,7 +8095,7 @@ where
             return match value {
                 Some(value) => Ok(AccountAt::Local(value)),
                 None if pending => Err(BlockchainError::DataUnavailable),
-                None => Ok(AccountAt::Fork(fork)),
+                None => Ok(AccountAt::Fork(fork, None)),
             };
         };
         // Any slot written locally is in the account, so its storage is unchanged since the fork if
@@ -8110,7 +8115,11 @@ where
             return Ok(AccountAt::Local(value));
         }
         let account = trie_account(&account.info, remote.storage_root);
-        Ok(if account == remote { AccountAt::Fork(fork) } else { AccountAt::ForkStorage(account) })
+        Ok(if account == remote {
+            AccountAt::Fork(fork, Some(remote))
+        } else {
+            AccountAt::ForkStorage(account)
+        })
     }
 
     pub async fn get_account_info_at_block(

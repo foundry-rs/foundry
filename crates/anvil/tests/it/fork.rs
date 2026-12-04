@@ -4671,7 +4671,8 @@ async fn test_fork_get_account_from_fork() {
     let err = api.get_account(address, None).await.unwrap_err();
     assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
 
-    // Without the fork's account, even one without code may have storage.
+    // Without `eth_getAccount`, a proof gives the fork's account, and without either, even an
+    // account without code may have storage.
     let endpoint = spawn_failing_fork_probe(
         origin_handle.http_endpoint(),
         "eth_getAccount",
@@ -4679,6 +4680,11 @@ async fn test_fork_get_account_from_fork() {
         ForkProbeFailure::Unavailable,
     )
     .await;
+    let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint.clone()))).await;
+    api.anvil_set_balance(codeless, U256::from(5)).await.unwrap();
+    assert_eq!(api.get_account(codeless, None).await.unwrap().storage_root, codeless_root);
+    let endpoint =
+        spawn_failing_fork_probe(endpoint, "eth_getProof", 0, ForkProbeFailure::Unavailable).await;
     let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
     api.anvil_set_balance(codeless, U256::from(5)).await.unwrap();
     let err = api.get_account(codeless, None).await.unwrap_err();
@@ -4712,14 +4718,20 @@ async fn test_fork_get_account_after_loading_block_states() {
     assert!(loaded.anvil_load_state(state.clone().into()).await.unwrap());
     assert_eq!(loaded.get_account(address, Some(block)).await.unwrap(), expected);
 
-    // The cached slot is still read from the dump, which holds all of the account's storage.
+    // The cached slot is still read from the dump, which holds all of the account's storage, so
+    // one read of the fork's account confirms it.
     let endpoint = spawn_failing_fork_probe(
         origin_handle.http_endpoint(),
-        "eth_getStorageAt",
-        0,
-        ForkProbeFailure::MethodNotFound,
+        "eth_getAccount",
+        1,
+        ForkProbeFailure::Unavailable,
     )
     .await;
+    let endpoint =
+        spawn_failing_fork_probe(endpoint, "eth_getProof", 0, ForkProbeFailure::Unavailable).await;
+    let endpoint =
+        spawn_failing_fork_probe(endpoint, "eth_getStorageAt", 0, ForkProbeFailure::Unavailable)
+            .await;
     let (loaded, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
     assert!(loaded.anvil_load_state(state.into()).await.unwrap());
     let value = loaded.storage_at(address, U256::ZERO, Some(block)).await.unwrap();
