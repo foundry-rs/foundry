@@ -621,6 +621,7 @@ const fn key_type_name(t: KeyType) -> &'static str {
         KeyType::P256 => "p256",
         KeyType::WebAuthn => "webauthn",
         KeyType::ConfigurableAccount => "configurableaccount",
+        KeyType::SlhDsa128 => "slhdsa128",
     }
 }
 
@@ -630,6 +631,7 @@ const fn key_type_label(t: KeyType) -> &'static str {
         KeyType::P256 => "P256",
         KeyType::WebAuthn => "WebAuthn",
         KeyType::ConfigurableAccount => "ConfigurableAccount",
+        KeyType::SlhDsa128 => "SlhDsa128",
     }
 }
 

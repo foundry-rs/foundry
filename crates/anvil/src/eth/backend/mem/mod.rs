@@ -188,10 +188,11 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{
     AASigned, SignatureType, TEMPO_TX_TYPE_ID, TempoSignature,
+    crypto::SLH_DSA_128S_SIGNATURE_LENGTH,
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature,
+        PrimitiveSignature, SlhDsa128sSignature,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -878,7 +879,8 @@ fn mock_tempo_signature(
     is_t1c: bool,
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
-        SignatureType::ConfigurableAccount => return None,
+        // SLH-DSA (TIP-1190) signs only as a configurable account owner approval.
+        SignatureType::ConfigurableAccount | SignatureType::SlhDsa128s => return None,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
@@ -926,6 +928,11 @@ fn mock_primitive_signature(
                 .unwrap_or(DEFAULT_SIZE);
             mock_webauthn_signature(size.min(max_webauthn_data_len))
         }
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            public_key: B256::repeat_byte(0xff),
+            signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
+        }),
     }
 }
 
