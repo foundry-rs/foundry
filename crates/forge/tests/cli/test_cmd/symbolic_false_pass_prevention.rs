@@ -218,6 +218,12 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
                 result["symbolic"]["replay"]["status"], "confirmed",
                 "{signature} optimized={optimized}: {result}"
             );
+            // A witness that reverts before the property, such as a division by zero, must not
+            // count as a counterexample to it.
+            assert_eq!(
+                result["reason"], "panic: assertion failed (0x01)",
+                "{signature} optimized={optimized}: {result}"
+            );
         }
     }
 }
