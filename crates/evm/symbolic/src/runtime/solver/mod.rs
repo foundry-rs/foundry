@@ -4,7 +4,10 @@ use super::*;
 use std::{
     io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin, Output},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::{
+        OnceLock,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     thread::JoinHandle,
 };
 use wait_timeout::ChildExt;
@@ -23,7 +26,7 @@ use reasoning::{
     CheckedXorResult, checked_xor_result, product_monotonic_unsat_normalized,
     remove_implied_monotonic_constraints,
 };
-use smt::write_smt_assertions;
+use smt::{has_nonlinear_arithmetic, write_int_query, write_smt_assertions};
 
 pub(crate) use fallback::{
     fallback_bounded_model, fallback_single_var_model, hard_arith_fallback_model,
@@ -99,6 +102,9 @@ pub(crate) struct SolverCommand {
     args: Vec<String>,
     display: String,
     smt_timeout: bool,
+    /// Whether this command receives the integer (`QF_NIA`) encoding of queries with nonlinear
+    /// arithmetic instead of their bit-vector query.
+    int_encoding: bool,
 }
 
 impl SolverCommand {
@@ -113,7 +119,7 @@ impl SolverCommand {
             .chain(args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(Self { program, args, display, smt_timeout })
+        Ok(Self { program, args, display, smt_timeout, int_encoding: false })
     }
 }
 
@@ -142,11 +148,21 @@ pub(crate) struct SmtLibSubprocessSolver {
     smt_build_time: Duration,
     smt_max_query_time: Duration,
     z3_session: Option<Z3Session>,
+    /// Whether queries with nonlinear arithmetic also race the integer encoding, from
+    /// `integer_encoding = "auto"` without a configured portfolio or command.
+    race_int_encoding: bool,
+    int_encoding_races: usize,
+    int_encoding_unsat: usize,
 }
 
 impl SmtLibSubprocessSolver {
     /// Constructs a subprocess solver from Foundry symbolic config.
     pub(crate) fn from_config(config: &SymbolicConfig) -> Self {
+        // A configured portfolio keeps its own policy of trusting `unsat` only once every solver
+        // finished, so the race only joins the single configured solver.
+        let race_int_encoding = config.integer_encoding == SymbolicIntegerEncoding::Auto
+            && config.solver_command.as_deref().is_none_or(str::is_empty)
+            && config.solver_portfolio.is_empty();
         Self {
             commands: solver_commands_for_config(config),
             timeout: config.timeout,
@@ -171,6 +187,9 @@ impl SmtLibSubprocessSolver {
             smt_build_time: Duration::ZERO,
             smt_max_query_time: Duration::ZERO,
             z3_session: None,
+            race_int_encoding,
+            int_encoding_races: 0,
+            int_encoding_unsat: 0,
         }
     }
 
@@ -194,6 +213,8 @@ impl SmtLibSubprocessSolver {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
+            int_encoding_races: self.int_encoding_races,
+            int_encoding_unsat: self.int_encoding_unsat,
         }
     }
 
@@ -700,7 +721,7 @@ impl SmtLibSubprocessSolver {
 
         let configured_commands = self.commands()?.to_vec();
         let ordered_commands = self.portfolio_scheduler.ordered_commands(&configured_commands);
-        let commands =
+        let mut commands =
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
         let mut smt = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
@@ -710,7 +731,7 @@ impl SmtLibSubprocessSolver {
         {
             let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
         }
-        for var in vars {
+        for &var in &vars {
             let name = cx.symbol_name(var);
             let _ = writeln!(smt, "(declare-fun {name} () (_ BitVec 256))");
         }
@@ -719,6 +740,23 @@ impl SmtLibSubprocessSolver {
         if model {
             smt.push_str("(get-model)\n");
         }
+        let int_smt = if self.race_int_encoding
+            && has_nonlinear_arithmetic(smt_constraints)
+            && let Some(racer) = int_racer()
+        {
+            self.int_query(cx, racer.smt_timeout, &vars, smt_constraints, model)
+                .map(|int_smt| (racer, int_smt))
+        } else {
+            None
+        };
+        // Race z3 on the integer query first and the configured solver on the bit-vector query
+        // next.
+        let raced = int_smt.is_some();
+        if let Some((racer, _)) = &int_smt {
+            commands.insert(0, (*racer).clone());
+            self.int_encoding_races += 1;
+        }
+        let int_smt = int_smt.map(|(_, int_smt)| int_smt);
         let smt_bytes = smt.len().try_into().unwrap_or(u64::MAX);
         self.smt_input_bytes = self.smt_input_bytes.saturating_add(smt_bytes);
         self.smt_max_query_bytes = self.smt_max_query_bytes.max(smt_bytes);
@@ -726,7 +764,20 @@ impl SmtLibSubprocessSolver {
         if self.dump_smt {
             let query = self.queries;
             let _ = writeln!(std::io::stderr(), "--- symbolic SMT query {query} ---\n{smt}");
+            if let Some(int_smt) = &int_smt {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "--- symbolic integer SMT query {query} ---\n{int_smt}"
+                );
+            }
         }
+        let texts = commands
+            .iter()
+            .map(|command| match &int_smt {
+                Some(int_smt) if command.int_encoding => int_smt.as_str(),
+                _ => smt.as_str(),
+            })
+            .collect::<Vec<_>>();
 
         let started = Instant::now();
         let result = if let [command] = commands.as_slice()
@@ -734,21 +785,32 @@ impl SmtLibSubprocessSolver {
             && command.program == "z3"
             && command.args == ["-in", "-smt2"]
         {
-            let output = self.query_z3(command, &smt).into_result();
+            let output = self.query_z3(command, texts[0]).into_result();
             SolverCommandRun { output, summaries: Vec::new() }
         } else {
             run_solver_commands(
                 cx,
                 &commands,
-                &smt,
+                &texts,
                 self.timeout,
                 model.then_some(model_constraints),
+                raced,
             )
         };
         let query_time = started.elapsed();
         self.solver_time += query_time;
         self.smt_max_query_time = self.smt_max_query_time.max(query_time);
-        self.portfolio_scheduler.record(&ordered_commands, &result.summaries);
+        if raced {
+            if result.summaries.iter().any(|summary| {
+                summary.winner
+                    && summary.index == Some(0)
+                    && summary.outcome == SolverOutcome::Unsat
+            }) {
+                self.int_encoding_unsat += 1;
+            }
+        } else {
+            self.portfolio_scheduler.record(&ordered_commands, &result.summaries);
+        }
         if self.dump_smt && !result.summaries.is_empty() {
             let _ = write!(
                 std::io::stderr(),
@@ -757,6 +819,32 @@ impl SmtLibSubprocessSolver {
             );
         }
         result.output
+    }
+
+    /// Returns the integer encoding of a query for the commands that take it, or `None` when an
+    /// operator cannot be encoded.
+    fn int_query(
+        &self,
+        cx: &SymCx,
+        smt_timeout: bool,
+        vars: &SymbolicVars,
+        smt_constraints: &[SymBoolExpr],
+        model: bool,
+    ) -> Option<String> {
+        let mut smt = String::with_capacity(512 + smt_constraints.len().saturating_mul(256));
+        smt.push_str("(set-logic QF_NIA)\n");
+        if smt_timeout && let Some(timeout) = self.timeout.filter(|timeout| *timeout > 0) {
+            let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
+        }
+        if let Err(reason) = write_int_query(cx, &mut smt, vars, smt_constraints) {
+            trace!(reason, "integer encoding unsupported");
+            return None;
+        }
+        smt.push_str("(check-sat)\n");
+        if model {
+            smt.push_str("(get-model)\n");
+        }
+        Some(smt)
     }
 
     fn query_z3(&mut self, command: &SolverCommand, smt: &str) -> SolverProcessOutcome {
@@ -1099,6 +1187,35 @@ pub(crate) fn named_solver_command(solver: &str) -> Result<SolverCommand, Solver
     SolverCommand::new(parts, smt_timeout)
 }
 
+/// Returns z3 on the integer encoding for `integer_encoding = "auto"`, or `None` when z3 is not
+/// installed.
+///
+/// The first query that needs it checks z3 once per process.
+fn int_racer() -> Option<&'static SolverCommand> {
+    static RACER: OnceLock<Option<SolverCommand>> = OnceLock::new();
+    RACER
+        .get_or_init(|| {
+            let mut command = named_solver_command("z3").expect("known solver name");
+            command.int_encoding = true;
+            command.display = "z3-int".to_string();
+            let mut child = SolverChild::new(
+                Command::new(&command.program)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?,
+            );
+            matches!(
+                child.child_mut().wait_timeout(Duration::from_secs(5)),
+                Ok(Some(status)) if status.success()
+            )
+            .then_some(command)
+        })
+        .as_ref()
+}
+
 /// Returns the command for one configured portfolio entry.
 pub(crate) fn solver_command_for_portfolio_entry(
     entry: &str,
@@ -1217,13 +1334,19 @@ impl SolverRunSummary {
     }
 }
 
-/// Runs one or more solver commands and returns the first decisive SMT-LIB response.
+/// Runs one or more solver commands, each on its query in `texts`, and returns the first decisive
+/// SMT-LIB response.
+///
+/// A `sat` wins at once, after validating its model when `model_constraints` is set. An `unsat`
+/// wins at once with `first_unsat`, as in the integer encoding race, and otherwise only after
+/// every solver finished without a winning `sat`.
 fn run_solver_commands(
     cx: &SymCx,
     commands: &[SolverCommand],
-    smt: &str,
+    texts: &[&str],
     timeout: Option<u32>,
     model_constraints: Option<&[SymBoolExpr]>,
+    first_unsat: bool,
 ) -> SolverCommandRun {
     if commands.is_empty() {
         return SolverCommandRun {
@@ -1232,8 +1355,8 @@ fn run_solver_commands(
         };
     }
     if commands.len() == 1 {
-        let output =
-            run_solver_process(&commands[0], smt, timeout, &AtomicBool::new(false)).into_result();
+        let output = run_solver_process(&commands[0], texts[0], timeout, &AtomicBool::new(false))
+            .into_result();
         return SolverCommandRun { output, summaries: Vec::new() };
     }
 
@@ -1260,6 +1383,7 @@ fn run_solver_commands(
                     .is_some_and(|solver| solver.launch_after <= now || (running == 0 && !launched))
                 {
                     let solver = pending.pop_front().expect("pending solver exists");
+                    let smt = texts[solver.index];
                     let tx = tx.clone();
                     let cancel = Arc::clone(&cancel);
                     let started_after = started_at.elapsed();
@@ -1347,11 +1471,20 @@ fn run_solver_commands(
                 SolverProcessOutcome::Output(output)
                     if output.lines().next().unwrap_or_default().trim() == "unsat" =>
                 {
-                    summaries.push(
-                        SolverRunSummary::new(display, elapsed, SolverOutcome::Unsat)
-                            .with_schedule(index, scheduled_after, Some(started_after)),
-                    );
-                    saw_unsat = true;
+                    let summary = SolverRunSummary::new(display, elapsed, SolverOutcome::Unsat)
+                        .with_schedule(index, scheduled_after, Some(started_after));
+                    // After an invalid model the solvers disagree, and the query fails below.
+                    if first_unsat && !saw_invalid_sat_model {
+                        summaries.push(summary.winner());
+                        decisive = Some(output);
+                        cancel.store(true, Ordering::SeqCst);
+                        while let Some(solver) = pending.pop_front() {
+                            summaries.push(summary_for_unstarted_solver(solver));
+                        }
+                    } else {
+                        summaries.push(summary);
+                        saw_unsat = true;
+                    }
                 }
                 SolverProcessOutcome::Output(output)
                     if output.lines().next().unwrap_or_default().trim() == "unknown" =>
@@ -1879,11 +2012,17 @@ impl<'a> ModelSexp<'a> {
         insert_value: &mut impl FnMut(&str, U256),
     ) -> Result<(), SymbolicError> {
         let Self::List(items) = self else { return Ok(()) };
-        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), _sort, term] =
+        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term] =
             items.as_slice()
             && args.is_empty()
         {
-            if let Some(value) = term.value(&mut HashMap::default())? {
+            // The integer encoding bounds every word to `[0, 2^256)`, so word values are
+            // nonnegative decimals; other integers belong to helper definitions.
+            if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
+                if let Ok(value) = U256::from_str_radix(value, 10) {
+                    insert_value(name, value);
+                }
+            } else if let Some(value) = term.value(&mut HashMap::default())? {
                 insert_value(name, value);
             }
             return Ok(());
