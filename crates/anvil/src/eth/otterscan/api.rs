@@ -17,7 +17,7 @@ use alloy_rpc_types::{
             OtsBlockTransactions, OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry,
             TransactionsWithReceipts,
         },
-        parity::{Action, CreateAction, CreateOutput, TraceOutput},
+        parity::{Action, CallType, CreateAction, CreateOutput, CreationMethod, TraceOutput},
     },
 };
 use evm2_inspectors::tracing::{TracingInspector, types::CallKind};
@@ -72,13 +72,69 @@ impl EthApi<FoundryNetwork> {
     /// Follows format specified in the [`ots_traceTransaction`](https://docs.otterscan.io/api-docs/ots-api#ots_tracetransaction) spec.
     pub async fn ots_trace_transaction(&self, hash: B256) -> Result<Vec<TraceEntry>> {
         node_info!("ots_traceTransaction");
+        if let Some(entries) =
+            self.backend.trace_mined_transaction(hash, |_, tracer| ots_trace_entries(tracer))?
+        {
+            return Ok(entries);
+        }
+
+        // Transactions before the fork only have the fork's parity traces.
         let traces = self
             .backend
             .trace_transaction(hash)
             .await?
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|trace| TraceEntry::from_transaction_trace(&trace.trace))
+            .filter_map(|trace| {
+                let trace = trace.trace;
+                let depth = trace.trace_address.len() as u32;
+                let output = trace.result.as_ref().map(|out| out.output().clone());
+                let entry = match trace.action {
+                    Action::Call(call) => TraceEntry {
+                        r#type: call.call_type.to_string(),
+                        depth,
+                        from: call.from,
+                        to: call.to,
+                        value: (!matches!(
+                            call.call_type,
+                            CallType::StaticCall | CallType::DelegateCall
+                        ))
+                        .then_some(call.value),
+                        input: call.input,
+                        output: output.unwrap_or_default(),
+                    },
+                    Action::Create(create) => TraceEntry {
+                        r#type: if create.creation_method == CreationMethod::Create2 {
+                            "CREATE2"
+                        } else {
+                            "CREATE"
+                        }
+                        .to_string(),
+                        depth,
+                        from: create.from,
+                        // Parity results of failed creates carry no address.
+                        to: trace
+                            .result
+                            .as_ref()
+                            .and_then(TraceOutput::created_contract)
+                            .unwrap_or_default(),
+                        value: Some(create.value),
+                        input: create.init,
+                        output: output.unwrap_or_default(),
+                    },
+                    Action::Selfdestruct(selfdestruct) => TraceEntry {
+                        r#type: "SELFDESTRUCT".to_string(),
+                        depth,
+                        from: selfdestruct.address,
+                        to: selfdestruct.refund_address,
+                        value: Some(selfdestruct.balance),
+                        input: Bytes::new(),
+                        output: Bytes::new(),
+                    },
+                    Action::Reward(_) => return None,
+                };
+                Some(entry)
+            })
             .collect();
         Ok(traces)
     }
@@ -501,4 +557,50 @@ fn ots_internal_operations(tracer: TracingInspector) -> Vec<InternalOperation> {
             Some(InternalOperation { r#type, from, to, value })
         })
         .collect()
+}
+
+/// Returns the `ots_traceTransaction` entries of a traced transaction.
+///
+/// Like parity traces, these omit nested zero-value precompile calls. A selfdestruct is a child of
+/// the call that ran it, after that call's own children.
+fn ots_trace_entries(tracer: TracingInspector) -> Vec<TraceEntry> {
+    let nodes = tracer.into_traces().into_nodes();
+    let mut entries = Vec::with_capacity(nodes.len());
+    let mut selfdestructs = Vec::<TraceEntry>::new();
+    for node in nodes {
+        // The precompiles the inspector marks run no calls, so this leaves out no other frames.
+        if node.parent.is_some() && node.is_precompile() && node.trace.value.is_zero() {
+            continue;
+        }
+        let trace = node.trace;
+        let depth = trace.depth as u32;
+        // The nodes are in call order, so a pending selfdestruct deeper than this call belongs to
+        // a call that has returned.
+        while let Some(entry) = selfdestructs.pop_if(|entry| entry.depth > depth) {
+            entries.push(entry);
+        }
+        if let Some(to) = trace.selfdestruct_refund_target() {
+            selfdestructs.push(TraceEntry {
+                r#type: "SELFDESTRUCT".to_string(),
+                depth: depth + 1,
+                from: trace.selfdestruct_address().unwrap_or(trace.address),
+                to,
+                value: trace.selfdestruct_transferred_value(),
+                input: Bytes::new(),
+                output: Bytes::new(),
+            });
+        }
+        entries.push(TraceEntry {
+            r#type: trace.kind.to_string(),
+            depth,
+            from: trace.caller,
+            to: trace.address,
+            value: (!matches!(trace.kind, CallKind::StaticCall | CallKind::DelegateCall))
+                .then_some(trace.value),
+            input: trace.data,
+            output: trace.output,
+        });
+    }
+    entries.extend(selfdestructs.into_iter().rev());
+    entries
 }

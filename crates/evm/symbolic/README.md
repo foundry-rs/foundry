@@ -341,7 +341,7 @@ the meaning of `PASS`.
 
 The 512-bit `mulDiv` of Uniswap `FullMath`, OpenZeppelin `Math`, and solady
 `FixedPointMathLib` divides through a Newton inverse that SMT solvers cannot
-decide. Before querying the solver, the normalizer recognizes two exact shapes:
+decide. Before querying the solver, the normalizer recognizes three exact shapes:
 
 - the high word `mulmod(a, b, not(0)) - a * b - lt(mulmod(..), a * b)`, in both
   the v4/OpenZeppelin and solady arrangements, becomes the high word of the
@@ -351,9 +351,13 @@ decide. Before querying the solver, the normalizer recognizes two exact shapes:
   `floor(a * b / d)` computed over 512 bits and truncated to a word, once the
   library's `d > high(a * b)` check or the range of `d` shows `d != 0`. For a
   constant `d` other than a power of two, the same value is recognized in the
-  form the Newton steps fold to.
+  form the Newton steps fold to;
+- the shift quotient `(high(a * b) << (256 - n)) | ((a * b) >> n)`, the form
+  the steps fold to for `d = 2**n`, becomes `floor(a * b / 2**n)` for a
+  constant `n` below 256.
 
-Recognition is structural: every operand must bind the same `a`, `b`, and `d`,
+Recognition is structural: every operand must bind the same `a`, `b`, and `d`
+or `n`, where a product by a constant power of two may be written as a shift,
 and any other shape, such as fewer Newton steps, is left unchanged. For any
 nonzero `d` the algorithm computes `floor(a * b / d)` modulo `2**256`, and the
 library's check states that the quotient fits a word.
