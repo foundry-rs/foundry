@@ -48,6 +48,8 @@ const DESERIALIZERS: &[(&str, Option<&str>)] = &[
     ("deserialize_fuzz_runs", None),
     ("deserialize_lcov_version", None),
     ("deserialize_stringified_percent", Some("integer or numeric string")),
+    ("deserialize_u256", None),
+    ("deserialize_u256_opt", None),
     ("deserialize_u64_or_max", Some("integer, numeric string, or \"max\"")),
     ("deserialize_u64_to_u256", Some("integer or string")),
     ("deserialize_usize_or_max", Some("integer, numeric string, or \"max\"")),

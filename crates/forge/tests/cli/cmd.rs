@@ -5414,3 +5414,34 @@ Initializing [..]...
 
     assert!(prj.root().join("foundry.toml").exists());
 }
+
+// A closed stdout, as in `forge tree | head -1`, is reported like any other write error
+// instead of a panic.
+// <https://github.com/foundry-rs/foundry/issues/18919>
+#[cfg(unix)]
+#[forgetest]
+fn closed_stdout_is_an_error_not_a_panic(prj: _, cmd: _) {
+    let _ = cmd;
+    prj.add_source("A", "contract A {}");
+
+    for args in [&["tree"][..], &["completions", "zsh"]] {
+        // A pipe whose read end is already closed: the first write to stdout fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+            .args(args)
+            .current_dir(prj.root())
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "forge {args:?}: {stderr}");
+        assert!(stderr.contains("Broken pipe"), "forge {args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "forge {args:?}: {stderr}");
+    }
+}

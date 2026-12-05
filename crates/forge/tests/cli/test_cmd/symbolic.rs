@@ -14605,6 +14605,9 @@ library FixedPointMathLib {
 // different amounts.
 // Constant denominators, odd, even, a power of two or a factor, prove too, and without the guard
 // their quotient still wraps.
+// A quotient of a product that does not wrap, by its factors' ranges, solc's checked
+// multiplication or `x <= MAX / y`, is its floor and orders as a quotient; a guard on another
+// product sharing one factor says nothing.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -14906,6 +14909,47 @@ contract FullPrecisionMulDivTest {
         );
     }
 
+    function proveSoladyUncheckedNarrowProductQuotient(uint128 x, uint128 y, uint256 d) external pure {
+        if (d == 0) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == uint256(x) * y / d);
+    }
+
+    function proveSoladyUncheckedNarrowProductAntitone(uint128 x1, uint128 x2, uint128 y, uint256 d)
+        external
+        pure
+    {
+        if (x1 > x2 || d == 0) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x1, y, d) >= FixedPointMathLib.fullMulDivUnchecked(x2, y, d));
+    }
+
+    function proveSoladyUncheckedCheckedProductQuotient(uint256 x, uint256 y, uint256 d) external pure {
+        if (d == 0) return;
+        uint256 p = x * y;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == p / d);
+    }
+
+    function proveSoladyUncheckedDivisionGuardedProductQuotient(uint256 x, uint256 y, uint256 d) external pure {
+        if (d == 0 || y == 0) return;
+        if (x > type(uint256).max / y) return;
+        uint256 p;
+        unchecked {
+            p = x * y;
+        }
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == p / d);
+    }
+
+    function proveOtherGuardedProductMonotone(
+        uint256 x1,
+        uint256 x2,
+        uint256 y,
+        uint256 z,
+        uint256 d
+    ) external pure {
+        if (x1 > x2 || d == 0) return;
+        if (y != 0 && x2 > type(uint256).max / y) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x1, z, d) <= FixedPointMathLib.fullMulDivUnchecked(x2, z, d));
+    }
+
     function proveSoladyUncheckedPow2Floor(uint256 x, uint256 y) external pure {
         if (high(x, y) >= 2 ** 96) return;
         assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
@@ -15103,6 +15147,9 @@ contract FullPrecisionMulDivTest {
             ("proveOzConstantIdentityFloor", "uint256"),
             ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
             ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedNarrowProductQuotient", "uint128,uint128,uint256"),
+            ("proveSoladyUncheckedCheckedProductQuotient", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedDivisionGuardedProductQuotient", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedPow2Floor", "uint256,uint256"),
             ("proveSoladyUncheckedPow2Monotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorMonotone", "uint256,uint256,uint256"),
@@ -15142,6 +15189,8 @@ contract FullPrecisionMulDivTest {
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedNarrowProductAntitone", "uint128,uint128,uint128,uint256"),
+            ("proveOtherGuardedProductMonotone", "uint256,uint256,uint256,uint256,uint256"),
             ("proveSoladyUncheckedPow2UnguardedMonotone", "uint256,uint256,uint256"),
             ("proveOtherShiftedFactorHighWord", "uint256,uint256"),
             ("proveOtherShiftedPowerHighWord", "uint256"),

@@ -3,7 +3,6 @@ use crate::{
     opts::{Forge, ForgeSubcommand},
 };
 use clap::{CommandFactory, Parser};
-use clap_complete::generate;
 use eyre::Result;
 use foundry_cli::utils;
 use foundry_common::{sh_warn, shell};
@@ -106,7 +105,7 @@ pub fn run_command(args: Forge) -> Result<()> {
         ForgeSubcommand::Remappings(cmd) => cmd.run(),
         ForgeSubcommand::Init(cmd) => global.block_on(cmd.run()),
         ForgeSubcommand::Completions { shell } => {
-            generate(shell, &mut Forge::command(), "forge", &mut std::io::stdout());
+            foundry_cli::clap::print_completions(shell, &mut Forge::command(), "forge")?;
             Ok(())
         }
         ForgeSubcommand::Clean { root } => {

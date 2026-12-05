@@ -121,8 +121,9 @@ pub mod trace_address {
     }
 }
 
-/// Deserializes `eth_getProof` storage keys, which must be hex strings.
+/// Deserializes `eth_getProof` and `eth_getStorageValues` storage keys, which must be hex strings.
 pub mod storage_keys {
+    use alloy_primitives::{Address, map::HashMap};
     use alloy_rpc_types::serde_helpers::JsonStorageKey;
     use serde::{Deserialize, Deserializer, de::IntoDeserializer};
 
@@ -133,6 +134,21 @@ pub mod storage_keys {
         Vec::<String>::deserialize(deserializer)?
             .into_iter()
             .map(|key| JsonStorageKey::deserialize(key.into_deserializer()))
+            .collect()
+    }
+
+    /// Deserializes the storage keys of every address with [`deserialize`].
+    pub fn deserialize_by_address<'de, D>(
+        deserializer: D,
+    ) -> Result<HashMap<Address, Vec<JsonStorageKey>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        HashMap::<Address, Vec<String>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(address, keys)| {
+                Ok((address, deserialize(IntoDeserializer::<D::Error>::into_deserializer(keys))?))
+            })
             .collect()
     }
 }
