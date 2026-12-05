@@ -96,6 +96,18 @@ impl SymExpr {
         let (Some(read), Some(write)) =
             (self.storage_mapping_key(cx), other.storage_mapping_key(cx))
         else {
+            // Nested slots such as struct members `keccak(..) + i` or fixed mapping roots compare
+            // as storage keys. Two bare hash bases, or a large constant that may be a folded entry
+            // with no recorded hash base, stay a word equality.
+            let is_base = |key: Option<(Self, Self)>| {
+                key.is_some_and(|(_, offset)| offset.as_const() == Some(U256::ZERO))
+            };
+            if !(is_base(self.storage_layout_key(cx)) && is_base(other.storage_layout_key(cx)))
+                && !is_unresolved_slot(cx, self, other)
+                && !is_unresolved_slot(cx, other, self)
+            {
+                return self.storage_key_eq(cx, other);
+            }
             return SymBoolExpr::eq(cx, self.clone(), other.clone());
         };
 
@@ -199,6 +211,13 @@ impl SymExpr {
             _ => None,
         }
     }
+
+    /// Returns the constant root slot of the mapping chain of a storage key and the chain's number
+    /// of mapping levels, such as `C` and one for `keccak(id . C) + 1`.
+    pub(crate) fn storage_mapping_root(&self, cx: &mut SymCx) -> Option<(U256, usize)> {
+        let words = storage_mapping_slot_words(cx, self);
+        Some((words.last()?.as_const()?, words.len()))
+    }
 }
 
 pub(crate) struct StorageMappingKey {
@@ -246,6 +265,37 @@ fn storage_mapping_key_eq(
     } else {
         SymBoolExpr::eq(cx, read.key.clone(), write.key.clone())
     }
+}
+
+/// Returns the slot word of every level of the mapping chain of `key`, outermost first.
+fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
+    let mut words = Vec::new();
+    let Some((mut current, _)) = key.storage_layout_key(cx) else { return words };
+    while let Some(bytes) = current.keccak_preimage(cx, 64) {
+        let slot = SymExpr::from_bytes(cx, bytes[32..64].iter().cloned());
+        words.push(slot.clone());
+        let Some((base, _)) = slot.storage_layout_key(cx) else { break };
+        current = base;
+    }
+    words
+}
+
+/// Returns whether `slot` is within `2^64` of the root of the mapping chain of `entry`, a range no
+/// entry of that chain reaches.
+fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
+    entry
+        .storage_mapping_root(cx)
+        .is_some_and(|(root, _)| slot.abs_diff(root) < U256::ONE << STORAGE_LAYOUT_OFFSET_BITS)
+}
+
+/// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
+/// with no recorded hash base, other than near the root of the chain of `entry`. Below `2^128`
+/// that needs a hash with 128 leading zero or one bits.
+fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
+    let Some(slot) = slot.as_const() else { return false };
+    slot >= U256::ONE << 128
+        && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
+        && !is_near_chain_root(cx, slot, entry)
 }
 
 /// Returns the condition under which a storage layout offset is too large to assume no aliasing.
@@ -595,6 +645,15 @@ impl SymExpr {
                 (_, SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend)) if *minuend == left => {
                     subtrahend.clone()
                 }
+                // `a - (a / d) * d => a % d`, the inverse of the rule below. Both sides are `a`
+                // under SMT `bvudiv` and `bvurem` for a zero `d`, and a bare division only appears
+                // once `d != 0` is known, so concrete evaluation never sees a zero divisor.
+                (_, SymExprKind::BinOp(SymBinOp::Mul, x, y))
+                    if let Some((dividend, divisor)) = rounded_product_operands(x, y)
+                        && *dividend == left =>
+                {
+                    Self::binop(cx, SymBinOp::URem, left, divisor.clone())
+                }
                 // `a - a % d => (a / d) * d`.
                 (_, SymExprKind::BinOp(SymBinOp::URem, dividend, divisor)) if *dividend == left => {
                     let quotient = Self::binop(cx, SymBinOp::UDiv, left, divisor.clone());
@@ -658,6 +717,8 @@ impl SymExpr {
                     // `const / const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 / a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a / 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a / 1 => a`.
@@ -688,6 +749,8 @@ impl SymExpr {
                     // `const % const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 % a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a % 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a % 1 => 0`.
@@ -1093,7 +1156,7 @@ impl SymExpr {
         Self::from_kind(cx, SymExprKind::BinOp(op, left, right))
     }
 
-    pub(in crate::runtime::expr) fn ordered_commutative_operands(
+    pub(in crate::runtime) fn ordered_commutative_operands(
         left: Self,
         right: Self,
     ) -> (Self, Self) {
@@ -1157,9 +1220,16 @@ impl SymExpr {
                 Self::zero(cx)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                if right.as_const() == Some(mask) {
-                    // `(a & mask) & mask => a & mask`.
-                    Self::and_const(cx, left.clone(), mask)
+                let inner = right.as_const();
+                if inner.is_some_and(|inner| (inner & mask).is_zero()) {
+                    // `(a & c1) & c2 => 0` for disjoint masks, as when reading one half of a
+                    // packed slot after writing the other.
+                    Self::zero(cx)
+                } else if inner.is_some_and(|inner| inner & mask == inner) {
+                    // `(a & c1) & c2 => a & c1` when `c2` keeps every bit of `c1`. Any other `c2`
+                    // keeps the nested form: folding it to `a & (c1 & c2)` would hide the
+                    // `a & c1` operand that `low_masked_source_any` matches in `v >= v & low_mask`.
+                    expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
                     Self::and_const(cx, left.clone(), mask)
@@ -1193,10 +1263,13 @@ impl SymExpr {
 
         if let SymExprKind::BinOp(SymBinOp::Shl, inner, left_shift) = expr.kind()
             && left_shift.as_const() == Some(U256::from(shift))
-            && inner.unsigned_bits() <= 256 - shift
         {
-            // `(a << n) >> n => a`.
-            return inner.clone();
+            if inner.unsigned_bits() <= 256 - shift {
+                // `(a << n) >> n => a`.
+                return inner.clone();
+            }
+            // `(a << n) >> n => a & low_mask(256 - n)`.
+            return Self::and_const(cx, inner.clone(), mask_bits(U256::MAX, 256 - shift));
         }
 
         if let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
@@ -1840,8 +1913,18 @@ impl SymExpr {
 
     pub(crate) fn extracted_byte(&self, cx: &mut SymCx, index: usize) -> Self {
         debug_assert!(index < 32);
-        let shift = Self::constant(cx, U256::from((31 - index) * 8));
-        let shifted = Self::binop(cx, SymBinOp::Shr, self.clone(), shift);
+        let bits = (31 - index) * 8;
+        let shift = Self::constant(cx, U256::from(bits));
+        let shifted = match self.kind() {
+            // `(a << n) >> n` stays a shift.
+            SymExprKind::BinOp(SymBinOp::Shl, inner, left_shift)
+                if left_shift.as_const() == Some(U256::from(bits))
+                    && inner.unsigned_bits() > 256 - bits =>
+            {
+                Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::Shr, self.clone(), shift))
+            }
+            _ => Self::binop(cx, SymBinOp::Shr, self.clone(), shift),
+        };
         let mask = Self::constant(cx, U256::from(0xff));
         Self::binop(cx, SymBinOp::And, shifted, mask)
     }

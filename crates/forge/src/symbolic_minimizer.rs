@@ -1414,6 +1414,7 @@ mod tests {
             target: Address::repeat_byte(0x11),
             calldata: Bytes::from(function.abi_encode_input(&args).unwrap()),
             value: Some(U256::ZERO),
+            gas_price: None,
             contract_name: Some("Target".to_string()),
             function_name: Some(function.name.clone()),
             signature: Some(function.signature()),

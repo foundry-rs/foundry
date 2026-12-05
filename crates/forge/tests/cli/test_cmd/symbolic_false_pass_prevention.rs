@@ -1,6 +1,7 @@
 use super::symbolic_helpers::assert_symbolic_witness;
 use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
+use serde_json::Value;
 
 #[forgetest_init]
 fn symbolic_false_pass_prevention(prj: _, cmd: _) {
@@ -173,4 +174,56 @@ Suite result: FAILED. 1 passed; 17 failed; 0 skipped; [ELAPSED]
     .stdout_lossy();
 
     assert!(!stdout.contains("symbolic KZG point-evaluation precompile"), "{stdout}");
+}
+
+// Every property in the corpus is false. Changes to simplification, normalization, witness search
+// and solving must keep finding a replayed counterexample for each of them, with and without the
+// optimizer.
+#[forgetest_init]
+fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_arithmetic_counterexample_canaries");
+    prj.add_test(
+        "SymbolicArithmeticCanaries.t.sol",
+        include_str!("../../fixtures/SymbolicArithmeticCanaries.t.sol"),
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--symbolic-timeout",
+                "30",
+                "--match-contract",
+                "SymbolicArithmeticCanaries",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let json: Value = serde_json::from_slice(&output).expect("forge test --json output");
+        let results = json["test/SymbolicArithmeticCanaries.t.sol:SymbolicArithmeticCanaries"]
+            ["test_results"]
+            .as_object()
+            .expect("canary results");
+        assert_eq!(results.len(), 54, "optimized={optimized}");
+        for (signature, result) in results {
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}: {result}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}: {result}"
+            );
+            // A witness that reverts before the property, such as a division by zero, must not
+            // count as a counterexample to it.
+            assert_eq!(
+                result["reason"], "panic: assertion failed (0x01)",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+    }
 }

@@ -120,3 +120,35 @@ pub mod trace_address {
         usize::from_str_radix(digits, 16).ok().map(Index::from)
     }
 }
+
+/// Deserializes `eth_getProof` storage keys, which must be hex strings.
+pub mod storage_keys {
+    use alloy_rpc_types::serde_helpers::JsonStorageKey;
+    use serde::{Deserialize, Deserializer, de::IntoDeserializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<JsonStorageKey>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .map(|key| JsonStorageKey::deserialize(key.into_deserializer()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lenient_block_number::{lenient_block_number, lenient_block_number_seq};
+    use alloy_rpc_types::BlockNumberOrTag;
+    use serde_json::json;
+
+    #[ephyra::test]
+    fn block_height_accepts_quantity_and_number(height: u64) {
+        let expected = BlockNumberOrTag::Number(height);
+        for value in [json!(height), json!(format!("0x{height:x}"))] {
+            assert_eq!(lenient_block_number(value.clone()).unwrap(), expected);
+            assert_eq!(lenient_block_number_seq(json!([value])).unwrap(), expected);
+        }
+    }
+}

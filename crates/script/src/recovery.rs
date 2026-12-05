@@ -1135,15 +1135,21 @@ where
         }
         TransactionMaybeSigned::Unsigned(_) => envelope.chain_id() == Some(chain),
     };
-    // The planned nonce is the sender's sequential nonce. A Tempo expiring nonce transaction
+    // The planned nonce is the sender's protocol nonce. A Tempo expiring nonce transaction
     // never reads nonce state and is signed with 0 or, from T12, with its complete-plan ordinal as
     // the TIP-1106 discriminator. Accept sequence-local indices from older recovery snapshots
-    // too.
+    // too. A 2D nonce lane transaction is signed with the lane nonce read when it is broadcast.
     let nonce = envelope.nonce();
     let nonce_matches = transaction.nonce() == Some(nonce)
-        || ((nonce == 0 || nonce == ordinal as u64 || nonce == index as u64)
-            && <N::TransactionRequest as From<N::TxEnvelope>>::from(envelope.clone()).nonce_key()
-                == Some(TEMPO_EXPIRING_NONCE_KEY));
+        || match <N::TransactionRequest as From<N::TxEnvelope>>::from(envelope.clone())
+            .nonce_key()
+            .unwrap_or_default()
+        {
+            TEMPO_EXPIRING_NONCE_KEY => {
+                nonce == 0 || nonce == ordinal as u64 || nonce == index as u64
+            }
+            key => !key.is_zero(),
+        };
     if transaction.from() != Some(signer)
         || !chain_matches
         || !nonce_matches

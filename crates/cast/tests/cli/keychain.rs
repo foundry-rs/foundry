@@ -44,7 +44,7 @@ fn path_usd() -> String {
     PATH_USD_ADDRESS.to_string()
 }
 
-fn signed_eip7702_authorization() -> String {
+pub(crate) fn signed_eip7702_authorization() -> String {
     let signer: PrivateKeySigner = accounts::PK2.parse().unwrap();
     let authorization = Authorization {
         chain_id: U256::from(31337),
@@ -408,6 +408,106 @@ async fn keychain_authorize_rejects_mismatched_from(cmd: _) {
 Error: AccountKeychain transaction must be signed by root account 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC; resolved signer is 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
 
 "#]]);
+}
+
+// `policy add-call` merges into the scope read from `--root-account`, so a signer for another root
+// must not install that scope on its own copy of the key.
+#[casttest]
+async fn keychain_policy_add_call_rejects_signer_for_other_root(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let root3_scopes = json!([{ "target": path_usd, "selectors": ["transfer(address,uint256)"] }]);
+    let root1_scopes = json!([{ "target": accounts::ADDR3 }]);
+
+    for (pk, scopes) in [(accounts::PK3, &root3_scopes), (accounts::PK1, &root1_scopes)] {
+        cmd.cast_fuse()
+            .args([
+                "keychain",
+                "authorize",
+                accounts::ADDR2,
+                "--scopes",
+                &scopes.to_string(),
+                "--private-key",
+                pk,
+                "--rpc-url",
+                &rpc,
+            ])
+            .assert_success();
+    }
+
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "policy",
+            "add-call",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR3,
+            "--target",
+            &path_usd,
+            "--selector",
+            "approve(address,uint256)",
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: AccountKeychain transaction must be signed by root account 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC; resolved signer is 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+
+"#]]);
+
+    // The root signer must still match a requested `--from`.
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "policy",
+            "add-call",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR3,
+            "--target",
+            &path_usd,
+            "--selector",
+            "approve(address,uint256)",
+            "--private-key",
+            accounts::PK3,
+            "--from",
+            accounts::ADDR1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: AccountKeychain transaction must be signed by root account 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266; resolved signer is 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
+
+"#]]);
+
+    let output = cmd
+        .cast_fuse()
+        .args([
+            "keychain",
+            "inspect",
+            accounts::ADDR2,
+            "--root-account",
+            accounts::ADDR1,
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let parsed: serde_json::Value = parse_json(output.trim()).unwrap();
+    let scopes = parsed["data"]["allowed_calls"]["scopes"].as_array().unwrap();
+    assert_eq!(scopes.len(), 1, "root 1 scopes changed: {output}");
+    assert_eq!(
+        scopes[0]["target"].as_str().map(str::to_lowercase),
+        Some(accounts::ADDR3.to_lowercase()),
+        "root 1 scopes changed: {output}"
+    );
 }
 
 #[casttest]
@@ -1001,6 +1101,10 @@ async fn send_with_accounts_store_and_remote_sponsor_sync_succeeds(cmd: _) {
             &rpc,
             "--sponsor-url",
             &sponsor_url,
+            // The relay pays with PathUSD. Estimating for it spares a second signing request,
+            // which this relay does not serve.
+            "--tempo.fee-token",
+            &path_usd,
             "--sync",
             "--json",
         ])
@@ -1352,6 +1456,32 @@ fn tempo_import_access_key_writes_accounts_store(prj: _, cmd: _) {
     assert_eq!(keys[0].chain_id(), 42431);
     assert!(keys[0].key_authorization().is_some());
     assert!(keys[0].is_locally_signable());
+}
+
+/// A malformed access key is rejected without echoing the secret value.
+#[casttest]
+fn tempo_import_access_key_rejects_malformed_key_without_echoing_it(prj: _, cmd: _) {
+    // PK2 with its last nibble replaced by a non-hex character.
+    let malformed = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.env("TEMPO_HOME", prj.root().join("tempo-home"));
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", malformed, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
+
+    // An unprefixed input that names an existing env var is not echoed either.
+    let named = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.cast_fuse().env(named, "1");
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", named, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
 }
 
 #[casttest]
@@ -3041,4 +3171,194 @@ test -n "${TEMPO_SESSION_ID:-}"
 
     assert!(stderr.contains("created for chain 31338"), "unexpected stderr:\n{stderr}");
     assert_accounts_store_key_retired(tempo_home.path(), "revoking");
+}
+
+/// Authorizes `ADDR2` for `ADDR1` on chain, stores it, then imports a newer key limited to PathUSD
+/// transfers with a pending authorization. Returns the newer key's address.
+fn store_unscoped_and_transfer_keys(cmd: &mut TestCommand, tempo_home: &Path, rpc: &str) -> String {
+    cmd.cast_fuse()
+        .args(["keychain", "authorize", accounts::ADDR2, "--private-key", accounts::PK1])
+        .args(["--rpc-url", rpc])
+        .assert_success();
+    write_accounts_store(tempo_home, 31337);
+    store_transfer_key(cmd, tempo_home, rpc)
+}
+
+/// Imports a key for `ADDR1` limited to PathUSD transfers with a pending authorization. Returns
+/// the key's address.
+fn store_transfer_key(cmd: &mut TestCommand, tempo_home: &Path, rpc: &str) -> String {
+    let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x34)).unwrap();
+    let key_address = key.address().to_string();
+    let scope = format!("{PATH_USD_ADDRESS}:transfer");
+    let authorization = cmd
+        .cast_fuse()
+        .args(["key-authorization", "sign", &key_address, "--chain-id", "31337"])
+        .args(["--scope", &scope, "--bind-account", accounts::ADDR1])
+        .args(["--private-key", accounts::PK1, "--rpc-url", rpc])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home);
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", &hex::encode_prefixed(key.to_bytes())])
+        .args(["--authorization", authorization.trim()])
+        .assert_success();
+    key_address
+}
+
+/// Returns the access key that signed the transaction in a `cast send --json` receipt.
+async fn signing_key(rpc: &str, receipt: &str) -> Address {
+    let receipt: serde_json::Value = parse_json(receipt.trim()).unwrap();
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {receipt}");
+    let hash = receipt["transactionHash"].as_str().unwrap().parse().unwrap();
+    let provider = alloy_provider::ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+    let raw = alloy_provider::Provider::get_raw_transaction_by_hash(&provider, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let TempoTxEnvelope::AA(sent) = TempoTxEnvelope::decode_2718_exact(&raw).unwrap() else {
+        panic!("expected a Tempo transaction");
+    };
+    sent.signature().as_keychain().unwrap().key_id(&sent.signature_hash()).unwrap()
+}
+
+/// A newer call-scoped key revoked on chain does not take a call from the older unscoped key.
+#[casttest]
+async fn send_prefers_unscoped_store_key_over_revoked_scoped_key(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let key = store_unscoped_and_transfer_keys(&mut cmd, tempo_home.path(), &rpc);
+    let scope = format!("{path_usd}:transfer");
+    for args in [&["authorize", &key, "--scope", &scope][..], &["revoke", &key]] {
+        cmd.cast_fuse()
+            .arg("keychain")
+            .args(args)
+            .args(["--private-key", accounts::PK1, "--rpc-url", &rpc])
+            .assert_success();
+    }
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let receipt = cmd
+        .args(["send", &path_usd, "transfer(address,uint256)", accounts::ADDR3, "1"])
+        .args(["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc])
+        .arg("--json")
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(signing_key(&rpc, &receipt).await.to_string(), accounts::ADDR2);
+}
+
+/// An unlocked send's sponsor hash preview commits to the transaction the unlocked send submits.
+#[casttest]
+async fn unlocked_sponsor_hash_matches_unlocked_send_with_scoped_store_key(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let tempo_home = tempfile::tempdir().unwrap();
+    store_unscoped_and_transfer_keys(&mut cmd, tempo_home.path(), &rpc);
+    let send = [
+        "send",
+        &path_usd,
+        "transfer(address,uint256)",
+        accounts::ADDR3,
+        "1",
+        "--from",
+        accounts::ADDR1,
+        "--unlocked",
+        "--tempo.sponsor",
+        accounts::ADDR3,
+        "--nonce",
+        "1",
+        "--gas-limit",
+        "1000000",
+        "--gas-price",
+        "100000000000",
+        "--priority-gas-price",
+        "1",
+        "--rpc-url",
+        &rpc,
+    ];
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let hash = cmd
+        .args(send)
+        .arg("--tempo.print-sponsor-hash")
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let signature = cmd
+        .cast_fuse()
+        .args(["wallet", "sign", "--no-hash", hash.trim(), "--private-key", accounts::PK3])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let receipt = cmd
+        .args(send)
+        .args(["--tempo.sponsor-sig", signature.trim(), "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let receipt: serde_json::Value = parse_json(receipt.trim()).unwrap();
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {receipt}");
+    assert_eq!(
+        receipt["feePayer"].as_str().map(str::to_lowercase),
+        Some(accounts::ADDR3.to_lowercase()),
+        "unexpected receipt: {receipt}"
+    );
+}
+
+/// A batch selects an account's only access key from its calls when that key is call-scoped.
+#[casttest]
+async fn batch_commands_select_scoped_store_key_by_calls(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let key = store_transfer_key(&mut cmd, tempo_home.path(), &rpc);
+    let transfer = batch_send_transfer_call(&path_usd);
+    let sender = ["--from", accounts::ADDR1, "--tempo.fee-token", &path_usd, "--rpc-url", &rpc];
+    let unsignable = format!(
+        "Tempo Accounts has no locally signable access key for account {} on chain 31337\n",
+        accounts::ADDR1
+    );
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["batch-mktx", "--call", &transfer]).args(sender).assert_success();
+
+    // The node signs an `--ethsign` transaction, so it cannot use a key selected by its calls.
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["batch-mktx", "--call", &transfer, "--ethsign"])
+        .args(sender)
+        .assert_failure()
+        .stderr_eq(format!("Error: {unsignable}"));
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let receipt = cmd
+        .args(["batch-send", "--call", &transfer])
+        .args(sender)
+        .arg("--json")
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(signing_key(&rpc, &receipt).await.to_string(), key);
+
+    let approve = format!("{path_usd}::approve(address,uint256):{},1", accounts::ADDR3);
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["batch-send", "--call", &transfer, "--call", &approve])
+        .args(sender)
+        .assert_failure()
+        .stderr_eq(format!(
+            "Building batch transaction with 2 call(s)...\nError: local usage error: {unsignable}"
+        ));
 }
