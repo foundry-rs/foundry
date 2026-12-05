@@ -39,8 +39,14 @@ pub async fn handle_get_blobs<N: Network>(
     Path(block_id): Path<String>,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
-    // Parse block_id from path parameter
-    let Ok(block_id) = BlockId::from_str(&block_id) else {
+    // Parse block_id from path parameter. The Beacon API names the latest and earliest blocks
+    // `head` and `genesis`.
+    let parsed = match block_id.as_str() {
+        "head" => Ok(BlockId::latest()),
+        "genesis" => Ok(BlockId::earliest()),
+        id => BlockId::from_str(id),
+    };
+    let Ok(block_id) = parsed else {
         return BeaconError::invalid_block_id(block_id).into_response();
     };
 

@@ -391,3 +391,35 @@ async fn test_beacon_api_get_blobs_by_slot() {
     assert!(get_blobs("2").await.as_deref() == Some(&blobs[..2]));
     assert!(get_blobs("3").await.as_deref() == Some(&blobs[2..]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_beacon_api_get_blobs_by_beacon_block_id() {
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
+    let (_api, handle) = spawn(node_config).await;
+
+    let from = handle.dev_wallets().next().unwrap().address();
+    let provider = http_provider(&handle.http_endpoint());
+    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let sidecar = SidecarBuilder::<SimpleCoder>::from_slice(b"head blob")
+        .build::<BlobTransactionSidecar>()
+        .unwrap();
+    let blob = sidecar.blobs[0];
+    let tx = TransactionRequest::default()
+        .with_from(from)
+        .with_to(from)
+        .with_max_fee_per_blob_gas(gas_price + 1)
+        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
+        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
+        .with_blob_sidecar_4844(sidecar);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+
+    let client = reqwest::Client::new();
+    for (block_id, expected) in [("head", vec![blob]), ("genesis", vec![])] {
+        let url = format!("{}/eth/v1/beacon/blobs/{block_id}", handle.http_endpoint());
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{block_id}");
+        let blobs = response.json::<GetBlobsResponse>().await.unwrap().data;
+        assert!(blobs == expected, "{block_id}");
+    }
+}
