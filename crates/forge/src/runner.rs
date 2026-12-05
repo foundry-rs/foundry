@@ -2049,14 +2049,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     let _ = sh_warn!(
                         "Replayed handler-side assertion bug from {path:?}. \nRun `forge clean` or remove file to ignore."
                     );
-                    if let Some((target, selector, fingerprint)) = expected_site {
+                    if let Some((target, selector, _)) = expected_site {
                         let canonical_handler = target == outcome.handler_target;
                         let legacy_handler = target == outcome.reverter;
                         let different_handler =
                             (!canonical_handler && !legacy_handler) || selector != outcome.selector;
-                        let verified_fingerprint_mismatch = fingerprint_provenance.is_some()
-                            && fingerprint != outcome.anchor_fingerprint;
-                        if different_handler || verified_fingerprint_mismatch {
+                        // The same handler still asserts, so keep the failure even if its edge
+                        // fingerprint changed, as it does when the handler is recompiled with
+                        // other metadata. It is persisted again with the new fingerprint.
+                        if different_handler {
                             if !keep_stale {
                                 let _ = std::fs::remove_file(&path);
                             }

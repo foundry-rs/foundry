@@ -247,7 +247,14 @@ impl BuildArgs {
 
             // NOTE(rusowsky): Once solar can drop unsupported versions, rather than creating a new
             // compiler, we should reuse the parser from the project output.
-            let opts = CompileOpts::default();
+            let mut opts = CompileOpts::default();
+            // A worker lints whole files. Workers beyond the number of linted files only spawn,
+            // wake up and spin, which costs more than the lint itself on a cached build. Do not
+            // cap the pool at one thread: solar runs such a pool on the current thread, so the
+            // analysis of all imported sources would run serially.
+            if input_files.len() > 1 {
+                opts.threads = opts.threads().get().min(input_files.len()).into();
+            }
             let mut compiler =
                 Compiler::new(Session::builder().opts(opts).with_stderr_emitter().build());
 

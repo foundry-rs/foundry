@@ -5,6 +5,7 @@ use crate::{
         EthApi, backend::db::SerializableState, miner::INSTANT_COALESCE_WINDOW,
         pool::transactions::TransactionOrder,
     },
+    logging::TRACE_PRINT_MIN_VERBOSITY,
 };
 use alloy_genesis::Genesis;
 use alloy_network::Network;
@@ -368,11 +369,14 @@ impl NodeArgs {
             .with_server_config(self.server_config)
             .with_host(self.host)
             .set_silent(shell::is_quiet())
+            .with_verbosity(shell::verbosity())
             .set_config_out(self.config_out)
             .with_transaction_order(self.order)
             .with_genesis(self.init)
             .with_print_logs(!self.evm.disable_console_log)
-            .with_print_traces(self.evm.print_traces)
+            .with_print_traces(
+                self.evm.print_traces || shell::verbosity() >= TRACE_PRINT_MIN_VERBOSITY,
+            )
             .with_auto_impersonate(self.evm.auto_impersonate)
             .with_ipc(self.ipc)
             .with_code_size_limit(self.evm.code_size_limit)
@@ -753,6 +757,8 @@ pub struct AnvilEvmArgs {
     pub disable_console_log: bool,
 
     /// Enable printing of traces for executed transactions and `eth_call` to stdout.
+    ///
+    /// Also enabled by `-vv` or higher.
     #[arg(long, visible_alias = "enable-trace-printing")]
     pub print_traces: bool,
 

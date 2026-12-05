@@ -74,17 +74,11 @@ impl TxGenerator {
         let planned = Rc::new(RefCell::new(PlannedCalls::default()));
         // The sender and delay strategies do not depend on the selected call: build them once.
         let sender = select_sender(&state, senders, dictionary_weight);
-        // A zero delay is no delay, while a zero gas price is a price the call reads.
-        let delay = |max: Option<u32>| {
-            optional_bounded(&state, max.map(u64::from), dictionary_weight)
-                .prop_map(|delay| delay.filter(|delay| !delay.is_zero()))
-                .boxed()
-        };
-        let warp = delay(config.max_time_delay);
-        let roll = delay(config.max_block_delay);
-        let gas_price = optional_bounded(&state, config.max_gas_price, dictionary_weight)
-            .prop_map(|price| price.map(|price| price.to::<u64>()))
-            .boxed();
+        let warp =
+            optional_bounded(&state, config.max_time_delay.map(u64::from), dictionary_weight);
+        let roll =
+            optional_bounded(&state, config.max_block_delay.map(u64::from), dictionary_weight);
+        let gas_price = optional_bounded(&state, config.max_gas_price, dictionary_weight);
         let strategy = any::<prop::sample::Selector>()
             .prop_flat_map(move |selector| {
                 let call = {
@@ -111,11 +105,12 @@ impl TxGenerator {
                 };
                 (warp.clone(), roll.clone(), sender.clone(), gas_price.clone(), call)
             })
+            // A zero delay is no delay, while a zero gas price is a price the call reads.
             .prop_map(move |(warp, roll, sender, gas_price, call_details)| BasicTxDetails {
-                warp,
-                roll,
+                warp: warp.filter(|warp| !warp.is_zero()),
+                roll: roll.filter(|roll| !roll.is_zero()),
                 sender,
-                call_details: CallDetails { gas_price, ..call_details },
+                call_details: CallDetails { gas_price: gas_price.map(|p| p.to()), ..call_details },
             })
             .boxed();
         Self { strategy }

@@ -12,6 +12,7 @@ use foundry_common::{
     fs::{self, write_json_file},
 };
 use foundry_compilers::{
+    ArtifactId,
     artifacts::sourcemap::{Jump, SourceElement, SourceMap},
     multi::MultiCompilerLanguage,
 };
@@ -57,20 +58,20 @@ pub(crate) struct SoldbDebugger {
 }
 
 impl SoldbDebugger {
-    /// Converts `arenas`, whose node contracts are identified by `contract_names`.
+    /// Converts `arenas`, whose node contracts are identified by `contract_identities`.
     ///
     /// The steps are the ones `recordings` hold, one per arena, or the arenas' own steps when
     /// `recordings` is empty.
     pub(crate) fn new(
         mut arenas: Vec<CallTraceArena>,
         recordings: Vec<DebugRecording>,
-        contract_names: &[Vec<Option<String>>],
+        contract_identities: &[Vec<Option<ContractIdentity<'_>>>],
         sources: &ContractSources,
         known_contracts: &ContractsByArtifact,
         breakpoints: &Breakpoints,
     ) -> Result<Self> {
         let mut source_cache = SourceCache::default();
-        let contracts = executed_programs(&arenas, contract_names, sources, known_contracts)
+        let contracts = executed_programs(&arenas, contract_identities, sources, known_contracts)
             .iter()
             .filter_map(|program| contract_debug_info(program, &mut source_cache))
             .collect();
@@ -547,6 +548,25 @@ fn recorded_steps(recordings: &[DebugRecording]) -> Result<(StepTable, Vec<usize
     Ok((table, offsets))
 }
 
+/// The contract a frame runs.
+#[derive(Clone, Debug)]
+pub(crate) enum ContractIdentity<'a> {
+    /// A local artifact, which tells apart contracts that share a name.
+    Local(&'a ArtifactId),
+    /// A contract known only by name, such as one from Etherscan.
+    External(String),
+}
+
+impl ContractIdentity<'_> {
+    /// The name of the contract.
+    fn name(&self) -> &str {
+        match self {
+            Self::Local(id) => &id.name,
+            Self::External(name) => name,
+        }
+    }
+}
+
 /// A program the trace executes and the local artifact that describes it.
 struct ExecutedProgram<'a> {
     address: Address,
@@ -571,46 +591,56 @@ struct ExecutedProgram<'a> {
 }
 
 /// The programs `arenas` run that local artifacts describe, once per address and environment.
+///
+/// Frames that run one code at one address map to one program. If they run different artifacts,
+/// e.g. contracts sharing a runtime created at one address around a state revert, none is used.
 fn executed_programs<'a>(
     arenas: &'a [CallTraceArena],
-    contract_names: &'a [Vec<Option<String>>],
+    contract_identities: &'a [Vec<Option<ContractIdentity<'a>>>],
     sources: &'a ContractSources,
     known_contracts: &ContractsByArtifact,
 ) -> Vec<ExecutedProgram<'a>> {
-    let mut seen = HashSet::<(Address, bool, B256)>::default();
-    let mut programs = Vec::new();
-    for (node, name) in
-        arenas.iter().zip(contract_names).flat_map(|(arena, names)| arena.nodes().iter().zip(names))
+    let mut programs = Vec::<Option<ExecutedProgram<'a>>>::new();
+    let mut indices = HashMap::<(Address, bool, B256), usize>::new();
+    for (node, identity) in arenas
+        .iter()
+        .zip(contract_identities)
+        .flat_map(|(arena, identities)| arena.nodes().iter().zip(identities))
     {
         let trace = &node.trace;
         let init = trace.kind.is_any_create();
-        if let Some(name) = name
+        if let Some(identity) = identity
+            && let name = identity.name()
             && let Some(code) = &trace.bytecode
             && let code_hash = keccak256(code)
-            && seen.insert((trace.address, init, code_hash))
             && let Some(sources_for_name) = sources.get_sources(name)
-            && let Some((artifact, source)) = sources_for_name.into_iter().find(|(artifact, _)| {
-                if init {
-                    artifact.source_map.is_some()
-                } else {
-                    artifact.source_map_runtime.is_some()
-                }
-            })
+            && let Some((artifact, source)) = select_artifact(identity, sources_for_name, init)
             && let Some(build_sources) = sources.sources_by_id.get(&artifact.build_id)
         {
+            let key = (trace.address, init, code_hash);
+            if let Some(&index) = indices.get(&key) {
+                let program = &mut programs[index];
+                if program.as_ref().is_some_and(|program| !std::ptr::eq(program.artifact, artifact))
+                {
+                    *program = None;
+                }
+                continue;
+            }
             let (source_map, pc_ic_map) = if init {
                 (artifact.source_map.as_ref(), artifact.pc_ic_map.as_ref())
             } else {
                 (artifact.source_map_runtime.as_ref(), artifact.pc_ic_map_runtime.as_ref())
             };
             let Some(source_map) = source_map else { continue };
-            let storage_layout = known_contracts
-                .find_by_name_or_identifier(name)
-                .ok()
-                .flatten()
-                .and_then(|(_, contract)| contract.storage_layout.as_deref())
-                .and_then(|layout| serde_json::to_value(layout).ok());
-            programs.push(ExecutedProgram {
+            let storage_layout = match identity {
+                ContractIdentity::Local(id) => known_contracts
+                    .get(*id)
+                    .and_then(|contract| contract.storage_layout.as_deref())
+                    .and_then(|layout| serde_json::to_value(layout).ok()),
+                ContractIdentity::External(_) => None,
+            };
+            indices.insert(key, programs.len());
+            programs.push(Some(ExecutedProgram {
                 address: trace.address,
                 name,
                 code,
@@ -623,10 +653,28 @@ fn executed_programs<'a>(
                 pc_ic_map,
                 build_sources,
                 storage_layout,
-            });
+            }));
         }
     }
-    programs
+    programs.into_iter().flatten().collect()
+}
+
+/// Selects the artifact of `identity` among the `candidates` of its name, which must have a source
+/// map for the runtime or, if `init`, the creation code.
+fn select_artifact<'a>(
+    identity: &ContractIdentity<'_>,
+    candidates: impl Iterator<Item = (&'a ArtifactData, &'a SourceData)>,
+    init: bool,
+) -> Option<(&'a ArtifactData, &'a SourceData)> {
+    let mut candidates = candidates.filter(|(artifact, _)| {
+        if init { artifact.source_map.is_some() } else { artifact.source_map_runtime.is_some() }
+    });
+    let ContractIdentity::Local(id) = identity else { return candidates.next() };
+    // Known contracts keep the compiler's source path or strip the project root from it.
+    let path = id.source.as_path();
+    candidates.find(|(artifact, source)| {
+        artifact.build_id == id.build_id && (artifact.source == path || source.path == path)
+    })
 }
 
 /// Adapts the source map of `program` to its instructions, in the ETHDebug shape soldb reads.
@@ -725,7 +773,7 @@ pub(crate) fn write_bundle(
     dir: &Path,
     mut arenas: Vec<CallTraceArena>,
     recordings: Vec<DebugRecording>,
-    contract_names: &[Vec<Option<String>>],
+    contract_identities: &[Vec<Option<ContractIdentity<'_>>>],
     sources: &ContractSources,
     known_contracts: &ContractsByArtifact,
 ) -> Result<()> {
@@ -733,31 +781,37 @@ pub(crate) fn write_bundle(
     // One entry per deployed code, so code replaced at an address keeps its own source maps.
     let mut contracts = BTreeMap::<(Address, B256), CombinedJson>::new();
     let mut written_sources = HashSet::<PathBuf>::default();
-    for program in executed_programs(&arenas, contract_names, sources, known_contracts) {
+    // A contract's creation and runtime share an entry, which can't hold two artifacts.
+    let mut artifacts = HashMap::<(Address, B256), &ArtifactData>::new();
+    let mut conflicting = HashSet::<(Address, B256)>::default();
+    for program in executed_programs(&arenas, contract_identities, sources, known_contracts) {
         // soldb reads legacy source maps by instruction counter, which Vyper's are not.
         if !program.solc {
             continue;
         }
-        let contract =
-            contracts.entry((program.address, program.deployed_hash)).or_insert_with(|| {
-                let path = |id: &u32| {
-                    program.build_sources.get(id).map(|source| source.path.to_string_lossy())
-                };
-                let max_id = program.build_sources.keys().max().copied().unwrap_or_default();
-                CombinedJson {
-                    name: program.name.to_string(),
-                    key: format!(
-                        "{}:{}",
-                        path(&program.artifact.file_id).unwrap_or_default(),
-                        program.name
-                    ),
-                    // Ids without a build source stay unreadable placeholders.
-                    source_list: (0..=max_id)
-                        .map(|id| path(&id).map_or_else(|| format!("<missing-{id}>"), Into::into))
-                        .collect(),
-                    fields: Map::new(),
-                }
-            });
+        let key = (program.address, program.deployed_hash);
+        if !std::ptr::eq(*artifacts.entry(key).or_insert(program.artifact), program.artifact) {
+            conflicting.insert(key);
+        }
+        let contract = contracts.entry(key).or_insert_with(|| {
+            let path = |id: &u32| {
+                program.build_sources.get(id).map(|source| source.path.to_string_lossy())
+            };
+            let max_id = program.build_sources.keys().max().copied().unwrap_or_default();
+            CombinedJson {
+                name: program.name.to_string(),
+                key: format!(
+                    "{}:{}",
+                    path(&program.artifact.file_id).unwrap_or_default(),
+                    program.name
+                ),
+                // Ids without a build source stay unreadable placeholders.
+                source_list: (0..=max_id)
+                    .map(|id| path(&id).map_or_else(|| format!("<missing-{id}>"), Into::into))
+                    .collect(),
+                fields: Map::new(),
+            }
+        });
         let (source_map_key, bytecode_key) =
             if program.init { ("srcmap", "bin") } else { ("srcmap-runtime", "bin-runtime") };
         let source_map = program
@@ -798,6 +852,7 @@ pub(crate) fn write_bundle(
         }
     }
 
+    contracts.retain(|key, _| !conflicting.contains(key));
     let mut programs_at = HashMap::<Address, usize>::new();
     for (address, _) in contracts.keys() {
         *programs_at.entry(*address).or_default() += 1;
@@ -1012,7 +1067,7 @@ mod tests {
 
     /// `PUSH1 0x80; JUMPDEST; STOP` as contract `C` at `0x0c..0c`. The last source map element
     /// points at a generated source.
-    fn executed_c() -> (ContractSources, CallTraceArena, Vec<Option<String>>) {
+    fn executed_c() -> (ContractSources, CallTraceArena, Vec<Option<ContractIdentity<'static>>>) {
         const CODE: [u8; 4] = [0x60, 0x80, 0x5b, 0x00];
         let mut sources = ContractSources::default();
         sources.sources_by_id.entry("build".to_string()).or_default().insert(
@@ -1037,6 +1092,7 @@ mod tests {
                 pc_ic_map_runtime: Some(PcIcMap::new(&CODE)),
                 build_id: "build".to_string(),
                 file_id: 0,
+                source: PathBuf::from("src/C.sol"),
                 via_ir: Some(false),
                 functions: Default::default(),
                 functions_runtime: Default::default(),
@@ -1049,7 +1105,7 @@ mod tests {
         root.bytecode = Some(Bytes::from_static(&CODE));
         root.steps = vec![step(0, OpCode::PUSH1, &[]), step(2, OpCode::JUMPDEST, &[0x80])];
         arena.nodes_mut()[0].ordering = vec![TraceMemberOrder::Step(0), TraceMemberOrder::Step(1)];
-        (sources, arena, vec![Some("C".to_string())])
+        (sources, arena, vec![Some(ContractIdentity::External("C".to_string()))])
     }
 
     #[test]
@@ -1222,5 +1278,55 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().ends_with("the directory is not empty"));
+    }
+
+    #[test]
+    fn selects_artifact_by_exact_source_path() {
+        // A project at `/work/lib/x` whose `src/Token.sol` also ends `lib/x/src/Token.sol`.
+        let artifact = |source: &str| ArtifactData {
+            source_map: None,
+            source_map_runtime: Some(sourcemap::parse("0:1:0:-").unwrap()),
+            pc_ic_map: None,
+            pc_ic_map_runtime: None,
+            build_id: "build".to_string(),
+            file_id: 0,
+            source: PathBuf::from(format!("/work/lib/x/{source}")),
+            via_ir: Some(false),
+            functions: Default::default(),
+            functions_runtime: Default::default(),
+            selectors: Default::default(),
+        };
+        let source_data = |path: &str| SourceData {
+            source: Arc::new(String::new()),
+            language: Default::default(),
+            path: PathBuf::from(path),
+            functions: Default::default(),
+            call_sites: Default::default(),
+            contract_bases: Vec::new(),
+            contract_libraries: Vec::new(),
+            source_edits: Vec::new(),
+        };
+        let artifacts = [artifact("lib/x/src/Token.sol"), artifact("src/Token.sol")];
+        let sources = [source_data("lib/x/src/Token.sol"), source_data("src/Token.sol")];
+        let id = |source: &str| ArtifactId {
+            path: PathBuf::from("out/Token.sol/Token.json"),
+            name: "Token".to_string(),
+            source: PathBuf::from(source),
+            version: "0.8.30".parse().unwrap(),
+            build_id: "build".to_string(),
+            profile: "default".to_string(),
+        };
+
+        // Known contracts keep the absolute source path, or strip the project root.
+        for source in ["/work/lib/x/src/Token.sol", "src/Token.sol"] {
+            let id = id(source);
+            let (_, selected) = select_artifact(
+                &ContractIdentity::Local(&id),
+                artifacts.iter().zip(&sources),
+                false,
+            )
+            .unwrap();
+            assert_eq!(selected.path, Path::new("src/Token.sol"));
+        }
     }
 }

@@ -46,6 +46,7 @@ impl SymbolicExecutor {
         } else {
             None
         };
+        self.solver.set_deadline(self.deadline);
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
@@ -68,12 +69,25 @@ impl SymbolicExecutor {
     }
 
     /// Defers a solver-unknown result while continuing with decidable sibling paths.
+    ///
+    /// The run can then no longer pass, so like the deferred hard-arithmetic phase, the search
+    /// for counterexamples that remains is bounded by one timeout, which started when the solver
+    /// first left the query undecided.
     pub(super) fn defer_solver_unknown(&mut self) {
         if self
             .deferred_incomplete
             .is_none_or(|reason| reason == DeferredIncomplete::HardArithmetic)
         {
             self.deferred_incomplete = Some(DeferredIncomplete::SolverUnknown);
+        }
+        if self.deadline.is_none() {
+            self.deadline = self.solver.unknown_deadline().or_else(|| {
+                self.config
+                    .timeout
+                    .filter(|seconds| *seconds > 0)
+                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
+            });
+            self.solver.set_deadline(self.deadline);
         }
     }
 
