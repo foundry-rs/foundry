@@ -6768,6 +6768,7 @@ dependencies = [
  "foundry-evm",
  "hashbrown 0.17.1",
  "inturn",
+ "rustix",
  "serde",
  "serde_json",
  "shlex",
@@ -6775,6 +6776,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wait-timeout",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

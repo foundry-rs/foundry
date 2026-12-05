@@ -79,6 +79,14 @@ jobs:
         run: >-
           cargo nextest run --locked -p forge --test cli --no-fail-fast
           -E 'test(/symbolic_conformance::|symbolic_limits::/)'
+      # A large random sample of the integer encoding's differential test; PR CI runs a small one.
+      - name: Test symbolic integer encoding
+        if: ${{ !cancelled() }}
+        env:
+          SYMBOLIC_INT_DIFFERENTIAL: 20000
+        run: >-
+          cargo nextest run --locked -p foundry-evm-symbolic --no-fail-fast
+          -E 'test(/int_encoding_matches_bit_vectors/)'
 
   # If any of the jobs fail, this will create a normal-priority issue to signal so.
   issue:
