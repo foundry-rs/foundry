@@ -85,10 +85,10 @@ fn apply_capped_gas_estimate_multiplier(
 /// Queries the node only when the multiplier changes the estimate and this build knows no
 /// hardfork schedule for the chain, such as a local or development Tempo node. Only Tempo nodes
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
-/// caller already read from the node, such as [`mark_sponsored_gas_estimation`]'s, which is used
+/// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
 ///
-/// [`mark_sponsored_gas_estimation`]: foundry_common::tempo::mark_sponsored_gas_estimation
+/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,

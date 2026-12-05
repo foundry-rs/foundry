@@ -212,15 +212,6 @@ pub struct PoolTxGasConfig {
     pub is_cancun: bool,
 }
 
-/// A transaction executed and committed by [`AnvilBlockExecutor`].
-#[derive(Debug)]
-pub(crate) struct CommittedTx {
-    /// Network-neutral result. Its logs and EIP-8130 phase statuses are moved into the receipt.
-    pub(crate) result: ExecResult,
-    /// Traces recorded while executing it.
-    pub(crate) traces: Vec<evm2_inspectors::tracing::types::CallTraceNode>,
-}
-
 /// Executes the transactions of one block on an evm2 EVM.
 pub struct AnvilBlockExecutor<'a, N: AnvilEvmNetwork> {
     /// The EVM executing the block.
@@ -249,8 +240,6 @@ pub struct AnvilBlockExecutor<'a, N: AnvilEvmNetwork> {
     /// The OP-stack hardfork that gates deposit receipt metadata.
     #[cfg(any(feature = "base", feature = "optimism"))]
     pub(crate) deposit_hardfork: Option<FoundryHardfork>,
-    /// Addresses of the EVM's precompiles, for trace annotation.
-    precompiles: HashSet<Address>,
     /// Whether an EIP-7928 block access list is built.
     bal: bool,
     /// Cheat state applied to EIP-7702 authorizations.
@@ -278,7 +267,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         is_cancun: bool,
         ethereum_transitions: Option<EthereumBlockTransitions>,
     ) -> Self {
-        let precompiles = evm.precompiles().addresses().into_iter().collect();
         Self {
             evm,
             state: BlockStateAccumulator::new(),
@@ -294,7 +282,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             optimism_jovian: false,
             #[cfg(any(feature = "base", feature = "optimism"))]
             deposit_hardfork: None,
-            precompiles,
             bal: false,
             cheats: None,
         }
@@ -345,6 +332,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         slot: U256,
     ) -> Result<U256, BlockchainError> {
         Ok(self.evm.state_mut().storage_slot_untracked(&address, &slot)?)
+    }
+
+    /// Returns the ecrecover cheat overrides that the block executes with.
+    #[cfg_attr(not(feature = "monad"), allow(dead_code))]
+    pub(crate) const fn cheats(&self) -> Option<&CheatsManager> {
+        self.cheats.as_ref()
     }
 
     /// Executes and commits a system call without checking its outcome.
@@ -403,7 +396,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         Ok(())
     }
 
-    /// Executes and commits one transaction, returning its result and traces.
+    /// Executes and commits one transaction, returning its network-neutral result.
+    ///
+    /// The logs and EIP-8130 phase statuses of the result are moved into the receipt.
     pub(crate) fn execute_transaction(
         &mut self,
         tx: &FoundryTxEnvelope,
@@ -411,7 +406,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         impersonated: bool,
         context: &TxContext,
         inspector_config: &InspectorTxConfig,
-    ) -> Result<CommittedTx, BlockchainError> {
+    ) -> Result<ExecResult, BlockchainError> {
         let block_available_gas =
             self.evm.block().gas_limit.saturating_to::<u64>().saturating_sub(self.gas_used);
         if tx.gas_limit() > block_available_gas {
@@ -445,6 +440,10 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             return Err(BlockchainError::Message("block blob gas limit exceeded".to_string()));
         }
 
+        // Drop the ecrecover overrides that a failed transaction used before this one.
+        if let Some(cheats) = &self.cheats {
+            cheats.take_used_recover_overrides();
+        }
         let payload = if impersonated { TxPayload::Impersonated } else { TxPayload::Signed };
         let evm_tx = evm_tx::<N>(tx, sender, payload, self.cheats.as_ref())?;
         N::set_tx_context(&mut self.evm, &evm_tx, context);
@@ -465,6 +464,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 return Err(err.into());
             }
         };
+        // Replays of the mined transaction apply the same overrides and console logs.
+        if let Some(cheats) = &self.cheats {
+            result.ext.recover_overrides = cheats.take_used_recover_overrides();
+        }
+        result.ext.console_log = self.inspector.log_collector.is_some();
 
         let gas_used = result.ext.charged_gas;
         self.gas_used += gas_used;
@@ -500,11 +504,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         );
         self.receipts.push(receipt);
 
-        let precompiles = &self.precompiles;
-        let traces = self
-            .inspector
-            .finish_transaction(inspector_config, |address| precompiles.contains(address));
-        Ok(CommittedTx { result, traces })
+        self.inspector.finish_transaction(inspector_config);
+        Ok(result)
     }
 
     /// Applies post-block transitions and returns the block's outputs, state changes and access
@@ -713,7 +714,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 &tx_context,
                 inspector_config,
             ) {
-                Ok(CommittedTx { result, traces }) => {
+                Ok(result) => {
                     if gas_config.is_cancun {
                         blob_gas_used = blob_gas_used.saturating_add(declared_blob_gas);
                     }
@@ -730,7 +731,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                         transaction,
                         nonce,
                         &result,
-                        traces,
                         self.evm.version().chain_id,
                     );
                     included.push(pool_tx.clone());
@@ -762,7 +762,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 }
 
 /// Builds the stored execution info of an included transaction.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn transaction_info(
     transaction_hash: B256,
     transaction_index: u64,
@@ -770,7 +769,6 @@ pub(crate) fn transaction_info(
     transaction: &FoundryTxEnvelope,
     nonce: u64,
     result: &ExecResult,
-    traces: Vec<evm2_inspectors::tracing::types::CallTraceNode>,
     chain_id: u64,
 ) -> TransactionInfo {
     let contract_address = transaction.to().is_none().then(|| sender.create(nonce));
@@ -780,12 +778,14 @@ pub(crate) fn transaction_info(
         from: sender,
         to: transaction.to(),
         contract_address,
-        traces,
+        traces: Vec::new(),
         exit: result.stop,
         out: (!result.stop.is_halt()).then(|| result.output.clone()),
         nonce,
         gas_used: result.ext.charged_gas,
         chain_id: Some(chain_id),
+        recover_overrides: result.ext.recover_overrides.clone(),
+        console_log: Some(result.ext.console_log),
     }
 }
 
@@ -923,7 +923,7 @@ mod tests {
             let accepted = !future_nonce && included < capacity && balances[from] >= value;
             assert_eq!(result.is_ok(), accepted);
             if accepted {
-                assert!(result.unwrap().result.status);
+                assert!(result.unwrap().status);
                 balances[from] -= value;
                 balances[to] += value;
                 nonces[from] += 1;

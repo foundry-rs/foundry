@@ -1,6 +1,7 @@
 use crate::skip_unless_z3;
 use alloy_primitives::{U256, hex, keccak256};
 use foundry_common::sh_eprintln;
+use foundry_config::SymbolicIntegerEncoding;
 use foundry_test_utils::{
     TestProject, forgetest_init,
     snapbox::IntoData,
@@ -17710,6 +17711,136 @@ contract SymbolicCappedMultiple {
                 result["symbolic"]["replay"]["status"], "confirmed",
                 "{signature} optimized={optimized}: {result}"
             );
+        }
+    }
+}
+
+// Products and quotients of symbolic words time out as bit-vector queries, which bit-blast them.
+// By default the integer encoding races them: the proofs pass, and the false property fails with
+// a counterexample from an integer model, confirmed by replay.
+#[forgetest_init]
+fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_integer_encoding_decides_products_and_quotients");
+    // Plain z3 times out on these products, so a race that never starts fails fast.
+    prj.update_config(|config| config.symbolic.timeout = Some(10));
+    prj.add_test(
+        "SymbolicIntegerEncoding.t.sol",
+        r#"
+contract SymbolicIntegerEncoding {
+    // Solmate's assembly `mulDivUp` rounds up by at most one.
+    function checkMulDivUp(uint128 x, uint128 y, uint128 d) public pure {
+        if (d == 0) return;
+        uint256 r;
+        uint256 q;
+        assembly {
+            r := add(div(mul(x, y), d), gt(mod(mul(x, y), d), 0))
+            q := div(mul(x, y), d)
+        }
+        unchecked {
+            assert(r >= q && r - q <= 1);
+        }
+    }
+
+    // A Uniswap V2 swap with its fee never decreases the product of the reserves.
+    function checkConstantProduct(uint112 r0, uint112 r1, uint112 amountIn) public pure {
+        require(r0 != 0 && r1 != 0 && amountIn != 0);
+        uint256 inFee = uint256(amountIn) * 997;
+        uint256 out = inFee * r1 / (uint256(r0) * 1000 + inFee);
+        assert((uint256(r0) + amountIn) * (uint256(r1) - out) >= uint256(r0) * r1);
+    }
+
+    function checkRoundedDownProduct(uint128 a, uint128 b, uint128 d) public pure {
+        require(d > 1e6 && a > 1e9 && b > 1e9);
+        uint256 p = uint256(a) * b;
+        assert(p / d * d + 12345 != p);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerEncoding"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkMulDivUp(uint128,uint128,uint128)",
+            "checkConstantProduct(uint112,uint112,uint112)",
+        ] {
+            let result = json_test_result(&output, signature);
+            let stats = &result["symbolic"]["solver"]["stats"];
+            assert!(
+                result["symbolic"]["status"] == "pass"
+                    && stats["int_encoding_races"].as_u64() > Some(0)
+                    && stats["int_encoding_unsat"].as_u64() > Some(0),
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        let result = json_test_result(&output, "checkRoundedDownProduct(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
+// The race skips queries the integer encoding cannot express, such as a product masked by a
+// symbolic word, a configured portfolio, which keeps its own policy, and `integer_encoding =
+// "off"`.
+#[forgetest_init]
+fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_integer_encoding_skips_unencodable_queries_and_portfolios");
+    prj.add_test(
+        "SymbolicIntegerSkips.t.sol",
+        r#"
+contract SymbolicIntegerSkips {
+    function checkMaskedProduct(uint64 x, uint64 y, uint256 m) public pure {
+        uint256 p = uint256(x) * y;
+        assert((p & m) <= p);
+    }
+
+    function checkScaledResidue(uint64 x, uint64 y) public pure {
+        require(x > 1e6 && y > 1e6);
+        assert(uint256(x) * y % 1000003 != 999999);
+    }
+}
+"#,
+    );
+    for (encoding, portfolio) in [
+        (SymbolicIntegerEncoding::Auto, vec![]),
+        (SymbolicIntegerEncoding::Auto, vec!["z3".to_string()]),
+        (SymbolicIntegerEncoding::Off, vec![]),
+    ] {
+        let raced = portfolio.is_empty() && encoding == SymbolicIntegerEncoding::Auto;
+        prj.update_config(|config| {
+            config.symbolic.integer_encoding = encoding;
+            config.symbolic.solver_portfolio = portfolio.clone();
+            // Plain z3 times out on the residue, so runs without the race end quickly.
+            config.symbolic.timeout = Some(5);
+        });
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerSkips"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let masked = json_test_result(&output, "checkMaskedProduct(uint64,uint64,uint256)");
+        let stats = &masked["symbolic"]["solver"]["stats"];
+        assert_eq!(masked["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {masked}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {masked}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
+        let stats = &residue["symbolic"]["solver"]["stats"];
+        assert_eq!(
+            stats["int_encoding_races"].as_u64() > Some(0),
+            raced,
+            "{encoding:?} {portfolio:?}: {residue}"
+        );
+        if raced {
+            assert_eq!(residue["symbolic"]["status"], "fail_counterexample", "{residue}");
+            assert_eq!(residue["symbolic"]["replay"]["status"], "confirmed", "{residue}");
         }
     }
 }

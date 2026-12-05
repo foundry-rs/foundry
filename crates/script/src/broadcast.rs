@@ -55,7 +55,7 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        is_lane_nonce_key, lane_nonce, mark_sponsored_gas_estimation, maybe_print_fee_token,
+        estimate_sponsored_gas, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
         resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
@@ -189,13 +189,15 @@ where
         // Chains which use `eth_estimateGas` are being sent sequentially and require their
         // gas to be re-estimated right before broadcasting.
         if !is_fixed_gas_limit && estimate_via_rpc {
+            let sponsor = tempo_sponsor.map(TempoSponsor::sponsor);
             estimate_gas(
                 tx,
                 provider,
                 estimate_multiplier,
                 hardfork,
                 browser,
-                tempo_sponsor.is_some(),
+                sponsor.is_some(),
+                sponsor,
             )
             .await?;
         }
@@ -2209,6 +2211,7 @@ impl BundledState<TempoEvmNetwork> {
             hardfork,
             false,
             tempo_sponsor.is_some(),
+            tempo_sponsor.as_ref().map(TempoSponsor::sponsor),
         )
         .await?;
 
@@ -2447,7 +2450,8 @@ async fn wait_for_batch_receipt<N: Network>(
 /// Estimates and sets the gas limit of `tx`, which a Tempo fee payer signs afterwards when
 /// `sponsored`. The margin is capped as [`apply_gas_estimate_multiplier`] does, with `hardfork`,
 /// the one the node reports, for chains whose hardfork schedule is unknown. Without `hardfork`, a
-/// sponsored estimate uses the one its fee payer marker reads.
+/// sponsored estimate uses the one its fee payer marker reads. The estimate runs with the
+/// fee token `sponsor` pays with, when known.
 pub async fn estimate_gas<N: Network, P: Provider<N>>(
     tx: &mut N::TransactionRequest,
     provider: &P,
@@ -2455,6 +2459,7 @@ pub async fn estimate_gas<N: Network, P: Provider<N>>(
     hardfork: Option<FoundryHardfork>,
     browser: bool,
     sponsored: bool,
+    sponsor: Option<Address>,
 ) -> Result<()>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
@@ -2463,12 +2468,14 @@ where
     // set in the request and omit the estimate altogether, so we remove it here
     tx.reset_gas_limit();
 
-    let mut request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
+    let request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
     // The marker's lookup also caps the margin when the caller has no hardfork.
-    let resolved =
-        if sponsored { mark_sponsored_gas_estimation(provider, &mut request).await } else { None };
-    let estimate =
-        provider.estimate_gas(request).await.wrap_err("Failed to estimate gas for tx")?;
+    let (estimate, resolved) = if sponsored {
+        estimate_sponsored_gas(provider, request, sponsor, None).await
+    } else {
+        provider.estimate_gas(request).await.map(|estimate| (estimate, None))
+    }
+    .wrap_err("Failed to estimate gas for tx")?;
     tx.set_gas_limit(apply_gas_estimate_multiplier(
         estimate,
         Some(estimate_multiplier),
@@ -3370,7 +3377,8 @@ mod tests {
             asserter.push_success(&alloy_primitives::U64::from(estimate));
             let mut tx = alloy_rpc_types::TransactionRequest::default();
 
-            let result = estimate_gas(&mut tx, &provider, multiplier, None, false, false).await;
+            let result =
+                estimate_gas(&mut tx, &provider, multiplier, None, false, false, None).await;
 
             assert_eq!(result.is_ok(), expected.is_some());
             assert_eq!(tx.gas, expected);
@@ -3389,7 +3397,7 @@ mod tests {
         let mut tx = TempoTransactionRequest::default();
         tx.inner.chain_id = Some(31337);
 
-        estimate_gas(&mut tx, &provider, 130, None, false, true).await.unwrap();
+        estimate_gas(&mut tx, &provider, 130, None, false, true, None).await.unwrap();
 
         assert_eq!(tx.inner.gas, Some(30_000_000));
         assert!(asserter.read_q().is_empty());
