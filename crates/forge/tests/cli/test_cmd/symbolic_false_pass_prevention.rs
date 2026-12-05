@@ -1,4 +1,4 @@
-use super::symbolic_helpers::assert_symbolic_witness;
+use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
 use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
@@ -173,4 +173,255 @@ Suite result: FAILED. 1 passed; 17 failed; 0 skipped; [ELAPSED]
     .stdout_lossy();
 
     assert!(!stdout.contains("symbolic KZG point-evaluation precompile"), "{stdout}");
+}
+
+// A merged ternary must keep both arms: each failing check below is only violated on one arm.
+#[forgetest_init]
+fn merged_ternary_keeps_both_arms(prj: _, cmd: _) {
+    skip_unless_z3!("merged_ternary_keeps_both_arms");
+
+    prj.add_test(
+        "MergedTernary.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MergedTernary is Test {
+    function checkTernaryTakenArm(bool c, uint256 a, uint256 b) public pure {
+        uint256 r = c ? a : b;
+        assert(!c || r != 7);
+    }
+
+    function checkTernaryFallthroughArm(bool c, uint256 a, uint256 b) public pure {
+        uint256 r = c ? a : b;
+        assert(c || r != 7);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 1
+    function checkTernaryPicksAnArm(bool c, uint256 a, uint256 b) public pure {
+        uint256 r = c ? a : b;
+        assert(c ? r == a : r == b);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "MergedTernary"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/MergedTernary.t.sol:MergedTernary
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTernaryFallthroughArm(bool,uint256,uint256) ([METRICS])
+[PASS] checkTernaryPicksAnArm(bool,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTernaryTakenArm(bool,uint256,uint256) ([METRICS])
+...
+"#]]);
+}
+
+// Merged `&&` and `||` must keep the outcomes decided by either operand.
+#[forgetest_init]
+fn merged_short_circuit_keeps_both_arms(prj: _, cmd: _) {
+    skip_unless_z3!("merged_short_circuit_keeps_both_arms");
+
+    prj.add_test(
+        "MergedShortCircuit.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MergedShortCircuit is Test {
+    function checkAndFirstOperandDecides(uint48 since, uint48 time) public pure {
+        bool ok = since != 0 && since <= time;
+        assert(ok || since != 0);
+    }
+
+    function checkAndSecondOperandDecides(uint48 since, uint48 time) public pure {
+        bool ok = since != 0 && since <= time;
+        assert(ok || since == 0);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 2
+    function checkAndHolds(uint48 since, uint48 time) public pure {
+        bool ok = since != 0 && since <= time;
+        if (ok) {
+            assert(since != 0);
+            assert(since <= time);
+        } else {
+            assert(since == 0 || since > time);
+        }
+    }
+
+    function checkOrFirstOperandDecides(uint256 a, uint256 b) public pure {
+        bool ok = a < 10 || b > 20;
+        assert(!ok || a >= 10);
+    }
+
+    function checkOrSecondOperandDecides(uint256 a, uint256 b) public pure {
+        bool ok = a < 10 || b > 20;
+        assert(!ok || a < 10);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 2
+    function checkOrHolds(uint256 a, uint256 b) public pure {
+        bool ok = a < 10 || b > 20;
+        if (ok) {
+            assert(a < 10 || b > 20);
+        } else {
+            assert(a >= 10);
+            assert(b <= 20);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "MergedShortCircuit",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/MergedShortCircuit.t.sol:MergedShortCircuit
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAndFirstOperandDecides(uint48,uint48) ([METRICS])
+[PASS] checkAndHolds(uint48,uint48) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAndSecondOperandDecides(uint48,uint48) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOrFirstOperandDecides(uint256,uint256) ([METRICS])
+[PASS] checkOrHolds(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOrSecondOperandDecides(uint256,uint256) ([METRICS])
+...
+"#]]);
+}
+
+// A loop that merges a toggled flag on every iteration must stay exact and bounded: the merged flag
+// refers to its previous value twice, so its size as a tree doubles per iteration until merging
+// stops and the remaining iterations fork.
+#[forgetest_init]
+fn merged_toggle_loop_stays_bounded(prj: _, cmd: _) {
+    skip_unless_z3!("merged_toggle_loop_stays_bounded");
+
+    prj.add_test(
+        "MergedToggleLoop.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MergedToggleLoop is Test {
+    /// forge-config: default.symbolic.max_paths = 1
+    function checkToggledParity(uint256 x) public pure {
+        bool p;
+        for (uint256 i; i < 8; i++) {
+            if ((x >> i) & 1 == 1) p = !p;
+        }
+        bool parity;
+        for (uint256 i; i < 8; i++) {
+            parity = parity != ((x >> i) & 1 == 1);
+        }
+        assert(p == parity);
+    }
+
+    /// forge-config: default.symbolic.exploration_order = "dfs"
+    /// forge-config: default.symbolic.max_paths = 64
+    function checkLongToggle(uint256 x) public pure {
+        bool p;
+        for (uint256 i; i < 64; i++) {
+            if ((x >> i) & 1 == 1) p = !p;
+        }
+        assert(!p);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "MergedToggleLoop"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/MergedToggleLoop.t.sol:MergedToggleLoop
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLongToggle(uint256) ([METRICS])
+[PASS] checkToggledParity(uint256) ([METRICS])
+...
+"#]]);
+}
+
+// A storage key chosen by a merged ternary must keep replayable counterexamples: each check is
+// violated when the key aliases the slot it reads, which replay reproduces, while a violation
+// through a nonzero unwritten slot would not replay.
+#[forgetest_init]
+fn merged_ternary_storage_keys_replay(prj: _, cmd: _) {
+    skip_unless_z3!("merged_ternary_storage_keys_replay");
+
+    prj.add_test(
+        "MergedTernaryKeys.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract KeyStore {
+    mapping(address => uint256) public values;
+    mapping(address => mapping(address => uint256)) public allowances;
+
+    function bump(address key) external {
+        values[key] += 1;
+    }
+
+    function approve(address owner, address spender, uint256 amount) external {
+        allowances[owner][spender] = amount;
+    }
+}
+
+contract MergedTernaryKeys is Test {
+    mapping(address => uint256) values;
+    mapping(uint256 => uint256) words;
+    KeyStore store;
+
+    function setUp() public {
+        store = new KeyStore();
+    }
+
+    function checkTernaryKeyWrite(bool c, address a, address b, uint256 v) public {
+        values[c ? a : b] = v;
+        assert(values[a] == 0);
+    }
+
+    function checkTernaryKeyRead(bool c, address a, address b, uint256 v) public {
+        values[a] = v;
+        assert(values[c ? a : b] == 0);
+    }
+
+    function checkTernaryKeyBump(bool c, address a, address b) public {
+        store.bump(a);
+        store.bump(c ? a : b);
+        assert(store.values(a) == 1);
+    }
+
+    function checkTernaryWordKeyWrite(bool c, uint256 a, uint256 b, uint256 v) public {
+        vm.assume(a != b);
+        words[c ? a : b] = v;
+        assert(words[a] == 0);
+    }
+
+    function checkTernaryNestedKeyWrite(bool c, address o, address a, address b, uint256 v) public {
+        store.approve(o, c ? a : b, v);
+        assert(store.allowances(o, a) == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "MergedTernaryKeys"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for signature in [
+        "checkTernaryKeyWrite(bool,address,address,uint256)",
+        "checkTernaryKeyRead(bool,address,address,uint256)",
+        "checkTernaryKeyBump(bool,address,address)",
+        "checkTernaryWordKeyWrite(bool,uint256,uint256,uint256)",
+        "checkTernaryNestedKeyWrite(bool,address,address,address,uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}");
+    }
 }
