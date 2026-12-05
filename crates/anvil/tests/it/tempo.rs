@@ -10228,7 +10228,7 @@ async fn test_tempo_genesis_contract_nonces() {
     }
 }
 
-/// Call traces with logs skip the fee token transfers Tempo emits outside any call frame, both for
+/// Call traces with logs keep the fee token transfers Tempo emits outside any call frame, both for
 /// a transaction and for a block of several, which replays them together.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_call_tracer_with_logs() {
@@ -10256,13 +10256,18 @@ async fn test_tempo_call_tracer_with_logs() {
     assert_eq!(block_traces.len(), 2);
     for trace in block_traces.iter().map(TraceResult::success).chain([Some(&tx_trace)]) {
         let Some(GethTrace::CallTracer(frame)) = trace else { panic!("expected call trace") };
-        assert_eq!(frame.logs.len(), 1);
-        assert_eq!(frame.logs[0].address, Some(PATH_USD));
+        // Call Transfer plus the fee Transfer Tempo emits after the root frame. The fee token can
+        // differ from the call's token when the sender's preferred fee token is not pathUSD.
+        assert_eq!(frame.logs.len(), 2, "{frame:?}");
+        assert_eq!(frame.logs[0].address, Some(PATH_USD), "{frame:?}");
+        assert_eq!(frame.logs[0].index, Some(0));
+        assert_eq!(frame.logs[1].index, Some(1));
+        assert!(frame.logs[1].address.is_some(), "{frame:?}");
     }
 }
 
-/// A call trace gives a log the index that it has in the receipt, also when Tempo emits a log
-/// before the calls. The registration of a configurable account is such a log.
+/// A call trace keeps every Tempo handler log on the root frame and numbers them like the receipt:
+/// registration before the calls, the call's Transfer, then the fee Transfer.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
     fn logs(frame: &CallFrame) -> Vec<&CallLogFrame> {
@@ -10286,13 +10291,30 @@ async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
     let receipt = send_signed_tempo_tx(&provider, tx, signature).await.unwrap();
     assert!(receipt.status(), "registration should succeed: {receipt:?}");
     let receipt_logs = receipt.inner.logs();
+    assert!(receipt_logs.len() >= 3, "expected registration, call, and fee logs: {receipt:?}");
     assert_eq!(receipt_logs[0].address(), CONFIGURABLE_ACCOUNT_ADDRESS);
 
     let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
     let trace = provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
     let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+
+    assert!(
+        frame.logs.iter().any(|log| {
+            log.index == Some(0) && log.address == Some(CONFIGURABLE_ACCOUNT_ADDRESS)
+        }),
+        "registration log should sit on the root frame: {frame:?}"
+    );
+    let fee = receipt_logs.last().unwrap();
+    assert!(
+        frame.logs.iter().any(|log| {
+            log.index == Some((receipt_logs.len() - 1) as u64)
+                && log.address == Some(fee.address())
+        }),
+        "fee log should sit on the root frame: {frame:?}"
+    );
+
     let traced = logs(&frame);
-    assert!(!traced.is_empty());
+    assert_eq!(traced.len(), receipt_logs.len());
     for log in traced {
         let logged = &receipt_logs[log.index.unwrap() as usize];
         assert_eq!(log.address, Some(logged.address()));

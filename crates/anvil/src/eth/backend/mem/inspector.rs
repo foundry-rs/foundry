@@ -8,7 +8,10 @@ use evm2::{
     interpreter::{GasTracker, InstrStop, Interpreter, Message, MessageKind, MessageResult},
 };
 use evm2_inspectors::{
-    tracing::{TracingInspector, TracingInspectorConfig},
+    tracing::{
+        TracingInspector, TracingInspectorConfig,
+        types::{CallLog, TraceMemberOrder},
+    },
     transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER},
 };
 use foundry_common::{ErrorExt, fmt::ConsoleFmt};
@@ -355,7 +358,22 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
         if let Some(tracer) = &mut self.tracer {
-            Inspector::<T>::log(tracer, log, host);
+            // Tempo (and similar handlers) emit logs before the root frame starts and after it
+            // ends. evm2-inspectors 1.0.0 still counts those for the receipt index but drops them
+            // from every frame. Attach them to the root so callTracer/withLog matches a Tempo
+            // node once alloy-rs/evm2#1165 lands the same behavior upstream.
+            if self.tracer_depth == 0 && tracer.config().record_logs {
+                let index = host.logs().len();
+                let root = &mut tracer.traces_mut().nodes_mut()[0];
+                let position = root.children.len() as u64;
+                root.ordering.push(TraceMemberOrder::Log(root.logs.len()));
+                root.logs.push(
+                    CallLog::from(log.clone()).with_position(position).with_index(index as u64),
+                );
+                tracer.set_next_log_index(index + 1);
+            } else {
+                Inspector::<T>::log(tracer, log, host);
+            }
         }
         if let Some(collector) = &mut self.log_collector {
             collector.logs.push(log.clone());
