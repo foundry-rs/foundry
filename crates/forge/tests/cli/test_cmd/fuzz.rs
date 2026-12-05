@@ -7342,3 +7342,40 @@ contract FuzzCmpReplay {
 ...
 "#]]);
 }
+
+// Cmp probe runs of a call with new coverage leave no effects outside the EVM, so the log holds
+// one line per fuzz run.
+#[forgetest_init]
+fn fuzz_cmp_probes_skip_host_effects(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.fuzz.runs = 50;
+        config.fuzz.seed = Some(U256::ONE);
+        config.fuzz.corpus.corpus_dir = Some(prj.root().join("corpus"));
+        config.fs_permissions.add(PathPermission::read_write(prj.root()));
+    });
+    prj.add_test(
+        "FuzzCmpProbe.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract FuzzCmpProbe is Test {
+    uint256 hits;
+
+    function testFuzz_probe(uint256 a, uint256 b) public {
+        vm.writeLine("probe.log", string.concat(vm.toString(a), " ", vm.toString(b)));
+        vm.setEnv("FUZZ_CMP_PROBE", vm.toString(a));
+        if (a % 1000 + 5 == 700) hits += 1;
+        if (b % 1000 == 300) hits += 2;
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "FuzzCmpProbe", "-j1"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] testFuzz_probe(uint256,uint256) (runs: 50, [AVG_GAS])
+...
+"#]]);
+    let log = std::fs::read_to_string(prj.root().join("probe.log")).unwrap();
+    assert_eq!(log.lines().count(), 50);
+}

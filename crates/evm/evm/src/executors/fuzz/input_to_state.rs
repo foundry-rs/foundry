@@ -24,7 +24,8 @@ const MAX_SHIFTED_WORDS: usize = 16;
 /// `address` argument word of `tx` at slope 1 or -1.
 ///
 /// `base` is the comparison log of `tx` run on the executor's current state. Each shifted run is a
-/// call that is not committed.
+/// call that is not committed. Since that only drops EVM writes, a shifted run that reaches a
+/// cheatcode with effects outside the EVM is rejected there and yields no patches.
 pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     tx: &BasicTxDetails,
@@ -34,9 +35,14 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
     if base.is_empty() {
         return Vec::new();
     }
+    let words = value_words(function);
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut executor = executor.clone();
+    executor.inspector_mut().block_host_effects(true);
     let calldata = &tx.call_details.calldata;
     let mut patches = Vec::new();
-    let words = value_words(function);
     for &ValueWord { offset, max } in words.iter().take(MAX_SHIFTED_WORDS) {
         let Some(bytes) = calldata.get(offset..offset + 32) else { break };
         let word = U256::from_be_slice(bytes);
@@ -52,6 +58,9 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
         ) else {
             continue;
         };
+        if result.cheatcodes.as_ref().is_some_and(|cheatcodes| cheatcodes.blocked_host_effect) {
+            continue;
+        }
         let shifted = result.evm_cmp_values.unwrap_or_default();
         patches.extend(solve(base, &shifted, offset, word, delta));
     }

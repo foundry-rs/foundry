@@ -752,6 +752,11 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub failure_trace: Option<FailureTrace>,
     /// Records where each call failed while set, so a replay can check it failed the same way.
     pub failure_provenance: Option<FailureProvenance>,
+    /// Rejects cheatcodes with effects outside the EVM while set, for calls whose effects must
+    /// not persist.
+    pub block_host_effects: bool,
+    /// Whether a cheatcode was rejected because `block_host_effects` was set.
+    pub blocked_host_effect: bool,
 
     /// Gas metering state.
     pub gas_metering: GasMetering,
@@ -921,6 +926,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             failed_assertion: None,
             failure_trace: Default::default(),
             failure_provenance: Default::default(),
+            block_host_effects: false,
+            blocked_host_effect: false,
             gas_metering: Default::default(),
             gas_snapshots: Default::default(),
             pc: Default::default(),
@@ -4138,6 +4145,9 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     }
     let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.func.selector_bytes) {
         Err(fmt_err!("disabled during restricted execution"))
+    } else if ccx.state.block_host_effects && has_host_effects(calls) {
+        ccx.state.blocked_host_effect = true;
+        Err(fmt_err!("disabled while the call's effects are discarded"))
     } else if let Some(trace) = &mut ccx.state.failure_trace
         && has_host_effects(calls)
     {
