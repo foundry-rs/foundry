@@ -528,11 +528,14 @@ impl CoverageReporter for BytecodeReporter {
         let mut line_number_cache = LineNumberCache::new(self.root.clone());
         let listing_paths = listing_paths(report, &self.root);
 
-        for (contract_id, hits) in &report.bytecode_hits {
+        for ((contract_id, is_deployed_code), hits) in &report.bytecode_hits {
             let mut formatted = String::new();
 
-            let source_elements =
-                report.source_maps.get(contract_id).map(|sm| &sm.1).unwrap_or(&no_source_elements);
+            let source_elements = report
+                .source_maps
+                .get(contract_id)
+                .map(|sm| if *is_deployed_code { &sm.1 } else { &sm.0 })
+                .unwrap_or(&no_source_elements);
 
             let ops = InstIter::new(hits.bytecode()).with_pc();
             for ((pc, inst), source_element) in std::iter::zip(ops, source_elements) {
@@ -569,7 +572,7 @@ impl CoverageReporter for BytecodeReporter {
                 }
             }
             let mut listing = self.destdir.join(&listing_paths[contract_id]).into_os_string();
-            listing.push(".asm");
+            listing.push(if *is_deployed_code { ".asm" } else { ".creation.asm" });
             let listing = PathBuf::from(listing);
             if let Some(parent) = listing.parent() {
                 fs::create_dir_all(parent)?;
@@ -590,8 +593,12 @@ impl CoverageReporter for BytecodeReporter {
 /// times, so the extension is appended rather than set.
 fn listing_paths<'a>(report: &'a CoverageReport, root: &Path) -> HashMap<&'a ContractId, PathBuf> {
     let mut by_name = HashMap::<_, Vec<_>>::default();
-    for contract_id in report.bytecode_hits.keys() {
-        by_name.entry(&contract_id.contract_name).or_default().push(contract_id);
+    // Creation and runtime code of a contract share its listing path.
+    for (contract_id, _) in report.bytecode_hits.keys() {
+        let contract_ids = by_name.entry(&contract_id.contract_name).or_default();
+        if !contract_ids.contains(&contract_id) {
+            contract_ids.push(contract_id);
+        }
     }
 
     let mut paths = HashMap::default();
