@@ -5,6 +5,7 @@ use crate::{
         EthApi, backend::db::SerializableState, miner::INSTANT_COALESCE_WINDOW,
         pool::transactions::TransactionOrder,
     },
+    logging::TRACE_PRINT_MIN_VERBOSITY,
 };
 use alloy_genesis::Genesis;
 use alloy_network::Network;
@@ -200,7 +201,8 @@ pub struct NodeArgs {
     /// This will save the in-memory states of the chain at particular block hashes.
     ///
     /// These historical states will be loaded into the memory when `--load-state` / `--state`, and
-    /// aids in RPC calls beyond the block at which state was dumped.
+    /// aids in RPC calls beyond the block at which state was dumped. Without them, debug and trace
+    /// calls cannot replay transactions mined before the dump.
     #[arg(long, conflicts_with = "init", default_value = "false")]
     pub preserve_historical_states: bool,
 
@@ -227,6 +229,8 @@ pub struct NodeArgs {
     /// If a number argument is specified, at most this number of states is kept in memory.
     ///
     /// If enabled, no state will be persisted on disk, so `max_persisted_states` will be 0.
+    /// Calls that replay transactions, including the default `debug_traceTransaction`, fail for
+    /// blocks whose state was dropped.
     #[arg(long)]
     pub prune_history: Option<Option<usize>>,
 
@@ -365,12 +369,14 @@ impl NodeArgs {
             .with_server_config(self.server_config)
             .with_host(self.host)
             .set_silent(shell::is_quiet())
+            .with_verbosity(shell::verbosity())
             .set_config_out(self.config_out)
             .with_transaction_order(self.order)
             .with_genesis(self.init)
-            .with_steps_tracing(self.evm.steps_tracing)
             .with_print_logs(!self.evm.disable_console_log)
-            .with_print_traces(self.evm.print_traces)
+            .with_print_traces(
+                self.evm.print_traces || shell::verbosity() >= TRACE_PRINT_MIN_VERBOSITY,
+            )
             .with_auto_impersonate(self.evm.auto_impersonate)
             .with_ipc(self.ipc)
             .with_code_size_limit(self.evm.code_size_limit)
@@ -740,12 +746,10 @@ pub struct AnvilEvmArgs {
     #[arg(long, alias = "chain", help_heading = "Environment config")]
     pub chain_id: Option<Chain>,
 
-    /// Enable steps tracing used for debug calls returning geth-style traces
+    /// Enable steps tracing used for debug calls returning geth-style traces.
     ///
-    /// Steps are recorded by replaying the transaction from its parent block's state, so they
-    /// are unavailable once that state is pruned or when loading a state dump created without
-    /// `--preserve-historical-states`.
-    #[arg(long, visible_alias = "tracing")]
+    /// This noop flag is kept for backwards compatibility, as struct logs no longer depend on it.
+    #[arg(long, alias = "tracing", hide = true)]
     pub steps_tracing: bool,
 
     /// Disable printing of `console.log` invocations to stdout.
@@ -753,6 +757,8 @@ pub struct AnvilEvmArgs {
     pub disable_console_log: bool,
 
     /// Enable printing of traces for executed transactions and `eth_call` to stdout.
+    ///
+    /// Also enabled by `-vv` or higher.
     #[arg(long, visible_alias = "enable-trace-printing")]
     pub print_traces: bool,
 

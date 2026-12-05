@@ -321,6 +321,10 @@ impl<N: Network> MaybeFullDatabase for ForkedDatabase<N> {
         None
     }
 
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.cache_db.maybe_full_account(address)
+    }
+
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
         let db = self.inner().db();
         let state_snapshot = remote_state_snapshot(db, &self.cache_db.db.code);
@@ -408,6 +412,15 @@ impl<N: Network> DatabaseRef for ForkDbStateSnapshot<N> {
 impl<N: Network> MaybeFullDatabase for ForkDbStateSnapshot<N> {
     fn maybe_as_full_db(&self) -> Option<&AddressMap<DbAccount>> {
         Some(self.full.get_or_init(|| self.local.full_db(true)))
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        // Like `CacheDB`, over the fork, which cannot provide full accounts.
+        let account = self.maybe_as_full_db()?.get(&address)?;
+        if account.account_state == AccountState::NotExisting {
+            return Some(DbAccount::default());
+        }
+        account.account_state.is_storage_cleared().then(|| account.clone())
     }
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {

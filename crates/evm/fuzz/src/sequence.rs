@@ -806,6 +806,7 @@ mod tests {
                 target: Address::with_last_byte(10),
                 calldata: Bytes::from(vec![sender]),
                 value: Some(U256::from(sender)),
+                gas_price: None,
             },
         }
     }

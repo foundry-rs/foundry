@@ -461,7 +461,7 @@ impl ScriptArgs {
 
         // An explicit configurable account is the sender of a bare `vm.startBroadcast()`, as
         // `--sender` would make it; its owner keys must not broadcast in its place.
-        if let Some(account) = args.tempo.configurable_account
+        if let Some(account) = args.tempo.configurable.account
             && !args.resume
         {
             if let Some(sender) = args.evm.sender {
@@ -475,7 +475,7 @@ impl ScriptArgs {
         } else if !args.resume
             && !args.batch
             && args.evm.sender.is_none()
-            && !args.tempo.eoa
+            && !args.tempo.configurable.eoa
             && let Some((account, owner)) = args.linked_account_sender(&config, &evm_opts).await?
         {
             // `vm.startBroadcast()` without an address broadcasts from the provided sender, and
@@ -876,7 +876,7 @@ impl ScriptArgs {
                 .wrap_err_with(|| {
                     format!(
                         "could not check the configurable account {account} linked to the \
-                             keystore; pass --sender {owner} or --eoa to send from the key"
+                             keystore; pass --sender {owner} or --tempo.eoa to send from the key"
                     )
                 })?;
                 return Ok(config.map(|_| (account, owner)));

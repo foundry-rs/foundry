@@ -104,6 +104,8 @@ pub struct ArtifactData {
     pub pc_ic_map_runtime: Option<PcIcMap>,
     pub build_id: String,
     pub file_id: u32,
+    /// Source path of the artifact id, as the compiler output gives it.
+    pub source: PathBuf,
     /// Whether the contract was compiled through the via-IR pipeline, if the metadata says.
     pub via_ir: Option<bool>,
     /// The functions of the creation code.
@@ -120,6 +122,7 @@ impl ArtifactData {
         artifact: &ConfigurableContractArtifact,
         build_id: String,
         file_id: u32,
+        source: PathBuf,
     ) -> Result<Self> {
         let parse = |b: &Bytecode, name: &str| {
             // Only parse source map if it's not empty.
@@ -152,6 +155,7 @@ impl ArtifactData {
             pc_ic_map_runtime,
             build_id,
             file_id,
+            source,
             // Solc records `viaIR` in the metadata settings only when it is enabled.
             via_ir: artifact
                 .metadata
@@ -300,7 +304,13 @@ impl ContractSources {
 
                     new_artifact = Some((
                         id.name.clone(),
-                        ArtifactData::new(bytecode, artifact, id.build_id.clone(), file_id)?,
+                        ArtifactData::new(
+                            bytecode,
+                            artifact,
+                            id.build_id.clone(),
+                            file_id,
+                            id.source.clone(),
+                        )?,
                     ));
                 } else {
                     warn!(id = id.identifier(), "source not found");

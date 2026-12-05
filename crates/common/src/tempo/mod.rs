@@ -19,12 +19,13 @@ use tempo_alloy::{
     TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
-        IFeeManager, IStablecoinDEX, ITIP20, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        IFeeManager, INonce, IStablecoinDEX, ITIP20, NONCE_PRECOMPILE_ADDRESS,
+        STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
 };
 use tempo_primitives::{
     TempoAddressExt,
-    transaction::{KeyAuthorization, SignedKeyAuthorization},
+    transaction::{KeyAuthorization, SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY},
 };
 
 mod hardfork;
@@ -39,8 +40,8 @@ mod tip20;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
-    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active,
-    mark_sponsored_gas_estimation,
+    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+    held_fallback_fee_tokens, is_tempo_hardfork_active,
 };
 pub use keystore::*;
 pub use lane::{PaymentLane, PaymentLaneClassification, PaymentLaneReason, classify_payment_lane};
@@ -156,8 +157,9 @@ impl TempoSponsor {
             eyre::bail!(
                 "Tempo sponsor signature recovered {recovered}, expected {}; the signature must \
                  cover this exact transaction's sponsor digest — when signing a digest produced \
-                 with `--tempo.print-sponsor-hash`, pin --nonce, --gas-limit, --gas-price and \
-                 --priority-gas-price on both commands so the digest does not change in between",
+                 with `--tempo.print-sponsor-hash`, pass the same --tempo.sponsor and pin --nonce, \
+                 --gas-limit, --gas-price and --priority-gas-price on both commands so the \
+                 digest does not change in between",
                 self.sponsor
             );
         }
@@ -199,8 +201,19 @@ impl TempoSponsorPreview {
     }
 }
 
-/// Resolves a `--tempo.sponsor-signer` URI into a Foundry wallet signer.
-pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
+/// The flag of a signer URI, whose errors name its role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempoSignerRole {
+    /// `--tempo.sponsor-signer`.
+    Sponsor,
+    /// `--tempo.owner`.
+    Owner,
+}
+
+/// Resolves a `--tempo.sponsor-signer` or `--tempo.owner` URI into a Foundry wallet signer.
+pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<WalletSigner> {
+    let sponsor = role == TempoSignerRole::Sponsor;
+    let role = if sponsor { "sponsor signer" } else { "owner key" };
     let spec = spec.trim();
     let (scheme, value) = spec
         .split_once("://")
@@ -210,7 +223,7 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
     match scheme.as_str() {
         "env" => {
             if value.is_empty() {
-                eyre::bail!("env:// sponsor signer requires an environment variable name");
+                eyre::bail!("env:// {role} requires an environment variable name");
             }
             let private_key = std::env::var(value).map_err(|err| match err {
                 std::env::VarError::NotPresent => {
@@ -224,13 +237,13 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
         }
         "private-key" => {
             if value.is_empty() {
-                eyre::bail!("private-key:// sponsor signer requires a private key");
+                eyre::bail!("private-key:// {role} requires a private key");
             }
             foundry_wallets::utils::create_private_key_signer(value)
         }
         "keystore" => {
             if value.is_empty() {
-                eyre::bail!("keystore:// sponsor signer requires a keystore path");
+                eyre::bail!("keystore:// {role} requires a keystore path");
             }
             WalletOpts { keystore_path: Some(value.to_string()), ..Default::default() }
                 .signer()
@@ -238,7 +251,7 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
         }
         "account" => {
             if value.is_empty() {
-                eyre::bail!("account:// sponsor signer requires an account name");
+                eyre::bail!("account:// {role} requires an account name");
             }
             WalletOpts { keystore_account_name: Some(value.to_string()), ..Default::default() }
                 .signer()
@@ -262,8 +275,10 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
         "gcp" => WalletOpts { gcp: true, ..Default::default() }.signer().await,
         "turnkey" => WalletOpts { turnkey: true, ..Default::default() }.signer().await,
         "browser" => {
+            let alternative = if sponsor { "--tempo.sponsor-sig or " } else { "" };
             eyre::bail!(
-                "browser:// sponsor signing is not supported by the current browser wallet API; use --tempo.sponsor-sig or another sponsor signer"
+                "browser:// {role} is not supported by the current browser wallet API; use \
+                 {alternative}another {role}"
             );
         }
         _ => {
@@ -274,7 +289,7 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
                 "value without a scheme".to_string()
             };
             eyre::bail!(
-                "unsupported Tempo sponsor signer {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
             );
         }
     }
@@ -311,14 +326,7 @@ where
     let is_aa = tx.is_tempo_aa();
     let tx_from = tx.from();
 
-    // A resolved fee token would classify the request as Tempo AA. AA transactions require a
-    // non-empty call list, which a contract creation lacks, and carry authorizations in their own
-    // list, so an EIP-7702 request would silently lose its Ethereum authorization list. Leave both
-    // as Ethereum transactions; the protocol selects the same fee token for them when charging
-    // fees.
-    if (!has_call_list && calls.iter().any(|(to, _)| to.is_create()))
-        || (!is_aa && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
-    {
+    if keeps_fee_token_unset::<N>(tx) {
         return Ok(None);
     }
 
@@ -343,6 +351,21 @@ where
     let Some(fee_token) = fee_token else { return Ok(None) };
     tx.set_fee_token(fee_token);
     Ok(Some(fee_token))
+}
+
+/// Whether no fee token is resolved for `tx`.
+///
+/// A resolved fee token would classify the request as Tempo AA. AA transactions require a
+/// non-empty call list, which a contract creation lacks, and carry authorizations in their own
+/// list, so an EIP-7702 request would silently lose its Ethereum authorization list. Both are left
+/// as Ethereum transactions; the protocol selects the same fee token for them when charging fees.
+fn keeps_fee_token_unset<N>(tx: &N::TransactionRequest) -> bool
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    (!tx.has_tempo_call_list() && tx.tempo_calls().iter().any(|(to, _)| to.is_create()))
+        || (!tx.is_tempo_aa() && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
 }
 
 async fn stored_user_fee_token<N>(
@@ -580,4 +603,26 @@ fn verify_browser_key_authorization(
          account is {root_account}"
     );
     Ok(signed)
+}
+
+/// Returns the next nonce of `account` on the Tempo 2D nonce lane `nonce_key`, which the Nonce
+/// Manager precompile counts apart from the protocol nonce. `nonce_key` must be a lane, see
+/// [`is_lane_nonce_key`].
+pub async fn lane_nonce<N: Network, P: Provider<N>>(
+    provider: &P,
+    account: Address,
+    nonce_key: U256,
+) -> Result<u64> {
+    let call = INonce::getNonceCall { account, nonceKey: nonce_key };
+    let request = N::TransactionRequest::default()
+        .with_to(NONCE_PRECOMPILE_ADDRESS)
+        .with_input(call.abi_encode());
+    let output = provider.call(request).await?;
+    Ok(INonce::getNonceCall::abi_decode_returns(&output)?)
+}
+
+/// Returns whether `nonce_key` selects a 2D nonce lane with its own counter: any key but the
+/// protocol key `0` and the expiring nonce key.
+pub fn is_lane_nonce_key(nonce_key: U256) -> bool {
+    !nonce_key.is_zero() && nonce_key != TEMPO_EXPIRING_NONCE_KEY
 }

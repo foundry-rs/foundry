@@ -1,6 +1,6 @@
 use alloy_primitives::U256;
-use foundry_compilers::artifacts::output_selection::ContractOutputSelection;
-use foundry_test_utils::util::OutputExt;
+use foundry_compilers::artifacts::{BytecodeHash, output_selection::ContractOutputSelection};
+use foundry_test_utils::util::{OutputExt, SOLC_VERSION};
 use itertools::Itertools;
 use std::path::Path;
 
@@ -641,6 +641,326 @@ contract VariantTest {
         bundle_programs(&mapping, "0x5615deb798bb3e4dfa0139dfa1b3d433cc23b72f"),
         ["Variant", "Variant"]
     );
+}
+
+// A contract named `Token`. Its state variable tells it apart from the others of that name.
+fn same_name_token(variable: &str) -> String {
+    format!(
+        r#"
+contract Token {{
+    uint256 public {variable};
+
+    constructor(uint256 value) {{
+        require(value != 0, "zero");
+        {variable} = value;
+    }}
+
+    function set(uint256 value) external {{
+        {variable} = value;
+    }}
+}}
+"#
+    )
+}
+
+// Contracts that share a name keep their own sources and storage layouts, in creation and runtime
+// frames, whichever of them is first among the artifacts of that name.
+#[forgetest]
+fn debugger_soldb_same_contract_name(prj: _, cmd: _) {
+    prj.add_source("a/Token.sol", &same_name_token("alpha"));
+    prj.add_source("b/Token.sol", &same_name_token("beta"));
+    // The path of this contract also ends with the path of the next one.
+    prj.add_lib("x/src/Token.sol", &same_name_token("longPath"));
+    prj.add_source("Token.sol", &same_name_token("shortPath"));
+    prj.add_test(
+        "SameName.t.sol",
+        r#"
+import {Token as TokenA} from "../src/a/Token.sol";
+import {Token as TokenB} from "../src/b/Token.sol";
+import {Token as TokenLong} from "../lib/x/src/Token.sol";
+import {Token as TokenShort} from "../src/Token.sol";
+
+contract SameNameTest {
+    function test_all() public {
+        new TokenA(1).set(2);
+        new TokenB(1).set(2);
+        new TokenLong(1).set(2);
+        new TokenShort(1).set(2);
+    }
+}
+"#,
+    );
+
+    let tokens = [
+        ("src/a/Token.sol", "alpha"),
+        ("src/b/Token.sol", "beta"),
+        ("lib/x/src/Token.sol", "longPath"),
+        ("src/Token.sol", "shortPath"),
+    ];
+    // soldb matches breakpoint files by file name, so these break in every `Token.sol`.
+    let mut stdin = "break src/a/Token.sol:9\nbreak src/a/Token.sol:13\n".to_string();
+    let mut stdout = "...\n".to_string();
+    for (file, variable) in tokens {
+        stdin += &format!("continue\ncontinue\nprint {variable}\n");
+        stdout += &format!(
+            "Breakpoint #1 hit at step [..]
+{file}:9 in constructor  (step [..])
+    9 |         {variable} = value;
+Breakpoint #2 hit at step [..]
+{file}:13 in set  (step [..])
+   13 |         {variable} = value;
+...
+uint256 {variable} = 1 [slot 0x0]
+"
+        );
+    }
+    stdin += "quit\n";
+    stdout += "Exiting debugger.\n";
+    cmd.args(["test", "--debug", "--mt", "^test_all\\("])
+        .stdin(stdin)
+        .assert_success()
+        .stdout_eq(stdout);
+
+    // The bundle pairs each contract's code with its own source map.
+    let dump_dir = prj.root().join("soldb");
+    cmd.forge_fuse()
+        .args(["test", "--debug", "--mt", "^test_all\\(", "--dump"])
+        .arg(&dump_dir)
+        .assert_success();
+    let mapping = serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(dump_dir.join("contracts.json")).unwrap(),
+    )
+    .unwrap();
+    let mut identifiers = mapping["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["name"] == "Token")
+        .flat_map(|entry| {
+            let combined = serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(
+                    dump_dir.join(entry["debug_dir"].as_str().unwrap()).join("combined.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            combined["contracts"].as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    identifiers.sort();
+    assert_eq!(
+        identifiers,
+        [
+            "lib/x/src/Token.sol:Token",
+            "src/Token.sol:Token",
+            "src/a/Token.sol:Token",
+            "src/b/Token.sol:Token"
+        ]
+    );
+}
+
+// Scripts keep absolute source paths. In a project at `<dir>/lib/x`, the path of `src/Token.sol`
+// also ends with `lib/x/src/Token.sol`, so its source map must come from the exact path.
+#[forgetest]
+fn script_debugger_soldb_same_name_in_nested_lib(prj: _, cmd: _) {
+    let root = prj.root().join("lib/x");
+    let write = |path: &str, contents: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!(
+                "// SPDX-License-Identifier: MIT\npragma solidity ={SOLC_VERSION};\n{contents}"
+            ),
+        )
+        .unwrap();
+    };
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("foundry.toml"), "[profile.default]\n").unwrap();
+    write(
+        "src/Token.sol",
+        r#"
+contract Token {
+    uint256 public stored;
+
+    function set(uint256 value) external {
+        stored = value;
+    }
+}
+"#,
+    );
+    // Line 8 holds no code here.
+    write(
+        "lib/x/src/Token.sol",
+        r#"
+contract Token {
+    uint256 public doubled;
+
+
+
+    function set(uint256 value) external {
+        doubled = value * 2;
+    }
+}
+"#,
+    );
+    write(
+        "script/Deploy.s.sol",
+        r#"
+import {Token} from "../src/Token.sol";
+import {Token as LibToken} from "../lib/x/src/Token.sol";
+
+contract Deploy {
+    function run() public {
+        new LibToken().set(1);
+        new Token().set(7);
+    }
+}
+"#,
+    );
+
+    cmd.current_dir(&root)
+        .args(["script", "script/Deploy.s.sol", "--debug"])
+        .stdin("break src/Token.sol:8\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Breakpoint #1 set at src/Token.sol:8
+Breakpoint #1 hit at step [..], src/Token.sol:8
+src/Token.sol:8 in set  (step [..])
+    8 |         stored = value;
+Exiting debugger.
+
+"#]]);
+}
+
+// A creation that reverts has no deployed code to compare, so only its init code tells apart
+// contracts that share a name.
+#[forgetest]
+fn debugger_soldb_same_contract_name_failed_creation(prj: _, cmd: _) {
+    prj.add_source("a/Token.sol", &same_name_token("alpha"));
+    prj.add_source("b/Token.sol", &same_name_token("beta"));
+    prj.add_test(
+        "SameName.t.sol",
+        r#"
+import {Token as TokenB} from "../src/b/Token.sol";
+
+contract SameNameTest {
+    function test_failed_b() public {
+        try new TokenB(0) returns (TokenB) {
+            revert("unreachable");
+        } catch {}
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--debug", "--mt", "^test_failed_b\\("])
+        .stdin("break src/b/Token.sol:8\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Breakpoint #1 set at src/b/Token.sol:8
+Breakpoint #1 hit at step [..], src/b/Token.sol:8
+src/b/Token.sol:8 in constructor  (step [..])
+    8 |         require(value != 0, "zero");
+Exiting debugger.
+
+"#]]);
+}
+
+// Without a metadata hash, contracts that differ only in their constructors share a runtime, so
+// each runtime frame shows the contract that created its address.
+#[forgetest]
+fn debugger_soldb_identical_runtimes(prj: _, cmd: _) {
+    prj.update_config(|config| config.bytecode_hash = BytecodeHash::None);
+    let contract = |name: &str, value: u32| {
+        format!(
+            r#"
+contract {name} {{
+    uint256 public stored;
+
+    constructor() {{
+        stored = {value};
+    }}
+
+    function set(uint256 value) external {{
+        stored = value;
+    }}
+}}
+"#
+        )
+    };
+    prj.add_source("A.sol", &contract("A", 1));
+    prj.add_source("B.sol", &contract("B", 2));
+    // Shares the name of `src/A.sol:A` too.
+    prj.add_source("b/A.sol", &contract("A", 3));
+    prj.add_test(
+        "IdenticalRuntimes.t.sol",
+        r#"
+import {A} from "../src/A.sol";
+import {B} from "../src/B.sol";
+import {A as OtherA} from "../src/b/A.sol";
+
+interface Vm {
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 snapshotId) external returns (bool);
+}
+
+contract IdenticalRuntimesTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function test_runtimes() public {
+        new A().set(4);
+        new B().set(5);
+        new OtherA().set(6);
+    }
+
+    // `A` and `B` are created at one address, so their runtime frames can't be told apart.
+    function test_reverted_creations() public {
+        uint256 snapshot = vm.snapshotState();
+        new A().set(4);
+        vm.revertToState(snapshot);
+        new B().set(5);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--debug", "--mt", "^test_runtimes\\("])
+        .stdin("break src/A.sol:12\nbreak src/B.sol:12\ncontinue\ncontinue\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Breakpoint #1 hit at step [..]
+src/A.sol:12 in set  (step [..])
+   12 |         stored = value;
+Breakpoint #2 hit at step [..]
+src/B.sol:12 in set  (step [..])
+   12 |         stored = value;
+Breakpoint #1 hit at step [..]
+src/b/A.sol:12 in set  (step [..])
+   12 |         stored = value;
+Exiting debugger.
+
+"#]]);
+
+    // Only the creations, which run different init code, show their sources.
+    cmd.forge_fuse()
+        .args(["test", "--debug", "--mt", "^test_reverted_creations\\("])
+        .stdin("break src/A.sol:8\nbreak src/B.sol:8\nbreak src/A.sol:12\nbreak src/B.sol:12\ncontinue\ncontinue\nquit\n")
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Breakpoint #1 hit at step [..]
+src/A.sol:8 in constructor  (step [..])
+    8 |         stored = 1;
+Breakpoint #2 hit at step [..]
+src/B.sol:8 in constructor  (step [..])
+    8 |         stored = 2;
+Exiting debugger.
+
+"#]]);
 }
 
 // With dynamic test linking, `new Child()` runs as a `vm.deployCode` call around the creation, and

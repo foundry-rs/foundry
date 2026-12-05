@@ -285,6 +285,9 @@ dynamic calldata length settings, and `symbolic.invariant_depth`.
 `Incomplete` can occur when exploration reaches a configured bound, the solver
 times out or returns `unknown`, a test uses unsupported EVM or cheatcode
 semantics, a backend error occurs, or a solver model does not replay concretely.
+Once the solver leaves a branch undecided, the test can only fail or end
+incomplete, so the rest of its search for counterexamples, including other
+queries of that branch check, is bounded by one more `symbolic.timeout`.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
@@ -341,7 +344,7 @@ the meaning of `PASS`.
 
 The 512-bit `mulDiv` of Uniswap `FullMath`, OpenZeppelin `Math`, and solady
 `FixedPointMathLib` divides through a Newton inverse that SMT solvers cannot
-decide. Before querying the solver, the normalizer recognizes two exact shapes:
+decide. Before querying the solver, the normalizer recognizes three exact shapes:
 
 - the high word `mulmod(a, b, not(0)) - a * b - lt(mulmod(..), a * b)`, in both
   the v4/OpenZeppelin and solady arrangements, becomes the high word of the
@@ -351,9 +354,13 @@ decide. Before querying the solver, the normalizer recognizes two exact shapes:
   `floor(a * b / d)` computed over 512 bits and truncated to a word, once the
   library's `d > high(a * b)` check or the range of `d` shows `d != 0`. For a
   constant `d` other than a power of two, the same value is recognized in the
-  form the Newton steps fold to.
+  form the Newton steps fold to;
+- the shift quotient `(high(a * b) << (256 - n)) | ((a * b) >> n)`, the form
+  the steps fold to for `d = 2**n`, becomes `floor(a * b / 2**n)` for a
+  constant `n` below 256.
 
-Recognition is structural: every operand must bind the same `a`, `b`, and `d`,
+Recognition is structural: every operand must bind the same `a`, `b`, and `d`
+or `n`, where a product by a constant power of two may be written as a shift,
 and any other shape, such as fewer Newton steps, is left unchanged. For any
 nonzero `d` the algorithm computes `floor(a * b / d)` modulo `2**256`, and the
 library's check states that the quotient fits a word.
@@ -371,7 +378,10 @@ terms are emitted to SMT as 512-bit bit-vector arithmetic. Local order rules
 prove that the quotient is monotone in its factors when the larger quotient fits
 a word, that `floor(a * b / d) * d <= a * b`, and that full products ordered
 this way order their high words, and their low words when the high words are
-equal or the products are equal. They also use the Euclidean relation
+equal or the products are equal. A quotient fits a word when the path states
+the library's check, or when `a * b` cannot wrap by the ranges of its factors
+or by a guard on the path such as solc's checked multiplication or
+`x <= n / y`. They also use the Euclidean relation
 `a * b == q * d + mulmod(a, b, d)` with `mulmod(a, b, d) < d`. When the path
 asserts a zero remainder, a quotient `q` that fits a word is also the ceiling;
 when it asserts a nonzero one, `q + 1` is at most the ceiling. A `q + 1` that
@@ -379,8 +389,10 @@ fits and does not wrap is at least the ceiling, so `a * b <= (q + 1) * d` for
 `d != 0`. This makes the rounding-up variants monotone and bounds
 `ceil(a * b / d) * d` below by `a * b`. A path where `q + 1` wraps is
 infeasible when a product at least as large, with the same divisor, has a zero
-remainder and a quotient that fits a word. Models are still validated against
-the original bytecode terms and counterexamples are still replayed. Other
+remainder and a quotient that fits a word. A quotient whose path shows
+`high(a * b) < d` is not truncated, so a zero check of it is decided as
+`high(a * b) == 0 && a * b < d`. Models are still validated against the
+original bytecode terms and counterexamples are still replayed. Other
 properties of these terms go to the solver and can time out.
 
 ## Writing Symbolic Tests
@@ -656,10 +668,30 @@ arbitrary-storage accounts, a value is used only where concrete arbitrary storag
 would draw a random one, so slots fixed in `setUp` by `vm.store` or a read keep
 their values. Slots keyed by symbolic calldata are replayed the same way, with or
 without `overwrite`, so a slot that `setUp` fixed keeps its value there too. A
-counterexample whose model needs a
-different value than concrete execution provides, such as different values for
-two keys that resolve to the same slot, replay-filters to `Incomplete` or
-`mismatch` instead of a confirmed counterexample.
+counterexample whose model needs a different value than concrete execution
+provides replay-filters to `Incomplete` or `mismatch` instead of a confirmed
+counterexample.
+
+Arbitrary storage draws one value per slot and keeps it across reverts, so
+symbolic reads that draw at keys resolving to the same slot read the same value.
+A read only takes that value where Forge would draw it. A slot that `vm.store`
+wrote stays explicit, as in Forge, even after a revert or `vm.revertToState`
+drops the write, so later reads return what the restored state holds there: the
+value a read that still stands saved, or else the value from before the run. A
+slot with `overwrite` whose draw a revert dropped reads its value from before
+the run again unless that value is zero, and a write does not keep a slot with
+`overwrite` from drawing where no value is cached for it. `vm.load` draws only
+for a cold zero slot, also with `overwrite`. A copy from `vm.copyStorage` draws
+unless its own slot is explicit, also where its source's slot is, and saves the
+draw in its source only where the source has no value cached for the slot.
+Concrete runs can find a slot of a copy that an earlier call wrote to zero cold
+again and draw for it, so a copy read that may find such a zero reports
+incomplete unless the slot is explicit. Slots that `vm.warmSlot` warmed, and
+storage that the SVM helpers make symbolic again after the run read it, read
+values the model leaves free, or report incomplete for copies and storage with
+`overwrite`, whose draws depend on them.
+`vm.cool`, `vm.coolSlot`, and `vm.accessList` report incomplete while any
+storage is arbitrary.
 
 ## Equivalence Checking
 
@@ -671,7 +703,9 @@ On every pair of feasible paths it compares:
 - whether the call succeeded or reverted,
 - the return or revert data,
 - when both succeed, the emitted logs (emitter, topics and data, in order) and
-  the storage, balance, nonce and code of every account either code changed.
+  the storage, balance, nonce and code of every account either code changed,
+  after the transaction ends and deletes the accounts it self-destructed under
+  the configured `evm_version` or `hardfork`.
 
 ```sh
 forge equivalence --code-a "$(forge inspect A deployedBytecode)" \
@@ -737,7 +771,8 @@ solver = "z3"
 # `solver_command` is set. Entries with spaces/quotes/backslashes are parsed as
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
-# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase.
+# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase and
+# the rest of a test after a query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 10000
@@ -800,10 +835,28 @@ FOUNDRY_SYMBOLIC_TIMEOUT=120 forge test --symbolic
 ```
 
 Known solver names are `z3`, `yices`, `cvc5`, `cvc5-int`, `bitwuzla`, and
-`bitwuzla-abs`. Unknown `symbolic.solver` values are treated as z3-compatible
-executables and are invoked with `-in -smt2` to preserve the old
-`symbolic.solver = "/path/to/z3"` behavior. Use `symbolic.solver_command` for
-non-z3-compatible command lines or wrapper tools.
+`bitwuzla-abs`. Unknown `symbolic.solver` values are
+treated as z3-compatible executables and are invoked with `-in -smt2` to
+preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
+`symbolic.solver_command` for non-z3-compatible command lines or wrapper tools.
+
+`symbolic.integer_encoding = "auto"`, the default, races z3 on an integer
+(`QF_NIA`) encoding of each query that multiplies, divides, or takes a remainder
+between symbolic words or uses `addmod` or `mulmod`. Each word becomes an integer in `[0, 2^256)`;
+wrapping operators reduce modulo `2^256`, division and remainder by zero keep
+the bit-vector results, and signed operators reinterpret words. The encoding is
+exact, so both queries have the same answer and models, but it covers bitwise
+operators only against a constant mask or a `0`/`1` word and shifts only by a
+constant; other queries stay bit-vector. Integer solvers decide many products
+and quotients that bit-blasting times out on, and lose on most other queries,
+so linear queries never take part. The integer query starts first and the
+configured solver's bit-vector query shortly after; the first `sat` or `unsat`
+wins and cancels the other, after validating any model it returns, and an
+`unsat` after an invalid integer model fails the query. The race uses `z3` from `PATH`, is skipped when `z3` is
+not installed, and is ignored with `symbolic.solver_command` or
+`symbolic.solver_portfolio`, which keep their own policy. The
+`int_encoding_races` and `int_encoding_unsat` solver stats count raced queries
+and `unsat` answers that came from the integer encoding.
 
 `symbolic.solver_portfolio` runs solvers in configured order with staged starts:
 the first entry starts immediately, the second starts shortly after if the query
@@ -1055,7 +1108,7 @@ Known incomplete, bounded, or approximate surfaces include:
 | Symbolic hashing and `KECCAK256` | Concrete hashes are computed exactly. Symbolic `KECCAK256` is represented by deterministic opaque terms plus Solidity-storage-layout heuristics for common mapping and dynamic-array keys. For storage keys `keccak(...) + offset`, offsets below `2^64` are assumed not to alias fixed slots or other hash bases; larger offsets are compared exactly, so an index bounded only by an abstract array length may report incomplete. A constant slot only counts as `keccak(...) + offset` when the run computed that hash concretely or when it is a mapping root from a deployed contract's storage layout hashed with a source literal, a backend account address, or a bytecode constant, which covers slots the optimizer folds for constant keys (one nested level, including the root of a three-level mapping entry such as `values[7][9][id]` when compared with a write two levels deeper) and first-level mapping entries that `setUp` wrote at such keys; other constants are fixed slots. A symbolic hash of constant input length compared with a hash computed concretely during the run, or with a symbolic hash over a different constant input length, is decided by comparing inputs, assuming no collisions. Proof obligations that depend on cryptographic facts such as non-zero hashes, collision resistance, or preimage resistance are not proof-grade and may report incomplete or produce replay-filtered candidates. |
 | Symbolic storage base values | Writes and later reads through symbolic keys are modeled, with Solidity-layout heuristics for common mapping/dynamic-array keys. Reads of previously-unwritten symbolic keys select among the backend's cached slots of the account, such as the slots `setUp` wrote, and read an abstract storage variable elsewhere by default, or zero under the zero-init storage layout. Counterexamples prefer zero for those abstract variables, as replay reads unwritten slots, and only fall back to a nonzero value when no violation exists without one, which replay then reports as not reproduced. A cached mapping entry is only matched when its slot hash is known as described for `KECCAK256`; other cached slots and storage the backend has not loaded read the fallback value. Proofs involving unknown existing storage are scoped to the selected `symbolic.storage_layout`. |
 | Precompiles | Canonical precompiles are recognized according to the active EVM version, including the Prague BLS12-381 precompiles `0x0b`-`0x11` and Osaka P256VERIFY `0x100`; an address that is not a precompile on the active hardfork, such as KZG `0x0a` before Cancun, falls back to normal empty-account behavior. Precompile addresses use normal account emptiness checks for `EXTCODEHASH`. Concrete inputs for every active precompile execute the corresponding revm precompile for the active hardfork with the most gas a `gasleft()` call can forward under the test gas limit, plus the stipend when it may send value. A precompile that costs more fails as out of gas; costs below that bound are assumed to fit the gas the caller has left. Symbolic modexp and BLAKE2f inputs are checked against the same gas, with each symbolic byte of a length header or round count taken over its full range; other symbolic precompile costs are assumed to fit. Symbolic identity is byte-precise; symbolic hash/modexp outputs are deterministic opaque terms or fixed-length symbolic outputs, not full cryptographic/algebraic models. Symbolic ecrecover returns empty data for invalid recovery IDs and models both empty and 32-byte returndata when recovery is uncertain; the recovered address remains an opaque term. Symbolic modexp and BLAKE2f inputs whose cost may or may not exceed that bound, symbolic BN254 inputs, and symbolic BLAKE2f final flags report incomplete because precompile success depends on validity checks the symbolic model does not prove. KZG `0x0a` concrete inputs execute the revm KZG precompile exactly. Symbolic KZG calls model broad exact failures such as invalid input length and version/hash mismatches where known, plus selected replayable success/failure witnesses. Any remaining feasible symbolic KZG space reports incomplete rather than being treated as proved safe. Symbolic inputs to BLS12-381 and P256VERIFY report incomplete. Other symbolic length headers, symbolic modexp output lengths, out-of-bounds symbolic inputs, and future/custom precompiles are not fully modeled. |
-| Hard arithmetic | Bit-vector arithmetic is modeled through SMT. Forge canonicalizes small polynomial equalities over the exact 256-bit EVM word ring, including identities that wrap, and proves unsigned monotonic product and same-divisor quotient comparisons when path bounds show that every product fits in 256 bits. It recognizes the 512-bit `mulDiv` algorithm as described under Full-precision `mulDiv`. It first explores branches decided by those local checks and bounded concrete witnesses, then sends the remaining hard-arithmetic branches to the configured SMT solver. Expansion and fallback time are deliberately bounded; division, unsupported `EXP` base/exponent shapes, larger polynomials, and other solver-intractable nonlinear expressions can report incomplete or timeout. |
+| Hard arithmetic | Bit-vector arithmetic is modeled through SMT. Forge canonicalizes small polynomial equalities over the exact 256-bit EVM word ring, including identities that wrap, and proves unsigned monotonic product and same-divisor quotient comparisons when path bounds, or a successful overflow check such as solc's checked multiplication or Solmate's `y == 0 || x <= MAX / y`, show that the larger product fits in 256 bits. The same facts refute a failed overflow check of a product whose factors are each at most those of a product that fits. It recognizes the 512-bit `mulDiv` algorithm as described under Full-precision `mulDiv`. It first explores branches decided by those local checks and bounded concrete witnesses, then sends the remaining hard-arithmetic branches to the configured SMT solver. Expansion and fallback time are deliberately bounded; division, unsupported `EXP` base/exponent shapes, larger polynomials, and other solver-intractable nonlinear expressions can report incomplete or timeout. |
 | Cheatcode surface | The common testing cheatcodes listed below are modeled for safe concrete/symbolic forms. Unsupported Foundry/VM compatibility cheatcodes, value-bearing cheatcode calls, delegatecall prank forms, symbolic `expectCall` gas, unsupported symbolic `vm.bound` ranges, unsupported symbolic `assumeNoRevert` decodes/overlaps or ambiguous matches, `expectRevert` mismatches that a caller can catch with ambiguous or symbolic data, and an `expectRevert` a nested frame leaves pending after its `assumeNoRevert` report incomplete. |
 | Approximate/no-op cheatcodes | Some recognized Foundry helpers are accepted but not semantically checked under symbolic execution, including non-observable gas metering helpers, access-list/warm/cool helpers, `allowCheatcodes`, `sleep`, and breakpoints. Observable EVM-version helpers, gas snapshot/read helpers, and safe-memory expectation helpers report incomplete instead of fabricating results or silently accepting assertions. |
 | Fork mutation during symbolic execution | Fork-backed setup is allowed before symbolic execution. Creating forks, selecting a different fork, or rolling/mutating fork blocks during symbolic execution is restricted and reports incomplete unless it stays on the already active fork in the supported form. |

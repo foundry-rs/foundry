@@ -12,6 +12,7 @@ use alloy_rpc_types::{
     erc4337::TransactionConditional,
     pubsub::{Params as SubscriptionParams, SubscriptionKind},
     request::TransactionRequest,
+    serde_helpers::JsonStorageKey,
     simulate::SimulatePayload,
     state::StateOverride,
     trace::{
@@ -131,7 +132,11 @@ pub enum EthRequest {
 
     /// Returns storage values for multiple accounts and slots in a single call.
     #[serde(rename = "eth_getStorageValues")]
-    EthGetStorageValues(HashMap<Address, Vec<B256>>, #[serde(default)] Option<BlockId>),
+    EthGetStorageValues(
+        #[serde(deserialize_with = "storage_keys::deserialize_by_address")]
+        HashMap<Address, Vec<JsonStorageKey>>,
+        #[serde(default)] Option<BlockId>,
+    ),
 
     #[serde(rename = "eth_getBlockByHash")]
     EthGetBlockByHash(B256, bool),
@@ -193,7 +198,11 @@ pub enum EthRequest {
     /// Returns the account and storage values of the specified account including the Merkle-proof.
     /// This call can be used to verify that the data you are pulling from is not tampered with.
     #[serde(rename = "eth_getProof")]
-    EthGetProof(Address, Vec<B256>, #[serde(default)] Option<BlockId>),
+    EthGetProof(
+        Address,
+        #[serde(deserialize_with = "storage_keys::deserialize")] Vec<JsonStorageKey>,
+        #[serde(default)] Option<BlockId>,
+    ),
 
     /// The sign method calculates an Ethereum specific signature with:
     #[serde(rename = "eth_sign")]
@@ -1094,7 +1103,7 @@ mod tests {
 
     #[test]
     fn test_eth_get_proof() {
-        let s = r#"{"method":"eth_getProof","params":["0x7F0d15C7FAae65896648C8273B6d7E43f58Fa842",["0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"],"latest"]}"#;
+        let s = r#"{"method":"eth_getProof","params":["0x7F0d15C7FAae65896648C8273B6d7E43f58Fa842",["0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","0x0"],"latest"]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
     }

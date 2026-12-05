@@ -37,7 +37,7 @@ use foundry_common::{
     tempo::{
         configurable_account::{
             ConfigurableAccountOwnerKey, combine_approvals, decode_unsigned_tx, has_config,
-            parse_owner_signature, prepare_request, reaches_threshold, simulation_spec,
+            parse_owner_signature, prepare_request, select_owners, simulation_spec,
             stored_owner_keys, updates_config,
         },
         resolve_and_set_fee_token,
@@ -98,7 +98,7 @@ where
     // An entry that does not decode fails when it is sent.
     sequence.sequences().iter().flat_map(|deployment| &deployment.awaiting_owners).any(|entry| {
         decode_entry(entry).is_ok_and(|(_, config, _, approvals)| {
-            !reaches_threshold(&config, &approvals.into_keys().collect::<Vec<_>>())
+            select_owners(&config, |owner| approvals.contains_key(owner)).is_err()
         })
     })
 }
@@ -289,6 +289,7 @@ where
                     hardfork,
                     false,
                     false,
+                    None,
                 )
                 .await?;
             }
@@ -703,7 +704,7 @@ where
     let keys = signers
         .iter()
         .cloned()
-        .chain(tempo.owner_signers().await?.into_iter().map(Arc::new))
+        .chain(tempo.configurable.owner_signers().await?.into_iter().map(Arc::new))
         .map(ConfigurableAccountOwnerKey::Wallet)
         .collect::<Vec<_>>();
     for deployment in sequence.sequences_mut() {
@@ -712,7 +713,7 @@ where
             let (_, config, digest, mut approvals) = decode_entry(entry)?;
             for key in keys.iter().cloned().chain(stored_owner_keys(chain, &config)) {
                 let owner = key.address();
-                if reaches_threshold(&config, &approvals.keys().copied().collect::<Vec<_>>()) {
+                if select_owners(&config, |owner| approvals.contains_key(owner)).is_ok() {
                     break;
                 }
                 if config.owner_weight(owner).is_none() || approvals.contains_key(&owner) {

@@ -74,8 +74,11 @@ impl TxGenerator {
         let planned = Rc::new(RefCell::new(PlannedCalls::default()));
         // The sender and delay strategies do not depend on the selected call: build them once.
         let sender = select_sender(&state, senders, dictionary_weight);
-        let warp = optional_delay(&state, config.max_time_delay, dictionary_weight);
-        let roll = optional_delay(&state, config.max_block_delay, dictionary_weight);
+        let warp =
+            optional_bounded(&state, config.max_time_delay.map(u64::from), dictionary_weight);
+        let roll =
+            optional_bounded(&state, config.max_block_delay.map(u64::from), dictionary_weight);
+        let gas_price = optional_bounded(&state, config.max_gas_price, dictionary_weight);
         let strategy = any::<prop::sample::Selector>()
             .prop_flat_map(move |selector| {
                 let call = {
@@ -100,13 +103,14 @@ impl TxGenerator {
                     }
                     selector.select(planned.calls.iter()).clone()
                 };
-                (warp.clone(), roll.clone(), sender.clone(), call)
+                (warp.clone(), roll.clone(), sender.clone(), gas_price.clone(), call)
             })
-            .prop_map(move |(warp, roll, sender, call_details)| BasicTxDetails {
-                warp,
-                roll,
+            // A zero delay is no delay, while a zero gas price is a price the call reads.
+            .prop_map(move |(warp, roll, sender, gas_price, call_details)| BasicTxDetails {
+                warp: warp.filter(|warp| !warp.is_zero()),
+                roll: roll.filter(|roll| !roll.is_zero()),
                 sender,
-                call_details,
+                call_details: CallDetails { gas_price: gas_price.map(|p| p.to()), ..call_details },
             })
             .boxed();
         Self { strategy }
@@ -135,16 +139,22 @@ impl TxGenerator {
         let value =
             if payable { fuzz_msg_value(payable_value_weight).boxed() } else { Just(None).boxed() };
         (calldata, value)
-            .prop_map(move |(calldata, value)| CallDetails { target, calldata, value })
+            .prop_map(move |(calldata, value)| CallDetails {
+                target,
+                calldata,
+                value,
+                gas_price: None,
+            })
             .boxed()
     }
 }
 
-/// Generates a delay of at most `max` like a fuzzed `uint256` argument, so dictionary constants
-/// such as `1 days` and zero delays are drawn regularly.
-fn optional_delay(
+/// Generates a block delay or gas price of at most `max` like a fuzzed `uint256` argument, so
+/// dictionary constants such as `1 days` and zero values are drawn regularly. `None` when `max` is
+/// unset or zero.
+fn optional_bounded(
     state: &FuzzState,
-    max: Option<u32>,
+    max: Option<u64>,
     dictionary_weight: u32,
 ) -> BoxedStrategy<Option<U256>> {
     let Some(max) = max.filter(|max| *max > 0) else { return Just(None).boxed() };
@@ -154,9 +164,7 @@ fn optional_delay(
         100 - dictionary_weight => fuzz_param(&DynSolType::Uint(256)),
         dictionary_weight => fuzz_param_from_state(&DynSolType::Uint(256), state),
     ]
-    .prop_map(move |value| {
-        Some(value.as_uint().unwrap().0 % modulus).filter(|delay| !delay.is_zero())
-    })
+    .prop_map(move |value| Some(value.as_uint().unwrap().0 % modulus))
     .boxed()
 }
 
@@ -194,26 +202,26 @@ mod tests {
     use foundry_config::FuzzDictionaryConfig;
 
     #[test]
-    fn delays_are_bounded_and_draw_dictionary_constants() {
+    fn bounded_values_draw_dictionary_constants_and_zero() {
         let mut state = EvmFuzzState::test();
-        state.collect_values([U256::from(86400).into(), U256::MAX.into()]);
+        state.collect_values([U256::from(86400).into(), U256::MAX.into(), U256::ZERO.into()]);
         let state = state.into_invariant();
         let mut runner = TestRunner::deterministic();
         assert_eq!(
-            optional_delay(&state, Some(0), 100).new_tree(&mut runner).unwrap().current(),
+            optional_bounded(&state, Some(0), 100).new_tree(&mut runner).unwrap().current(),
             None
         );
 
-        // The maximum itself is a valid delay, and a zero delay is no delay.
-        let delays = (0..1000)
+        // The maximum itself is a valid value, and zero stays a drawn value, such as a zero gas
+        // price, rather than turning into no value.
+        let values = (0..1000)
             .map(|_| {
-                optional_delay(&state, Some(86400), 100).new_tree(&mut runner).unwrap().current()
+                optional_bounded(&state, Some(86400), 100).new_tree(&mut runner).unwrap().current()
             })
             .collect::<Vec<_>>();
-        assert!(delays.contains(&Some(U256::from(86400))));
-        assert!(
-            delays.iter().flatten().all(|delay| !delay.is_zero() && *delay <= U256::from(86400))
-        );
+        assert!(values.contains(&Some(U256::from(86400))));
+        assert!(values.contains(&Some(U256::ZERO)));
+        assert!(values.iter().all(|value| value.is_some_and(|value| value <= U256::from(86400))));
     }
 
     #[test]

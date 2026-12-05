@@ -85,10 +85,10 @@ fn apply_capped_gas_estimate_multiplier(
 /// Queries the node only when the multiplier changes the estimate and this build knows no
 /// hardfork schedule for the chain, such as a local or development Tempo node. Only Tempo nodes
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
-/// caller already read from the node, such as [`mark_sponsored_gas_estimation`]'s, which is used
+/// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
 ///
-/// [`mark_sponsored_gas_estimation`]: foundry_common::tempo::mark_sponsored_gas_estimation
+/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -223,16 +223,6 @@ pub fn parse_ether_value(value: &str) -> Result<U256> {
             .wrap_err("Could not parse ether value from string")?
             .0
     })
-}
-
-/// Returns whether `s` is a number without digits, such as `""`, `0x` or `_`, which `ruint`'s
-/// `FromStr` reads as zero (<https://github.com/alloy-rs/ruint/issues/348>).
-pub fn is_empty_number(s: &str) -> bool {
-    let digits = ["0x", "0X", "0o", "0O", "0b", "0B"]
-        .iter()
-        .find_map(|prefix| s.strip_prefix(prefix))
-        .unwrap_or(s);
-    digits.bytes().all(|b| b == b'_')
 }
 
 /// Parses a `ruint` integer such as [`U256`], rejecting input without digits instead of reading it
@@ -1171,6 +1161,12 @@ ignore them in the `.gitignore` file."
     /// Returns the absolute path to the repository's Git directory.
     pub fn absolute_git_dir(self) -> Result<PathBuf> {
         self.cmd().args(["rev-parse", "--absolute-git-dir"]).get_stdout_lossy().map(PathBuf::from)
+    }
+
+    /// Returns the absolute path to a file or directory in Git's metadata.
+    pub fn git_path(self, path: &Path) -> Result<PathBuf> {
+        let git_path = self.cmd().args(["rev-parse", "--git-path"]).arg(path).get_stdout_lossy()?;
+        Ok(self.root.join(git_path))
     }
 
     /// Returns the fetch URL of the given remote, or `None` if it doesn't exist.

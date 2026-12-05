@@ -175,8 +175,17 @@ pub(crate) fn validate_signed_session_authorization(
         auth.witness(),
         session.session_id
     );
+    // A configurable account root signs with its owners' approvals, which the node checks against
+    // the account's configuration commitment.
+    let signer = match authorization.signature().as_configurable_account() {
+        Some(signature) => signature
+            .verify_approvals(authorization.signature_hash())
+            .map(|()| signature.account())
+            .map_err(|err| eyre::eyre!("invalid configurable account approvals: {err}"))?,
+        None => authorization.recover_signer()?,
+    };
     ensure!(
-        authorization.recover_signer()? == session.root_account,
+        signer == session.root_account,
         "session authorization was not signed by {}",
         session.root_account
     );
