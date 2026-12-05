@@ -560,6 +560,10 @@ fn sign_configurable_account(
             config.owner_weight(owner).is_some(),
             "{owner} is not an owner of configurable account {account}"
         );
+        // Keychain signatures reject ML-DSA-87 approvals, so quorum selection skips those keys.
+        if !post_quantum && matches!(key.keyType, OwnerKeyType::MlDsa87) {
+            continue;
+        }
         by_owner.entry(owner).or_insert(key);
     }
 

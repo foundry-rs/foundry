@@ -117,9 +117,17 @@ impl PqSigningKey {
                     Ok(Self::from_slh_dsa_128s_seeds(bytes.as_slice().try_into()?))
                 }
                 SLH_DSA_128S_PRIVATE_KEY_LENGTH => {
-                    let key = slh_dsa::SigningKey::<Sha2_128s>::try_from(bytes.as_slice())
-                        .map_err(|_| eyre::eyre!("invalid slh-dsa-128s private key"))?;
-                    Ok(Self::SlhDsa128s(Box::new(key)))
+                    // `SK.seed || SK.prf || PK.seed || PK.root`: regenerate the key from its seeds
+                    // so a mistyped `PK.root` cannot yield an address no signature verifies for.
+                    let key = Self::from_slh_dsa_128s_seeds(
+                        bytes[..SLH_DSA_128S_SEEDS_LENGTH].try_into()?,
+                    );
+                    eyre::ensure!(
+                        key.private_key().as_ref() == bytes.as_slice(),
+                        "invalid slh-dsa-128s private key: its public key root does not match its \
+                         seeds"
+                    );
+                    Ok(key)
                 }
                 _ => eyre::bail!(
                     "invalid slh-dsa-128s private key: expected {SLH_DSA_128S_PRIVATE_KEY_LENGTH} \
@@ -252,6 +260,10 @@ mod tests {
         }
         assert!(PqSigningKey::from_hex(PqKeyType::MlDsa87, "0x1234").is_err());
         assert!(PqSigningKey::from_hex(PqKeyType::SlhDsa128s, &hex::encode([0u8; 32])).is_err());
+        // A 64-byte SLH-DSA key whose `PK.root` does not match its seeds is rejected.
+        let mut mistyped = PqSigningKey::random(PqKeyType::SlhDsa128s).private_key().to_vec();
+        mistyped[63] ^= 1;
+        assert!(PqSigningKey::from_hex(PqKeyType::SlhDsa128s, &hex::encode(mistyped)).is_err());
     }
 
     #[test]

@@ -149,7 +149,7 @@ pub enum WalletSubcommands {
         #[arg(
             long,
             value_name = "TYPE",
-            conflicts_with_all = ["path", "unsafe_password", "password", "touch_id"]
+            conflicts_with_all = ["path", "password", "touch_id"]
         )]
         key_type: Option<PqKeyType>,
 
@@ -1305,8 +1305,6 @@ fn new_keypairs(number: u32, configurable: bool) -> Result<Vec<Value>> {
     Ok(json_values)
 }
 
-/// Returns the checksummed address of the configurable account that `owner` alone controls when
-/// `configurable` is set.
 /// Creates `number` post-quantum keys of `key_type`, each the only owner of a configurable
 /// account when `configurable`.
 fn new_pq_keypairs(key_type: PqKeyType, number: u32, configurable: bool) -> Result<Vec<Value>> {
@@ -1350,6 +1348,8 @@ fn new_pq_keypairs(key_type: PqKeyType, number: u32, configurable: bool) -> Resu
     Ok(json_values)
 }
 
+/// Returns the checksummed address of the configurable account that `owner` alone controls when
+/// `configurable` is set.
 fn new_account(owner: Address, configurable: bool) -> Result<Option<String>> {
     configurable
         .then(|| {

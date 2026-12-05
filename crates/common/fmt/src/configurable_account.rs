@@ -135,7 +135,7 @@ impl ConfigurableAccountSignatureDetails {
             .signatures()
             .iter()
             .map(|approval| {
-                let owner = approval.recover_signer(&digest).ok();
+                let owner = approval.approval_owner(&digest).ok();
                 ApprovalDetails {
                     ty: approval.signature_type(),
                     owner,
