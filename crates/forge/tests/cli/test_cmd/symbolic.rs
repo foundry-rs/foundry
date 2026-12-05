@@ -1439,6 +1439,163 @@ contract SymbolicOperationState {
 }
 
 #[forgetest_init]
+fn symbolic_proves_branchless_select_over_scaled_value(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_branchless_select_over_scaled_value");
+
+    prj.add_test(
+        "SymbolicBranchlessSelect.t.sol",
+        r#"
+contract SymbolicBranchlessSelect {
+    // OpenZeppelin's branchless `Math.ternary`.
+    function ternary(bool condition, uint256 a, uint256 b) internal pure returns (uint256) {
+        unchecked {
+            uint256 c;
+            assembly {
+                c := iszero(iszero(condition))
+            }
+            return b ^ ((a ^ b) * c);
+        }
+    }
+
+    // A symbolic exponent turns the unit into one ITE arm per possible exponent, larger than the
+    // budget for rewrites that place an operand in both arms.
+    function scaled(uint256 amount, uint256 price, uint8 decimals) internal pure returns (uint256) {
+        uint256 unit;
+        assembly {
+            unit := exp(10, decimals)
+        }
+        return amount * price / unit;
+    }
+
+    function checkMaxCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) >= v);
+    }
+
+    function checkMinIsBounded(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) <= 2);
+    }
+
+    function checkMaxOfScaledPair(uint256 amount, uint256 other, uint256 price, uint8 decimals)
+        public
+        pure
+    {
+        uint256 v = scaled(amount, price, decimals);
+        uint256 w = scaled(other, price, decimals);
+        assert(ternary(v > w, v, w) >= v);
+    }
+
+    function checkMaxExceedsValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) > v);
+    }
+
+    function checkMinCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) >= v);
+    }
+
+    // A conditional swap applies one mask to both sides, so XOR cancels it.
+    function checkSortedPair(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ mask;
+        assert((lo ^ hi) == (a ^ b));
+    }
+
+    function sortPair(uint256 a, uint256 b) internal pure returns (uint256, uint256) {
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        return (a ^ mask, b ^ mask);
+    }
+
+    // A sorting network compares a swapped value again, so its masks have different conditions.
+    function checkSortedTriple(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        (uint256 low, uint256 mid) = sortPair(a, 2);
+        (uint256 rest, uint256 high) = sortPair(mid, 5);
+        (low, mid) = sortPair(low, rest);
+        assert((low ^ mid ^ high) == (a ^ 2 ^ 5));
+    }
+
+    // Masks with different conditions do not cancel: `a == 3` sets only the first.
+    function checkSwapWithMismatchedMasks(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        bool late = a > 3;
+        uint256 mask;
+        uint256 other;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+            other := mul(xor(a, b), iszero(iszero(late)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ other;
+        assert((lo ^ hi) == (a ^ b));
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkMaxCoversValue|checkMinIsBounded|checkMaxOfScaledPair|checkSorted",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    // An order comparison with an arm folds `b ^ ite(c, a ^ b, 0)` to `ite(c, a, b)` whatever the
+    // operand size, while XOR keeps the shared masks, so these are decided without an SMT query.
+    for signature in [
+        "checkMaxCoversValue(uint256,uint256,uint8)",
+        "checkMinIsBounded(uint256,uint256,uint8)",
+        "checkMaxOfScaledPair(uint256,uint256,uint256,uint8)",
+        "checkSortedPair(uint256,uint256,uint8)",
+        "checkSortedTriple(uint256,uint256,uint8)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["heuristic_witnesses"], 0, "{signature}");
+    }
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMaxExceedsValue|checkMinCoversValue|checkSwapWithMismatchedMasks",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicBranchlessSelect.t.sol:SymbolicBranchlessSelect
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMaxExceedsValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMinCoversValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSwapWithMismatchedMasks(uint256,uint256,uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_json_schema_reports_pass(prj: _, cmd: _) {
     if !z3_available() {
         let _ =
