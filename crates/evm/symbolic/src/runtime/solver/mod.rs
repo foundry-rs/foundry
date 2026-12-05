@@ -2,7 +2,7 @@
 
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read},
     process::{Child, ChildStdin},
     sync::{
         OnceLock,
@@ -1815,28 +1815,11 @@ fn run_solver_process(
     timeout: Option<u32>,
     cancel: &AtomicBool,
 ) -> (SolverProcessOutcome, bool) {
-    // The solver writes to unlinked temporary files instead of pipes, so a model larger than a
-    // pipe buffer cannot block it, and a timeout leaves no reader behind for descendants that
-    // keep the output open.
-    let (Ok(mut stdout), Ok(mut stderr)) = (tempfile::tempfile(), tempfile::tempfile()) else {
-        return (SolverProcessOutcome::Error("failed to create solver output files".into()), false);
+    let mut child = match spawn_solver_process(command) {
+        Ok(child) => child,
+        Err(err) => return (SolverProcessOutcome::Error(err), false),
     };
-    let (Ok(stdout_handle), Ok(stderr_handle)) = (stdout.try_clone(), stderr.try_clone()) else {
-        return (SolverProcessOutcome::Error("failed to create solver output files".into()), false);
-    };
-    let mut child = match Command::new(&command.program)
-        .args(&command.args)
-        .stdin(Stdio::piped())
-        .stdout(stdout_handle)
-        .stderr(stderr_handle)
-        .spawn()
-    {
-        Ok(child) => SolverChild::new(child),
-        Err(err) => {
-            let err = format!("failed to spawn `{}`: {err}", command.display);
-            return (SolverProcessOutcome::Error(err), false);
-        }
-    };
+    let mut output = SolverOutput::new(child.child_mut());
 
     if let Some(mut stdin) = child.child_mut().stdin.take()
         && let Err(err) = stdin.write_all(smt.as_bytes())
@@ -1857,7 +1840,14 @@ fn run_solver_process(
             return (SolverProcessOutcome::Unknown, true);
         };
 
-        match child.child_mut().wait_timeout(wait) {
+        // Read the output until every writer closes it, since a wrapper may hand it to a solver
+        // that outlives the wrapper, and then wait for the process itself.
+        let waited = if output.closed() {
+            child.child_mut().wait_timeout(wait)
+        } else {
+            output.read(wait).map(|()| None)
+        };
+        match waited {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
@@ -1866,26 +1856,151 @@ fn run_solver_process(
             }
         }
     };
-    let read = |file: &mut std::fs::File| {
-        let mut bytes = Vec::new();
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_to_end(&mut bytes))
-            .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+    let (stdout, stderr) = match output.finish() {
+        Ok(output) => output,
+        Err(err) => {
+            let err = format!("failed to read solver output: {err}");
+            return (SolverProcessOutcome::Error(err), true);
+        }
     };
-    let (Ok(stdout), Ok(stderr)) = (read(&mut stdout), read(&mut stderr)) else {
-        return (SolverProcessOutcome::Error("failed to read solver output".to_string()), true);
-    };
-    // After `unsat` or `unknown`, z3 answers the query's `(get-model)` with an error and exits
-    // nonzero; the answer still stands. Any other failure stays an error.
-    let answer = stdout.lines().next().unwrap_or_default().trim();
-    let no_model = smt.contains("(get-model)")
-        && matches!(answer, "unsat" | "unknown")
-        && stdout.contains("model is not available");
-    if !status.success() && !no_model {
+    if !status.success() && !is_z3_model_unavailable(command, smt, status, &stdout, &stderr) {
         let err = solver_exit_error(command, status, &stdout, &stderr);
         return (SolverProcessOutcome::Error(err), true);
     }
     (SolverProcessOutcome::Output(stdout), true)
+}
+
+/// Returns whether z3 itself answered `unsat` or `unknown` and then failed only the query's
+/// `(get-model)`, which it reports on standard output with exit status 1. The answer then stands;
+/// any other failure, including from a configured wrapper, stays an error.
+fn is_z3_model_unavailable(
+    command: &SolverCommand,
+    smt: &str,
+    status: std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
+    command.program == "z3"
+        && command.args == ["-in", "-smt2"]
+        && smt.contains("(get-model)")
+        && status.code() == Some(1)
+        && stderr.trim().is_empty()
+        && lines.next().is_some_and(|answer| matches!(answer, "unsat" | "unknown"))
+        && lines.next().is_some_and(|line| {
+            line.starts_with("(error ") && line.contains("model is not available")
+        })
+        && lines.next().is_none()
+}
+
+/// Standard output and error of a running solver process, read while it runs so that output
+/// larger than a pipe buffer cannot block it.
+#[cfg(unix)]
+struct SolverOutput {
+    pipes: [Option<std::fs::File>; 2],
+    bytes: [Vec<u8>; 2],
+}
+
+#[cfg(unix)]
+impl SolverOutput {
+    fn new(child: &mut Child) -> Self {
+        let pipe = |fd: Option<std::os::fd::OwnedFd>| fd.map(std::fs::File::from);
+        Self {
+            pipes: [
+                pipe(child.stdout.take().map(Into::into)),
+                pipe(child.stderr.take().map(Into::into)),
+            ],
+            bytes: Default::default(),
+        }
+    }
+
+    /// Whether every writer closed both pipes.
+    fn closed(&self) -> bool {
+        self.pipes.iter().all(Option::is_none)
+    }
+
+    /// Waits up to `wait` for output and reads what arrived. Dropping the pipes on a timeout
+    /// leaves nothing behind, even when a wrapper's descendants keep writing.
+    fn read(&mut self, wait: Duration) -> std::io::Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let mut fds = self
+            .pipes
+            .iter()
+            .flatten()
+            .map(|pipe| PollFd::new(pipe, PollFlags::IN))
+            .collect::<Vec<_>>();
+        let timeout = Timespec::try_from(wait).ok();
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+        let mut ready =
+            fds.iter().map(|fd| !fd.revents().is_empty()).collect::<Vec<_>>().into_iter();
+        for (pipe, bytes) in self.pipes.iter_mut().zip(&mut self.bytes) {
+            let Some(file) = pipe else { continue };
+            if !ready.next().unwrap_or_default() {
+                continue;
+            }
+            let mut chunk = [0; 1 << 16];
+            match file.read(&mut chunk) {
+                Ok(0) => *pipe = None,
+                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<(String, String)> {
+        Ok(self.bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).into())
+    }
+}
+
+/// Standard output and error of a running solver process, drained by reader threads so that
+/// output larger than a pipe buffer cannot block it.
+#[cfg(not(unix))]
+struct SolverOutput {
+    readers: [JoinHandle<std::io::Result<Vec<u8>>>; 2],
+}
+
+#[cfg(not(unix))]
+impl SolverOutput {
+    fn new(child: &mut Child) -> Self {
+        fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    pipe.read_to_end(&mut bytes)?;
+                }
+                Ok(bytes)
+            })
+        }
+        Self { readers: [drain(child.stdout.take()), drain(child.stderr.take())] }
+    }
+
+    /// Whether every writer closed both pipes.
+    fn closed(&self) -> bool {
+        self.readers.iter().all(JoinHandle::is_finished)
+    }
+
+    /// Waits up to `wait` while the readers drain the pipes.
+    fn read(&mut self, wait: Duration) -> std::io::Result<()> {
+        thread::sleep(wait);
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<(String, String)> {
+        let [stdout, stderr] = self.readers.map(|reader| {
+            reader
+                .join()
+                .map_err(|_| std::io::Error::other("solver output reader panicked"))?
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        });
+        Ok((stdout?, stderr?))
+    }
 }
 
 fn solver_wait_duration(elapsed: Duration, timeout: Option<Duration>) -> Option<Duration> {
