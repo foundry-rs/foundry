@@ -40,8 +40,8 @@ mod tip20;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
-    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active,
-    mark_sponsored_gas_estimation,
+    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+    held_fallback_fee_tokens, is_tempo_hardfork_active,
 };
 pub use keystore::*;
 pub use lane::{PaymentLane, PaymentLaneClassification, PaymentLaneReason, classify_payment_lane};
@@ -157,8 +157,9 @@ impl TempoSponsor {
             eyre::bail!(
                 "Tempo sponsor signature recovered {recovered}, expected {}; the signature must \
                  cover this exact transaction's sponsor digest — when signing a digest produced \
-                 with `--tempo.print-sponsor-hash`, pin --nonce, --gas-limit, --gas-price and \
-                 --priority-gas-price on both commands so the digest does not change in between",
+                 with `--tempo.print-sponsor-hash`, pass the same --tempo.sponsor and pin --nonce, \
+                 --gas-limit, --gas-price and --priority-gas-price on both commands so the \
+                 digest does not change in between",
                 self.sponsor
             );
         }
@@ -325,14 +326,7 @@ where
     let is_aa = tx.is_tempo_aa();
     let tx_from = tx.from();
 
-    // A resolved fee token would classify the request as Tempo AA. AA transactions require a
-    // non-empty call list, which a contract creation lacks, and carry authorizations in their own
-    // list, so an EIP-7702 request would silently lose its Ethereum authorization list. Leave both
-    // as Ethereum transactions; the protocol selects the same fee token for them when charging
-    // fees.
-    if (!has_call_list && calls.iter().any(|(to, _)| to.is_create()))
-        || (!is_aa && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
-    {
+    if keeps_fee_token_unset::<N>(tx) {
         return Ok(None);
     }
 
@@ -357,6 +351,21 @@ where
     let Some(fee_token) = fee_token else { return Ok(None) };
     tx.set_fee_token(fee_token);
     Ok(Some(fee_token))
+}
+
+/// Whether no fee token is resolved for `tx`.
+///
+/// A resolved fee token would classify the request as Tempo AA. AA transactions require a
+/// non-empty call list, which a contract creation lacks, and carry authorizations in their own
+/// list, so an EIP-7702 request would silently lose its Ethereum authorization list. Both are left
+/// as Ethereum transactions; the protocol selects the same fee token for them when charging fees.
+fn keeps_fee_token_unset<N>(tx: &N::TransactionRequest) -> bool
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    (!tx.has_tempo_call_list() && tx.tempo_calls().iter().any(|(to, _)| to.is_create()))
+        || (!tx.is_tempo_aa() && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
 }
 
 async fn stored_user_fee_token<N>(
