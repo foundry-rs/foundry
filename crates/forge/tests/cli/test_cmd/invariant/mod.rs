@@ -1484,6 +1484,100 @@ contract CoveragePrefixTest is Test {
     assert_eq!(sequence.len(), 1);
 }
 
+// Deploying a Solidity or Vyper contract with another immutable takes the same edges, in the
+// deploying call and in later ones, so the corpus does not admit a run for each new value.
+#[forgetest_init]
+fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.vyper.path = Some(foundry_test_utils::util::get_vyper().path);
+        config.invariant.runs = 300;
+        config.invariant.depth = 5;
+        // The Vyper deployment must succeed for the test to cover it.
+        config.invariant.fail_on_revert = true;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    prj.add_raw_source(
+        "VyperChild.vy",
+        r#"
+X: immutable(uint256)
+
+@deploy
+def __init__(x: uint256):
+    X = x
+
+@external
+@view
+def poke(y: uint256) -> bool:
+    return y > X
+"#,
+    );
+    prj.add_test(
+        "ImmutableChildTest.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Child {
+    uint256 immutable X;
+
+    constructor(uint256 x) {
+        X = x;
+    }
+
+    function poke(uint256 y) external view returns (bool) {
+        return y > X;
+    }
+}
+
+contract ChildFactory {
+    bytes vyperChild;
+    Child last;
+    bool poked;
+
+    constructor(bytes memory vyperChild_) {
+        vyperChild = vyperChild_;
+    }
+
+    function deployAndPoke(uint256 x, uint256 y) external {
+        last = new Child(x);
+        poked = last.poke(y);
+    }
+
+    function deployVyperAndPoke(uint256 x, uint256 y) external {
+        bytes memory initcode = abi.encodePacked(vyperChild, x);
+        Child child;
+        assembly {
+            child := create(0, add(initcode, 0x20), mload(initcode))
+        }
+        require(address(child) != address(0));
+        last = child;
+        poked = last.poke(y);
+    }
+
+    function pokeLast(uint256 y) external {
+        if (address(last) != address(0)) poked = last.poke(y);
+    }
+}
+
+contract ImmutableChildTest is Test {
+    function setUp() public {
+        targetContract(address(new ChildFactory(vm.getCode("VyperChild.vy"))));
+    }
+
+    function invariant_ok() public pure {}
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "ImmutableChildTest", "--fuzz-seed", "7"]).assert_success();
+
+    let corpus_dir = prj.root().join("invariant_corpus/ImmutableChildTest/worker0/corpus");
+    let entries = std::fs::read_dir(corpus_dir).unwrap().count();
+    assert!(entries < 20, "{entries} corpus entries");
+}
+
 #[forgetest_init]
 fn invariant_corpus_reuses_comparison_hints(prj: _, cmd: _) {
     prj.update_config(|config| {

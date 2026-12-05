@@ -2135,6 +2135,7 @@ mod tests {
     };
     use alloy_dyn_abi::DynSolValue;
     use alloy_json_abi::JsonAbi;
+    use alloy_primitives::B256;
     use evm2::{EvmFeatures, bytecode::Bytecode, evm::InMemoryDB};
     use foundry_cheatcodes::{Cheatcodes, CheatsConfig};
     use foundry_config::FuzzDictionaryConfig;
@@ -2792,8 +2793,7 @@ mod tests {
         assert!(manager.time_since_new_edge().is_none());
         assert_eq!(manager.metrics.cumulative_edges_seen, 0);
 
-        let edge =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+        let edge = EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
 
         // First-time edge starts the timer.
         assert!(manager.merge_edge_coverage(&mut edge_call(edge, 1)));
@@ -2808,7 +2808,7 @@ mod tests {
 
         // A distinct edge advances the timer.
         let other =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
         assert!(manager.merge_edge_coverage(&mut edge_call(other, 1)));
         let second = manager.last_new_edge_at.expect("timer present");
         assert!(second >= first);
