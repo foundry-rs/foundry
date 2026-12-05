@@ -1438,6 +1438,100 @@ contract SymbolicOperationState {
 }
 
 #[forgetest_init]
+fn symbolic_proves_branchless_select_over_scaled_value(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_branchless_select_over_scaled_value");
+
+    prj.add_test(
+        "SymbolicBranchlessSelect.t.sol",
+        r#"
+contract SymbolicBranchlessSelect {
+    // OpenZeppelin's branchless `Math.ternary`.
+    function ternary(bool condition, uint256 a, uint256 b) internal pure returns (uint256) {
+        unchecked {
+            uint256 c;
+            assembly {
+                c := iszero(iszero(condition))
+            }
+            return b ^ ((a ^ b) * c);
+        }
+    }
+
+    // A symbolic exponent turns the unit into one ITE arm per possible exponent, larger than the
+    // budget for rewrites that place an operand in both arms.
+    function scaled(uint256 amount, uint256 price, uint8 decimals) internal pure returns (uint256) {
+        uint256 unit;
+        assembly {
+            unit := exp(10, decimals)
+        }
+        return amount * price / unit;
+    }
+
+    function checkMaxCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) >= v);
+    }
+
+    function checkMinIsBounded(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) <= 2);
+    }
+
+    function checkMaxExceedsValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) > v);
+    }
+
+    function checkMinCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) >= v);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkMaxCoversValue|checkMinIsBounded",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    // `b ^ ite(c, a ^ b, 0)` folds to `ite(c, a, b)` whatever the operand size, so these
+    // properties are decided without an SMT query.
+    for signature in
+        ["checkMaxCoversValue(uint256,uint256,uint8)", "checkMinIsBounded(uint256,uint256,uint8)"]
+    {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["heuristic_witnesses"], 0, "{signature}");
+    }
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMaxExceedsValue|checkMinCoversValue",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicBranchlessSelect.t.sol:SymbolicBranchlessSelect
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMaxExceedsValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMinCoversValue(uint256,uint256,uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_json_schema_reports_pass(prj: _, cmd: _) {
     if !z3_available() {
         let _ =
