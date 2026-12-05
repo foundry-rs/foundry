@@ -485,12 +485,17 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_setNonce`
     pub async fn anvil_set_nonce(&self, address: Address, nonce: U256) -> Result<()> {
         rpc_info!("anvil_setNonce");
+        // Admission reads the nonce under this lock, so no transaction admitted against the old
+        // nonce can reach the pool after the update below.
         let _mining = self.backend.lock_mining().await;
         self.backend.set_nonce(address, nonce).await?;
         // Drop the Base EIP-8130 transactions first, so they do not take the transactions that
         // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
+        // Drop the queued transactions that the new nonce made stale, before the ready ones are
+        // relinked.
+        self.pool.prune_account_nonces(&[(address, nonce.saturating_to())].into_iter().collect());
         self.pool.set_sender_nonce(address, nonce.saturating_to());
         Ok(())
     }
@@ -2381,6 +2386,12 @@ impl EthApi<FoundryNetwork> {
                 self.storage_at(addr, slot, block).await.to_rpc_result()
             }
             EthRequest::EthGetStorageValues(requests, block) => {
+                let requests = requests
+                    .into_iter()
+                    .map(|(address, keys)| {
+                        (address, keys.iter().map(JsonStorageKey::as_b256).collect())
+                    })
+                    .collect();
                 self.storage_values(requests, block).await.to_rpc_result()
             }
             EthRequest::EthGetBlockByHash(hash, full) => {
@@ -4230,6 +4241,12 @@ impl EthApi<FoundryNetwork> {
                     && filter.block_option.get_to_block().is_none_or(|to| {
                         to.is_latest() || to.as_number().is_some_and(|to| to >= *from)
                     }) =>
+            {
+                vec![]
+            }
+            // Like an omitted `fromBlock`, `latest` only matches newly mined logs.
+            Some(BlockNumber::Latest)
+                if filter.block_option.get_to_block().is_none_or(|to| to.is_latest()) =>
             {
                 vec![]
             }

@@ -132,7 +132,11 @@ pub enum EthRequest {
 
     /// Returns storage values for multiple accounts and slots in a single call.
     #[serde(rename = "eth_getStorageValues")]
-    EthGetStorageValues(HashMap<Address, Vec<B256>>, #[serde(default)] Option<BlockId>),
+    EthGetStorageValues(
+        #[serde(deserialize_with = "storage_keys::deserialize_by_address")]
+        HashMap<Address, Vec<JsonStorageKey>>,
+        #[serde(default)] Option<BlockId>,
+    ),
 
     #[serde(rename = "eth_getBlockByHash")]
     EthGetBlockByHash(B256, bool),
