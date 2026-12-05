@@ -263,10 +263,10 @@ pub fn snapshot_edge_fingerprint<FEN: FoundryEvmNetwork>(
             let mut sorted: Vec<&EdgeCovHit> = hits.iter().collect();
             sorted.sort_unstable_by_key(|hit| hit.edge);
 
-            // address(20) + pc(8) + jump_dest(32) + depth_tag(1) + depth(8) + count(1)
-            let mut bytes = Vec::with_capacity(sorted.len() * (20 + 8 + 32 + 1 + 8 + 1));
+            // code_hash(32) + pc(8) + jump_dest(32) + depth_tag(1) + depth(8) + count(1)
+            let mut bytes = Vec::with_capacity(sorted.len() * (32 + 8 + 32 + 1 + 8 + 1));
             for hit in sorted {
-                bytes.extend_from_slice(hit.edge.address.as_slice());
+                bytes.extend_from_slice(hit.edge.code_hash.as_slice());
                 bytes.extend_from_slice(&hit.edge.pc.to_le_bytes());
                 bytes.extend_from_slice(&hit.edge.jump_dest.to_be_bytes::<32>());
                 // Tag byte disambiguates `None` from `Some(0)` so configs with
@@ -594,6 +594,7 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
             },
         };
         HandlerAssertionFailure::from_replayed_sequence(

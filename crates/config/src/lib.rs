@@ -126,7 +126,9 @@ mod invariant;
 pub use invariant::{InvariantConfig, InvariantDepthMode, InvariantWorkers};
 
 mod symbolic;
-pub use symbolic::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+pub use symbolic::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 
 mod coverage;
 pub use coverage::{CoverageConfig, CoverageReportKind, parse_lcov_version};
@@ -1130,6 +1132,7 @@ pub struct Config {
     /// deployer accounts to it. Write it as a decimal or hexadecimal string, such as
     /// `"0xffffffffffffffffffffffff"`; TOML integers are rejected. The `--initial-balance` flag
     /// overrides it.
+    #[serde(deserialize_with = "crate::deserialize_u256")]
     pub initial_balance: U256,
     /// The `block.number` value during local EVM execution.
     ///
@@ -2265,6 +2268,7 @@ impl Config {
         allowed.invariant.max_block_delay = self.invariant.max_block_delay;
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
+        allowed.invariant.max_gas_price = self.invariant.max_gas_price;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;
@@ -7045,6 +7049,74 @@ mod tests {
     }
 
     #[test]
+    fn rejects_numbers_without_digits() {
+        let keys = [
+            "initial_balance",
+            "block_number",
+            "block_timestamp",
+            "fuzz.seed",
+            "fuzz.dictionary_weight",
+        ];
+        let expected = "cannot parse integer from empty string";
+        for key in keys {
+            // An empty env var is ignored, so only the other values reach the deserializer there.
+            for value in ["", "0x", "0X", "0b", "0x_", "_"] {
+                figment::Jail::expect_with(|jail| {
+                    jail.create_file(
+                        "foundry.toml",
+                        &format!("[profile.default]\n{key} = {value:?}"),
+                    )?;
+                    let err = Config::load().unwrap_err().to_string();
+                    assert!(err.contains(expected), "{key} = {value:?}: {err}");
+                    if !value.is_empty() {
+                        jail.create_file("foundry.toml", "")?;
+                        jail.set_env(
+                            format!("FOUNDRY_{}", key.replace('.', "_").to_uppercase()),
+                            value,
+                        );
+                        let err = Config::load().unwrap_err().to_string();
+                        assert!(err.contains(expected), "env {key} = {value:?}: {err}");
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                initial_balance = "1_000"
+                block_number = 16
+                block_timestamp = "0x10"
+
+                [profile.default.fuzz]
+                seed = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                dictionary_weight = 10
+            "#,
+            )?;
+            let config = Config::load().unwrap();
+            assert_eq!(config.initial_balance, U256::from(1000));
+            assert_eq!(config.block_number, U256::from(16));
+            assert_eq!(config.block_timestamp, U256::from(16));
+            assert_eq!(config.fuzz.seed, Some(U256::MAX));
+            assert_eq!(config.fuzz.dictionary.dictionary_weight, 10);
+
+            jail.set_env("FOUNDRY_INITIAL_BALANCE", "0x10");
+            jail.set_env("FOUNDRY_BLOCK_NUMBER", "1_0");
+            jail.set_env("FOUNDRY_FUZZ_SEED", "0");
+            jail.set_env("FOUNDRY_FUZZ_DICTIONARY_WEIGHT", "0x20");
+            let config = Config::load().unwrap();
+            assert_eq!(config.initial_balance, U256::from(16));
+            assert_eq!(config.block_number, U256::from(10));
+            assert_eq!(config.fuzz.seed, Some(U256::ZERO));
+            assert_eq!(config.fuzz.dictionary.dictionary_weight, 32);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn can_handle_deviating_dapp_aliases() {
         figment::Jail::expect_with(|jail| {
             let addr = Address::ZERO;
@@ -9000,6 +9072,75 @@ mod tests {
                     recursive_deps: true,
                 })
             );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_parse_soldeer_dependencies() {
+        use crate::soldeer::{MapDependency, SoldeerDependencyValue};
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = "1.9.7"
+                my-lib = { version = "1.0.0", git = "https://github.com/example/lib.git", tag = "v1.0.0" }
+            "#,
+            )?;
+
+            let deps = Config::load().unwrap().dependencies.unwrap().0;
+            assert_eq!(deps["forge-std"], SoldeerDependencyValue::Str("1.9.7".to_string()));
+            assert_eq!(
+                deps["my-lib"],
+                SoldeerDependencyValue::Map(MapDependency {
+                    version: "1.0.0".to_string(),
+                    url: None,
+                    git: Some("https://github.com/example/lib.git".to_string()),
+                    rev: None,
+                    branch: None,
+                    tag: Some("v1.0.0".to_string()),
+                    project_root: None,
+                })
+            );
+
+            Ok(())
+        });
+    }
+
+    // <https://github.com/foundry-rs/foundry/issues/18929>
+    #[test]
+    fn test_soldeer_dependency_error_names_the_problem() {
+        figment::Jail::expect_with(|jail| {
+            // A table without `version`.
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = { git = "https://github.com/foundry-rs/forge-std.git", tag = "v1.9.7" }
+            "#,
+            )?;
+            let err = Config::load().unwrap_err().to_string();
+            assert!(err.contains("missing field `version`"), "{err}");
+            assert!(err.contains("dependencies.forge-std"), "{err}");
+            assert!(!err.contains("untagged enum"), "{err}");
+
+            // Neither a string nor a table.
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = 197
+            "#,
+            )?;
+            let err = Config::load().unwrap_err().to_string();
+            assert!(
+                err.contains("expected a version string or a table with a `version` key"),
+                "{err}"
+            );
+            assert!(!err.contains("untagged enum"), "{err}");
 
             Ok(())
         });

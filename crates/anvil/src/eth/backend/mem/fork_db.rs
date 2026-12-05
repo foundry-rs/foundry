@@ -414,6 +414,15 @@ impl<N: Network> MaybeFullDatabase for ForkDbStateSnapshot<N> {
         Some(self.full.get_or_init(|| self.local.full_db(true)))
     }
 
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        // Like `CacheDB`, over the fork, which cannot provide full accounts.
+        let account = self.maybe_as_full_db()?.get(&address)?;
+        if account.account_state == AccountState::NotExisting {
+            return Some(DbAccount::default());
+        }
+        account.account_state.is_storage_cleared().then(|| account.clone())
+    }
+
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         None
     }

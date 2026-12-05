@@ -104,7 +104,7 @@ impl AccessListArgs {
             Some(chain) => chain.id(),
             None => provider.get_chain_id().await?,
         };
-        let (sender, is_browser) =
+        let (sender, is_browser, _) =
             read_only_sender::<N>(&browser, wallet.clone(), &tx, chain_id).await?;
         let sender = tempo::read_only_configurable_account_sender::<N>(
             &tx.tempo,

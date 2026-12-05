@@ -7,7 +7,7 @@ use std::env;
 use crate::FoundryTransactionBuilder;
 use alloy_eips::eip7702::Authorization;
 use alloy_network::{Ethereum, TransactionBuilder};
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address};
+use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U64, U256, address};
 use alloy_provider::mock::Asserter;
 use alloy_rpc_types::TransactionRequest;
 use alloy_signer::SignerSync;
@@ -27,7 +27,8 @@ use tempo_primitives::transaction::{
 
 use super::{
     ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, OUSD_ADDRESS, PATH_USD_ADDRESS, THETA_USD_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS, TempoSignerRole, TempoSponsor, known_fee_token_symbol, maybe_signer,
+    TIP_FEE_MANAGER_ADDRESS, TempoSignerRole, TempoSponsor, estimate_sponsored_gas,
+    hardfork::mark_sponsored_gas_estimation, known_fee_token_symbol, maybe_signer,
     resolve_and_set_fee_token, resolve_fee_token_symbol, resolve_tempo_signer,
     verify_browser_key_authorization,
 };
@@ -297,6 +298,82 @@ async fn sponsor_fee_token_resolution_uses_sponsor_address() -> eyre::Result<()>
     );
     assert_eq!(tx.fee_token, Some(BETA_USD_ADDRESS));
     Ok(())
+}
+
+fn sponsored_estimate_request() -> TempoTransactionRequest {
+    TempoTransactionRequest {
+        inner: TransactionRequest::default()
+            .with_from(Address::repeat_byte(0x11))
+            .with_max_fee_per_gas(2)
+            .with_max_priority_fee_per_gas(1),
+        calls: vec![Call {
+            to: TxKind::Call(Address::repeat_byte(0x33)),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn sponsored_estimate_pays_with_sponsor_fee_token() {
+    let sponsor = Address::repeat_byte(0x22);
+    // A stored preference wins. Without one, the fallback tokens: PathUSD alone before T13, from
+    // T13 each of PathUSD and OUSD the sponsor holds, since the protocol skips one that cannot
+    // cover the fee, or PathUSD when it holds neither.
+    for (stored, hardfork, balances, expected_token, expected_fallbacks) in [
+        (BETA_USD_ADDRESS, "T14", &[][..], Some(BETA_USD_ADDRESS), &[][..]),
+        (Address::ZERO, "T12", &[][..], None, &[PATH_USD_ADDRESS][..]),
+        (Address::ZERO, "T13", &[7, 0][..], None, &[PATH_USD_ADDRESS][..]),
+        (Address::ZERO, "T13", &[0, 5][..], None, &[OUSD_ADDRESS][..]),
+        (Address::ZERO, "T14", &[1, 5][..], None, &[PATH_USD_ADDRESS, OUSD_ADDRESS][..]),
+        (Address::ZERO, "T14", &[0, 0][..], None, &[PATH_USD_ADDRESS][..]),
+    ] {
+        let asserter = Asserter::new();
+        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
+            .connect_mocked_client(asserter.clone());
+        asserter.push_success(&stored.abi_encode());
+        asserter.push_success(&serde_json::json!({ "active": hardfork, "schedule": [] }));
+        for balance in balances {
+            asserter.push_success(&U256::from(*balance).abi_encode());
+        }
+        let mut request = sponsored_estimate_request();
+
+        let (_, fallbacks) =
+            mark_sponsored_gas_estimation(&provider, &mut request, Some(sponsor)).await;
+        let case = format!("{stored} {hardfork} {balances:?}");
+        assert_eq!(request.fee_token, expected_token, "{case}");
+        assert_eq!(fallbacks, expected_fallbacks, "{case}");
+        assert_eq!(request.max_fee_per_gas(), None, "{case}");
+        assert_eq!(request.fee_payer_signature.is_some(), hardfork == "T14", "{case}");
+        assert!(asserter.read_q().is_empty(), "{case} read too few responses");
+    }
+}
+
+// A sponsor holding PathUSD dust and OUSD may be charged either, so the estimate covers both.
+#[tokio::test]
+async fn sponsored_estimate_takes_the_largest_fallback_token_estimate() {
+    let asserter = Asserter::new();
+    let provider =
+        ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter.clone());
+    asserter.push_success(&Address::ZERO.abi_encode());
+    asserter.push_success(&serde_json::json!({ "active": "T14", "schedule": [] }));
+    asserter.push_success(&U256::from(1).abi_encode());
+    asserter.push_success(&U256::from(5).abi_encode());
+    asserter.push_success(&U64::from(50_000));
+    asserter.push_success(&U64::from(60_000));
+
+    let (gas, hardfork) = estimate_sponsored_gas(
+        &provider,
+        sponsored_estimate_request(),
+        Some(Address::repeat_byte(0x22)),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!((gas, hardfork), (60_000, Some(TempoHardfork::T14)));
+    assert!(asserter.read_q().is_empty());
 }
 
 #[tokio::test]

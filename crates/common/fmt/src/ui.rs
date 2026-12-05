@@ -1144,7 +1144,7 @@ where
         }
         "from" => Some(alloy_network::TransactionResponse::from(transaction).pretty()),
         "gas" => Some(TxTrait::gas_limit(transaction).pretty()),
-        "gasPrice" | "gas_price" => Some(TxTrait::max_fee_per_gas(transaction).pretty()),
+        "gasPrice" | "gas_price" => Some(rpc_gas_price(transaction).pretty()),
         "hash" => Some(alloy_network::TransactionResponse::tx_hash(transaction).pretty()),
         "input" => Some(TxTrait::input(transaction).pretty()),
         "nonce" => Some(TxTrait::nonce(transaction).to_string()),
@@ -1158,6 +1158,15 @@ where
         "value" => Some(TxTrait::value(transaction).pretty()),
         _ => None,
     }
+}
+
+/// Returns the `gasPrice` of a transaction response: the price paid once the transaction is
+/// included, or its fee cap while it is pending, as in geth.
+fn rpc_gas_price<T: Serialize + TxTrait>(transaction: &T) -> U256 {
+    serde_json::to_value(transaction)
+        .ok()
+        .and_then(|tx| serde_json::from_value(tx.get("gasPrice")?.clone()).ok())
+        .unwrap_or_else(|| U256::from(TxTrait::max_fee_per_gas(transaction)))
 }
 
 pub fn get_pretty_block_attr<N>(block: &N::BlockResponse, attr: &str) -> Option<String>
@@ -1191,6 +1200,10 @@ where
         "blobGasUsed" | "blob_gas_used" => Some(block.header().blob_gas_used().pretty()),
         "excessBlobGas" | "excess_blob_gas" => Some(block.header().excess_blob_gas().pretty()),
         "requestsHash" | "requests_hash" => Some(block.header().requests_hash().pretty()),
+        "withdrawalsRoot" | "withdrawals_root" => Some(block.header().withdrawals_root().pretty()),
+        "parentBeaconBlockRoot" | "parent_beacon_block_root" | "parentBeaconRoot" => {
+            Some(block.header().parent_beacon_block_root().pretty())
+        }
         other => {
             if let Some(value) = block.other_fields().and_then(|fields| fields.get(other)) {
                 let val = EthValue::from(value.clone());
@@ -1843,6 +1856,15 @@ yParity              0"
         );
         assert_eq!(Some("37".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "v"));
         assert_eq!(Some("0".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "value"));
+
+        // Mainnet tx 0x236f0ae4...c885: `gasPrice` is the price paid, below `maxFeePerGas`.
+        let tx = r#"{"blockHash":"0x94b1ee0c6f34bf555689361709ec1013e6106815bec78e9439c4b9c2c0601274","blockNumber":"0x192f769","from":"0x8bfc3e2cd47f66fd8c2ed867956df6d5c3c55205","gas":"0x5208","gasPrice":"0x62c8862","maxFeePerGas":"0x7018d4f","maxPriorityFeePerGas":"0x84db0f","hash":"0x236f0ae44623be852a90278456a0b47f3f768648abe9661e49b0ed3adc63c885","input":"0x","nonce":"0x7","to":"0x307576dd4f73f91bb8c4a2edb762938e8e067d31","transactionIndex":"0x7","value":"0x237d0e3bd0c200","type":"0x2","accessList":[],"chainId":"0x1","v":"0x1","r":"0x466177edfc4ed59d060a0dfa1a9efef23ba2feee4a5fbaca53c317e287cfcb35","s":"0x24985e434af12672ae1add1d7f0e5ddeaff7a81ec54dc4645620b6d6ecf60447","yParity":"0x1"}"#;
+        let mut tx: Transaction = serde_json::from_str(tx).unwrap();
+        assert_eq!(Some("103581794".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
+
+        // A pending dynamic-fee transaction has no price paid yet, so it reports its fee cap.
+        tx.effective_gas_price = None;
+        assert_eq!(Some("117542223".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
     }
 
     #[test]
@@ -1896,6 +1918,8 @@ yParity              0"
             "timestamp": "0x54e34e8e",
             "transactions": [],
             "uncles": [],
+            "withdrawalsRoot": "0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd",
+            "parentBeaconBlockRoot": "0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4",
           }
         );
 
@@ -1965,6 +1989,15 @@ yParity              0"
         assert_eq!(
             Some("163591".to_string()),
             get_pretty_block_attr::<Ethereum>(&block, "totalDifficulty")
+        );
+
+        assert_eq!(
+            Some("0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "withdrawalsRoot")
+        );
+        assert_eq!(
+            Some("0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "parentBeaconBlockRoot")
         );
 
         let pretty = pretty_generic_header_response(block.header());
