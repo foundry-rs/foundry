@@ -56,8 +56,8 @@ pub enum PaymentLaneReason {
 /// Bytes that do not decode as a Tempo envelope (e.g. EIP-4844 or Optimism deposit
 /// transactions) classify as [`PaymentLaneReason::UnsupportedTransactionType`]; callers that
 /// need to reject invalid transactions should validate the bytes beforehand.
-pub fn classify_payment_lane(mut raw: &[u8]) -> PaymentLaneClassification {
-    let Ok(tx) = TempoTxEnvelope::decode_2718(&mut raw) else {
+pub fn classify_payment_lane(raw: &[u8]) -> PaymentLaneClassification {
+    let Ok(tx) = TempoTxEnvelope::decode_2718_exact(raw) else {
         return PaymentLaneClassification::general(PaymentLaneReason::UnsupportedTransactionType);
     };
 
@@ -114,6 +114,18 @@ mod tests {
                 PaymentLaneClassification::general(PaymentLaneReason::UnsupportedTransactionType)
             );
         }
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_as_unsupported() {
+        let input = ITIP20::transferCall { to: Address::ZERO, amount: U256::ONE }.abi_encode();
+        let mut raw = encode_eip1559(PAYMENT_TOKEN, input);
+        raw.push(0xff);
+
+        assert_eq!(
+            classify_payment_lane(&raw),
+            PaymentLaneClassification::general(PaymentLaneReason::UnsupportedTransactionType)
+        );
     }
 
     #[test]

@@ -83,6 +83,12 @@ pub enum BlockchainError {
     /// Thrown when replaying a mined block requires a parent state that is no longer stored.
     #[error("historical state needed to replay block {0} is not available")]
     HistoricalStateUnavailable(u64),
+    /// Thrown when the state of an existing block is no longer stored.
+    #[error("historical state for block {0} is not available")]
+    StateUnavailable(u64),
+    /// Thrown when replaying a mined transaction no longer reproduces its mined success or failure.
+    #[error("replay of transaction {0} does not match its mined result")]
+    ReplayMismatch(B256),
     #[error("Trie error: {0}")]
     TrieError(String),
     #[error("{0}")]
@@ -407,11 +413,8 @@ impl From<HandlerError> for InvalidTransactionError {
             HandlerError::GasLimitMoreThanBlock { .. } => {
                 Self::GasTooHigh(ErrDetail { detail: String::from("CallerGasLimitMoreThanBlock") })
             }
-            HandlerError::IntrinsicGasTooLow { .. } => {
-                Self::GasTooHigh(ErrDetail { detail: String::from("CallGasCostMoreThanGasLimit") })
-            }
-            HandlerError::GasLimitBelowFloor { .. } => {
-                Self::GasTooHigh(ErrDetail { detail: String::from("GasFloorMoreThanGasLimit") })
+            HandlerError::IntrinsicGasTooLow { .. } | HandlerError::GasLimitBelowFloor { .. } => {
+                Self::GasTooLow
             }
             HandlerError::RejectCallerWithCode => Self::SenderNoEOA,
             HandlerError::InsufficientFunds { .. } => Self::InsufficientFunds,
@@ -591,7 +594,9 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
             data: None,
         },
         err @ BlockchainError::DataUnavailable => RpcError::internal_error_with(err.to_string()),
-        err @ BlockchainError::HistoricalStateUnavailable(_) => RpcError {
+        err @ (BlockchainError::HistoricalStateUnavailable(_)
+        | BlockchainError::StateUnavailable(_)
+        | BlockchainError::ReplayMismatch(_)) => RpcError {
             code: ErrorCode::ServerError(-32000),
             message: err.to_string().into(),
             data: None,

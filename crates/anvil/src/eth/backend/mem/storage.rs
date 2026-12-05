@@ -18,16 +18,13 @@ use alloy_primitives::{
 };
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag, TransactionInfo as RethTransactionInfo,
-    trace::{
-        otterscan::{InternalOperation, OperationType},
-        parity::LocalizedTransactionTrace,
-    },
+    trace::parity::LocalizedTransactionTrace,
 };
 use anvil_core::eth::{
     block::{Block, create_block},
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
 };
-use evm2_inspectors::tracing::{ParityTraceBuilder, PrecompileExclusion, types::CallKind};
+use evm2_inspectors::tracing::{ParityTraceBuilder, PrecompileExclusion, types::CallTraceNode};
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use parking_lot::RwLock;
 use std::{collections::VecDeque, fmt, path::PathBuf, sync::Arc, time::Duration};
@@ -452,10 +449,10 @@ impl<N: Network> BlockchainStorage<N> {
     pub fn remove_block_transactions(&mut self, block_hash: B256) {
         self.block_access_lists.remove(&block_hash);
         if let Some(block) = self.blocks.get_mut(&block_hash) {
-            for tx in &block.body.transactions {
+            // Take the vector to also free its allocation.
+            for tx in std::mem::take(&mut block.body.transactions) {
                 self.transactions.remove(&tx.hash());
             }
-            block.body.transactions.clear();
         }
     }
 
@@ -526,6 +523,35 @@ impl<N: Network> BlockchainStorage<N> {
                 }
             }
         }
+    }
+
+    /// Returns the records of the transactions of `block`, which has the hash `block_hash`, or
+    /// `None` if a record is missing or belongs to another block.
+    ///
+    /// Replays read the records with the block. After a reorg, the record of a transaction can
+    /// belong to the replacement block, which can have other execution inputs.
+    pub(crate) fn mined_block_transactions(
+        &self,
+        block: &Block,
+        block_hash: B256,
+    ) -> Option<Vec<MinedTransaction<N>>> {
+        block
+            .body
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(index, tx)| {
+                let hash = tx.hash();
+                self.transactions
+                    .get(&hash)
+                    .filter(|mined| {
+                        mined.block_hash == block_hash
+                            && mined.info.transaction_index as usize == index
+                            && mined.info.transaction_hash == hash
+                    })
+                    .cloned()
+            })
+            .collect()
     }
 }
 
@@ -650,12 +676,12 @@ pub struct MinedTransaction<N: Network> {
 }
 
 impl<N: Network> MinedTransaction<N> {
-    /// Returns the traces of the transaction for `trace_transaction`.
+    /// Returns the traces of the transaction for `trace_transaction` from its call traces.
     ///
     /// Like simulated traces, these omit nested zero-value precompile calls identified during
-    /// execution, regardless of subsequent changes to the node configuration.
-    pub fn parity_traces(&self) -> Vec<LocalizedTransactionTrace> {
-        ParityTraceBuilder::new(self.info.traces.clone(), PrecompileExclusion::ZeroValue)
+    /// execution.
+    pub fn parity_traces(&self, traces: Vec<CallTraceNode>) -> Vec<LocalizedTransactionTrace> {
+        ParityTraceBuilder::new(traces, PrecompileExclusion::ZeroValue)
             .into_localized_transaction_traces(RethTransactionInfo {
                 hash: Some(self.info.transaction_hash),
                 index: Some(self.info.transaction_index),
@@ -664,32 +690,6 @@ impl<N: Network> MinedTransaction<N> {
                 base_fee: None,
                 block_timestamp: None,
             })
-    }
-
-    pub fn ots_internal_operations(&self) -> Vec<InternalOperation> {
-        self.info
-            .traces
-            .iter()
-            .filter_map(|node| {
-                let r#type = match node.trace.kind {
-                    _ if node.is_selfdestruct() => OperationType::OpSelfDestruct,
-                    CallKind::Call if !node.trace.value.is_zero() => OperationType::OpTransfer,
-                    CallKind::Create => OperationType::OpCreate,
-                    CallKind::Create2 => OperationType::OpCreate2,
-                    _ => return None,
-                };
-                let (from, to, value) = if node.is_selfdestruct() {
-                    (
-                        node.trace.address,
-                        node.trace.selfdestruct_refund_target().unwrap_or_default(),
-                        node.trace.selfdestruct_transferred_value().unwrap_or_default(),
-                    )
-                } else {
-                    (node.trace.caller, node.trace.address, node.trace.value)
-                };
-                Some(InternalOperation { r#type, from, to, value })
-            })
-            .collect()
     }
 }
 
@@ -990,6 +990,9 @@ mod tests {
                 out: None,
                 nonce: 0,
                 gas_used: 0,
+                chain_id: None,
+                recover_overrides: Default::default(),
+                console_log: None,
             },
             receipt: FoundryReceiptEnvelope::Legacy(Default::default()),
             block_hash: B256::ZERO,
