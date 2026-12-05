@@ -6325,6 +6325,7 @@ dependencies = [
  "itertools 0.15.0",
  "jiff 0.2.38",
  "k256 0.13.4",
+ "memchr",
  "mpp",
  "num-format",
  "op-alloy-network",
