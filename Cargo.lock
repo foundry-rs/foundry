@@ -6180,6 +6180,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "proptest",
  "rand 0.9.5",
+ "rayon",
  "semver 1.0.28",
  "serde",
  "serde_json",
