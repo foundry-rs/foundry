@@ -346,6 +346,81 @@ async fn test_simulate_v1_moves_precompiles_per_block_rpc() {
     assert_eq!(blocks[1]["calls"][1]["returnData"], "0x");
 }
 
+// A code override replaces a precompile only in its block, as in the execution-apis fixture
+// `ethSimulate-override-precompile-code-without-move`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_v1_code_override_replaces_precompile_rpc() {
+    let (_, handle) = spawn(NodeConfig::test()).await;
+    let identity = "0x0000000000000000000000000000000000000004";
+    let call = json!({
+        "from": "0xc000000000000000000000000000000000000000",
+        "to": identity,
+        "input": "0x1234"
+    });
+
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [
+                {
+                    "stateOverrides": {identity: {"code": "0x602a60005260206000f3"}},
+                    "calls": [call]
+                },
+                {"calls": [call]}
+            ]
+        }, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+
+    let blocks = response["result"].as_array().unwrap();
+    assert_eq!(blocks[0]["calls"][0]["returnData"], format!("0x{:064x}", 42));
+    assert_eq!(blocks[1]["calls"][0]["returnData"], "0x1234");
+}
+
+// Block-start and block-end system calls see the block's precompile overrides.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_v1_precompile_override_applies_to_system_calls_rpc() {
+    let (_, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))).await;
+    let identity = "0x0000000000000000000000000000000000000004";
+    // Returns one 76-byte withdrawal request.
+    let word = "aa".repeat(32);
+    let request_code = format!("0x7f{word}5f527f{word}6020527f{word}604052604c5ff3");
+    // Forwards an empty call to the identity address and returns its output.
+    let forward_code = "0x5f5f5f5f5f60045af1503d5f5f3e3d5ff3";
+    // Stores the identity output size when called by the system address, otherwise returns it.
+    let history_code = "0x3373fffffffffffffffffffffffffffffffffffffffe146022575f545f5260205ff35b5f5f5f5f5f60045af1503d5f5500";
+
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "stateOverrides": {
+                    identity: {"code": request_code},
+                    WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.to_string(): {"code": forward_code},
+                    HISTORY_STORAGE_ADDRESS.to_string(): {"code": history_code}
+                },
+                "calls": [{
+                    "from": "0xc000000000000000000000000000000000000000",
+                    "to": HISTORY_STORAGE_ADDRESS
+                }]
+            }]
+        }, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+
+    let block = &response["result"][0];
+    assert_eq!(block["calls"][0]["returnData"], format!("0x{:064x}", 76));
+    let expected =
+        Requests::new(vec![[&[WITHDRAWAL_REQUEST_TYPE][..], &[0xaa; 76]].concat().into()])
+            .requests_hash();
+    assert_eq!(block["requestsHash"], expected.to_string());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_v1_preserves_precompile_warming_rpc() {
     let (_, handle) = spawn(NodeConfig::test()).await;

@@ -13,7 +13,10 @@ use crate::{
 use alloy_primitives::{U256, keccak256};
 use clap::Parser;
 use eyre::{Context, Result, ensure, eyre};
-use foundry_cli::{opts::BuildOpts, utils::LoadConfig};
+use foundry_cli::{
+    opts::BuildOpts,
+    utils::{LoadConfig, parse_uint},
+};
 use foundry_common::{fs::canonicalize_path, sh_println, sh_warn};
 use foundry_compilers::{
     Graph,
@@ -157,7 +160,13 @@ pub struct PropertiesArgs {
     verifier_arg: Vec<OsString>,
 
     /// Deterministic seeds used to run the tests of every agent. Supply at least two.
-    #[arg(long, required = true, action = clap::ArgAction::Append, value_name = "SEED")]
+    #[arg(
+        long,
+        required = true,
+        action = clap::ArgAction::Append,
+        value_name = "SEED",
+        value_parser = parse_uint::<U256>
+    )]
     seed: Vec<U256>,
 
     /// Number of agents. Each agent runs one session independently and in parallel in its own

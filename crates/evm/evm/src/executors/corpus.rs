@@ -209,7 +209,7 @@ pub fn persist_corpus_seed(
     for dir in canonical_replay_dirs(root) {
         for entry in read_corpus_dir(&dir) {
             match entry.read_tx_seq() {
-                Ok(existing) if same_tx_sequence(&existing, &tx_seq) => {
+                Ok(existing) if existing == tx_seq => {
                     return Ok(Some(entry.path));
                 }
                 Ok(_) => {}
@@ -220,18 +220,6 @@ pub fn persist_corpus_seed(
     let corpus_dir = root.join(format!("{WORKER}0")).join(CORPUS_DIR);
     foundry_common::fs::create_dir_all(&corpus_dir)?;
     CorpusEntry::new(tx_seq).write_to_disk_in(&corpus_dir, config.corpus_gzip).map(Some)
-}
-
-fn same_tx_sequence(left: &[BasicTxDetails], right: &[BasicTxDetails]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            left.warp == right.warp
-                && left.roll == right.roll
-                && left.sender == right.sender
-                && left.call_details.target == right.call_details.target
-                && left.call_details.calldata == right.call_details.calldata
-                && left.call_details.value == right.call_details.value
-        })
 }
 
 fn link_corpus_file(from: &Path, to: &Path) -> bool {
@@ -251,7 +239,7 @@ fn link_corpus_file(from: &Path, to: &Path) -> bool {
                 .read_tx_seq()
                 .ok()
                 .zip(entry(to).read_tx_seq().ok())
-                .is_some_and(|(from, to)| same_tx_sequence(&from, &to));
+                .is_some_and(|(from, to)| from == to);
             if !matches {
                 debug!(target: "corpus", from=?from, to=?to, "conflicting corpus file already exists");
             }
@@ -275,7 +263,7 @@ fn accept_synced_corpus_file(
             uuid: entry.uuid,
             timestamp: entry.timestamp,
         };
-        if existing.read_tx_seq().is_ok_and(|existing| same_tx_sequence(&existing, tx_seq)) {
+        if existing.read_tx_seq().is_ok_and(|existing| existing == tx_seq) {
             if let Err(err) = std::fs::remove_file(&entry.path) {
                 debug!(target: "corpus", %err, "failed to remove synced corpus link {}", entry.path.display());
                 return false;
@@ -1996,6 +1984,7 @@ fn sequence_from_observed(
                     target: call.target,
                     calldata: call.calldata.clone(),
                     value: call.value,
+                    gas_price: None,
                 },
             };
             (targets.can_replay(&tx) && senders.allows(tx.sender)).then(|| {
@@ -2067,6 +2056,7 @@ fn sequence_from_test_trace(
                 target: call.target,
                 calldata: call.calldata.clone(),
                 value: call.value,
+                gas_price: None,
             },
         };
         if targets.can_replay(&tx) && senders.allows(tx.sender) {
@@ -2145,6 +2135,7 @@ mod tests {
     };
     use alloy_dyn_abi::DynSolValue;
     use alloy_json_abi::JsonAbi;
+    use alloy_primitives::B256;
     use evm2::{EvmFeatures, bytecode::Bytecode, evm::InMemoryDB};
     use foundry_cheatcodes::{Cheatcodes, CheatsConfig};
     use foundry_config::FuzzDictionaryConfig;
@@ -2165,6 +2156,7 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
             },
         }
     }
@@ -2188,6 +2180,7 @@ mod tests {
                 target,
                 calldata: Bytes::from(function.abi_encode_input(args).unwrap()),
                 value: None,
+                gas_price: None,
             },
         }
     }
@@ -2533,7 +2526,7 @@ mod tests {
 
         assert!(worker.new_entry_indices.is_empty());
         let exported = read_corpus_dir(&master_sync).next().unwrap().read_tx_seq().unwrap();
-        assert!(same_tx_sequence(&exported, &[basic_tx_with_calldata([1])]));
+        assert_eq!(exported, [basic_tx_with_calldata([1])]);
     }
 
     #[test]
@@ -2800,8 +2793,7 @@ mod tests {
         assert!(manager.time_since_new_edge().is_none());
         assert_eq!(manager.metrics.cumulative_edges_seen, 0);
 
-        let edge =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+        let edge = EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
 
         // First-time edge starts the timer.
         assert!(manager.merge_edge_coverage(&mut edge_call(edge, 1)));
@@ -2816,7 +2808,7 @@ mod tests {
 
         // A distinct edge advances the timer.
         let other =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
         assert!(manager.merge_edge_coverage(&mut edge_call(other, 1)));
         let second = manager.last_new_edge_at.expect("timer present");
         assert!(second >= first);
@@ -2926,13 +2918,19 @@ mod tests {
         let config = corpus_config(corpus_root.clone());
         let sequence = vec![basic_tx_with_calldata(vec![0x12, 0x34])];
 
+        let mut priced = sequence.clone();
+        priced[0].call_details.gas_price = Some(99);
+
         let first = persist_corpus_seed(&config, sequence.clone()).unwrap().unwrap();
         let second = persist_corpus_seed(&config, sequence).unwrap().unwrap();
+        // A sequence that differs only in gas price can reach other branches, so it is kept.
+        let third = persist_corpus_seed(&config, priced).unwrap().unwrap();
         let entries =
             read_corpus_dir(&corpus_root.join("worker0").join(CORPUS_DIR)).collect::<Vec<_>>();
 
         assert_eq!(first, second);
-        assert_eq!(entries.len(), 1);
+        assert_ne!(first, third);
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]
@@ -3184,6 +3182,7 @@ mod tests {
                 target: Address::repeat_byte(0x99),
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
             },
         };
         let mut manager = empty_worker_corpus(0, temp_corpus_dir());
@@ -3712,8 +3711,8 @@ mod tests {
             assert_eq!(seed.metrics.corpus_count, usize::from(replayable));
             assert_eq!(seed.optimization_best_value, replayable.then_some(best_value));
             if replayable {
-                assert!(same_tx_sequence(&seed.in_memory_corpus[0].tx_seq, &sequence));
-                assert!(same_tx_sequence(&seed.optimization_best_sequence, &sequence));
+                assert_eq!(seed.in_memory_corpus[0].tx_seq, sequence);
+                assert_eq!(seed.optimization_best_sequence, sequence);
             } else {
                 assert!(seed.optimization_best_sequence.is_empty());
             }

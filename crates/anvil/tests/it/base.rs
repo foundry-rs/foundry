@@ -1048,6 +1048,45 @@ async fn base_eip8130_txpool_promotes_filled_channel_gap() {
     assert_eq!(nonce, U256::from(2));
 }
 
+// Setting the nonce invalidates pooled EIP-8130 transactions before it promotes queued ones, so
+// an ordinary transaction queued behind one is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_set_nonce_keeps_queued_successor() {
+    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
+    let (api, handle) = spawn(config).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let signer = accounts[0].clone();
+    let (sender, to) = (signer.address(), accounts[1].address());
+    let transfer = |nonce| {
+        WithOtherFields::new(
+            TransactionRequest::default()
+                .with_from(sender)
+                .with_to(to)
+                .with_nonce(nonce)
+                .with_gas_limit(21_000),
+        )
+    };
+
+    provider
+        .send_raw_transaction(
+            &eip8130_envelope_with_nonce(&signer, U256::ZERO, 5, 0).encoded_2718(),
+        )
+        .await
+        .unwrap()
+        .tx_hash();
+    let successor = provider.send_transaction(transfer(6)).await.unwrap();
+    api.anvil_set_nonce(sender, U256::from(5)).await.unwrap();
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 1));
+
+    let replacement = provider.send_transaction(transfer(5)).await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(replacement.get_receipt().await.unwrap().status());
+    assert!(successor.get_receipt().await.unwrap().status());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_enforces_lane_replacement_price() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
