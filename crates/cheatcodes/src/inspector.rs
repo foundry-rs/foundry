@@ -461,6 +461,18 @@ impl ArbitraryStorage {
         self.copies.iter().map(|(target, source)| (*target, *source))
     }
 
+    /// Returns the slots explicitly written with `vm.store`, by address.
+    fn explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.explicit_slots
+            .iter()
+            .flat_map(|(address, slots)| slots.iter().map(|slot| (*address, *slot)))
+    }
+
+    /// Returns the slots that hold a generated arbitrary value, by address.
+    fn cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.values.iter().flat_map(|(address, values)| values.keys().map(|slot| (*address, *slot)))
+    }
+
     /// Returns a cached arbitrary value for a slot.
     fn cached_value(&self, address: Address, slot: U256) -> Option<U256> {
         self.values.get(&address).and_then(|values| values.get(&slot)).copied()
@@ -753,6 +765,9 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Breakpoints supplied by the `breakpoint` cheatcode.
     /// `char -> (address, pc)`
     pub breakpoints: Breakpoints,
+    /// Labels by the chain ID of the RPC fork active when they were set, so a script's broadcasts
+    /// on each chain record the labels set on that chain.
+    pub chain_labels: HashMap<(u64, Address), String>,
 
     /// The revert data of each cheatcode error an RPC failure caused, and how it failed, oldest
     /// first.
@@ -910,6 +925,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             gas_snapshots: Default::default(),
             pc: Default::default(),
             breakpoints: Default::default(),
+            chain_labels: Default::default(),
             rpc_failures: Default::default(),
             ignored_traces: Default::default(),
             storage_load_hooks: Default::default(),
@@ -1803,6 +1819,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .as_ref()
             .into_iter()
             .flat_map(ArbitraryStorage::copied_target_sources)
+    }
+
+    /// Returns the slots of arbitrary-storage addresses and copies explicitly written with
+    /// `vm.store`.
+    pub fn arbitrary_storage_explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::explicit_slots)
+    }
+
+    /// Returns the slots of arbitrary-storage addresses that hold a generated value.
+    pub fn arbitrary_storage_cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::cached_slots)
     }
 
     /// Sets the value that arbitrary storage draws for a slot instead of a random one, so a replay

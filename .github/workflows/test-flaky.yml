@@ -40,7 +40,7 @@ jobs:
       - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
       - name: Install Linux system dependencies
         run: sudo apt-get update && sudo apt-get install --yes libudev-dev
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -79,6 +79,14 @@ jobs:
         run: >-
           cargo nextest run --locked -p forge --test cli --no-fail-fast
           -E 'test(/symbolic_conformance::|symbolic_limits::/)'
+      # A large random sample of the integer encoding's differential test; PR CI runs a small one.
+      - name: Test symbolic integer encoding
+        if: ${{ !cancelled() }}
+        env:
+          SYMBOLIC_INT_DIFFERENTIAL: 20000
+        run: >-
+          cargo nextest run --locked -p foundry-evm-symbolic --no-fail-fast
+          -E 'test(/int_encoding_matches_bit_vectors/)'
 
   # If any of the jobs fail, this will create a normal-priority issue to signal so.
   issue:
