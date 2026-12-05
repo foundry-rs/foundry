@@ -823,6 +823,11 @@ async fn test_fork_transaction_hash_replay_resolves_source_hardfork() {
         [target_hash]
     );
     assert!(replayed.header.parent_beacon_block_root.is_none());
+
+    // Parity traces replay the prefix block with the hardfork that mined it.
+    let traces = fork_api.trace_transaction(target_hash).await.unwrap().unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(fork_api.trace_block(BlockNumberOrTag::Number(1)).await.unwrap(), traces);
 }
 
 #[tokio::test(flavor = "multi_thread")]
