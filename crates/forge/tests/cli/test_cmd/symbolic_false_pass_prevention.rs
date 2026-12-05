@@ -428,6 +428,65 @@ contract MergedTernaryKeys is Test {
     }
 }
 
+// A read of an unwritten slot at a key chosen by a merged ternary must agree with a later read at
+// an equal key, both in the test contract and under `setArbitraryStorage`, so these properties
+// hold. Reads at different keys may still differ, which the negative control reports with a
+// counterexample that replays.
+#[forgetest_init]
+fn merged_ternary_storage_key_reads_agree(prj: _, cmd: _) {
+    skip_unless_z3!("merged_ternary_storage_key_reads_agree");
+
+    prj.add_test(
+        "MergedKeyReads.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ReadStore {
+    mapping(address => uint256) public values;
+}
+
+contract MergedKeyReads is Test {
+    mapping(address => uint256) values;
+    ReadStore store;
+
+    function setUp() public {
+        store = new ReadStore();
+        vm.setArbitraryStorage(address(store));
+    }
+
+    function checkTernaryKeyReadThenRead(bool c, address a, address b) public view {
+        uint256 x = values[c ? a : b];
+        uint256 y = values[a];
+        assert(!c || x == y);
+    }
+
+    function checkArbitraryTernaryKeyReadThenRead(bool c, address a, address b) public view {
+        uint256 x = store.values(c ? a : b);
+        uint256 y = store.values(a);
+        assert(!c || x == y);
+    }
+
+    function checkArbitraryTernaryKeyReadsDiffer(bool c, address a, address b) public view {
+        uint256 x = store.values(c ? a : b);
+        uint256 y = store.values(a);
+        assert(c || x == y);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "MergedKeyReads"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/MergedKeyReads.t.sol:MergedKeyReads
+[PASS] checkArbitraryTernaryKeyReadThenRead(bool,address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArbitraryTernaryKeyReadsDiffer(bool,address,address) ([METRICS])
+[PASS] checkTernaryKeyReadThenRead(bool,address,address) ([METRICS])
+...
+"#]]);
+}
+
 // Every property in the corpus is false. Changes to simplification, normalization, witness search
 // and solving must keep finding a replayed counterexample for each of them, with and without the
 // optimizer.
