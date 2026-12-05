@@ -2409,6 +2409,9 @@ pub(crate) struct SymbolicWorldState {
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
+    /// The abstract values those base reads drew for slots the backend does not hold, which
+    /// replay reads as zero.
+    abstract_storage_symbols: SymbolicVars,
     /// Treat accounts that are not created here and have no known code as unknown: their balance,
     /// code size and code hash are symbolic, and calls into them are abstracted.
     symbolic_accounts: bool,
@@ -2754,6 +2757,12 @@ impl SymbolicWorld {
             .chain(self.replay_symbolic_storage_keys.keys())
             .copied()
             .collect()
+    }
+
+    /// Returns the abstract values that reads at symbolic keys drew for slots the backend does
+    /// not hold, which replay reads as zero.
+    pub(crate) fn abstract_storage_symbols(&self) -> &SymbolicVars {
+        &self.abstract_storage_symbols
     }
 
     /// Returns the storage values of `model` at the slots replay applies. A slot read at a
@@ -3213,11 +3222,11 @@ impl SymbolicWorld {
             }
             // Unwritten slots are zero under zero-init and abstract otherwise, but the backend's
             // cached slots, such as the slots `setUp` wrote, are known concrete state.
-            let mut value = if self.zero_init_symbolic_storage {
-                SymExpr::zero(cx)
-            } else {
-                let name = symbolic_storage_symbol(cx, address, key);
-                SymExpr::get_var(cx, name)
+            let abstract_symbol = (!self.zero_init_symbolic_storage)
+                .then(|| symbolic_storage_symbol(cx, address, key));
+            let mut value = match abstract_symbol {
+                Some(symbol) => SymExpr::get_var(cx, symbol),
+                None => SymExpr::zero(cx),
             };
             for (slot, slot_value) in executor.backend.storage_slots(address) {
                 if self.zero_init_symbolic_storage && slot_value.is_zero() {
@@ -3227,9 +3236,9 @@ impl SymbolicWorld {
                 let slot_value = SymExpr::constant(cx, slot_value);
                 value = key.clone().select_storage_write(cx, slot, slot_value, value);
             }
-            Arc::make_mut(&mut self.state)
-                .symbolic_key_base_reads
-                .insert((address, key.clone()), value.clone());
+            let state = Arc::make_mut(&mut self.state);
+            state.symbolic_key_base_reads.insert((address, key.clone()), value.clone());
+            state.abstract_storage_symbols.extend(abstract_symbol);
             Ok(value)
         }
     }
@@ -3807,6 +3816,7 @@ impl SymbolicWorld {
         self.keep_concrete_slot_symbols_from(&other.state);
         let state = Arc::make_mut(&mut self.state);
         state.state_reads.extend(&other.state_reads);
+        state.abstract_storage_symbols.extend(other.abstract_storage_symbols.iter().copied());
         state.code_write_history.extend(&other.code_write_history);
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);

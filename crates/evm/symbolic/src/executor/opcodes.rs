@@ -1225,6 +1225,16 @@ impl SymbolicExecutor {
                         };
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
+                        // A forward branch whose arms only compute stack words continues as one
+                        // path. A pending branch target may constrain the comparisons they run.
+                        if dest > op_pc
+                            && state.satisfies_branch_target()
+                            && self.try_merge_jumpi_diamond(
+                                executor, code, state, used_paths, &true_cond, dest,
+                            )
+                        {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let false_cond = true_cond.clone().not(&mut self.cx);
                         let fallthrough = state.pc;
                         let (true_seed_models, false_seed_models) =

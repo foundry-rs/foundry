@@ -11,6 +11,7 @@ mod constraints;
 mod create;
 mod equivalence;
 mod invariant;
+mod merge;
 mod opcodes;
 mod run;
 

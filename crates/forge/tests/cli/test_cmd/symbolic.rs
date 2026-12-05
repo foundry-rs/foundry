@@ -1034,7 +1034,7 @@ contract SymbolicDeferredExternalCall {
         assert(target.convert(base, coefficient) > 0);
     }
 
-    /// forge-config: default.symbolic.max_solver_queries = 10
+    /// forge-config: default.symbolic.max_solver_queries = 8
     function checkQueryLimitedExternalConversion(uint256 base, uint256 coefficient) external view {
         vm.assume(base > 0 && base < 1_000);
         vm.assume(coefficient >= 10 && coefficient <= 100);
@@ -1104,9 +1104,9 @@ contract SymbolicDeferredExternalCall {
         result["symbolic"]["incomplete"]["reason"]
             .as_str()
             .unwrap()
-            .contains("solver query limit exceeded (10)")
+            .contains("solver query limit exceeded (8)")
     );
-    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 10);
+    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 8);
     // Preserve completed top-level paths from the first pass when the retry hits the query limit.
     assert!(result["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap() >= 1);
 }
