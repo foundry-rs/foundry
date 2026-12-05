@@ -135,7 +135,7 @@ impl ConfigurableAccountSignatureDetails {
             .signatures()
             .iter()
             .map(|approval| {
-                let owner = approval.recover_signer(&digest).ok();
+                let owner = approval.approval_owner(&digest).ok();
                 ApprovalDetails {
                     ty: approval.signature_type(),
                     owner,
@@ -169,6 +169,8 @@ impl UIfmt for ConfigurableAccountSignatureDetails {
                     SignatureType::P256 => "p256",
                     SignatureType::WebAuthn => "webAuthn",
                     SignatureType::ConfigurableAccount => "configurableAccount",
+                    SignatureType::SlhDsa128s => "slhDsa128",
+                    SignatureType::MlDsa87 => "mlDsa87",
                 };
                 match (approval.owner, approval.weight) {
                     (Some(owner), Some(weight)) => format!("{owner} ({ty}, weight {weight})"),

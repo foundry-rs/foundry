@@ -11,7 +11,7 @@ interface Vm {
     enum AccountAccessKind { Call, DelegateCall, CallCode, StaticCall, Create, SelfDestruct, Resume, Balance, Extcodesize, Extcodehash, Extcodecopy }
     enum ForgeContext { TestGroup, Test, Coverage, Snapshot, ScriptGroup, ScriptDryRun, ScriptBroadcast, ScriptResume, Unknown }
     enum BroadcastTxType { Call, Create, Create2 }
-    enum OwnerKeyType { Secp256k1, P256, WebAuthn }
+    enum OwnerKeyType { Secp256k1, P256, WebAuthn, MlDsa87 }
     struct Log { bytes32[] topics; bytes data; address emitter; }
     struct Rpc { string key; string url; }
     struct EthGetLogs { address emitter; bytes32[] topics; bytes data; bytes32 blockHash; uint64 blockNumber; bytes32 transactionHash; uint64 transactionIndex; uint256 logIndex; bool removed; }
@@ -484,6 +484,7 @@ interface Vm {
     function promptSecretUint(string calldata promptText) external returns (uint256);
     function promptUint(string calldata promptText) external returns (uint256);
     function publicKeyEd25519(bytes32 privateKey) external pure returns (bytes32 publicKey);
+    function publicKeyMlDsa87(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddress);
     function publicKeyP256(uint256 privateKey) external pure returns (uint256 publicKeyX, uint256 publicKeyY);
     function randomAddress() external view returns (address);
     function randomBool() external view returns (bool);
@@ -584,6 +585,7 @@ interface Vm {
     function signKeychain(uint256 privateKey, address account, bytes32 digest) external pure returns (bytes memory signature);
     function signKeychainAdmin(uint256 privateKey, address account, bytes32 digest) external pure returns (bytes memory signature);
     function signKeychainConfigurableAccount(OwnerKey[] calldata ownerKeys, address configurableAccount, ConfigurableAccountConfig calldata config, address account, bytes32 digest) external pure returns (bytes memory signature);
+    function signMlDsa87(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);
     function signP256(uint256 privateKey, bytes32 digest) external pure returns (bytes32 r, bytes32 s);
     function signTypedData(uint256 privateKey, string calldata jsonData) external pure returns (uint8 v, bytes32 r, bytes32 s);
     function signTypedData(string calldata jsonData) external pure returns (uint8 v, bytes32 r, bytes32 s);

@@ -23,6 +23,10 @@ pub enum KeyType {
     WebAuthn,
     /// A configurable account (owner quorum) acting as an access key, from T14.
     ConfigurableAccount,
+    /// An SLH-DSA-SHA2-128s key (TIP-1190).
+    SlhDsa128,
+    /// An ML-DSA-87 key (FIPS 204).
+    MlDsa87,
 }
 
 impl From<SignatureType> for KeyType {
@@ -32,6 +36,8 @@ impl From<SignatureType> for KeyType {
             SignatureType::P256 => Self::P256,
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
+            SignatureType::SlhDsa128s => Self::SlhDsa128,
+            SignatureType::MlDsa87 => Self::MlDsa87,
         }
     }
 }
