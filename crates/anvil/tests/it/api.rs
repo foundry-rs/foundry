@@ -18,13 +18,20 @@ use alloy_primitives::{
 };
 use alloy_provider::{PendingTransactionConfig, Provider};
 use alloy_rpc_types::{
-    BlockId, BlockNumberOrTag, BlockOverrides, BlockTransactions, debug::ExecutionWitness,
-    erc4337::TransactionConditional, request::TransactionRequest, state::AccountOverride,
+    BlockId, BlockNumberOrTag, BlockOverrides, BlockTransactions,
+    debug::ExecutionWitness,
+    erc4337::TransactionConditional,
+    request::TransactionRequest,
+    state::AccountOverride,
+    trace::geth::{
+        GethDebugBuiltInTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions,
+    },
 };
 use alloy_rpc_types_eth::{Bundle, EthCallResponse};
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
+use alloy_trie::root::storage_root_unhashed;
 use anvil::{CHAIN_ID, EthereumHardfork, NodeConfig, eth::api::CLIENT_VERSION, spawn};
 use futures::join;
 use std::time::Duration;
@@ -228,6 +235,16 @@ async fn can_get_header_by_number() {
     assert_eq!(header.number, block.header.number);
     assert_eq!(header.transactions_root, block.header.transactions_root);
 
+    // `size` and `totalDifficulty` belong to the block, not the header schema.
+    assert_eq!(header.size, None);
+    assert_eq!(header.total_difficulty, None);
+
+    let pending: Option<AnyRpcHeader> =
+        provider.client().request("eth_getHeaderByNumber", ("pending",)).await.unwrap();
+    let pending = pending.unwrap();
+    assert_eq!(pending.size, None);
+    assert_eq!(pending.total_difficulty, None);
+
     let missing: Option<AnyRpcHeader> =
         provider.client().request("eth_getHeaderByNumber", ("0x2",)).await.unwrap();
     assert_eq!(missing, None);
@@ -254,6 +271,8 @@ async fn can_get_header_by_hash() {
     assert_eq!(header.hash, block.header.hash);
     assert_eq!(header.number, block.header.number);
     assert_eq!(header.transactions_root, block.header.transactions_root);
+    assert_eq!(header.size, None);
+    assert_eq!(header.total_difficulty, None);
 
     let missing: Option<AnyRpcHeader> =
         provider.client().request("eth_getHeaderByHash", (B256::ZERO,)).await.unwrap();
@@ -322,7 +341,11 @@ async fn can_get_pending_block() {
 
     let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(100));
 
+    let balance = provider.get_balance(to).await.unwrap();
     let pending = provider.send_transaction(tx.clone()).await.unwrap().register().await.unwrap();
+
+    assert_eq!(provider.get_balance(to).pending().await.unwrap(), balance + U256::from(100));
+    assert_eq!(provider.get_balance(to).await.unwrap(), balance);
 
     let num = provider.get_block_number().await.unwrap();
     assert_eq!(num, 0);
@@ -341,6 +364,63 @@ async fn can_get_pending_block() {
     assert_eq!(receipts[0].transaction_hash(), *pending.tx_hash());
     assert_eq!(receipts[0].block_number(), Some(block.header.number));
     assert_eq!(receipts[0].block_hash(), Some(block.header.hash));
+}
+
+// Accounts that the pending block does not touch keep their head state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_account() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut accounts = handle.dev_accounts();
+    let (sender, untouched) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let recipient = Address::random();
+    let tx = TransactionRequest::default().from(sender).to(recipient).value(U256::from(100));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let account = provider.get_account(untouched).await.unwrap();
+    assert_eq!(provider.get_account(untouched).pending().await.unwrap(), account);
+    assert_eq!(provider.get_account(recipient).pending().await.unwrap().balance, U256::from(100));
+}
+
+// While forking, accounts created locally are served at the pending block, and others need the
+// unavailable upstream state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_created_account_on_fork() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let (api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let deploy = |code: Bytes| {
+        WithOtherFields::new(TransactionRequest::default().from(sender).with_deploy_code(code))
+    };
+
+    // The constructor runs `SSTORE(0, 7)` and deploys `SSTORE(0, CALLDATALOAD(0))`.
+    let mined = provider
+        .send_transaction(deploy(bytes!("60076000556008601160003960086000f36000356000550000")))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .contract_address
+        .unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let tx =
+        TransactionRequest::default().from(sender).to(mined).with_input(B256::with_last_byte(9));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    // The constructor runs `SSTORE(0, 7)`.
+    let nonce = provider.get_transaction_count(sender).pending().await.unwrap();
+    let _ = provider.send_transaction(deploy(bytes!("6007600055"))).await.unwrap();
+
+    for (address, value) in [(mined, 9), (sender.create(nonce), 7)] {
+        let account = provider.get_account(address).pending().await.unwrap();
+        assert_eq!(account.storage_root, storage_root_unhashed([(B256::ZERO, U256::from(value))]));
+    }
+    assert!(provider.get_account(sender).pending().await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -593,6 +673,72 @@ async fn can_call_with_state_override() {
     assert_eq!(value, "");
 }
 
+// As in eth_simulateV1, state overrides change the precompiles of eth_call, eth_estimateGas and
+// debug_traceCall: a precompile can be moved, and a code override replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_call_with_precompile_overrides() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let ecrecover = Address::with_last_byte(1);
+    let identity = Address::with_last_byte(4);
+    let destination = Address::repeat_byte(0xc2);
+    let call = |to: Address| {
+        WithOtherFields::new(TransactionRequest::default().to(to).input(bytes!("1234").into()))
+    };
+    let account_override = |address, code: Option<Bytes>, move_precompile_to| {
+        AddressHashMap::from_iter([(
+            address,
+            AccountOverride { code, move_precompile_to, ..Default::default() },
+        )])
+    };
+    let moved = account_override(identity, None, Some(destination));
+    // Returns 42.
+    let replaced = account_override(identity, Some(bytes!("602a60005260206000f3")), None);
+
+    for (to, overrides, expected) in [
+        (identity, &moved, Bytes::new()),
+        (destination, &moved, bytes!("1234")),
+        (identity, &replaced, B256::with_last_byte(42).into()),
+    ] {
+        let output = provider.call(call(to)).overrides(overrides.clone()).await.unwrap();
+        assert_eq!(output, expected);
+
+        let options = GethDebugTracingCallOptions::default()
+            .with_tracing_options(
+                GethDebugTracingOptions::default()
+                    .with_tracer(GethDebugBuiltInTracerType::CallTracer.into()),
+            )
+            .with_state_overrides(overrides.clone());
+        let trace = api.debug_trace_call(call(to), None, options).await.unwrap();
+        assert_eq!(trace.try_into_call_frame().unwrap().output.unwrap_or_default(), expected);
+    }
+
+    // ecrecover charges 3,000 gas at its new address.
+    let request = WithOtherFields::new(TransactionRequest::default().to(destination));
+    let moved = account_override(ecrecover, None, Some(destination));
+    assert_eq!(provider.estimate_gas(request).overrides(moved).await.unwrap(), 24_000);
+    let request = WithOtherFields::new(TransactionRequest::default().to(identity));
+    let reverts = account_override(identity, Some(bytes!("5f5ffd")), None);
+    let error = provider.estimate_gas(request).overrides(reverts).await.unwrap_err();
+    assert!(error.to_string().contains("execution reverted"), "{error}");
+
+    // Only a precompile can move, and not to an address with its own override.
+    let mut overridden = account_override(destination, Some(bytes!("00")), None);
+    overridden.extend(account_override(identity, None, Some(destination)));
+    for (overrides, message) in [
+        (
+            account_override(destination, None, Some(identity)),
+            format!("account {destination} is not a precompile"),
+        ),
+        (overridden, format!("account {destination} is already overridden")),
+    ] {
+        let error = provider.call(call(identity)).overrides(overrides).await.unwrap_err();
+        let error = error.as_error_resp().unwrap();
+        assert_eq!(error.code, -32000);
+        assert_eq!(error.message, message);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn can_call_many() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
@@ -838,6 +984,10 @@ async fn can_send_raw_tx_sync() {
     let mut encoded = Vec::new();
     tx.eip2718_encode(&mut encoded);
 
+    let trailing = [encoded.as_slice(), &[0xff]].concat();
+    let err = api.send_raw_transaction(trailing.into()).await.unwrap_err();
+    assert!(matches!(err, anvil::eth::error::BlockchainError::FailedToDecodeSignedTransaction));
+
     let receipt = api.send_raw_transaction_sync(encoded.into(), None).await.unwrap();
     assert_eq!(receipt.from(), wallets[1].address());
     assert_eq!(receipt.to(), tx.to());
@@ -999,6 +1149,12 @@ async fn can_get_code_by_hash_from_fork() {
 
     let (api, _) = spawn(NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
     assert_eq!(api.debug_code_by_hash(code_hash, None).await.unwrap(), Some(code));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_code_by_hash_is_none() {
+    let (api, _) = spawn(NodeConfig::test()).await;
+    assert_eq!(api.debug_code_by_hash(B256::random(), None).await.unwrap(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

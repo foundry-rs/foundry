@@ -2,6 +2,7 @@
 
 use super::*;
 use alloy_primitives::bytes;
+use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_mapping_method};
 
 // https://github.com/foundry-rs/foundry/issues/9476
 #[forgetest]
@@ -1072,6 +1073,98 @@ fn curl_call_rejects_local_trace(cmd: _) {
     .stdout_eq("")
     .stderr_eq(str![[r#"
 Error: --trace cannot be combined with --curl; use --debug-trace-call --curl instead
+
+"#]]);
+}
+
+// tests that `cast call --trace` forks the block selected by a `--block` hash instead of latest.
+#[forgetest]
+async fn cast_call_trace_block_hash(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    let target = "0x00000000000000000000000000000000000000cc";
+    let recipient = "0x00000000000000000000000000000000000000dd";
+    // Returns the balance of `recipient`.
+    api.anvil_set_code(
+        target.parse().unwrap(),
+        hex!("7300000000000000000000000000000000000000dd3160005260206000f3").into(),
+    )
+    .await
+    .unwrap();
+    let send = |cmd: &mut TestCommand| {
+        cmd.cast_fuse()
+            .args([
+                "send",
+                recipient,
+                "--value",
+                "1",
+                "--private-key",
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+                "--rpc-url",
+                &endpoint,
+            ])
+            .assert_success();
+    };
+    send(&mut cmd);
+    let old_block = handle
+        .http_provider()
+        .get_block_by_number(BlockNumberOrTag::Latest)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_hash = old_block.header.hash.to_string();
+    send(&mut cmd);
+    for _ in 0..3 {
+        api.evm_mine(None).await.unwrap();
+    }
+
+    let args = ["call", target, "--trace", "--rpc-url", &endpoint];
+    cmd.cast_fuse().args(args).args(["--block", &old_hash]).assert_success().stdout_eq(str![[r#"
+Traces:
+  [2618] 0x00000000000000000000000000000000000000cc::fallback()
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000001
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    cmd.cast_fuse().args(args).assert_success().stdout_eq(str![[r#"
+Traces:
+  [2618] 0x00000000000000000000000000000000000000cc::fallback()
+    └─ ← [Return] 0x0000000000000000000000000000000000000000000000000000000000000002
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+
+    let missing = B256::repeat_byte(0x42).to_string();
+    cmd.cast_fuse().args(args).args(["--block", &missing]).assert_failure().stderr_eq(str![[r#"
+Error: block hash 0x4242424242424242424242424242424242424242424242424242424242424242 not found
+
+"#]]);
+
+    // A reorg after `--block` was resolved makes the fork see another block at that height.
+    let old_number = format!("{:#x}", old_block.header.number);
+    let reorged = spawn_rpc_proxy_mapping_method(
+        endpoint.clone(),
+        "eth_getBlockByNumber",
+        move |params, mut block| {
+            if params[0] == old_number.as_str() {
+                block["hash"] = B256::repeat_byte(0x88).to_string().into();
+            }
+            block
+        },
+    )
+    .await;
+    cmd.cast_fuse()
+        .args(["call", target, "--trace", "--rpc-url", &reorged, "--block", &old_hash])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: block [..] at 1 is not canonical: the trace fork resolved that height to 0x8888888888888888888888888888888888888888888888888888888888888888; retry the command
 
 "#]]);
 }

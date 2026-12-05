@@ -258,6 +258,20 @@ pub struct InvariantConfig {
     /// call_gas_limit = 30_000_000
     /// ```
     pub call_gas_limit: Option<u64>,
+    /// Maximum `tx.gasprice`, in wei, of generated handler calls.
+    ///
+    /// When set above 0, each generated call reads a random gas price, up to this value, through
+    /// the `GASPRICE` opcode, like Echidna's `maxGasprice`. Calls still run without fees, so
+    /// senders need no balance for gas. The price applies only to that call: invariant checks
+    /// and later calls read the configured `gas_price`. A price set with `vm.txGasPrice` takes
+    /// precedence. Counterexamples, persisted failures, and the corpus record each call's price
+    /// and replay it, even after this setting is removed.
+    ///
+    /// ```toml
+    /// [invariant]
+    /// max_gas_price = 1_000_000_000_000
+    /// ```
+    pub max_gas_price: Option<u64>,
 }
 
 impl Default for InvariantConfig {
@@ -285,6 +299,7 @@ impl Default for InvariantConfig {
             max_block_delay: None,
             check_interval: 1,
             call_gas_limit: None,
+            max_gas_price: None,
         }
     }
 }

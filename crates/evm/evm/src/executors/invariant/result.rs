@@ -56,6 +56,9 @@ pub struct InvariantFuzzTestResult {
     pub optimization_best_value: Option<I256>,
     /// For optimization mode: the call sequence that produced the best value.
     pub optimization_best_sequence: Vec<BasicTxDetails>,
+    /// For optimization mode: failures of the invariant in its initial state, reported only when
+    /// the campaign finds no value.
+    pub optimization_preflight_errors: HashMap<String, InvariantFuzzError>,
     /// Whether fail-fast or Ctrl-C stopped the campaign before its timeout or planned runs.
     pub interrupted: bool,
     /// Counters for the optional live symbolic worker.
@@ -105,6 +108,7 @@ impl InvariantFuzzTestResult {
             fork_block_number,
             optimization_best_value,
             optimization_best_sequence,
+            optimization_preflight_errors: HashMap::default(),
             interrupted: false,
             symbolic_live: None,
             shrink_deadline: None,

@@ -28,7 +28,9 @@ use evm2::{
 };
 use foundry_cheatcodes_spec::{SymbolicVm, Vm};
 use foundry_common::FoundryTransactionBuilder;
-use foundry_config::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+use foundry_config::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 use foundry_evm::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS},
     core::{abi::console, evm::FoundryEvmNetwork},
@@ -569,6 +571,12 @@ pub struct SymbolicStats {
     /// Longest single backend solver subprocess query, in milliseconds.
     #[serde(default)]
     pub smt_max_query_time_ms: u64,
+    /// Number of queries raced against their integer encoding.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int_encoding_races: usize,
+    /// Number of raced queries whose `unsat` came from the integer encoding.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int_encoding_unsat: usize,
 }
 
 /// SMT-LIB-backed symbolic executor.
@@ -615,4 +623,8 @@ enum DeferredIncomplete {
     Unsupported(&'static str),
     SolverUnknown,
     HardArithmetic,
+}
+
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
