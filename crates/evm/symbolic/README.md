@@ -285,6 +285,9 @@ dynamic calldata length settings, and `symbolic.invariant_depth`.
 `Incomplete` can occur when exploration reaches a configured bound, the solver
 times out or returns `unknown`, a test uses unsupported EVM or cheatcode
 semantics, a backend error occurs, or a solver model does not replay concretely.
+Once the solver leaves a branch undecided, the test can only fail or end
+incomplete, so the rest of its search for counterexamples, including other
+queries of that branch check, is bounded by one more `symbolic.timeout`.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
@@ -643,10 +646,30 @@ arbitrary-storage accounts, a value is used only where concrete arbitrary storag
 would draw a random one, so slots fixed in `setUp` by `vm.store` or a read keep
 their values. Slots keyed by symbolic calldata are replayed the same way, with or
 without `overwrite`, so a slot that `setUp` fixed keeps its value there too. A
-counterexample whose model needs a
-different value than concrete execution provides, such as different values for
-two keys that resolve to the same slot, replay-filters to `Incomplete` or
-`mismatch` instead of a confirmed counterexample.
+counterexample whose model needs a different value than concrete execution
+provides replay-filters to `Incomplete` or `mismatch` instead of a confirmed
+counterexample.
+
+Arbitrary storage draws one value per slot and keeps it across reverts, so
+symbolic reads that draw at keys resolving to the same slot read the same value.
+A read only takes that value where Forge would draw it. A slot that `vm.store`
+wrote stays explicit, as in Forge, even after a revert or `vm.revertToState`
+drops the write, so later reads return what the restored state holds there: the
+value a read that still stands saved, or else the value from before the run. A
+slot with `overwrite` whose draw a revert dropped reads its value from before
+the run again unless that value is zero, and a write does not keep a slot with
+`overwrite` from drawing where no value is cached for it. `vm.load` draws only
+for a cold zero slot, also with `overwrite`. A copy from `vm.copyStorage` draws
+unless its own slot is explicit, also where its source's slot is, and saves the
+draw in its source only where the source has no value cached for the slot.
+Concrete runs can find a slot of a copy that an earlier call wrote to zero cold
+again and draw for it, so a copy read that may find such a zero reports
+incomplete unless the slot is explicit. Slots that `vm.warmSlot` warmed, and
+storage that the SVM helpers make symbolic again after the run read it, read
+values the model leaves free, or report incomplete for copies and storage with
+`overwrite`, whose draws depend on them.
+`vm.cool`, `vm.coolSlot`, and `vm.accessList` report incomplete while any
+storage is arbitrary.
 
 ## Equivalence Checking
 
@@ -726,7 +749,8 @@ solver = "z3"
 # `solver_command` is set. Entries with spaces/quotes/backslashes are parsed as
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
-# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase.
+# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase and
+# the rest of a test after a query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 10000

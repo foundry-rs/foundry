@@ -1905,7 +1905,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_TIMEOUT"
       ],
-      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. A timeout makes the result incomplete. `0` removes these\nlimits, except for `live`, where it disables assistance."
+      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. Once the solver leaves a branch of a stateless test\nundecided, which makes the test incomplete, it also bounds the rest of that test, starting\nfrom the first undecided query. A timeout makes the result incomplete. `0` removes these\nlimits, except for `live`, where it disables assistance."
     },
     {
       "key": "symbolic.loop",
