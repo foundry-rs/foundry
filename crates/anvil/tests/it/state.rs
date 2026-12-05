@@ -1676,11 +1676,12 @@ async fn assert_pruned_interval_history(seconds: u64, configured: bool) {
     let account = handle.dev_accounts().next().unwrap();
     let latest = provider.get_balance(account).await.unwrap();
     assert_eq!(provider.get_balance(account).block_id((best - 8).into()).await.unwrap(), latest);
+    let message = format!("historical state for block {} is not available", best - 9);
     let error = provider.get_balance(account).block_id((best - 9).into()).await.unwrap_err();
     let error = error.as_error_resp().unwrap();
-    assert_eq!(error.code, -32602);
-    assert_eq!(
-        error.message,
-        format!("BlockOutOfRangeError: block height is {best} but requested was {}", best - 9)
-    );
+    assert_eq!((error.code, error.message.as_ref()), (-32000, message.as_str()));
+    let tx = WithOtherFields::new(TransactionRequest::default().with_to(account));
+    let error = provider.call(tx).block((best - 9).into()).await.unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!((error.code, error.message.as_ref()), (-32000, message.as_str()));
 }

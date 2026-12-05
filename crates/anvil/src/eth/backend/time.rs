@@ -28,6 +28,8 @@ struct TimeState {
     next_override_generation: u64,
     /// Lets the next block reuse `last_timestamp`, so `evm_setTime(T)` mines a block at `T`.
     allow_equal_once: bool,
+    /// Lets blocks without an explicit timestamp share their parent's timestamp.
+    allow_equal_timestamps: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -223,6 +225,12 @@ impl TimeManager {
         }
     }
 
+    /// Lets blocks without an explicit timestamp reuse their parent's timestamp, as sub-second
+    /// chains do.
+    pub fn set_allow_equal_timestamps(&self, allow: bool) {
+        self.state.write().allow_equal_timestamps = allow;
+    }
+
     /// Computes the next timestamp without updating internals
     fn compute_next_timestamp(
         state: &TimeState,
@@ -245,13 +253,15 @@ impl TimeManager {
         };
         // Equal timestamps are only allowed when explicitly requested (exact override, an
         // interval, a zero-interval mine such as `anvil_mine(n, 0)`, or the first block after
-        // `evm_setTime`). On the default path timestamps must strictly increase. The zero-interval
+        // `evm_setTime`) or enabled for every block with `--allow-equal-timestamps`. Otherwise,
+        // on the default path timestamps must strictly increase. The zero-interval
         // flag only allows equality: the timestamp itself still comes from the wall clock or the
         // configured interval.
         let allow_equal = exact_timestamp.is_some()
             || pin_timestamp
             || state.interval.is_some()
-            || state.allow_equal_once;
+            || state.allow_equal_once
+            || state.allow_equal_timestamps;
         let too_low = if allow_equal {
             next_timestamp < last_timestamp
         } else {
@@ -363,7 +373,10 @@ impl TimeManager {
 
 /// Returns the `Utc` datetime for the given seconds since unix epoch
 pub fn utc_from_secs(secs: u64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs as i64, 0).unwrap_or(DateTime::<Utc>::MAX_UTC)
+    i64::try_from(secs)
+        .ok()
+        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Returns the current duration since unix epoch.
@@ -376,6 +389,33 @@ pub fn duration_since_unix_epoch() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_range_block_time_saturates() {
+        assert_eq!(utc_from_secs(u64::MAX), DateTime::<Utc>::MAX_UTC);
+    }
+
+    #[ephyra::test]
+    fn utc_block_time_matches_unsigned_seconds(seconds: u64) {
+        let max = DateTime::<Utc>::MAX_UTC.timestamp() as u64;
+        assert_eq!(utc_from_secs(seconds).timestamp(), seconds.min(max) as i64);
+    }
+
+    #[ephyra::test]
+    fn mining_consumes_exact_time_once(start: u64, steps: Vec<(u64, Option<u64>)>) {
+        let time = TimeManager::new(start);
+        let mut head = start;
+        for (interval, override_delta) in steps {
+            time.set_block_timestamp_interval(interval);
+            if let Some(delta) = override_delta {
+                time.set_next_block_timestamp(head.saturating_add(delta)).unwrap();
+            }
+            head = head.saturating_add(override_delta.unwrap_or(interval));
+            assert_eq!(time.current_call_timestamp(), head);
+            assert_eq!(time.next_timestamp(), head);
+            assert_eq!(time.current_call_timestamp(), head.saturating_add(interval));
+        }
+    }
 
     #[test]
     fn candidate_consumes_only_its_timestamp_override() {
@@ -439,6 +479,19 @@ mod tests {
         assert_eq!(TimeManager::compute_next_timestamp(&state, 999, false).0, 1_001);
         assert_eq!(TimeManager::compute_next_timestamp(&state, 1_000, false).0, 1_001);
         assert_eq!(TimeManager::compute_next_timestamp(&state, 1_002, false).0, 1_002);
+    }
+
+    #[test]
+    fn allow_equal_timestamps_reuses_parent_within_second() {
+        let state =
+            TimeState { last_timestamp: 1_000, allow_equal_timestamps: true, ..Default::default() };
+
+        assert_eq!(TimeManager::compute_next_timestamp(&state, 999, false).0, 1_000);
+        assert_eq!(TimeManager::compute_next_timestamp(&state, 1_000, false).0, 1_000);
+        assert_eq!(TimeManager::compute_next_timestamp(&state, 1_002, false).0, 1_002);
+
+        let state = TimeState { time_increase: 10, ..state };
+        assert_eq!(TimeManager::compute_next_timestamp(&state, 1_000, false).0, 1_010);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use alloy_sol_types::SolValue;
 use anvil::{NodeConfig, spawn};
 use anvil_core::eth::block::Block;
 use eyre::Ok;
+use foundry_common::provider::RetryProvider;
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_primitives::FoundryReceiptEnvelope;
 use futures::{FutureExt, StreamExt, future::join_all};
@@ -105,6 +106,41 @@ async fn can_get_pending_transactions() {
     assert!(!hashes.contains(queued_tx.tx_hash()));
     assert!(pending.iter().any(|tx| tx.from() == sender));
     assert!(pending.iter().any(|tx| tx.from() == other_sender));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_transactions_report_max_fee_as_gas_price() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    let sender = handle.dev_accounts().next().unwrap();
+    let max_fee = 100_000_000_000u128;
+    let tip = 1_000_000_000u128;
+    let tx = TransactionRequest::default()
+        .from(sender)
+        .to(Address::random())
+        .value(U256::ONE)
+        .max_fee_per_gas(max_fee)
+        .max_priority_fee_per_gas(tip);
+    let tx = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let hash = *tx.tx_hash();
+
+    let by_hash = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+    let by_sender_nonce =
+        provider.get_transaction_by_sender_nonce(sender, 0).await.unwrap().unwrap();
+    let pending: Vec<AnyRpcTransaction> =
+        provider.client().request("eth_pendingTransactions", ()).await.unwrap();
+    for tx in [&by_hash, &by_sender_nonce, &pending[0]] {
+        assert_eq!(tx.effective_gas_price, Some(max_fee));
+    }
+
+    api.mine_one().await.unwrap();
+    let mined = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+    let block = provider.get_block(mined.block_number.unwrap().into()).await.unwrap().unwrap();
+    let base_fee = block.header.base_fee_per_gas.unwrap() as u128;
+    assert_eq!(mined.effective_gas_price, Some(base_fee + tip));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2591,6 +2627,43 @@ async fn can_get_tx_by_sender_and_nonce_with_genesis_block_number() {
     }
 }
 
+/// A fork finds transactions mined before the fork block as well as local ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_tx_by_sender_and_nonce_on_local_fork() {
+    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let origin = origin_handle.http_provider();
+    let sender = origin_handle.dev_accounts().next().unwrap();
+
+    let send = async |provider: &RetryProvider| {
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let receipt = provider
+            .send_transaction(WithOtherFields::new(tx))
+            .await
+            .unwrap()
+            .get_receipt()
+            .await
+            .unwrap();
+        (receipt.transaction_hash, receipt.block_number.unwrap())
+    };
+
+    // Mined on the origin in blocks 1 and 2, then forked at block 2.
+    let mut tx_hashes = vec![send(&origin).await, send(&origin).await];
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+    let provider = handle.http_provider();
+    tx_hashes.push(send(&provider).await);
+    assert_eq!(tx_hashes.iter().map(|(_, block)| *block).collect::<Vec<_>>(), [1, 2, 3]);
+
+    for (nonce, (hash, _)) in tx_hashes.into_iter().enumerate() {
+        let tx: Option<AnyRpcTransaction> = provider
+            .client()
+            .request("eth_getTransactionBySenderAndNonce", (sender, U256::from(nonce)))
+            .await
+            .unwrap();
+        assert_eq!(tx.map(|tx| tx.tx_hash()), Some(hash), "nonce={nonce}");
+    }
+}
+
 /// A legacy transaction signed for another chain must be rejected.
 ///
 /// EIP-155 binds the signature to a chain id. An EIP-1559 transaction signed for chain 1 is
@@ -2641,4 +2714,26 @@ async fn legacy_transaction_signed_for_another_chain_is_rejected() {
         error.contains("Incompatible EIP-155 transaction, signed for another chain"),
         "{error}"
     );
+}
+
+// Receipts only carry standard fields; the block timestamp is not one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_have_no_block_timestamp() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(1));
+    let tx = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt = tx.get_receipt().await.unwrap();
+
+    let single: serde_json::Value = provider
+        .raw_request("eth_getTransactionReceipt".into(), (receipt.transaction_hash,))
+        .await
+        .unwrap();
+    let block: Vec<serde_json::Value> = provider
+        .raw_request("eth_getBlockReceipts".into(), (BlockId::from(receipt.block_hash.unwrap()),))
+        .await
+        .unwrap();
+    assert_eq!(block, vec![single.clone()]);
+    assert_eq!(single.get("blockTimestamp"), None);
 }

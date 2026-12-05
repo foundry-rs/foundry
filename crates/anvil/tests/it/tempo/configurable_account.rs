@@ -171,7 +171,7 @@ async fn test_tempo_t14_configurable_account_estimate_matches_owner_signed_gas()
             // The estimate is tight: the owner-signed transaction fails with one gas less and
             // uses all of it.
             let error = send_owner_signed(&provider, &account, nonce, gas - 1).await.unwrap_err();
-            assert!(error.contains("CallGasCostMoreThanGasLimit"), "unexpected error: {error}");
+            assert!(error.contains("intrinsic gas too low"), "unexpected error: {error}");
             assert_eq!(send_owner_signed(&provider, &account, nonce, gas).await.unwrap(), gas);
             used.push(gas);
         }
@@ -378,4 +378,35 @@ async fn test_tempo_t15_ml_dsa_87_owner_estimate_bounds_signed_gas() {
     assert_eq!(receipt.from, account);
     // The mock approval prices every signature byte as nonzero, so it bounds the real one.
     assert!(receipt.gas_used <= gas, "{} > {gas}", receipt.gas_used);
+}
+
+/// `eth_simulateV1` and `tempo_simulateV1` run a configurable account's call with its witness and
+/// an impersonated registered account's call with its placeholder quorum, at their estimates.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_t14_configurable_account_simulate() {
+    let (api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let provider = handle.http_provider();
+    let [witnessed, impersonated] = <[_; 2]>::try_from(quorum_accounts()).ok().unwrap();
+    deal(&provider, witnessed.address).await;
+    deal(&provider, impersonated.address).await;
+    send_owner_signed(&provider, &impersonated, 0, CONFIGURABLE_ACCOUNT_GAS).await.unwrap();
+    api.anvil_impersonate_account(impersonated.address).await.unwrap();
+
+    let mut calls = [request(witnessed.address, 0), request(impersonated.address, 1)];
+    calls[0]["configurableAccountSimulation"] = witness(&witnessed, Some("secp256k1"));
+    let mut estimates = Vec::new();
+    for call in &calls {
+        estimates
+            .push(serde_json::json!(U256::from(estimate(&provider, call.clone()).await.unwrap())));
+    }
+    let payload = serde_json::json!({ "blockStateCalls": [{ "calls": calls }] });
+    for (method, block) in [("eth_simulateV1", "/0"), ("tempo_simulateV1", "/blocks/0")] {
+        let response =
+            provider.raw_request::<_, serde_json::Value>(method.into(), (&payload,)).await.unwrap();
+        let calls = response.pointer(block).unwrap()["calls"].as_array().unwrap();
+        assert!(calls.iter().all(|call| call["status"] == "0x1"), "{method}: {calls:#?}");
+        let gas = calls.iter().map(|call| call["gasUsed"].clone()).collect::<Vec<_>>();
+        assert_eq!(gas, estimates, "{method}");
+    }
 }

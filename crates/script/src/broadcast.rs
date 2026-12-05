@@ -26,7 +26,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, Bytes, TxHash, TxKind, U256, keccak256,
-    map::{AddressHashMap, AddressHashSet, HashMap, HashSet},
+    map::{AddressHashMap, AddressHashSet, Entry, HashMap, HashSet},
     utils::format_units,
 };
 use alloy_provider::{
@@ -39,23 +39,24 @@ use alloy_signer::{Signature, Signer};
 use eyre::{Context, ContextCompat, Result, bail};
 use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
 use foundry_cheatcodes::Wallets;
-use foundry_cli::{
-    opts::TempoOpts,
-    utils::{apply_gas_estimate_multiplier, has_batch_support, has_different_gas_calc},
+use foundry_cli::utils::{
+    apply_gas_estimate_multiplier, gas_cap_hardfork, has_batch_support, has_different_gas_calc,
 };
 use foundry_common::{
     FoundryTransactionBuilder, TransactionMaybeSigned,
     provider::{
         ProviderBuilder,
         fee::{estimate_eip1559_fees, resolve_broadcast_eip1559_fees},
+        set_chain_poll_interval,
     },
     shell,
     tempo::{
         TempoSponsor, active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, detect_configurable_account, reaches_threshold,
+            ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        mark_sponsored_gas_estimation, maybe_print_fee_token, resolve_and_set_fee_token,
+        estimate_sponsored_gas, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
+        resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
 use foundry_config::Config;
@@ -64,6 +65,7 @@ use foundry_evm::{
         constants::DEFAULT_CREATE2_DEPLOYER_CODEHASH,
         evm::{FoundryEvmNetwork, TempoEvmNetwork},
     },
+    hardforks::FoundryHardfork,
     traces::CallKind,
 };
 use foundry_wallets::wallet_browser::{error::BrowserWalletError, signer::BrowserSigner};
@@ -111,6 +113,7 @@ where
         is_fixed_gas_limit: bool,
         estimate_via_rpc: bool,
         estimate_multiplier: u64,
+        hardfork: Option<FoundryHardfork>,
         tempo_sponsor: Option<&TempoSponsor>,
     ) -> Result<()> {
         let browser = matches!(self, Self::Browser(..));
@@ -129,13 +132,19 @@ where
         reject_access_key_create::<N>(tx, tempo_wallet.is_some())?;
 
         // An expiring nonce is a TIP-1106 discriminator rather than a position in the sender's
-        // nonce sequence, so there is no provider nonce to wait for.
-        if sequential_broadcast && tx.nonce_key() != Some(TEMPO_EXPIRING_NONCE_KEY) {
+        // nonce sequence, so there is no provider nonce to wait for. A 2D nonce lane has its
+        // own counter.
+        let nonce_key = tx.nonce_key().unwrap_or_default();
+        if sequential_broadcast && nonce_key != TEMPO_EXPIRING_NONCE_KEY {
             let from = tx.from().expect("no sender");
 
             let tx_nonce = tx.nonce().expect("no nonce");
             for attempt in 0..5 {
-                let nonce = provider.get_transaction_count(from).await?;
+                let nonce = if is_lane_nonce_key(nonce_key) {
+                    lane_nonce(provider, from, nonce_key).await?
+                } else {
+                    provider.get_transaction_count(from).await?
+                };
                 match nonce.cmp(&tx_nonce) {
                     Ordering::Greater => {
                         bail!(
@@ -180,8 +189,17 @@ where
         // Chains which use `eth_estimateGas` are being sent sequentially and require their
         // gas to be re-estimated right before broadcasting.
         if !is_fixed_gas_limit && estimate_via_rpc {
-            estimate_gas(tx, provider, estimate_multiplier, browser, tempo_sponsor.is_some())
-                .await?;
+            let sponsor = tempo_sponsor.map(TempoSponsor::sponsor);
+            estimate_gas(
+                tx,
+                provider,
+                estimate_multiplier,
+                hardfork,
+                browser,
+                sponsor.is_some(),
+                sponsor,
+            )
+            .await?;
         }
 
         if let Some(sponsor) = tempo_sponsor {
@@ -202,6 +220,7 @@ where
         is_fixed_gas_limit: bool,
         estimate_via_rpc: bool,
         estimate_multiplier: u64,
+        hardfork: Option<FoundryHardfork>,
         tempo_sponsor: Option<&TempoSponsor>,
     ) -> Result<PreparedTransaction<'a, N>> {
         self.prepare(
@@ -210,6 +229,7 @@ where
             is_fixed_gas_limit,
             estimate_via_rpc,
             estimate_multiplier,
+            hardfork,
             tempo_sponsor,
         )
         .await?;
@@ -242,7 +262,8 @@ where
         })
     }
 
-    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator.
+    /// CREATE uses the protocol account nonce even when the signed nonce is a discriminator or a
+    /// 2D nonce lane's nonce that Forge assigned to a transaction it planned.
     async fn validate_expiring_create_nonce(
         &self,
         provider: &RootProvider<N>,
@@ -266,7 +287,10 @@ where
             )
             .nonce_key(),
         };
-        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY) {
+        if nonce_key == Some(TEMPO_EXPIRING_NONCE_KEY)
+            || (matches!(planned.tx(), TransactionMaybeSigned::Unsigned(_))
+                && nonce_key.is_some_and(is_lane_nonce_key))
+        {
             let sender = planned.tx().from().context("CREATE is missing its planned sender")?;
             let expected = match planned.tx() {
                 TransactionMaybeSigned::Signed { .. } => {
@@ -341,6 +365,51 @@ where
             }
         }
     }
+}
+
+/// Returns whether Tempo `transactions` need `eth_estimateGas` right before each is sent, which
+/// also sends them one at a time.
+///
+/// Simulation runs Tempo's gas schedule at its own hardfork, which a pinned `hardfork` can set
+/// below the chain's, so its gas matches the chain only when `simulated_hardfork` is the chain's
+/// active one and the sender signs with a secp256k1 key. It cannot see the intrinsic gas of other
+/// signers, such as access keys, configurable account owners, browser wallets and sponsors, nor of
+/// 2D nonce keys, which are only set when broadcasting. A transaction that sets its sender's fee
+/// token must also land before the fee tokens of later transactions are resolved.
+fn tempo_needs_rpc_estimate<N: Network>(
+    transactions: &[(SendTransactionKind<'_, N>, bool, usize)],
+    sponsored: bool,
+    simulated_hardfork: Option<FoundryHardfork>,
+    chain_hardfork: Option<TempoHardfork>,
+) -> bool
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N> + From<N::TxEnvelope>,
+{
+    !matches!(
+        simulated_hardfork,
+        Some(FoundryHardfork::Tempo(fork)) if Some(fork) == chain_hardfork
+    ) || sponsored
+        || transactions.iter().any(|(kind, ..)| match kind {
+            SendTransactionKind::Raw(tx, _) => {
+                tx.nonce_key().is_some_and(|key| !key.is_zero())
+                    || sets_user_fee_token(&tx.tempo_calls())
+            }
+            SendTransactionKind::Signed(tx) => sets_user_fee_token(
+                &<N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone()).tempo_calls(),
+            ),
+            SendTransactionKind::PreparedRaw(payload, _) => {
+                N::TxEnvelope::decode_2718_exact(payload).is_ok_and(|tx| {
+                    sets_user_fee_token(
+                        &<N::TransactionRequest as From<N::TxEnvelope>>::from(tx).tempo_calls(),
+                    )
+                })
+            }
+            SendTransactionKind::Unlocked(_)
+            | SendTransactionKind::Browser(..)
+            | SendTransactionKind::AccessKey(..)
+            | SendTransactionKind::ConfigurableAccount(..)
+            | SendTransactionKind::OfflineOwners(..) => true,
+        })
 }
 
 fn is_definite_browser_non_submission(error: &eyre::Report) -> bool {
@@ -760,6 +829,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 let rpc_url = &rpc_urls[sequence_idx];
                 let provider =
                     Arc::new(ProviderBuilder::from_config_with_url(config, rpc_url)?.build()?);
+                set_chain_poll_interval(&*provider, sequence.chain);
                 progress_ref
                     .wait_for_pending(
                         sequence_idx,
@@ -786,7 +856,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
         self.sequence.save(true, false)?;
 
         if !errors.is_empty() {
-            return Err(eyre::eyre!("{}", errors.iter().format("\n")));
+            return Err(crate::joined(errors));
         }
 
         Ok(self)
@@ -794,14 +864,22 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
 
     /// Broadcasts transactions from all sequences.
     pub async fn broadcast(mut self) -> Result<BroadcastedState<FEN>> {
-        if self.script_config.tempo.expiring_nonce {
-            reject_expiring_call_before_create(self.sequence.sequences())?;
+        let tempo = &self.script_config.tempo;
+        let lane = !tempo.expiring_nonce && tempo.nonce_key.is_some_and(is_lane_nonce_key);
+        if tempo.expiring_nonce || lane {
+            reject_expiring_call_before_create(
+                self.sequence.sequences(),
+                lane,
+                |sequence, index| !is_operation_submitted(&self.sequence, sequence, index),
+            )?;
         }
         // Transactions saved for their owners are signed with their approvals before anything is
         // sent, and are sent in order below.
         owner_approvals::assemble(
             &mut self.sequence,
             &self.args.tempo_owner_signatures,
+            &self.script_wallets,
+            &self.script_config.tempo,
             &self.script_config.config,
         )
         .await?;
@@ -918,11 +996,9 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 // `--tempo.configurable-account` and `--tempo.config` describe one account: a
                 // sender with its own key that is not that account is only checked against the
                 // chain, and signs with the owners among the wallets and `--tempo.owner`.
-                let own_key_tempo = TempoOpts {
-                    configurable_account: None,
-                    configurable_account_config: None,
-                    ..tempo.clone()
-                };
+                let mut own_key_tempo = tempo.clone();
+                own_key_tempo.configurable.account = None;
+                own_key_tempo.configurable.config = None;
                 let mut own_key_scopes = remaining_transactions
                     .iter()
                     .copied()
@@ -942,7 +1018,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                         .map(|i| self.sequence.rpc_url(i).to_owned());
                     let account = match rpc_url {
                         Some(rpc_url)
-                            if tempo.configurable_account.is_none_or(|a| a == scope.sender) =>
+                            if tempo.configurable.account.is_none_or(|a| a == scope.sender) =>
                         {
                             let provider = ProviderBuilder::<TempoNetwork>::from_config_with_url(
                                 &self.script_config.config,
@@ -950,7 +1026,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             )?
                             .build()?;
                             let explicit =
-                                missing || tempo.configurable_account == Some(scope.sender);
+                                missing || tempo.configurable.account == Some(scope.sender);
                             // A sender with its own key signs with it unless the chain says it
                             // is a configurable account, such as an upgraded EOA.
                             let own_key_is_account = !explicit
@@ -984,8 +1060,11 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
                         Some((account, config, keys)) => {
-                            let local = keys.iter().map(|key| key.address()).collect::<Vec<_>>();
-                            if reaches_threshold(&config, &local) {
+                            if select_owners(&config, |owner| {
+                                keys.iter().any(|key| key.address() == *owner)
+                            })
+                            .is_ok()
+                            {
                                 configurable_accounts.insert(
                                     scope,
                                     ConfigurableAccountSigner::new(account, config, keys, "")?,
@@ -1016,7 +1095,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 eyre::bail!(message);
             }
 
-            // An owner key that a configurable account holds cannot also send on its own.
+            // An owner key that a configurable account holds cannot also sign as a plain wallet
+            // for a sender, which `for_sender` picks for a scope without another signer.
             let mut eth_wallets = AddressHashMap::<EthereumWallet>::default();
             for signer in wallet_signers {
                 let address = signer.address();
@@ -1024,11 +1104,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     Some(signer) => {
                         eth_wallets.insert(address, signer.into());
                     }
-                    None if required_addresses.contains(&address) => eyre::bail!(
-                        "{address} signs both as a sender and as an owner of a Tempo \
-                         configurable account in this script, which is not supported; broadcast \
-                         them in separate scripts"
-                    ),
+                    None if remaining_transactions.iter().any(|scope| {
+                        scope.sender == address
+                            && !access_keys.contains_key(scope)
+                            && !configurable_accounts.contains_key(scope)
+                            && !offline_owners.contains_key(scope)
+                    }) =>
+                    {
+                        eyre::bail!(
+                            "{address} signs both as a sender and as an owner of a Tempo \
+                             configurable account in this script, which is not supported; \
+                             broadcast them in separate scripts"
+                        )
+                    }
                     None => {}
                 }
             }
@@ -1110,6 +1198,15 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             let broadcast_sequence = async {
                 let sequence_offset = operation_ordinal(self.sequence.sequences(), i, 0);
                 let remaining_indices = remaining_operation_indices(&self.sequence, i);
+                // Whether nothing was submitted on this chain before, in this run or an earlier
+                // one, so that a rejection of the first send cannot depend on an earlier
+                // transaction or an earlier attempt of it.
+                let chain = self.sequence.sequences()[i].chain;
+                let first_on_chain =
+                    (0..=i).filter(|&s| self.sequence.sequences()[s].chain == chain).all(|s| {
+                        (0..self.sequence.sequences()[s].transactions.len())
+                            .all(|index| !is_operation_submitted(&self.sequence, s, index))
+                    });
                 // A transaction signed with its owners' approvals is recorded as a submission
                 // attempt only when it is sent, in order.
                 let signed_payloads = (0..self.sequence.sequences()[i].transactions.len())
@@ -1128,6 +1225,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     ProviderBuilder::from_config_with_url(&self.script_config.config, &rpc_url)?
                         .build()?,
                 );
+                set_chain_poll_interval(&*provider, sequence.chain);
                 let unlocked_submission_provider = Arc::new(
                     ProviderBuilder::from_config_with_url(&self.script_config.config, &rpc_url)?
                         .max_retry(0)
@@ -1205,14 +1303,52 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     };
                     let expiring_nonce_discriminators = self.script_config.tempo.expiring_nonce
                         && tempo_hardfork.is_some_and(|fork| fork >= TempoHardfork::T12);
+                    // The hardfork also caps gas estimate margins on chains whose schedule is
+                    // unknown, such as local and development Tempo nodes.
+                    let reported_hardfork = tempo_hardfork.map(FoundryHardfork::from);
 
                     // Iterate through transactions, matching the `from` field with the associated
                     // wallet. Then send the transaction. Panics if we find a unknown `from`
                     let sequence_chain = sequence.chain;
+                    // The planned nonces count the protocol nonce, which a 2D nonce lane does not
+                    // use: each sender's lane nonce is read once and assigned in order, after the
+                    // lane nonces of transactions signed earlier that may not have landed yet. A
+                    // lane nonce used twice is rejected before anything is sent.
+                    let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
+                    let mut used_lane_nonces = HashSet::<(Address, U256, u64)>::default();
                     let mut transactions = Vec::with_capacity(remaining_indices.len());
                     for index in remaining_indices {
                         let tx_with_metadata = &sequence.transactions[index];
                         let is_fixed_gas_limit = tx_with_metadata.is_fixed_gas_limit;
+
+                        let signed = match (&signed_payloads[index], tx_with_metadata.tx()) {
+                            (Some((payload, _)), _) => Some(
+                                <FEN::Network as Network>::TxEnvelope::decode_2718_exact(payload)?,
+                            ),
+                            (None, TransactionMaybeSigned::Signed { tx, .. }) => Some(tx.clone()),
+                            (None, TransactionMaybeSigned::Unsigned(_)) => None,
+                        };
+                        if let Some(signed) = signed
+                            && let Some(from) = tx_with_metadata.tx().from()
+                            && let request =
+                                <<FEN::Network as Network>::TransactionRequest as From<
+                                    <FEN::Network as Network>::TxEnvelope,
+                                >>::from(signed)
+                            && let Some(key) = request.nonce_key()
+                            && is_lane_nonce_key(key)
+                        {
+                            let nonce = request.nonce().unwrap_or_default();
+                            if !used_lane_nonces.insert((from, key, nonce)) {
+                                bail!(
+                                    "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
+                                );
+                            }
+                            let next = nonce + 1;
+                            lane_nonces
+                                .entry((from, key))
+                                .and_modify(|nonce| *nonce = (*nonce).max(next))
+                                .or_insert(next);
+                        }
 
                         let kind = match (&signed_payloads[index], tx_with_metadata.tx().clone()) {
                             (Some((payload, hash)), _) => {
@@ -1253,6 +1389,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     expiring_nonce_discriminators
                                         .then_some((sequence_offset + index) as u64),
                                 );
+                                if let Some(key) = tx.nonce_key()
+                                    && is_lane_nonce_key(key)
+                                {
+                                    let next = match lane_nonces.entry((from, key)) {
+                                        Entry::Occupied(entry) => entry.into_mut(),
+                                        Entry::Vacant(entry) => entry.insert(
+                                            lane_nonce(provider.as_ref(), from, key).await?,
+                                        ),
+                                    };
+                                    tx.set_nonce(*next);
+                                    used_lane_nonces.insert((from, key, *next));
+                                    *next += 1;
+                                }
 
                                 send_kind.for_sender(sequence_chain, &from, tx)?
                             }
@@ -1268,6 +1417,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                         &provider,
                         &transactions,
                         self.args.gas_estimate_multiplier,
+                        reported_hardfork,
                     )
                     .await?;
                     sequence = self.sequence.sequences_mut().get_mut(i).unwrap();
@@ -1279,9 +1429,17 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                         .unwrap_or(transactions.len());
                     let transactions = &transactions[..offline];
 
-                    let estimate_via_rpc = has_different_gas_calc(sequence.chain)
-                        || self.script_config.evm_opts.networks.is_tempo()
-                        || self.args.skip_simulation;
+                    let estimate_via_rpc = self.args.skip_simulation
+                        || if self.script_config.evm_opts.networks.is_tempo() {
+                            tempo_needs_rpc_estimate(
+                                transactions,
+                                tempo_sponsor.is_some(),
+                                self.script_config.hardfork,
+                                tempo_hardfork,
+                            )
+                        } else {
+                            has_different_gas_calc(sequence.chain)
+                        };
 
                     // We only wait for a transaction receipt before sending the next transaction,
                     // if there is more than one signer. There would be no way of assuring their
@@ -1304,6 +1462,12 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // We send transactions and wait for receipts in batches of 100, since some
                     // networks cannot handle more than that.
                     let batch_size = if sequential_broadcast { 1 } else { 100 };
+                    // A Tempo transaction is signed and sent only once the node accepted the
+                    // previous one, so a rejection leaves none of the sender's later nonces in a
+                    // pool behind the gap, where they would run once it is filled, and leaves
+                    // them unsigned for `--resume`. Other batches are signed before any of them
+                    // is sent, and sent all at once.
+                    let ordered = self.script_config.evm_opts.networks.is_tempo();
 
                     for (batch_number, batch) in transactions.chunks(batch_size).enumerate() {
                         seq_progress.inner.write().set_status(&format!(
@@ -1312,70 +1476,82 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             batch_number * batch_size + std::cmp::min(batch_size, batch.len()) - 1
                         ));
 
-                        let mut prepared = Vec::with_capacity(batch.len());
-                        for (kind, is_fixed_gas_limit, index) in batch {
-                            // A pending operation can be confirmed while waiting on an earlier
-                            // batch.
-                            if is_operation_completed(&self.sequence, i, *index) {
-                                continue;
-                            }
-                            kind.validate_expiring_create_nonce(
-                                &provider,
-                                &self.sequence.sequences()[i].transactions[*index],
-                            )
-                            .await?;
-                            let mut kind = kind
-                                .clone()
-                                .prepare_for_durable_send(
+                        let mut unsent = batch.iter();
+                        let mut buffer = FuturesUnordered::new();
+                        let mut fail_fast_index = None;
+                        'send: loop {
+                            let mut prepared = Vec::new();
+                            while (!ordered || buffer.is_empty() && prepared.is_empty())
+                                && let Some((kind, is_fixed_gas_limit, index)) = unsent.next()
+                            {
+                                // A pending operation can be confirmed while waiting on an earlier
+                                // batch.
+                                if is_operation_completed(&self.sequence, i, *index) {
+                                    continue;
+                                }
+                                kind.validate_expiring_create_nonce(
                                     &provider,
-                                    sequential_broadcast,
-                                    *is_fixed_gas_limit,
-                                    estimate_via_rpc,
-                                    self.args.gas_estimate_multiplier,
-                                    tempo_sponsor.as_deref(),
+                                    &self.sequence.sequences()[i].transactions[*index],
                                 )
                                 .await?;
-                            if let PreparedTransaction::Raw(payload, hash) = &mut kind {
-                                *hash = self.sequence.persist_signed_payload(
-                                    i,
-                                    *index,
-                                    payload.clone(),
-                                    tempo_hardfork.is_none_or(|fork| fork >= TempoHardfork::T1B),
-                                )?;
+                                let mut kind = kind
+                                    .clone()
+                                    .prepare_for_durable_send(
+                                        &provider,
+                                        sequential_broadcast,
+                                        *is_fixed_gas_limit,
+                                        estimate_via_rpc,
+                                        self.args.gas_estimate_multiplier,
+                                        reported_hardfork,
+                                        tempo_sponsor.as_deref(),
+                                    )
+                                    .await?;
+                                if let PreparedTransaction::Raw(payload, hash) = &mut kind {
+                                    *hash = self.sequence.persist_signed_payload(
+                                        i,
+                                        *index,
+                                        payload.clone(),
+                                        tempo_hardfork
+                                            .is_none_or(|fork| fork >= TempoHardfork::T1B),
+                                    )?;
+                                }
+                                prepared.push((kind, *index));
                             }
-                            prepared.push((kind, *index));
-                        }
 
-                        let mut buffer = FuturesUnordered::new();
-                        for (kind, index) in prepared {
-                            if let Some(request) = kind.delegated_request() {
-                                kind.validate_delegated_submission()?;
-                                self.sequence.persist_delegated_request(
-                                    i,
-                                    index,
-                                    request.clone(),
-                                )?;
+                            if batch_number == 0 && first_on_chain && fail_fast_index.is_none() {
+                                fail_fast_index = prepared.first().map(|(_, index)| *index);
                             }
-                            let provider = if matches!(kind, PreparedTransaction::Unlocked(_)) {
-                                unlocked_submission_provider.clone()
-                            } else {
-                                provider.clone()
+                            for (kind, index) in prepared {
+                                if let Some(request) = kind.delegated_request() {
+                                    kind.validate_delegated_submission()?;
+                                    self.sequence.persist_delegated_request(
+                                        i,
+                                        index,
+                                        request.clone(),
+                                    )?;
+                                }
+                                let provider = if matches!(kind, PreparedTransaction::Unlocked(_)) {
+                                    unlocked_submission_provider.clone()
+                                } else {
+                                    provider.clone()
+                                };
+                                let mut pending = async move {
+                                    let res = kind.clone().send(provider).await;
+                                    (res, kind, 0, None, index)
+                                }
+                                .boxed();
+                                if let Some(result) = pending.as_mut().now_or_never() {
+                                    buffer.push(futures::future::ready(result).boxed());
+                                } else {
+                                    buffer.push(pending);
+                                }
+                            }
+
+                            let Some((mut res, kind, attempt, original_res, index)) =
+                                buffer.next().await
+                            else {
+                                break;
                             };
-                            let mut pending = async move {
-                                let res = kind.clone().send(provider).await;
-                                (res, kind, 0, None, index)
-                            }
-                            .boxed();
-                            if let Some(result) = pending.as_mut().now_or_never() {
-                                buffer.push(futures::future::ready(result).boxed());
-                            } else {
-                                buffer.push(pending);
-                            }
-                        }
-
-                        'send: while let Some((mut res, kind, attempt, original_res, index)) =
-                            buffer.next().await
-                        {
                             if res.is_err()
                                 && let PreparedTransaction::Raw(_, hash) = kind
                                 && provider
@@ -1401,7 +1577,24 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     "submission outcome for delegated operation {index} is unknown; refusing to risk a duplicate transaction"
                                 );
                             }
-                            if res.is_err() && attempt <= 3 {
+                            // A JSON-RPC error response to the first send of the first transaction
+                            // on a chain means the node rejected the payload itself, for example
+                            // for a gas limit above the chain's cap, so resending it fails again.
+                            // Any other rejection may depend on an earlier transaction the node
+                            // has not caught up with, such as a pool's in-flight limit for an
+                            // EIP-7702 delegated sender, or on an earlier attempt of this one that
+                            // landed, so it is retried. The transport retries errors it classifies
+                            // as transient itself and reports exhausted retries as transport
+                            // errors.
+                            if attempt <= 3
+                                && let Err(error) = &res
+                                && (attempt > 0
+                                    || Some(index) != fail_fast_index
+                                    || !matches!(
+                                        error.downcast_ref::<TransportError>(),
+                                        Some(RpcError::ErrorResp(_))
+                                    ))
+                            {
                                 // Try to resubmit the transaction
                                 let provider = provider.clone();
                                 let progress = seq_progress.inner.clone();
@@ -1417,6 +1610,20 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 }));
 
                                 continue 'send;
+                            }
+
+                            if ordered && res.is_err() {
+                                let not_sent = transactions
+                                    .iter()
+                                    .map(|(_, _, other)| *other)
+                                    .filter(|&other| other > index)
+                                    .collect::<Vec<_>>();
+                                if !not_sent.is_empty() {
+                                    sh_warn!(
+                                        "Transactions {} on chain {sequence_chain} were not sent after transaction {index} failed. Add `--resume` to your command to retry transaction {index} and send them.",
+                                        not_sent.iter().format(", ")
+                                    )?;
+                                }
                             }
 
                             // Preserve the original error if any
@@ -1973,6 +2180,11 @@ impl BundledState<TempoEvmNetwork> {
             ..Default::default()
         };
         self.script_config.tempo.apply::<TempoNetwork>(&mut batch_tx, None);
+        if let Some(key) = batch_tx.nonce_key
+            && is_lane_nonce_key(key)
+        {
+            batch_tx.set_nonce(lane_nonce(provider.as_ref(), sender, key).await?);
+        }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
             None
@@ -1985,12 +2197,21 @@ impl BundledState<TempoEvmNetwork> {
         }
 
         // Estimate gas for the batch transaction
+        let multiplier = self.args.gas_estimate_multiplier;
+        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
+        let hardfork = if tempo_sponsor.is_some() {
+            None
+        } else {
+            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
+        };
         estimate_gas(
             &mut batch_tx,
             provider.as_ref(),
-            self.args.gas_estimate_multiplier,
+            multiplier,
+            hardfork,
             false,
             tempo_sponsor.is_some(),
+            tempo_sponsor.as_ref().map(TempoSponsor::sponsor),
         )
         .await?;
 
@@ -2227,13 +2448,18 @@ async fn wait_for_batch_receipt<N: Network>(
 }
 
 /// Estimates and sets the gas limit of `tx`, which a Tempo fee payer signs afterwards when
-/// `sponsored`.
+/// `sponsored`. The margin is capped as [`apply_gas_estimate_multiplier`] does, with `hardfork`,
+/// the one the node reports, for chains whose hardfork schedule is unknown. Without `hardfork`, a
+/// sponsored estimate uses the one its fee payer marker reads. The estimate runs with the
+/// fee token `sponsor` pays with, when known.
 pub async fn estimate_gas<N: Network, P: Provider<N>>(
     tx: &mut N::TransactionRequest,
     provider: &P,
     estimate_multiplier: u64,
+    hardfork: Option<FoundryHardfork>,
     browser: bool,
     sponsored: bool,
+    sponsor: Option<Address>,
 ) -> Result<()>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
@@ -2242,13 +2468,20 @@ where
     // set in the request and omit the estimate altogether, so we remove it here
     tx.reset_gas_limit();
 
-    let mut request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
-    if sponsored {
-        mark_sponsored_gas_estimation(provider, &mut request).await;
+    let request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
+    // The marker's lookup also caps the margin when the caller has no hardfork.
+    let (estimate, resolved) = if sponsored {
+        estimate_sponsored_gas(provider, request, sponsor, None).await
+    } else {
+        provider.estimate_gas(request).await.map(|estimate| (estimate, None))
     }
-    let estimate =
-        provider.estimate_gas(request).await.wrap_err("Failed to estimate gas for tx")?;
-    tx.set_gas_limit(apply_gas_estimate_multiplier(estimate, Some(estimate_multiplier))?);
+    .wrap_err("Failed to estimate gas for tx")?;
+    tx.set_gas_limit(apply_gas_estimate_multiplier(
+        estimate,
+        Some(estimate_multiplier),
+        tx.chain_id(),
+        hardfork.or(resolved.map(Into::into)),
+    )?);
     Ok(())
 }
 
@@ -2274,29 +2507,45 @@ where
     }
 }
 
-/// Collection increments the sender's protocol nonce for CALLs, but expiring CALLs do not.
-/// Reject a subsequent CREATE before submitting anything, since its simulated address is stale.
-/// Called only when expiring nonce mode is enabled.
-fn reject_expiring_call_before_create<N: Network>(sequences: &[ScriptSequence<N>]) -> Result<()>
+/// Collection increments the sender's protocol nonce for CALLs, but expiring and 2D nonce lane
+/// CALLs do not. Reject a subsequent CREATE before submitting anything, since its simulated
+/// address is stale. Called only when expiring nonce mode or a nonce `lane` is selected; with a
+/// lane, only the operations `unsent` by an earlier run take this run's lane.
+fn reject_expiring_call_before_create<N: Network>(
+    sequences: &[ScriptSequence<N>],
+    lane: bool,
+    unsent: impl Fn(usize, usize) -> bool,
+) -> Result<()>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
     let mut called = HashSet::new();
-    for sequence in sequences {
-        for transaction in &sequence.transactions {
+    for (sequence_index, sequence) in sequences.iter().enumerate() {
+        for (index, transaction) in sequence.transactions.iter().enumerate() {
             let tx = transaction.tx();
-            if let Some(sender) = tx.from() {
+            if let Some(sender) = tx.from()
+                && (!lane || unsent(sequence_index, index))
+            {
                 let scope = (sequence.chain, sender);
                 if tx.to().is_none() && called.contains(&scope) {
+                    if lane {
+                        bail!(
+                            "Tempo nonce lane scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or the protocol nonce"
+                        );
+                    }
                     bail!(
                         "Tempo expiring nonce scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or disable --tempo.expiring-nonce"
                     );
                 }
                 let expiring = match tx {
                     TransactionMaybeSigned::Unsigned(request) => request.supports_fee_token(),
+                    // A presigned CALL already ran with its own nonce key in simulation, so it
+                    // only desynchronizes the protocol nonce in expiring nonce mode.
                     TransactionMaybeSigned::Signed { tx, .. } => {
-                        <N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone()).nonce_key()
-                            == Some(TEMPO_EXPIRING_NONCE_KEY)
+                        !lane
+                            && <N::TransactionRequest as From<N::TxEnvelope>>::from(tx.clone())
+                                .nonce_key()
+                                == Some(TEMPO_EXPIRING_NONCE_KEY)
                     }
                 };
                 if expiring && tx.to().is_some() {
@@ -2753,7 +3002,7 @@ mod tests {
         let provider =
             RootProvider::<TempoNetwork>::new_http("http://localhost:8545".parse().unwrap());
 
-        sender.prepare(&provider, false, true, false, 100, None).await.unwrap();
+        sender.prepare(&provider, false, true, false, 100, None, None).await.unwrap();
 
         match sender {
             SendTransactionKind::AccessKey(tx, _) => {
@@ -2865,17 +3114,53 @@ mod tests {
             },
         ];
         assert_eq!(
-            reject_expiring_call_before_create(&sequences).unwrap_err().to_string(),
+            reject_expiring_call_before_create(&sequences, false, |_, _| true)
+                .unwrap_err()
+                .to_string(),
             "Tempo expiring nonce scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or disable --tempo.expiring-nonce"
         );
+        // A lane CALL is rejected the same way, unless an earlier run already sent it.
+        assert_eq!(
+            reject_expiring_call_before_create(&sequences, true, |_, _| true)
+                .unwrap_err()
+                .to_string(),
+            "Tempo nonce lane scripts cannot use CREATE after a CALL from the same sender on the same chain; use CREATE2 or the protocol nonce"
+        );
+        reject_expiring_call_before_create(&sequences, true, |sequence, _| sequence != 0).unwrap();
+        // A presigned expiring CALL already left the protocol nonce unchanged in simulation, so
+        // only expiring nonce mode counts it.
+        let presigned = sequences[0].transactions[0].clone();
+        let TransactionMaybeSigned::Unsigned(mut request) = presigned.tx().clone() else {
+            unreachable!()
+        };
+        request.inner.nonce = Some(0);
+        request.inner.chain_id = Some(4217);
+        request.inner.gas = Some(100_000);
+        request.inner.max_fee_per_gas = Some(10);
+        request.inner.max_priority_fee_per_gas = Some(1);
+        request.nonce_key = Some(TEMPO_EXPIRING_NONCE_KEY);
+        request.valid_before = NonZeroU64::new(100);
+        let tx = TempoTxEnvelope::AA(
+            request.build_aa().unwrap().into_signed(tempo_primitives::TempoSignature::default()),
+        );
+        let unsigned_call = std::mem::replace(
+            &mut sequences[0].transactions[0],
+            TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::Signed {
+                tx,
+                from: sender,
+            }),
+        );
+        reject_expiring_call_before_create(&sequences, true, |_, _| true).unwrap();
+        assert!(reject_expiring_call_before_create(&sequences, false, |_, _| true).is_err());
+        sequences[0].transactions[0] = unsigned_call;
         sequences[2].chain = 4219;
-        reject_expiring_call_before_create(&sequences).unwrap();
+        reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
         sequences[2].chain = 4217;
         sequences[2].transactions[0] = transaction(Address::with_last_byte(3), None);
-        reject_expiring_call_before_create(&sequences).unwrap();
+        reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
         sequences[2].transactions[0] =
             transaction(sender, Some(TxKind::Call(Address::with_last_byte(2))));
-        reject_expiring_call_before_create(&sequences).unwrap();
+        reject_expiring_call_before_create(&sequences, false, |_, _| true).unwrap();
 
         let mut ethereum = ScriptSequence::<Ethereum> {
             chain: 1,
@@ -2887,7 +3172,7 @@ mod tests {
             .as_unsigned_mut()
             .unwrap()
             .set_to(Address::with_last_byte(2));
-        reject_expiring_call_before_create(&[ethereum]).unwrap();
+        reject_expiring_call_before_create(&[ethereum], false, |_, _| true).unwrap();
     }
 
     #[test]
@@ -3070,7 +3355,7 @@ mod tests {
             SendTransactionKind::PreparedRaw(Bytes::from_static(SIGNED_TX), hash),
         ] {
             let prepared = input
-                .prepare_for_durable_send(&provider, true, false, true, 130, None)
+                .prepare_for_durable_send(&provider, true, false, true, 130, None, None)
                 .await
                 .unwrap();
             let PreparedTransaction::Raw(payload, prepared_hash) = prepared else {
@@ -3092,10 +3377,29 @@ mod tests {
             asserter.push_success(&alloy_primitives::U64::from(estimate));
             let mut tx = alloy_rpc_types::TransactionRequest::default();
 
-            let result = estimate_gas(&mut tx, &provider, multiplier, false, false).await;
+            let result =
+                estimate_gas(&mut tx, &provider, multiplier, None, false, false, None).await;
 
             assert_eq!(result.is_ok(), expected.is_some());
             assert_eq!(tx.gas, expected);
         }
+    }
+
+    // A sponsored estimate on a chain without a known schedule gets its gas cap only from the
+    // hardfork the fee payer marker reads.
+    #[tokio::test]
+    async fn sponsored_estimate_gas_caps_margin_with_the_marker_hardfork() {
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::json!({ "active": "T14", "schedule": [] }));
+        asserter.push_success(&alloy_primitives::U64::from(24_461_632));
+        let provider = alloy_provider::ProviderBuilder::<_, _, TempoNetwork>::default()
+            .connect_mocked_client(asserter.clone());
+        let mut tx = TempoTransactionRequest::default();
+        tx.inner.chain_id = Some(31337);
+
+        estimate_gas(&mut tx, &provider, 130, None, false, true, None).await.unwrap();
+
+        assert_eq!(tx.inner.gas, Some(30_000_000));
+        assert!(asserter.read_q().is_empty());
     }
 }

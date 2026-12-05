@@ -12,6 +12,7 @@ use alloy_rpc_types::{
     erc4337::TransactionConditional,
     pubsub::{Params as SubscriptionParams, SubscriptionKind},
     request::TransactionRequest,
+    serde_helpers::JsonStorageKey,
     simulate::SimulatePayload,
     state::StateOverride,
     trace::{
@@ -193,7 +194,11 @@ pub enum EthRequest {
     /// Returns the account and storage values of the specified account including the Merkle-proof.
     /// This call can be used to verify that the data you are pulling from is not tampered with.
     #[serde(rename = "eth_getProof")]
-    EthGetProof(Address, Vec<B256>, #[serde(default)] Option<BlockId>),
+    EthGetProof(
+        Address,
+        #[serde(deserialize_with = "storage_keys::deserialize")] Vec<JsonStorageKey>,
+        #[serde(default)] Option<BlockId>,
+    ),
 
     /// The sign method calculates an Ethereum specific signature with:
     #[serde(rename = "eth_sign")]
@@ -666,7 +671,12 @@ pub enum EthRequest {
     SetCoinbase(Address),
 
     /// Sets the `prevrandao` value of the next block
-    #[serde(rename = "anvil_setNextBlockPrevRandao", with = "sequence")]
+    #[serde(
+        rename = "anvil_setNextBlockPrevRandao",
+        alias = "hardhat_setPrevRandao",
+        alias = "anvil_setPrevRandao",
+        with = "sequence"
+    )]
     SetNextBlockPrevRandao(B256),
 
     /// Sets the parent beacon block root of the next block
@@ -965,6 +975,22 @@ pub enum EthRequest {
     /// Creates a native TIP-20 token at a chosen address (Tempo-only).
     #[serde(rename = "anvil_tempoCreateToken", with = "sequence")]
     TempoCreateToken(TempoCreateTokenRequest),
+
+    /// Returns the Tempo fork schedule and the active fork, like a Tempo node (Tempo-only).
+    #[serde(rename = "tempo_forkSchedule", with = "empty_params")]
+    TempoForkSchedule(()),
+
+    /// Mints Tempo's fee tokens to an address, like the testnet faucet (Tempo-only).
+    #[serde(rename = "tempo_fundAddress", with = "sequence")]
+    TempoFundAddress(Address),
+
+    /// Simulates like `eth_simulateV1` and adds the metadata of the TIP-20 tokens involved
+    /// (Tempo-only).
+    #[serde(rename = "tempo_simulateV1")]
+    TempoSimulateV1(
+        SimulatePayload<WithOtherFields<TransactionRequest>>,
+        #[serde(default)] Option<BlockId>,
+    ),
 }
 
 /// Native Tempo consensus selector: `"latest"` or `{"height": N}` with a numeric height.
@@ -1073,7 +1099,7 @@ mod tests {
 
     #[test]
     fn test_eth_get_proof() {
-        let s = r#"{"method":"eth_getProof","params":["0x7F0d15C7FAae65896648C8273B6d7E43f58Fa842",["0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"],"latest"]}"#;
+        let s = r#"{"method":"eth_getProof","params":["0x7F0d15C7FAae65896648C8273B6d7E43f58Fa842",["0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","0x0"],"latest"]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
     }
@@ -1614,6 +1640,17 @@ mod tests {
         let s = r#"{"method": "anvil_setNextBlockPrevRandao", "params": ["0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+    }
+
+    #[test]
+    fn test_serde_custom_set_prev_randao_aliases() {
+        let s = r#"{"method": "hardhat_setPrevRandao", "params": ["0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
+        let req = serde_json::from_str::<EthRequest>(s).unwrap();
+        assert!(matches!(req, EthRequest::SetNextBlockPrevRandao(_)));
+
+        let s = r#"{"method": "anvil_setPrevRandao", "params": ["1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"]}"#;
+        let req = serde_json::from_str::<EthRequest>(s).unwrap();
+        assert!(matches!(req, EthRequest::SetNextBlockPrevRandao(_)));
     }
 
     #[test]

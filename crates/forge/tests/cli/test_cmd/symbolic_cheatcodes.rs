@@ -27,7 +27,8 @@ import "forge-std/Test.sol";
 
 contract SymbolicAddressCheatcodes is Test {
     function checkSymbolicDealStoreLoadAndNonce(address who, bytes32 value) public {
-        vm.assume(who != address(0));
+        // Not address(0) or a precompile, where `vm.etch` and `vm.store` revert.
+        vm.assume(uint160(who) > 0x100);
         vm.assume(who != address(this));
         vm.assume(who != address(vm));
         // `who` may be a known account, such as the sender or a system contract.
@@ -48,7 +49,8 @@ contract SymbolicAddressCheatcodes is Test {
     }
 
     function checkSymbolicEtch(address who) public {
-        vm.assume(who != address(0));
+        // Not address(0) or a precompile, where `vm.etch` and `vm.store` revert.
+        vm.assume(uint160(who) > 0x100);
         vm.assume(who != address(this));
         vm.assume(who != address(vm));
 
@@ -57,7 +59,8 @@ contract SymbolicAddressCheatcodes is Test {
     }
 
     function checkSymbolicResetDelegatedNonce(address who, address delegate) public {
-        vm.assume(who != address(0));
+        // Not address(0) or a precompile, where `vm.etch` and `vm.store` revert.
+        vm.assume(uint160(who) > 0x100);
         vm.assume(who != address(this));
         vm.assume(who != address(vm));
 
@@ -75,7 +78,8 @@ contract SymbolicAddressCheatcodes is Test {
     function checkSymbolicResetNonceCodePrefix(address who, address delegate, bytes3 prefix)
         public
     {
-        vm.assume(who != address(0));
+        // Not address(0) or a precompile, where `vm.etch` and `vm.store` revert.
+        vm.assume(uint160(who) > 0x100);
         vm.assume(who != address(this));
         vm.assume(who != address(vm));
 
@@ -89,7 +93,8 @@ contract SymbolicAddressCheatcodes is Test {
     function checkSymbolicResetNonceDelegationPrefix(address who, address delegate, bytes3 prefix)
         public
     {
-        vm.assume(who != address(0));
+        // Not address(0) or a precompile, where `vm.etch` and `vm.store` revert.
+        vm.assume(uint160(who) > 0x100);
         vm.assume(who != address(this));
         vm.assume(who != address(vm));
 
@@ -204,8 +209,9 @@ contract SymbolicPrankSender is Test {
         vm.stopPrank();
     }
 
-    // A symbolic creator can alias this funded contract, so the CREATE is not modeled.
-    function checkSymbolicPrankCreateIsIncomplete(address who) public {
+    // A symbolic creator may name this funded contract, where the CREATE succeeds. A creator
+    // that names no known account still reports incomplete.
+    function checkSymbolicPrankCreate(address who) public {
         vm.prank(who);
         try new CreatedBySender{value: 1}() {
             assert(false);
@@ -333,7 +339,7 @@ Ran 14 tests for test/SymbolicPrankSender.t.sol:SymbolicPrankSender
 [FAIL: vm.prank: cannot overwrite a prank until it is applied at least once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankRejectsUnusedPrankOverwrite() ([METRICS])
 [PASS] checkStartPrankCreate2(address) ([METRICS])
 [PASS] checkSymbolicPrank(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CREATE prank] checkSymbolicPrankCreateIsIncomplete(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicPrankCreate(address) ([METRICS])
 [PASS] checkSymbolicPrankOrigin(address,address) ([METRICS])
 [PASS] checkSymbolicStartPrank(address) ([METRICS])
 [PASS] checkSymbolicStartPrankOrigin(address,address) ([METRICS])
@@ -3107,6 +3113,8 @@ contract SymbolicFreeAddressWrites is Test {
     }
 
     function checkWritesStayOnOnePath(address a, address b, uint256 x) public {
+        // `vm.store` reverts on a precompile.
+        vm.assume(uint160(b) > 0x100);
         vm.deal(a, x);
         vm.store(b, bytes32(uint256(1000)), bytes32(x));
         // A slot hashed from a guarded address needs no decision.
@@ -3115,8 +3123,27 @@ contract SymbolicFreeAddressWrites is Test {
         assert(uint256(vm.load(b, bytes32(uint256(1000)))) == x);
     }
 
-    // Each test below fails concretely for `a == address(vault)`.
+    // State written through a free address still reads back after `vm.isPersistent` takes it.
+    function checkNonceReadsBackAfterIsPersistent(address a) public {
+        vm.setNonceUnsafe(a, 5);
+        vm.isPersistent(a);
+        assert(vm.getNonce(a) == 5);
+    }
+
+    function checkStorageReadsBackAfterIsPersistent(address a) public {
+        // `vm.etch` reverts on a precompile.
+        vm.assume(uint160(a) > 0x100 && a != address(this) && a != address(vm));
+        // Stores 7 at slot 0.
+        vm.etch(a, hex"6007600055");
+        vm.isPersistent(a);
+        (bool ok,) = a.call("");
+        assert(ok && uint256(vm.load(a, 0)) == 7);
+    }
+
+    // Each test below fails concretely for `a == address(vault)`. The ones that store through
+    // `a` rule out the precompiles, where `vm.store` reverts.
     function checkStoreMayTargetSetUpContract(address a) public {
+        vm.assume(uint160(a) > 0x100);
         vm.store(a, 0, bytes32(uint256(7)));
         assert(vault.total() != 7);
     }
@@ -3128,6 +3155,7 @@ contract SymbolicFreeAddressWrites is Test {
     }
 
     function checkLaterStoreShowsThrough(address a) public {
+        vm.assume(uint160(a) > 0x100);
         vm.store(a, 0, bytes32(uint256(1)));
         vault.set(2);
         assert(uint256(vm.load(a, 0)) == 1);
@@ -3139,6 +3167,7 @@ contract SymbolicFreeAddressWrites is Test {
     }
 
     function checkStoreKeepsNonce(address a) public {
+        vm.assume(uint160(a) > 0x100);
         vm.store(a, bytes32(uint256(9)), bytes32(uint256(1)));
         assert(vm.getNonce(a) == 0);
     }
@@ -3199,6 +3228,53 @@ contract SymbolicFreeAddressWrites is Test {
         (bool ok,) = address(vault).call{value: 5}("");
         assert(!ok || a != address(vault) || address(vault).balance == 10);
     }
+
+    // Like Forge, persistence survives a state revert.
+    function checkIsPersistentAfterRevertToState(address a) public {
+        uint256 id = vm.snapshotState();
+        vm.makePersistent(a);
+        vm.revertToState(id);
+        assert(vm.isPersistent(a));
+    }
+
+    // After the revert, another address is persistent only where it was before or names `a`.
+    function checkOtherWordIsPersistentAfterRevertToState(address a, address b) public {
+        bool persistent = vm.isPersistent(b);
+        uint256 id = vm.snapshotState();
+        vm.makePersistent(a);
+        vm.revertToState(id);
+        assert(!vm.isPersistent(b) || persistent || b == a);
+    }
+
+    // The address may name a persistent account, such as the sender.
+    function checkIsPersistentSeesKnownAccounts(address a) public {
+        assert(!vm.isPersistent(a));
+    }
+
+    // `vm.isPersistent` only reads the address, so later reads through it still see the
+    // account it may name.
+    function checkLoadAfterIsPersistent(address a) public {
+        vault.set(7);
+        vm.isPersistent(a);
+        uint256 value = uint256(vm.load(a, 0));
+        assert(a != address(vault) || value != 7);
+    }
+
+    function checkNonceAfterIsPersistent(address a) public {
+        vm.isPersistent(a);
+        uint256 nonce = vm.getNonce(a);
+        assert(a != address(vault) || nonce != 1);
+    }
+
+    function checkCodeAfterIsPersistent(address a) public {
+        vm.isPersistent(a);
+        bytes1 first;
+        assembly {
+            extcodecopy(a, 0, 0, 1)
+            first := mload(0)
+        }
+        assert(a != address(vault) || first != 0x60);
+    }
 }
 "#,
     );
@@ -3233,19 +3309,838 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicFreeAddressWrites.t.sol:SymbolicFreeAddressWrites
+Ran 19 tests for test/SymbolicFreeAddressWrites.t.sol:SymbolicFreeAddressWrites
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCodeAfterIsPersistent(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealKeepsCode(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDerivedArgumentDecidesAddress(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDirtyWordKeepsGuard(uint256) ([METRICS])
+[PASS] checkIsPersistentAfterRevertToState(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkIsPersistentSeesKnownAccounts(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkLaterDealShowsThrough(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkLaterStoreShowsThrough(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkLoadAfterIsPersistent(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNonceAfterIsPersistent(address) ([METRICS])
+[PASS] checkNonceReadsBackAfterIsPersistent(address) ([METRICS])
+[PASS] checkOtherWordIsPersistentAfterRevertToState(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankAfterDeal(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankBeforeDeal(address) ([METRICS])
+[PASS] checkStorageReadsBackAfterIsPersistent(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkStoreKeepsNonce(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkStoreMayTargetSetUpContract(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSymbolicOffsetPrank(address,uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSymbolicSizeSetNonce(address,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 11 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 15 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A free pranked sender or origin may name a known account, so calls and code reads through it
+// must not run against an empty account.
+#[forgetest_init]
+fn symbolic_pranked_address_may_name_known_account(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_pranked_address_may_name_known_account");
+
+    prj.add_test(
+        "SymbolicPrankedAddress.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract WETH {
+    mapping(address => uint256) public balanceOf;
+
+    function deposit() public payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+
+    function withdraw(uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok);
+    }
+
+    function senderCodeSize() external view returns (uint256) {
+        return msg.sender.code.length;
+    }
+
+    function originCodeSize() external view returns (uint256) {
+        return tx.origin.code.length;
+    }
+
+    receive() external payable {
+        deposit();
+    }
+}
+
+contract SymbolicPrankedAddress is Test {
+    WETH weth;
+
+    function setUp() public {
+        weth = new WETH();
+    }
+
+    // Fails for `who == address(weth)`, whose `receive` deposits the withdrawn ether again.
+    function checkWithdrawToPrankedSender(address who) public {
+        weth.deposit{value: 1}();
+        weth.transfer(who, 1);
+        uint256 balanceBefore = weth.balanceOf(who);
+        vm.prank(who);
+        weth.withdraw(1);
+        assert(weth.balanceOf(who) == balanceBefore - 1);
+    }
+
+    function checkWithdrawToOtherSender(address who) public {
+        vm.assume(who != address(weth));
+        checkWithdrawToPrankedSender(who);
+    }
+
+    function checkPrankedSenderCode(address who) public {
+        vm.prank(who);
+        assert(weth.senderCodeSize() == 0);
+    }
+
+    function checkPrankedOriginCode(address who) public {
+        vm.startPrank(address(this), who);
+        assert(weth.originCodeSize() == 0);
+        vm.stopPrank();
+    }
+
+    // A cheatcode that took the address before the prank does not decide it.
+    function checkWithdrawAfterMakePersistent(address who) public {
+        vm.makePersistent(who);
+        checkWithdrawToPrankedSender(who);
+    }
+
+    // The persistence `vm.makePersistent` wrote through the address stays once the prank forks it.
+    function checkPersistentOncePranked(address who) public {
+        vm.makePersistent(who);
+        vm.prank(who);
+        assert(!vm.isPersistent(who) || who != address(weth));
+    }
+
+    // The address may name the contract deployed after `vm.makePersistent`, which the earlier
+    // fork did not cover. The prank is never applied, so it decides nothing, and the persistence
+    // written through the address shows on that contract.
+    function checkPersistentBeforeDeployment(address who) public {
+        vm.makePersistent(who);
+        WETH later = new WETH();
+        vm.prank(who);
+        assert(!vm.isPersistent(who) || who != address(later));
+    }
+
+    function checkDealtBalanceBeforeDeployment(address who) public {
+        vm.deal(who, 5);
+        WETH later = new WETH();
+        vm.prank(who);
+        later.deposit();
+        assert(who.balance != 5 || who != address(later));
+    }
+
+    // An alias a read-only cheatcode gave the address does not hide the account it is fixed to.
+    function checkPrankedSenderCodeAfterIsPersistent(address who) public {
+        vm.isPersistent(who);
+        vm.assume(who == address(weth));
+        vm.prank(who);
+        assert(weth.senderCodeSize() == 0);
+    }
+
+    function checkPrankedSenderCodeAfterResetNonce(address who) public {
+        vm.resetNonce(who);
+        vm.prank(who);
+        assert(weth.senderCodeSize() == 0);
+    }
+
+    // The balance `vm.deal` wrote through the address stays once the path fixes it.
+    function checkDealtBalanceOnceFixed(address who) public {
+        vm.deal(who, 5);
+        vm.assume(who == address(0xB0B));
+        assert(who.balance != 5);
+    }
+
+    // A call to the fixed address runs the code `vm.etch` wrote through it, not the empty account.
+    function checkPrankedCallRunsEtchedCode(address who) public {
+        // `vm.etch` reverts on a precompile.
+        vm.assume(who > address(0x100));
+        vm.etch(who, hex"602a60005260206000f3"); // Returns 42.
+        vm.deal(who, 5);
+        if (who != address(0xB0B)) return;
+
+        vm.prank(who);
+        (bool ok, bytes memory data) = who.staticcall("");
+        assert(!ok || data.length == 0);
+    }
+
+    // A read through a word the path fixes still sees the balance `vm.deal` wrote through another
+    // word that may name the same account.
+    function checkDealtBalanceThroughOtherWord(address writer, uint256 raw) public {
+        vm.deal(writer, 5);
+        if (raw != 0xB0B) return;
+        assert(address(uint160(raw)).balance != 5);
+    }
+
+    // `BALANCE` ignores the high bits of the word.
+    function checkDealtBalanceThroughOtherDirtyWord(address writer, uint256 raw) public {
+        vm.deal(writer, 5);
+        if (raw != ((1 << 200) | 0xB0B)) return;
+        uint256 dealt;
+        assembly {
+            dealt := balance(raw)
+        }
+        assert(dealt != 5);
+    }
+
+    function checkEtchedCodeThroughOtherWord(address writer, uint256 raw) public {
+        // `vm.etch` reverts on a precompile.
+        vm.assume(uint160(writer) > 0x100);
+        vm.etch(writer, hex"00");
+        if (raw != 0xB0B) return;
+        assert(address(uint160(raw)).code.length == 0);
+    }
+
+    // `vm.isPersistent` gives `raw` no alias, so the read still sees the balance `writer` may
+    // hold for the account the path fixes `raw` to.
+    function checkDealtBalanceThroughOtherWordAfterIsPersistent(address writer, uint256 raw)
+        public
+    {
+        vm.isPersistent(address(uint160(raw)));
+        vm.deal(writer, 5);
+        if (raw != 0xB0B) return;
+        assert(address(uint160(raw)).balance != 5);
+    }
+}
+
+contract SymbolicPrankedMany is Test {
+    WETH weth;
+
+    function setUp() public {
+        for (uint256 i = 0; i < 36; i++) {
+            weth = new WETH();
+        }
+    }
+
+    // A prank the cheatcode rejects does not fork the sender, even over more than 32 accounts.
+    function checkRejectedPrankDoesNotFork(address who) public {
+        vm.prank(address(weth));
+        (bool ok,) = address(vm).call(abi.encodeWithSignature("prank(address)", who));
+        assert(!ok);
+    }
+
+    // Only the low 160 bits of the sender count.
+    function checkDirtySenderDoesNotFork(uint96 tag) public {
+        (bool ok,) = address(vm).call(
+            abi.encodeWithSignature("prank(address)", (uint256(tag) << 160) | uint160(address(weth)))
+        );
+        assert(ok);
+        assert(weth.senderCodeSize() > 0);
+    }
+
+    // A prank whose input stops at the selector fails to decode, so its sender does not fork.
+    function checkShortPrankInputDoesNotFork(address who) public {
+        bytes memory payload = abi.encodeWithSignature("prank(address)", who);
+        address target = address(vm);
+        bool ok;
+        assembly {
+            ok := call(gas(), target, 0, add(payload, 32), 4, 0, 0)
+        }
+        assert(!ok);
+    }
+
+    function sender() public view returns (address) {
+        return msg.sender;
+    }
+
+    // A sender the path fixes only through two bounds does not fork over the known accounts.
+    function checkBoundedSenderDoesNotFork(address who) public {
+        address bob = address(0xB0B);
+        vm.assume(who >= bob);
+        vm.assume(who <= bob);
+        vm.prank(who);
+        assert(this.sender() == bob);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicPrankedAddress"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 16 tests for test/SymbolicPrankedAddress.t.sol:SymbolicPrankedAddress
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkDealtBalanceBeforeDeployment(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceOnceFixed(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherDirtyWord(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherWord(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherWordAfterIsPersistent(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkEtchedCodeThroughOtherWord(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPersistentBeforeDeployment(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPersistentOncePranked(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedCallRunsEtchedCode(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedOriginCode(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedSenderCode(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedSenderCodeAfterIsPersistent(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedSenderCodeAfterResetNonce(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkWithdrawAfterMakePersistent(address) ([METRICS])
+[PASS] checkWithdrawToOtherSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkWithdrawToPrankedSender(address) ([METRICS])
+Suite result: FAILED. 1 passed; 15 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicPrankedMany",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicPrankedAddress.t.sol:SymbolicPrankedMany
+[PASS] checkBoundedSenderDoesNotFork(address) ([METRICS])
+[PASS] checkDirtySenderDoesNotFork(uint96) ([METRICS])
+[PASS] checkRejectedPrankDoesNotFork(address) ([METRICS])
+[PASS] checkShortPrankInputDoesNotFork(address) ([METRICS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A free address may name a precompile nothing touched yet, or an account the run learns after
+// `vm.prank` takes the address but before the pranked call.
+#[forgetest_init]
+fn symbolic_free_address_may_name_precompile_or_later_account(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_free_address_may_name_precompile_or_later_account");
+
+    prj.add_test(
+        "SymbolicLaterCandidates.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Callee {
+    uint256 calls;
+
+    function callSender() external view returns (bytes memory out) {
+        (, out) = msg.sender.staticcall(hex"0102");
+    }
+
+    function callSenderAndCount() external returns (bytes memory out) {
+        calls++;
+        (, out) = msg.sender.call(hex"0102");
+    }
+
+    function senderCodeSize() external view returns (uint256) {
+        return msg.sender.code.length;
+    }
+}
+
+contract SymbolicLaterCandidates is Test {
+    Callee callee;
+
+    function setUp() public {
+        callee = new Callee();
+    }
+
+    // Fails for `who == address(4)`, where the identity precompile echoes the input.
+    function checkPrankedPrecompileSender(address who) public {
+        vm.prank(who);
+        assert(keccak256(callee.callSender()) != keccak256(hex"0102"));
+    }
+
+    // The isolated pranked call bumps the sender's nonce before the callee calls the sender.
+    function checkPrankedPrecompileSenderCall(address who) public {
+        vm.prank(who);
+        assert(keccak256(callee.callSenderAndCount()) != keccak256(hex"0102"));
+    }
+
+    // Fails for `who == address(4)`: the balance dealt through the address settles onto the
+    // identity precompile, which echoes the input.
+    function checkDealtAddressCallsPrecompile(address who) public {
+        vm.deal(who, 1);
+        (, bytes memory out) = who.staticcall(hex"0102");
+        assert(keccak256(out) != keccak256(hex"0102"));
+    }
+
+    // Fails for `who == raw == 4`: the balance dealt through `who` stays visible through `raw`
+    // after a pranked call takes `who`.
+    function checkDealtPrankedBalanceThroughOtherWord(address who, uint256 raw) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        callee.senderCodeSize();
+        if (raw != 4) return;
+        assert(address(uint160(raw)).balance != 5);
+    }
+
+    // Fails for `who == address(0xB0B)`, which has code once the pranked call runs.
+    function checkPrankedSenderEtchedAfterPrank(address who) public {
+        vm.prank(who);
+        vm.etch(address(0xB0B), hex"00000000000000");
+        assert(callee.senderCodeSize() != 7);
+    }
+
+    function checkEtchFreeAddress(address who) public {
+        vm.etch(who, hex"00");
+    }
+
+    function checkStoreFreeAddress(address who) public {
+        vm.store(who, 0, bytes32(uint256(1)));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicLaterCandidates.t.sol:SymbolicLaterCandidates
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtAddressCallsPrecompile(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtPrankedBalanceThroughOtherWord(address,uint256) ([METRICS])
+[FAIL: vm.etch: cannot use precompile [..] as an argument; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkEtchFreeAddress(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedPrecompileSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedPrecompileSenderCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedSenderEtchedAfterPrank(address) ([METRICS])
+[FAIL: vm.store: cannot use precompile [..] as an argument; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkStoreFreeAddress(address) ([METRICS])
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// State that cheatcodes wrote through a free address lands on the account the path later fixes
+// the address to.
+#[forgetest_init]
+fn symbolic_fixed_address_keeps_cheatcode_state(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_fixed_address_keeps_cheatcode_state");
+
+    prj.add_test(
+        "SymbolicFixedAddress.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Target {
+    function ping() external payable {}
+
+    function peek() external view {}
+}
+
+contract Salted {
+    constructor(Target target) {
+        target.ping();
+    }
+
+    function boom() external pure {
+        revert();
+    }
+}
+
+contract Fixer {
+    function callFixed(address who) external returns (bool ok) {
+        require(who == address(0xB0B));
+        (ok,) = address(0xB0B).call("");
+    }
+}
+
+contract SymbolicFixedAddress is Test {
+    Target target;
+    Fixer fixer;
+
+    function setUp() public {
+        target = new Target();
+        fixer = new Fixer();
+    }
+
+    // Fails: the pranked sender holds the 5 wei `vm.deal` gave it, so the call succeeds.
+    function checkDealtSenderPays(address who) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        vm.assume(who == address(0xB0B));
+        (bool ok,) = address(target).call{value: 3}(abi.encodeCall(Target.ping, ()));
+        assert(!ok);
+    }
+
+    function checkDealtSenderCannotOverpay(address who) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        vm.assume(who == address(0xB0B));
+        (bool ok,) = address(target).call{value: 6}(abi.encodeCall(Target.ping, ()));
+        assert(!ok);
+    }
+
+    function checkNonceOnceFixed(address who) public {
+        vm.setNonce(who, 5);
+        vm.assume(who == address(0xB0B));
+        assert(vm.getNonce(address(0xB0B)) != 5);
+    }
+
+    function checkPersistentOnceFixed(address who) public {
+        vm.makePersistent(who);
+        vm.assume(who == address(0xB0B));
+        assert(!vm.isPersistent(address(0xB0B)));
+    }
+
+    // Fails: a contract created at a symbolic CREATE2 address keeps its code when the salt is
+    // fixed, so `boom` reverts.
+    function checkSaltedCreate(uint8 salt) public {
+        vm.assume(salt == 1);
+        Salted salted = new Salted{salt: bytes32(uint256(salt))}(target);
+        (bool ok,) = address(salted).call(abi.encodeCall(Salted.boom, ()));
+        assert(ok);
+    }
+
+    // Code written through the address may run in a caller frame of the call that fixes it.
+    function checkEtchedFixedInCall(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.etch(who, hex"fe");
+        assert(fixer.callFixed(who));
+    }
+
+    function dealThenFail(address who) external {
+        vm.deal(who, 5);
+        require(who == address(0xB0B));
+        address(0xB0B).call("");
+        revert();
+    }
+
+    // Fails: the balance survives the revert on the account a call in the failed frame fixed
+    // the address to.
+    function checkDealtInFailedCall(address who) public {
+        try this.dealThenFail(who) {} catch {}
+        if (who == address(0xB0B)) assert(who.balance != 5);
+    }
+
+    function dealSelfThenFail(address who) external {
+        vm.deal(address(this), 7);
+        require(who == address(target));
+        address(target).call("");
+        revert();
+    }
+
+    // Fails: settling `who` inside the failed call drops the representative's earlier balance
+    // write, which must not hide the `vm.deal` that survives the revert.
+    function checkDealSurvivesDroppedWrite(address who) public {
+        vm.deal(who, 5);
+        try this.dealSelfThenFail(who) {} catch {}
+        if (who == address(target)) assert(address(this).balance != 7);
+    }
+
+    function restoreThenRevert(address who) external {
+        uint256 id = vm.snapshotState();
+        vm.deal(who, 5);
+        require(vm.revertToState(id));
+        require(who == address(0xB0B));
+        vm.getNonce(address(0xB0B));
+        revert();
+    }
+
+    // Fails: the failed call replays the balance dealt before the restore onto the account a
+    // later settle fixed the address to.
+    function checkDealBeforeRestore(address who) public {
+        vm.revokePersistent(who);
+        try this.restoreThenRevert(who) {} catch {}
+        if (who == address(0xB0B)) assert(who.balance != 5);
+    }
+
+    // `vm.deal` reaches 0xB0B, but the earlier `vm.store` through the address did not.
+    function checkStoreBeforeAccountKnown(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.store(who, 0, bytes32(uint256(42)));
+        vm.deal(address(0xB0B), 1);
+        vm.deal(who, 5);
+        vm.assume(who == address(0xB0B));
+        assert(uint256(vm.load(address(0xB0B), 0)) != 42);
+    }
+
+    // The pranked static call guards the untouched precompiles, which `vm.deal` does not reach.
+    function checkPrankThenDeal(address who) public {
+        vm.prank(who);
+        target.peek();
+        vm.deal(who, 5);
+        if (who == address(4)) assert(who.balance != 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFixedAddress"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 11 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealBeforeRestore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealSurvivesDroppedWrite(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtInFailedCall(address) ([METRICS])
+[PASS] checkDealtSenderCannotOverpay(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtSenderPays(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address with code fixed below the root frame] checkEtchedFixedInCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNonceOnceFixed(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPersistentOnceFixed(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankThenDeal(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSaltedCreate(uint8) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStoreBeforeAccountKnown(address) ([METRICS])
+Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A read of an account's empty code does not keep state written through a free address from
+// settling onto it, while a read of state that the written state would change still does.
+#[forgetest_init]
+fn symbolic_fixed_address_settles_after_code_read(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_fixed_address_settles_after_code_read");
+
+    prj.add_test(
+        "SymbolicSettleAfterRead.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {
+    constructor() payable {}
+}
+
+contract SymbolicSettleAfterRead is Test {
+    // Fails for `who == 0xB0B`: the code read saw no code, which the balance does not change.
+    function checkCachedRead(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        require(recipient.code.length == 0);
+        if (who == recipient) assert(who.balance != 5);
+    }
+
+    // The balance read saw 0 where `who == 0xB0B` holds 5, so the call that settles `who`
+    // would hide the failure.
+    function checkBalanceRead(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        require(recipient.code.length == 0);
+        uint256 seen = recipient.balance;
+        if (who == recipient) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // A reverted read still saw 0 where `who == 0xB0B` holds 5.
+    function checkBalanceReadReverted(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        uint256 snapshot = vm.snapshotState();
+        uint256 seen = recipient.balance;
+        vm.revertToState(snapshot);
+        if (who == recipient) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    function readBalanceThenFail() external view {
+        uint256 seen = address(0xB0B).balance;
+        assembly {
+            mstore(0, seen)
+            revert(0, 32)
+        }
+    }
+
+    // A read in a failed frame still saw 0 where `who == 0xB0B` holds 5.
+    function checkBalanceReadInFailedCall(address who) public {
+        vm.deal(who, 5);
+        uint256 seen;
+        try this.readBalanceThenFail() {}
+        catch (bytes memory err) {
+            seen = abi.decode(err, (uint256));
+        }
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The create saw no nonce where `who` names its address, which `vm.setNonce` gave a nonce,
+    // so the real create collides without running the reverting initcode and returns no data.
+    function checkNonceThenCreate(address who) public {
+        vm.setNonce(who, 5);
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        uint256 returned;
+        assembly {
+            // Initcode `revert(0, 32)`.
+            mstore(0, shl(216, 0x60206000fd))
+            pop(create(0, 0, 5))
+            returned := returndatasize()
+        }
+        if (who == predicted) {
+            address(4).staticcall("");
+            assert(returned == 32);
+        }
+    }
+
+    function attempt() external returns (bool ok) {
+        vm.prank(address(0xB0B));
+        (ok,) = address(0xabc).call{value: 1}("");
+    }
+
+    function attemptCreate() external returns (bool ok) {
+        vm.prank(address(0xB0B));
+        try new Child{value: 1}() {
+            ok = true;
+        } catch {}
+    }
+
+    // The nested create saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    function checkNestedCreatePay(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        bool ok = this.attemptCreate();
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!ok);
+        }
+    }
+
+    // The nested call saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    function checkNestedPay(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        bool ok = this.attempt();
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!ok);
+        }
+    }
+
+    // The storage read saw 0 where `who == 0xB0B` holds 42.
+    function checkStorageRead(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.store(who, 0, bytes32(uint256(42)));
+        uint256 seen = uint256(vm.load(address(0xB0B), 0));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 42);
+        }
+    }
+
+    // The nonce read saw 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceRead(address who) public {
+        vm.setNonce(who, 5);
+        uint256 seen = vm.getNonce(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The code hash read saw no account where `who == 0xB0B` exists with 5 wei.
+    function checkCodehashRead(address who) public {
+        vm.deal(who, 5);
+        bytes32 seen = address(0xB0B).codehash;
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != keccak256(""));
+        }
+    }
+
+    // A code read made while an etch was in place survives the restore that undid it.
+    function checkTemporaryCode(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        uint256 snap = vm.snapshotState();
+        vm.etch(who, hex"00");
+        uint256 observed = address(0xB0B).code.length;
+        vm.revertToState(snap);
+        vm.setNonce(who, 5);
+        require(address(0xB0B).code.length == 0);
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(observed == 0);
+        }
+    }
+
+    // The failed `vm.setNonce` saw nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceGuard(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        (bool ok,) = address(vm).call(abi.encodeCall(vm.setNonce, (b, 1)));
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(ok);
+        }
+    }
+
+    // The create derived its address from nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkCreateNonce(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.prank(b);
+        address created = address(new Child());
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(created != vm.computeCreateAddress(b, 5));
+        }
+    }
+
+    // `vm.isPersistent` saw 0xB0B not persistent where `who == 0xB0B` is.
+    function checkPersistentRead(address who) public {
+        vm.makePersistent(who);
+        require(address(0xB0B).code.length == 0);
+        bool seen = vm.isPersistent(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!seen);
+        }
+    }
+
+    // Temporary code at 0xB0B returned its `SELFBALANCE` of 0 where `who == 0xB0B` holds 5.
+    function checkSelfBalanceRead(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.etch(address(0xB0B), hex"475f5260205ff3");
+        (bool ok, bytes memory data) = address(0xB0B).staticcall("");
+        require(ok && vm.revertToState(snap));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(abi.decode(data, (uint256)) != 5);
+        }
+    }
+
+    // The code read saw no code where `who == 0xB0B` holds the etched code.
+    function checkCodeReadAfterEtch(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.etch(who, hex"00");
+        uint256 seen = address(0xB0B).code.length;
+        vm.assume(who == address(0xB0B));
+        assert(seen == who.code.length);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicSettleAfterRead"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 16 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodehashRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCreateNonce(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedCreatePay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedPay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkPersistentRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkSelfBalanceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
+Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -5098,14 +5993,14 @@ Ran 17 tests for test/SymbolicExpectRevertReverter.t.sol:SymbolicExpectRevertRev
 [PASS] checkDelegateCaller() ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDelegateLibrary() ([METRICS])
 [PASS] checkDeployCodeHaltCheatcode() ([METRICS])
-[FAIL: Reverter != expected reverter: 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D != 0x000000000000000000000000000000000000dEaD; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDeployCodeHaltOther() ([METRICS])
+[PASS] checkDeployCodeHaltOther() ([METRICS])
 [PASS] checkMockedInner() ([METRICS])
 [FAIL: Reverter != expected reverter: 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f != 0x2e234DAe75C793f67A35089C9d99245E1C58470b; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockedOuter() ([METRICS])
 [PASS] checkNestedInner() ([METRICS])
 [FAIL: Reverter != expected reverter: 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f != 0x2e234DAe75C793f67A35089C9d99245E1C58470b; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedOuter() ([METRICS])
 [PASS] checkValueTransferInner() ([METRICS])
 [FAIL: Reverter != expected reverter: 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f != 0x2e234DAe75C793f67A35089C9d99245E1C58470b; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueTransferOuter() ([METRICS])
-Suite result: FAILED. 9 passed; 8 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -4,12 +4,14 @@ use crate::{
         confirm_continue,
         tip20::iso4217_warning_message,
     },
-    tempo,
+    tempo::{self, RelayFeeTokenGuard, SponsorRelayConnector},
     tx::{self, CastTxBuilder, CastTxSender, SendTxOpts, TxParams, apply_poll_interval},
 };
 use alloy_consensus::{SignableTransaction, Signed};
 use alloy_ens::NameOrAddress;
-use alloy_network::{Ethereum, EthereumWallet, Network, NetworkTransactionBuilder};
+use alloy_network::{
+    Ethereum, EthereumWallet, Network, NetworkTransactionBuilder, TransactionBuilder,
+};
 use alloy_primitives::{Address, B256, hex};
 use alloy_provider::{Provider, ProviderBuilder as AlloyProviderBuilder};
 use alloy_signer::{Signature, Signer};
@@ -23,9 +25,12 @@ use foundry_common::{
     FoundryTransactionBuilder,
     fmt::{UIfmt, UIfmtReceiptExt},
     provider::ProviderBuilder,
-    tempo::{configurable_account::ConfigurableAccountSigner, maybe_print_fee_token},
+    tempo::{
+        PATH_USD_ADDRESS, configurable_account::ConfigurableAccountSigner, maybe_print_fee_token,
+        resolve_and_set_fee_token,
+    },
 };
-use foundry_config::Config;
+use foundry_config::{Chain, Config};
 use foundry_wallets::{WalletSigner, wallet_browser::signer::BrowserSigner};
 use std::{path::PathBuf, str::FromStr};
 use tempo_alloy::{TempoNetwork, accounts::TempoAccountsWallet};
@@ -151,21 +156,49 @@ impl SendTxArgs {
             }
         }
 
-        let (network, signer, tempo_access_key) =
+        let (network, chain, signer, tempo_access_key) =
             tempo::resolve_transaction_network_and_signer(&self.tx.tempo, &self.send_tx.eth)
                 .await?;
 
         if network.is_tempo() {
-            return self.run_generic::<TempoNetwork>(signer, tempo_access_key).await;
+            return self
+                .run_generic_inner::<TempoNetwork>(signer, tempo_access_key, None, None, chain)
+                .await;
         }
 
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_generic::<Base>(signer, None).await;
+            return self.run_generic_inner::<Base>(signer, None, None, None, chain).await;
         }
 
-        self.run_generic::<Ethereum>(signer, None).await
+        self.run_generic_inner::<Ethereum>(signer, None, None, None, chain).await
+    }
+
+    /// Sends hex-encoded calldata `data` to `to` from the Tempo configurable account that `account`
+    /// signs for, as `cast send` sends from one. The caller resolves `account`.
+    pub(crate) async fn send_as_configurable_account(
+        to: Address,
+        data: String,
+        send_tx: SendTxOpts,
+        tx: TransactionOpts,
+        force: bool,
+        account: ConfigurableAccountSigner,
+    ) -> Result<()> {
+        let args = Self {
+            to: Some(NameOrAddress::Address(to)),
+            sig: None,
+            args: Vec::new(),
+            data: Some(data),
+            send_tx,
+            command: None,
+            unlocked: false,
+            force,
+            gas_estimate_multiplier: None,
+            tx,
+            path: None,
+        };
+        args.run_generic_inner::<TempoNetwork>(None, None, None, Some(account), None).await
     }
 
     /// Runs a contract call with an already resolved browser signer.
@@ -179,7 +212,7 @@ impl SendTxArgs {
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
     {
-        self.run_generic_inner::<N>(None, None, Some(browser)).await
+        self.run_generic_inner::<N>(None, None, Some(browser), None, None).await
     }
 
     pub(crate) async fn run_generic<N: Network>(
@@ -193,14 +226,18 @@ impl SendTxArgs {
         N::TransactionRequest: FoundryTransactionBuilder<N>,
         N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
     {
-        self.run_generic_inner::<N>(pre_resolved_signer, access_key, None).await
+        self.run_generic_inner::<N>(pre_resolved_signer, access_key, None, None, None).await
     }
 
+    /// Sends the transaction. `chain` is the chain the caller already resolved, which is otherwise
+    /// read from the config or the RPC.
     async fn run_generic_inner<N: Network>(
         self,
         mut pre_resolved_signer: Option<WalletSigner>,
         mut access_key: Option<TempoAccountsWallet>,
         pre_resolved_browser: Option<BrowserSigner<N>>,
+        pre_resolved_account: Option<ConfigurableAccountSigner>,
+        chain: Option<Chain>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -231,7 +268,9 @@ impl SendTxArgs {
         let print_sponsor_hash = tx.tempo.print_sponsor_hash;
         let sponsor_url = tx.tempo.sponsor_url.clone();
         let sponsor_fee_payer = tx.tempo.sponsor;
-        let expires_at = tx.tempo.resolve_expires();
+        let expires_at =
+            tx.tempo.resolve_expires().or_else(|| tx.tempo.default_sponsor_url_valid_before());
+        let gas_limit_estimated = tx.gas_limit.is_none();
         let tempo_sponsor = if print_sponsor_hash || sponsor_url.is_some() {
             None
         } else {
@@ -285,48 +324,61 @@ impl SendTxArgs {
         // The provider is not consulted for fee tokens in `--curl` mode.
         let fee_provider = (!config.eth_rpc_curl).then_some(&provider);
 
+        // An unsponsored sender's fee token is resolved while building the transaction, alongside
+        // its nonce and fees, unless the request is only rendered as `curl`. A browser wallet send
+        // attaches its fee payment after building, which leaves legacy requests without one.
+        let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
+        let build_resolves_fee_token =
+            !config.eth_rpc_curl && !tx.tempo.is_sponsored() && !browser_wallet;
+
         let resolved_lane = resolve_lane(&mut tx.tempo, &config.root)?;
         let lane = resolved_lane.as_ref();
 
-        apply_poll_interval(&provider, send_tx.poll_interval);
-
+        let mut chain = chain.or(config.chain);
         if has_session || access_key.is_some() {
-            let chain = get_chain(config.chain, &provider).await?;
+            let chain = *chain.insert(get_chain(chain, &provider).await?);
             access_key =
                 tempo::resolve_session_or_wallet_signer(&tx.tempo, &send_tx.eth.wallet, chain.id())
                     .await?
                     .1;
         }
 
-        // Inject access key ID into TempoOpts so it's set before gas estimation.
+        // An access-key send keeps the account's first unscoped key, which an externally signed
+        // send requires. Without one, wallet preparation selects a key from the encoded call.
+        let externally_signed = unlocked || browser_wallet;
         if let Some(ak) = &access_key {
-            tx.tempo.key_id = Some(ak.key_id()?);
+            if externally_signed {
+                tx.tempo.key_id = Some(ak.key_id()?);
+            } else if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = ak.key_id().ok();
+            }
         }
 
         // A configurable account sender signs with its owners, which the RPC, a browser wallet or
         // an access key cannot do.
-        let configurable_account = if access_key.is_some()
-            || unlocked
-            || send_tx.browser.browser
-            || pre_resolved_browser.is_some()
-        {
-            eyre::ensure!(
-                !tx.tempo.has_configurable_account_options(),
-                "Tempo configurable accounts cannot be combined with --unlocked, --browser or an \
-                 access key"
-            );
-            None
-        } else {
-            tempo::resolve_configurable_account::<N>(
+        let (configurable_account, chain) = if let Some(account) = pre_resolved_account {
+            (Some(account), get_chain(chain, &provider).await?)
+        } else if access_key.is_some() || externally_signed {
+            tempo::ensure_no_configurable_account(
                 &tx.tempo,
-                &config,
-                &send_tx.eth.wallet,
-                &mut pre_resolved_signer,
-            )
-            .await?
+                "--unlocked, --browser or an access key",
+            )?;
+            (None, get_chain(chain, &provider).await?)
+        } else {
+            // Detection does not depend on the chain, so a chain that is not known yet is
+            // requested at the same time.
+            tokio::try_join!(
+                tempo::resolve_configurable_account::<N>(
+                    &tx.tempo,
+                    &config,
+                    &send_tx.eth.wallet,
+                    &mut pre_resolved_signer,
+                ),
+                get_chain(chain, &provider),
+            )?
         };
 
-        let mut builder = CastTxBuilder::new(&provider, tx, &config)
+        let mut builder = CastTxBuilder::for_chain(&provider, tx, &config, chain)
             .await?
             .with_gas_estimate_multiplier(gas_estimate_multiplier)
             .with_to(to)
@@ -334,7 +386,10 @@ impl SendTxArgs {
             .with_code_sig_and_args(code, sig, args)
             .await?
             .with_blob_data(blob_data)?;
-        let chain = builder.chain();
+        if build_resolves_fee_token {
+            builder = builder.with_fee_token_resolution();
+        }
+        apply_poll_interval(&provider, send_tx.poll_interval, chain.id());
         if let Some(account) = &configurable_account {
             account.prepare_request::<N>(builder.tx_mut());
         }
@@ -366,15 +421,24 @@ impl SendTxArgs {
                 (tx, signer.address())
             };
             let hash = tempo::sponsor_hash(fee_provider, &mut tx, from, sponsor_fee_payer).await?;
-            sh_println!("{hash:?}")?;
+            if foundry_common::shell::is_json() {
+                sh_println!("{}", serde_json::json!({ "sponsor_hash": format!("{hash:?}") }))?;
+            } else {
+                sh_println!("{hash:?}")?;
+            }
             return Ok(());
         }
 
         tempo::print_expires(expires_at)?;
 
-        // Without a sponsor the fee token is resolved for the sender while sending.
+        // Without a sponsor the fee token is resolved for the sender while building, or else while
+        // sending.
         let send_opts = SendOptions::new(&send_tx, &config);
-        let fee_send_opts = send_opts.resolving_fee_token(tempo_sponsor.is_none(), &config);
+        let fee_send_opts = if build_resolves_fee_token {
+            send_opts.with_resolved_fee_token()
+        } else {
+            send_opts.resolving_fee_token(tempo_sponsor.is_none(), &config)
+        };
 
         // --sponsor-url is valid with local signers and Tempo access keys. Bail early rather than
         // silently ignoring it in signing paths that cannot produce a raw transaction locally.
@@ -470,12 +534,18 @@ impl SendTxArgs {
             )
             .await?;
             if let Some(sponsor_url) = sponsor_url.as_deref() {
-                cast_send_with_tempo_wallet_via_sponsor(
+                let (prepared, send_opts) = (&prepared, &send_opts);
+                send_via_sponsor_relay(
                     &provider,
                     tx_request,
-                    &prepared,
                     sponsor_url,
-                    &send_opts,
+                    gas_limit_estimated,
+                    gas_estimate_multiplier,
+                    |relay, tx| async move {
+                        let relay =
+                            AlloyProviderBuilder::<_, _, N>::default().connect_with(&relay).await?;
+                        cast_send_with_tempo_wallet(&relay, tx, prepared, send_opts).await
+                    },
                 )
                 .await?;
             } else {
@@ -490,16 +560,18 @@ impl SendTxArgs {
                 return Ok(());
             };
             if let Some(sponsor_url) = sponsor_url.as_deref() {
-                // The relay selects the fee token and adds its fee-payer signature.
-                tx_request.set_fee_payer_signature(FEE_PAYER_SIGNATURE_MARKER);
-                let connector = tempo::sponsor_relay_connector(&provider, sponsor_url)?;
-                let sponsor_provider =
-                    AlloyProviderBuilder::<_, _, N>::default().connect_with(&connector).await?;
-                cast_send_with_configurable_account(
-                    &sponsor_provider,
+                let (account, send_opts) = (&account, &send_opts);
+                send_via_sponsor_relay(
+                    &provider,
                     tx_request,
-                    &account,
-                    &send_opts,
+                    sponsor_url,
+                    gas_limit_estimated,
+                    gas_estimate_multiplier,
+                    |relay, tx| async move {
+                        let relay =
+                            AlloyProviderBuilder::<_, _, N>::default().connect_with(&relay).await?;
+                        cast_send_with_configurable_account(&relay, tx, account, send_opts).await
+                    },
                 )
                 .await?;
             } else {
@@ -533,13 +605,22 @@ impl SendTxArgs {
             if let Some(sponsor_url) = sponsor_url {
                 // Sign locally, ask the sponsor service for a fee-payer signature, then submit the
                 // fully-sponsored tx to the regular RPC.
-                tx_request.set_fee_payer_signature(FEE_PAYER_SIGNATURE_MARKER);
-                let connector = tempo::sponsor_relay_connector(&provider, &sponsor_url)?;
-                let provider = wallet_provider
-                    .wallet(EthereumWallet::from(signer))
-                    .connect_with(&connector)
-                    .await?;
-                cast_send(provider, tx_request, &send_opts).await?;
+                let (wallet, send_opts) = (&EthereumWallet::from(signer), &send_opts);
+                send_via_sponsor_relay(
+                    &provider,
+                    tx_request,
+                    &sponsor_url,
+                    gas_limit_estimated,
+                    gas_estimate_multiplier,
+                    |relay, tx| async move {
+                        let provider = AlloyProviderBuilder::<_, _, N>::default()
+                            .wallet(wallet.clone())
+                            .connect_with(&relay)
+                            .await?;
+                        cast_send(provider, tx, send_opts).await
+                    },
+                )
+                .await?;
             } else {
                 tempo::maybe_attach_sponsor(
                     tempo_sponsor.as_ref(),
@@ -584,12 +665,16 @@ enum FeeTokenMode {
     /// Resolve a missing fee token for the sender without querying the provider, e.g. when the
     /// request is only rendered as `curl`.
     ResolveOffline,
+    /// Leave the fee token that building resolved for the sender (see
+    /// [`CastTxBuilder::with_fee_token_resolution`]), and print it, querying the provider for its
+    /// symbol.
+    Resolved,
 }
 
 impl FeeTokenMode {
     /// Whether the provider may be queried for the stored fee token and its symbol.
     const fn queries_provider(self) -> bool {
-        matches!(self, Self::Resolve)
+        matches!(self, Self::Resolve | Self::Resolved)
     }
 }
 
@@ -616,6 +701,12 @@ impl SendOptions {
             FeeTokenMode::Resolve
         };
         Self { fee_token, ..self }
+    }
+
+    /// Keeps the fee token that building resolved for the sender, see
+    /// [`CastTxBuilder::with_fee_token_resolution`].
+    pub(crate) const fn with_resolved_fee_token(self) -> Self {
+        Self { fee_token: FeeTokenMode::Resolved, ..self }
     }
 
     /// Prints the hash of a submitted transaction, or its receipt unless `--async` was passed.
@@ -661,7 +752,9 @@ impl SendOptions {
     {
         let provider = self.fee_token.queries_provider().then_some(provider);
         match self.fee_token {
-            FeeTokenMode::AsBuilt => maybe_print_fee_token(provider, tx.fee_token()).await,
+            FeeTokenMode::AsBuilt | FeeTokenMode::Resolved => {
+                maybe_print_fee_token(provider, tx.fee_token()).await
+            }
             FeeTokenMode::Resolve | FeeTokenMode::ResolveOffline => {
                 tempo::resolve_and_print_fee_token(provider, tx, None).await
             }
@@ -745,25 +838,72 @@ where
     opts.print_send_result(provider, tx_hash, receipt).await
 }
 
-/// Signs a prepared transaction with a Tempo wallet, obtains a remote fee-payer signature, and
-/// broadcasts the sponsored transaction through the original provider transport. The relay
-/// selects the fee token, so `opts` must not resolve one.
-pub(crate) async fn cast_send_with_tempo_wallet_via_sponsor<N: Network, P: Provider<N>>(
+/// Sends `tx` with `send`, which signs it and submits it through the sponsor relay connector it
+/// is given. The relay at `sponsor_url` adds its fee payer signature and selects the fee token, so
+/// `send` must not resolve one.
+///
+/// When `gas_limit_estimated`, the gas limit of `tx` was estimated for its fee token, or the
+/// sender's when it names none, and the relay must sign with that token: otherwise the transaction
+/// is not broadcast but estimated for the relay's token with `gas_estimate_multiplier` and sent
+/// again, and a relay that then changes its token fails the send.
+async fn send_via_sponsor_relay<N, P, F, Fut>(
     provider: &P,
     mut tx: N::TransactionRequest,
-    wallet: &TempoAccountsWallet,
     sponsor_url: &str,
-    opts: &SendOptions,
-) -> Result<B256>
+    gas_limit_estimated: bool,
+    gas_estimate_multiplier: Option<u64>,
+    mut send: F,
+) -> Result<()>
 where
+    N: Network,
+    P: Provider<N>,
     N::TransactionRequest: FoundryTransactionBuilder<N>,
-    N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
+    F: FnMut(SponsorRelayConnector, N::TransactionRequest) -> Fut,
+    Fut: Future<Output = Result<B256>>,
 {
-    tx.set_fee_payer_signature(FEE_PAYER_SIGNATURE_MARKER);
-    let connector = tempo::sponsor_relay_connector(provider, sponsor_url)?;
-    let sponsor_provider =
-        AlloyProviderBuilder::<_, _, N>::default().connect_with(&connector).await?;
-    cast_send_with_tempo_wallet(&sponsor_provider, tx, wallet, opts).await
+    let mut guard = if gas_limit_estimated {
+        // Without a fee token the node estimated with the sender's, and PathUSD for an unpriced
+        // request without a preference.
+        let estimated = match tx.fee_token() {
+            Some(fee_token) => fee_token,
+            None => resolve_and_set_fee_token(Some(provider), &mut tx.clone(), tx.from())
+                .await?
+                .unwrap_or(PATH_USD_ADDRESS),
+        };
+        Some(RelayFeeTokenGuard::new(estimated))
+    } else {
+        None
+    };
+    let mut estimated_again = false;
+    loop {
+        let mut sponsored = tx.clone();
+        sponsored.set_fee_payer_signature(FEE_PAYER_SIGNATURE_MARKER);
+        let relay = tempo::sponsor_relay_connector(provider, sponsor_url, guard.clone())?;
+        let err = match send(relay, sponsored).await {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        let Some((estimated, relay_fee_token)) =
+            guard.as_ref().and_then(|guard| Some((guard.estimated(), guard.refused_fee_token()?)))
+        else {
+            return Err(err);
+        };
+        let Some(fee_token) = relay_fee_token.filter(|_| !estimated_again) else {
+            eyre::bail!(
+                "the sponsor relay at {sponsor_url} signed with fee token {} after the gas was \
+                 estimated for {estimated}; pass --gas-limit to send it anyway",
+                relay_fee_token.map_or_else(|| "none".to_string(), |token| token.to_string())
+            );
+        };
+        sh_status!("The sponsor relay pays with fee token {fee_token}; estimating gas for it")?;
+        tx.set_fee_token(fee_token);
+        tx.reset_gas_limit();
+        let gas_limit =
+            tx::estimate_gas_limit(provider, tx.clone(), gas_estimate_multiplier, true).await?;
+        tx.set_gas_limit(gas_limit);
+        guard = Some(RelayFeeTokenGuard::new(fee_token));
+        estimated_again = true;
+    }
 }
 
 /// Validates that a sponsor URL uses https:// (localhost/127.0.0.1 may use http://).

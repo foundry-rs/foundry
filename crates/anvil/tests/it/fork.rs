@@ -21,7 +21,7 @@ use alloy_provider::{
     ext::{DebugApi, TxPoolApi},
 };
 use alloy_rpc_types::{
-    AccountInfo, BlockId, BlockNumberOrTag, Index,
+    AccountInfo, BlockId, BlockNumberOrTag, Filter, Index,
     anvil::Forking,
     request::{TransactionInput, TransactionRequest},
     state::EvmOverrides,
@@ -40,6 +40,7 @@ use anvil::{
     eth::{
         EthApi,
         backend::env::{BlobExcessGasAndPrice, BlockEnv, SpecId},
+        error::BlockchainError,
         fees::INITIAL_BASE_FEE,
     },
     spawn, try_spawn,
@@ -120,9 +121,11 @@ pub fn fork_config() -> NodeConfig {
 enum ForkProbeFailure {
     Stall,
     RateLimit,
+    MethodNotFound,
+    Unavailable,
 }
 
-/// Stalls or rate-limits a probe after the given number of successful requests.
+/// Stalls, rate-limits or rejects a probe after the given number of successful requests.
 async fn spawn_failing_fork_probe(
     endpoint: String,
     method: &'static str,
@@ -147,6 +150,16 @@ async fn spawn_failing_fork_probe(
                             "jsonrpc": "2.0",
                             "id": request["id"],
                             "error": { "code": -32005, "message": "rate limit exceeded" },
+                        })),
+                        ForkProbeFailure::MethodNotFound => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": -32601, "message": "method not found" },
+                        })),
+                        ForkProbeFailure::Unavailable => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": -32000, "message": "historical state unavailable" },
                         })),
                     };
                 }
@@ -679,6 +692,10 @@ async fn test_fork_transaction_hash_replay_preserves_cancun_header_inputs() {
     origin_api.evm_set_next_block_timestamp(source_timestamp).unwrap();
     let coinbase = Address::random();
     origin_api.anvil_set_coinbase(coinbase).await.unwrap();
+    let gas_limit = 12_345_678u64;
+    origin_api.evm_set_block_gas_limit(U256::from(gas_limit)).unwrap();
+    let prevrandao = B256::repeat_byte(0x42);
+    origin_api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
 
     let first = origin_provider
         .send_transaction(WithOtherFields::new(
@@ -731,6 +748,10 @@ async fn test_fork_transaction_hash_replay_preserves_cancun_header_inputs() {
     assert_eq!(replayed.header.timestamp, source.header.timestamp);
     assert_eq!(replayed.header.parent_beacon_block_root, source.header.parent_beacon_block_root);
     assert_eq!(replayed.header.beneficiary, source.header.beneficiary);
+    assert_eq!(source.header.gas_limit, gas_limit);
+    assert_eq!(source.header.mix_hash, Some(prevrandao));
+    assert_eq!(replayed.header.gas_limit, source.header.gas_limit);
+    assert_eq!(replayed.header.mix_hash, source.header.mix_hash);
     let fork_provider = fork_handle.http_provider();
     assert_eq!(fork_provider.get_balance(coinbase).await.unwrap(), coinbase_balance);
 
@@ -738,6 +759,12 @@ async fn test_fork_transaction_hash_replay_preserves_cancun_header_inputs() {
     let next = fork_api.block_by_number_full(BlockNumberOrTag::Number(2)).await.unwrap().unwrap();
     assert!(next.header.timestamp > source.header.timestamp);
     assert_eq!(next.header.beneficiary, Address::ZERO);
+    assert_ne!(next.header.gas_limit, gas_limit);
+    fork_api.anvil_rollback(Some(1)).await.unwrap();
+    fork_api.mine_one().await.unwrap();
+    let remined =
+        fork_api.block_by_number_full(BlockNumberOrTag::Number(2)).await.unwrap().unwrap();
+    assert_eq!(remined.header.gas_limit, next.header.gas_limit);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -796,6 +823,70 @@ async fn test_fork_transaction_hash_replay_resolves_source_hardfork() {
         [target_hash]
     );
     assert!(replayed.header.parent_beacon_block_root.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_transaction_hash_replay_traces_with_source_hardfork() {
+    const MAINNET_CHAIN_ID: u64 = 1;
+
+    // `PUSH0 TLOAD` fails before Cancun and succeeds after it, so each trace must use the
+    // source hardfork, not the node hardfork.
+    for (source, timestamp, node, failed) in [
+        (EthereumHardfork::Shanghai, 1_690_000_000u64, EthereumHardfork::Prague, true),
+        (EthereumHardfork::Cancun, 1_720_000_000u64, EthereumHardfork::Shanghai, false),
+    ] {
+        let (origin_api, origin_handle) = spawn(
+            NodeConfig::test()
+                .with_chain_id(Some(MAINNET_CHAIN_ID))
+                .with_hardfork(Some(source.into()))
+                .with_genesis_timestamp(Some(timestamp - 100)),
+        )
+        .await;
+        origin_api.anvil_set_auto_mine(false).await.unwrap();
+        origin_api.evm_set_next_block_timestamp(timestamp).unwrap();
+        let origin_provider = origin_handle.http_provider();
+        let sender = origin_handle.dev_wallets().next().unwrap().address();
+
+        let prefix = origin_provider
+            .send_transaction(WithOtherFields::new(
+                TransactionRequest::default()
+                    .from(sender)
+                    .with_input(hex!("5f5c00").to_vec())
+                    .gas_limit(100_000)
+                    .nonce(0),
+            ))
+            .await
+            .unwrap();
+        let target = origin_provider
+            .send_transaction(WithOtherFields::new(
+                TransactionRequest::default().from(sender).to(Address::random()).nonce(1),
+            ))
+            .await
+            .unwrap();
+        origin_api.mine_one().await.unwrap();
+        let prefix_hash = *prefix.tx_hash();
+
+        let (_fork_api, fork_handle) = spawn(
+            NodeConfig::test()
+                .with_eth_rpc_url(Some(origin_handle.http_endpoint()))
+                .with_fork_transaction_hash(Some(*target.tx_hash()))
+                .with_hardfork(Some(node.into()))
+                .with_no_mining(true),
+        )
+        .await;
+        let fork_provider = fork_handle.http_provider();
+        let receipt = fork_provider.get_transaction_receipt(prefix_hash).await.unwrap().unwrap();
+        assert_eq!(receipt.status(), !failed);
+
+        let trace = fork_provider
+            .debug_trace_transaction(prefix_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        let GethTrace::Default(frame) = trace else {
+            panic!("expected a default trace: {trace:?}")
+        };
+        assert_eq!(frame.failed, failed);
+    }
 }
 
 #[cfg(feature = "optimism")]
@@ -1120,6 +1211,23 @@ async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_rollback_restores_ordinary_block_gas_limit() {
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    api.mine_one().await.unwrap();
+    let first = api.block_by_number_full(BlockNumberOrTag::Number(1)).await.unwrap().unwrap();
+
+    api.evm_set_block_gas_limit(U256::from(12_345_678u64)).unwrap();
+    api.mine_one().await.unwrap();
+    api.anvil_rollback(Some(1)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let remined = api.block_by_number_full(BlockNumberOrTag::Number(2)).await.unwrap().unwrap();
+    assert_eq!(remined.header.gas_limit, first.header.gas_limit);
+    assert_ne!(remined.header.gas_limit, 12_345_678);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_fork_transaction_hash_replay_error_fails_startup() {
     let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
     let origin_provider = origin_handle.http_provider();
@@ -1136,7 +1244,7 @@ async fn test_fork_transaction_hash_replay_error_fails_startup() {
     let config = NodeConfig::test()
         .with_eth_rpc_url(Some(origin_handle.http_endpoint()))
         .with_fork_transaction_hash(Some(transaction_hash))
-        .with_gas_limit(Some(20_000));
+        .with_base_fee(Some(1_000_000_000_000u64));
     let cache_path = config.block_cache_path(0).unwrap();
     match std::fs::remove_file(&cache_path) {
         Ok(()) => {}
@@ -2081,10 +2189,9 @@ async fn test_fork_state_snapshotting_blocks() {
     let balance_before = provider.get_balance(to).await.unwrap();
     let amount = handle.genesis_balance().checked_div(U256::from(2u64)).unwrap();
 
-    // send the transaction
     let tx = TransactionRequest::default().to(to).value(amount).from(from);
     let tx = WithOtherFields::new(tx);
-    let _ = provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
+    assert!(provider.send_transaction_sync(tx.clone()).await.unwrap().status());
 
     let block_number_after = provider.get_block_number().await.unwrap();
     assert_eq!(block_number_after, block_number + 1);
@@ -2100,8 +2207,8 @@ async fn test_fork_state_snapshotting_blocks() {
     let block_number_after = provider.get_block_number().await.unwrap();
     assert_eq!(block_number_after, block_number);
 
-    // repeat transaction
-    let _ = provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
+    // Wait for Anvil to mine the replay. The provider's watcher can still see the reverted block.
+    assert!(provider.send_transaction_sync(tx).await.unwrap().status());
     let nonce = provider.get_transaction_count(from).await.unwrap();
     assert_eq!(nonce, initial_nonce + 1);
 
@@ -4528,7 +4635,10 @@ async fn test_memory_reset_restores_selected_blob_schedule_in_both_directions() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_get_account() {
-    let (_api, handle) = spawn(fork_config()).await;
+    // The upstream must serve the fork block's accounts to confirm a dev account's storage.
+    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
     let provider = handle.http_provider();
 
     let accounts = handle.dev_accounts().collect::<Vec<_>>();
@@ -4565,6 +4675,132 @@ async fn test_fork_get_account() {
     let alice_acc_prev_block = provider.get_account(alice).number(init_block).await.unwrap();
 
     assert_eq!(alice_acc_init, alice_acc_prev_block);
+}
+
+// Accounts unchanged since the fork are read from the fork, locally changed ones with the fork's
+// storage root while their storage is unchanged, also from upstreams without `eth_getAccount`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_get_account_from_fork() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_code(address, bytes!("0x00")).await.unwrap();
+    origin_api.anvil_set_balance(address, U256::from(42)).await.unwrap();
+    origin_api.anvil_set_nonce(address, U256::ONE).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    // An account without code can still have storage, such as one that removed its delegation.
+    let codeless = Address::random();
+    origin_api.anvil_set_storage_at(codeless, U256::ZERO, B256::with_last_byte(3)).await.unwrap();
+    origin_api.evm_mine(None).await.unwrap();
+    let expected = origin_api.get_account(address, None).await.unwrap();
+    let codeless_root = origin_api.get_account(codeless, None).await.unwrap().storage_root;
+
+    let endpoint = spawn_failing_fork_probe(
+        origin_handle.http_endpoint(),
+        "eth_getAccount",
+        0,
+        ForkProbeFailure::MethodNotFound,
+    )
+    .await;
+    let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
+    let fork_block = BlockId::number(api.block_number().unwrap().to());
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(api.get_account(address, None).await.unwrap(), expected);
+    assert_eq!(api.get_account(address, Some(fork_block)).await.unwrap(), expected);
+
+    // An account without storage on the fork is fully known locally.
+    let new = Address::random();
+    api.anvil_set_balance(new, U256::from(5)).await.unwrap();
+    assert_eq!(api.get_account(new, None).await.unwrap().balance, U256::from(5));
+    let local = Address::random();
+    origin_api.anvil_set_storage_at(local, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
+    api.anvil_set_storage_at(new, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
+    assert_eq!(
+        api.get_account(new, None).await.unwrap().storage_root,
+        origin_api.get_account(local, None).await.unwrap().storage_root
+    );
+
+    // A locally funded contract keeps the fork's storage while its slots keep their values there.
+    let mut funded = expected.clone();
+    funded.balance = U256::from(5);
+    api.anvil_set_balance(address, U256::from(5)).await.unwrap();
+    assert_eq!(api.get_account(address, None).await.unwrap(), funded);
+    api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    assert_eq!(api.get_account(address, None).await.unwrap(), funded);
+
+    api.anvil_set_balance(codeless, U256::from(5)).await.unwrap();
+    assert_eq!(api.get_account(codeless, None).await.unwrap().storage_root, codeless_root);
+
+    // Only the written slot is known locally.
+    api.anvil_set_storage_at(address, U256::ONE, B256::with_last_byte(9)).await.unwrap();
+    let err = api.get_account(address, None).await.unwrap_err();
+    assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
+
+    // Without `eth_getAccount`, a proof gives the fork's account, and without either, even an
+    // account without code may have storage.
+    let endpoint = spawn_failing_fork_probe(
+        origin_handle.http_endpoint(),
+        "eth_getAccount",
+        0,
+        ForkProbeFailure::Unavailable,
+    )
+    .await;
+    let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint.clone()))).await;
+    api.anvil_set_balance(codeless, U256::from(5)).await.unwrap();
+    assert_eq!(api.get_account(codeless, None).await.unwrap().storage_root, codeless_root);
+    let endpoint =
+        spawn_failing_fork_probe(endpoint, "eth_getProof", 0, ForkProbeFailure::Unavailable).await;
+    let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
+    api.anvil_set_balance(codeless, U256::from(5)).await.unwrap();
+    let err = api.get_account(codeless, None).await.unwrap_err();
+    assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
+}
+
+// Accounts only read from the fork stay unchanged when a dump with block states is loaded, and
+// their cached slots stay readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_get_account_after_loading_block_states() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_code(address, bytes!("0x00")).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    origin_api.evm_mine(None).await.unwrap();
+    let expected = origin_api.get_account(address, None).await.unwrap();
+
+    let fork = || NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()));
+    let (api, handle) = spawn(fork()).await;
+    // Caches the account and its slot from the fork.
+    let provider = handle.http_provider();
+    provider.get_code_at(address).await.unwrap();
+    provider.get_storage_at(address, U256::ZERO).await.unwrap();
+    api.evm_mine(None).await.unwrap();
+    let block = BlockId::number(api.block_number().unwrap().to());
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(api.get_account(address, Some(block)).await.unwrap(), expected);
+
+    let state = serde_json::to_vec(&api.serialized_state(true).await.unwrap()).unwrap();
+    let (loaded, _handle) = spawn(fork()).await;
+    assert!(loaded.anvil_load_state(state.clone().into()).await.unwrap());
+    assert_eq!(loaded.get_account(address, Some(block)).await.unwrap(), expected);
+
+    // The cached slot is still read from the dump, which holds all of the account's storage, so
+    // one read of the fork's account confirms it.
+    let endpoint = spawn_failing_fork_probe(
+        origin_handle.http_endpoint(),
+        "eth_getAccount",
+        1,
+        ForkProbeFailure::Unavailable,
+    )
+    .await;
+    let endpoint =
+        spawn_failing_fork_probe(endpoint, "eth_getProof", 0, ForkProbeFailure::Unavailable).await;
+    let endpoint =
+        spawn_failing_fork_probe(endpoint, "eth_getStorageAt", 0, ForkProbeFailure::Unavailable)
+            .await;
+    let (loaded, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(endpoint))).await;
+    assert!(loaded.anvil_load_state(state.into()).await.unwrap());
+    let value = loaded.storage_at(address, U256::ZERO, Some(block)).await.unwrap();
+    assert_eq!(value, B256::with_last_byte(7));
+    assert_eq!(loaded.get_account(address, Some(block)).await.unwrap(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5340,6 +5576,34 @@ fn test_fork_uncached_reads_do_not_deadlock_saturated_runtime() {
     done_rx.recv_timeout(Duration::from_secs(60)).expect("fork node deadlocked");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_logs_cache_ignores_filter_set_order() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    origin_api.mine_one().await.unwrap();
+    let (endpoint, requests) =
+        rpc::spawn_rpc_proxy_recording_method(origin_handle.http_endpoint(), "eth_getLogs").await;
+    let (_fork_api, fork_handle) = spawn(
+        NodeConfig::test().with_eth_rpc_url(Some(endpoint)).with_fork_block_number(Some(1u64)),
+    )
+    .await;
+    let provider = fork_handle.http_provider();
+    let addresses = vec![Address::repeat_byte(1), Address::repeat_byte(2)];
+    let topics = vec![B256::repeat_byte(3), B256::repeat_byte(4)];
+    let filter = Filter::new().select(0u64).address(addresses.clone());
+
+    let logs = provider.get_logs(&filter.clone().event_signature(topics.clone())).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let reordered = Filter::new()
+        .select(0u64)
+        .address(addresses.into_iter().rev().collect::<Vec<_>>())
+        .event_signature(topics.iter().copied().rev().collect::<Vec<_>>());
+    assert_eq!(provider.get_logs(&reordered).await.unwrap(), logs);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    provider.get_logs(&filter.topic1(topics)).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn test_fork_historical_reads_with_pending_logs() {
     let origin_rt = tokio::runtime::Runtime::new().unwrap();
@@ -6020,5 +6284,49 @@ async fn test_fork_dump_keeps_fetched_state_after_rollback_and_revert() {
             U256::from(7),
             "revert: {revert}"
         );
+    }
+}
+
+// `debug_getRawHeader` and `debug_getRawBlock` must serve pre-fork blocks from the upstream.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_debug_get_raw_header_and_block_pre_fork() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let origin = origin_handle.http_provider();
+    let from = origin_handle.dev_accounts().next().unwrap();
+    origin
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default().from(from).to(Address::random()).value(U256::from(1)),
+        ))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    origin_api.mine_one().await.unwrap();
+
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+    let fork = fork_handle.http_provider();
+
+    // Block 2 is the fork block and block 1 predates it; neither is stored by the fork.
+    let fork_block = BlockId::number(2);
+    let latest = BlockId::latest();
+    let pre_fork_hash = origin.get_block(BlockId::number(1)).await.unwrap().unwrap().header.hash;
+    for method in ["debug_getRawHeader", "debug_getRawBlock"] {
+        for (origin_id, fork_id) in [
+            (fork_block, fork_block),
+            (fork_block, latest),
+            (BlockId::number(1), BlockId::number(1)),
+            (BlockId::number(1), BlockId::hash(pre_fork_hash)),
+        ] {
+            let expected: Bytes = origin.client().request(method, (origin_id,)).await.unwrap();
+            let raw: Bytes = fork.client().request(method, (fork_id,)).await.unwrap();
+            assert_eq!(raw, expected, "{method} {fork_id}");
+        }
+
+        // A block past the head is not found, as it is without a fork.
+        let err =
+            fork.client().request::<_, Bytes>(method, (BlockId::number(3),)).await.unwrap_err();
+        assert_eq!(err.as_error_resp().unwrap().code, -32001, "{method}");
     }
 }

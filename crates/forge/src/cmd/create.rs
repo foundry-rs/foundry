@@ -16,8 +16,8 @@ use foundry_cli::{
     opts::{BuildOpts, EthereumOpts, EtherscanOpts, TransactionOpts},
     utils::{
         LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, find_contract_artifacts,
-        maybe_print_resolved_lane, parse_constructor_args, read_constructor_args_file,
-        resolve_lane,
+        gas_cap_hardfork, maybe_print_resolved_lane, parse_constructor_args,
+        read_constructor_args_file, resolve_lane,
     },
 };
 use foundry_common::{
@@ -29,7 +29,7 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, mark_sponsored_gas_estimation,
+        configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
         maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
@@ -151,6 +151,11 @@ impl CreateArgs {
             self.tx.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE"
         );
+        // A session signs with an access key.
+        eyre::ensure!(
+            self.tx.tempo.session_id()?.is_none(),
+            "--tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE"
+        );
 
         // Resolve chain early so we can dispatch to the correct network type.
         let chain = if let Some(chain) = self.chain_id() {
@@ -174,17 +179,16 @@ impl CreateArgs {
 
         // A configurable account sender deploys with its owners' approvals.
         let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !is_tempo
-            || tempo_access_key.is_some()
-            || self.unlocked
-            || self.browser.browser
-            || (self.load_config()?.eth_rpc_curl
-                && !self.tx.tempo.has_configurable_account_options())
-        {
+        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
+            is_tempo,
+            self.load_config_no_warnings()?.eth_rpc_curl,
+        )? {
+            None
+        } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(
                 !self.tx.tempo.has_configurable_account_options(),
-                "Tempo configurable accounts need a Tempo network and an RPC, and cannot be \
-                 combined with --unlocked, --browser or an access key"
+                "Tempo configurable accounts cannot be combined with --unlocked, --browser or an \
+                 access key"
             );
             None
         } else {
@@ -256,7 +260,6 @@ impl CreateArgs {
         let compiler = compile::ProjectCompiler::new()
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
-            .quiet(shell::is_json())
             .target_files([target_path.clone()]);
         let output = compiler.compile(&project)?;
 
@@ -632,18 +635,36 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let mut request = if browser_signer.is_some() {
+            let request = if browser_signer.is_some() {
                 deployer.tx.browser_wallet_gas_estimation_request()
             } else {
                 deployer.tx.clone()
             };
-            if self.tx.tempo.is_sponsored() {
-                mark_sponsored_gas_estimation(&provider, &mut request).await;
-            }
-            let estimated = provider.estimate_gas(request).await?;
+            let cap_hardfork = |resolved| {
+                gas_cap_hardfork(
+                    provider.as_ref(),
+                    Some(chain.id()),
+                    self.gas_estimate_multiplier,
+                    resolved,
+                )
+            };
+            let (estimated, hardfork) = if self.tx.tempo.is_sponsored() {
+                let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
+                // The sponsored estimate reads the hardfork, which the cap reuses.
+                let (estimated, resolved) =
+                    estimate_sponsored_gas(&provider, request, sponsor, None).await?;
+                (estimated, cap_hardfork(resolved).await)
+            } else {
+                let estimate = async { provider.estimate_gas(request).await };
+                // The hardfork only caps a successful estimate, so a failed one returns without
+                // it.
+                tokio::try_join!(estimate, async { Ok(cap_hardfork(None).await) })?
+            };
             deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
                 estimated,
                 self.gas_estimate_multiplier,
+                Some(chain.id()),
+                hardfork,
             )?);
         }
 

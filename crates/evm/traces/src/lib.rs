@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt,
+    fmt::{self, Write},
     ops::{Deref, DerefMut},
 };
 
@@ -91,7 +91,8 @@ pub use evm2_inspectors::tracing::{
     types::{
         CallKind, CallLog, CallTrace, CallTraceNode, CallTraceStep, CallTraceStepExtra,
         DecodedCallData, DecodedCallLog, DecodedCallTrace, DecodedInternalCall, DecodedTraceStep,
-        RecordedMemory, SelfdestructTrace, StorageChange, StorageChangeReason, TraceMemberOrder,
+        OpNaming, RecordedMemory, SelfdestructTrace, StorageChange, StorageChangeReason,
+        TraceMemberOrder,
     },
 };
 
@@ -513,12 +514,14 @@ fn tempo_channel_storage_decodes(arena: &CallTraceArena) -> Option<String> {
     let mut rendered = String::new();
     rendered.push_str("Decoded TIP20ChannelReserve storage:\n");
     for (slot, before, after) in decoded_changes {
-        rendered.push_str(&format!(
-            "  @ {}: {} -> {}\n",
+        writeln!(
+            rendered,
+            "  @ {}: {} -> {}",
             format_storage_word(slot),
             format_channel_state(before),
             format_channel_state(after),
-        ));
+        )
+        .unwrap();
     }
     Some(rendered)
 }
@@ -997,6 +1000,7 @@ mod tests {
             steps: vec![CallTraceStep {
                 pc: 0,
                 op: OpCode::SSTORE,
+                op_naming: OpNaming::Table,
                 stack: None,
                 push_stack: None,
                 memory: None,

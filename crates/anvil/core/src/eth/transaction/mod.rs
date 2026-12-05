@@ -209,6 +209,9 @@ pub struct TransactionInfo {
     pub out: Option<Bytes>,
     pub nonce: u64,
     pub gas_used: u64,
+    /// The chain ID the transaction executed with, which `anvil_setChainId` can change later.
+    #[serde(default)]
+    pub chain_id: Option<u64>,
 }
 
 #[cfg(test)]

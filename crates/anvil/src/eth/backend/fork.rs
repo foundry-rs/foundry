@@ -4,11 +4,16 @@ use crate::eth::{
     backend::{
         db::{BlockchainDb, Db},
         env::{BlobExcessGasAndPrice, SpecId},
+        mem::state::storage_root,
     },
     error::BlockchainError,
+    tempo_simulate::TempoSimulateV1Response,
 };
 use alloy_chains::NamedChain;
-use alloy_consensus::{BlockHeader, TrieAccount};
+use alloy_consensus::{
+    BlockHeader, TrieAccount,
+    constants::{EMPTY_ROOT_HASH, KECCAK_EMPTY},
+};
 use alloy_eips::{eip2930::AccessListResult, eip7840::BlobParams};
 use alloy_network::{
     AnyNetwork, AnyRpcBlock, BlockResponse, Network, TransactionResponse,
@@ -16,7 +21,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, B256, Bytes, StorageValue, U256,
-    map::{FbHashMap, HashMap, HashSet},
+    map::{FbHashMap, HashMap, HashSet, U256Map},
 };
 use alloy_provider::{
     Provider,
@@ -24,7 +29,7 @@ use alloy_provider::{
 };
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions, EIP1186AccountProofResponse,
-    FeeHistory, Filter, FilterBlockOption, FilterSet, Index, Log,
+    FeeHistory, Filter, Index, Log,
     request::TransactionRequest,
     simulate::{SimulatePayload, SimulatedBlock},
     state::StateOverride,
@@ -53,6 +58,7 @@ use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::AccountFetchPolicy;
 use foundry_primitives::{FoundryHeader, FoundryTxReceipt};
+use futures::{StreamExt, TryStreamExt};
 use parking_lot::{
     RawRwLock, RwLock,
     lock_api::{RwLockReadGuard, RwLockWriteGuard},
@@ -146,6 +152,17 @@ impl<N: Network> ClientFork<N> {
 
     pub fn block_number(&self) -> u64 {
         self.config.read().block_number
+    }
+
+    /// Returns the block the fork state is read at: the fork block's hash, or its number with
+    /// `--fork-state-by-number`.
+    pub fn state_block_id(&self) -> BlockId {
+        let config = self.config.read();
+        if config.state_by_number {
+            BlockId::number(config.block_number)
+        } else {
+            BlockId::hash(config.block_hash)
+        }
     }
 
     /// Converts a local RPC block number to its EVM-visible number.
@@ -272,6 +289,20 @@ impl<N: Network> ClientFork<N> {
         self.provider().raw_request("eth_getBlockAccessListRaw".into(), (block_id,)).await
     }
 
+    /// Sends `debug_getRawHeader`.
+    pub async fn raw_header(&self, block_number: u64) -> Result<Option<Bytes>, TransportError> {
+        self.provider()
+            .raw_request("debug_getRawHeader".into(), (BlockId::number(block_number),))
+            .await
+    }
+
+    /// Sends `debug_getRawBlock`.
+    pub async fn raw_block(&self, block_number: u64) -> Result<Option<Bytes>, TransportError> {
+        self.provider()
+            .raw_request("debug_getRawBlock".into(), (BlockId::number(block_number),))
+            .await
+    }
+
     pub async fn storage_at(
         &self,
         address: Address,
@@ -285,15 +316,14 @@ impl<N: Network> ClientFork<N> {
     }
 
     pub async fn logs(&self, filter: &Filter) -> Result<Vec<Log>, TransportError> {
-        let key = LogsCacheKey::from(filter);
-        if let Some(logs) = self.storage_read().logs.get(&key).cloned() {
+        if let Some(logs) = self.storage_read().logs.get(filter).cloned() {
             return Ok(logs);
         }
 
         let logs = self.provider().get_logs(filter).await?;
 
         let mut storage = self.storage_write();
-        storage.logs.insert(key, logs.clone());
+        storage.logs.insert(filter.clone(), logs.clone());
         Ok(logs)
     }
 
@@ -343,10 +373,61 @@ impl<N: Network> ClientFork<N> {
     pub async fn get_account(
         &self,
         address: Address,
-        blocknumber: u64,
+        block: BlockId,
     ) -> Result<TrieAccount, TransportError> {
         trace!(target: "backend::fork", "get_account={:?}", address);
-        self.provider().get_account(address).block_id(blocknumber.into()).await
+        // Some clients return null for an account that does not exist.
+        let err = match self
+            .provider()
+            .raw_request::<_, Option<TrieAccount>>("eth_getAccount".into(), (address, block))
+            .await
+        {
+            Ok(account) => return Ok(account.unwrap_or_default()),
+            Err(err) => err,
+        };
+        // Not every client serves `eth_getAccount`, or historical accounts, but a proof without
+        // keys has the same fields. Other errors are returned, since a proof may then be just as
+        // unavailable or incomplete.
+        if !matches!(err.error_code(), Some(-32601 | -32000)) {
+            return Err(err);
+        }
+        let Ok(proof) = self.get_proof(address, Vec::new(), Some(block)).await else {
+            return Err(err);
+        };
+        // Some clients prove a missing account with zero hashes.
+        let or_empty = |hash: B256, empty| if hash.is_zero() { empty } else { hash };
+        Ok(TrieAccount::new(
+            proof.nonce,
+            proof.balance,
+            or_empty(proof.storage_hash, EMPTY_ROOT_HASH),
+            or_empty(proof.code_hash, KECCAK_EMPTY),
+        ))
+    }
+
+    /// Returns the account at `block`, or `None` if it has storage there and a slot in `storage`
+    /// has another value there.
+    pub async fn get_account_with_storage(
+        &self,
+        address: Address,
+        storage: &U256Map<U256>,
+        block: BlockId,
+    ) -> Result<Option<TrieAccount>, TransportError> {
+        let account = self.get_account(address, block).await?;
+        // `storage` is all of the account's storage if it has the same root.
+        if account.storage_root == EMPTY_ROOT_HASH || account.storage_root == storage_root(storage)
+        {
+            return Ok(Some(account));
+        }
+        let provider = self.provider();
+        let remote = futures::stream::iter(storage.keys().copied())
+            .map(|slot| {
+                let request = provider.get_storage_at(address, slot).block_id(block);
+                async move { request.await }
+            })
+            .buffered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(storage.values().copied().eq(remote).then_some(account))
     }
 
     pub async fn trace_transaction(
@@ -822,6 +903,95 @@ impl<N: Network> ClientFork<N> {
 }
 
 impl ClientFork {
+    /// Returns canonical upstream block traces, bypassing caches keyed only by block number.
+    pub(crate) async fn trace_block_by_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Vec<Trace>, BlockchainError> {
+        let (provider, fork_number, fork_hash) = {
+            let config = self.config.read();
+            (config.provider.clone(), config.block_number, config.block_hash)
+        };
+        let block =
+            provider.get_block_by_hash(hash).await?.ok_or(BlockchainError::BlockNotFound)?;
+        let number = block.header().number();
+        if number > fork_number || (number == fork_number && hash != fork_hash) {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        // Like the local path, a pruned body is unavailable rather than an empty block.
+        if block.transactions().is_empty() && block.header().transactions_root() != EMPTY_ROOT_HASH
+        {
+            return Err(BlockchainError::DataUnavailable);
+        }
+        if number > self.canonical_fork_anchor(&provider, fork_number, fork_hash).await? {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        let canonical = provider
+            .get_block_by_number(number.into())
+            .await?
+            .ok_or(BlockchainError::BlockNotFound)?;
+        if canonical.header().hash() != hash {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        let traces = provider.trace_block(number.into()).await?;
+        // A reorg between resolution and tracing must never return a replacement block's traces.
+        if traces
+            .iter()
+            .any(|trace| trace.block_hash != Some(hash) || trace.block_number != Some(number))
+        {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        // In particular, a replacement empty block must not look like an empty selected block.
+        let traced_transactions =
+            traces.iter().filter_map(|trace| trace.transaction_hash).collect::<HashSet<_>>();
+        if block.transactions().hashes().any(|tx| !traced_transactions.contains(&tx)) {
+            return Err(BlockchainError::DataUnavailable);
+        }
+        // Recheck both identities after tracing, without using cached headers.
+        if number > self.canonical_fork_anchor(&provider, fork_number, fork_hash).await? {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        let canonical = provider
+            .get_block_by_number(number.into())
+            .await?
+            .ok_or(BlockchainError::BlockNotFound)?;
+        if canonical.header().hash() != hash {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        Ok(traces)
+    }
+
+    /// Returns the newest block number at which the upstream chain still matches the fork's chain.
+    ///
+    /// A reorg that replaced only the fork root keeps its parent canonical, so the blocks below the
+    /// root stay available. A deeper reorg can't be checked without the root's ancestors, so it
+    /// fails. The root header is cached on first use, so a later reorg that drops it upstream can
+    /// still be checked.
+    async fn canonical_fork_anchor(
+        &self,
+        provider: &RetryProvider<AnyNetwork>,
+        fork_number: u64,
+        fork_hash: B256,
+    ) -> Result<u64, BlockchainError> {
+        let root = self.root_header().await?.ok_or(BlockchainError::BlockNotFound)?;
+        let tip = provider
+            .get_block_by_number(fork_number.into())
+            .await?
+            .ok_or(BlockchainError::BlockNotFound)?;
+        if tip.header().hash() == fork_hash {
+            return Ok(fork_number);
+        }
+        let parent_number = fork_number.checked_sub(1).ok_or(BlockchainError::BlockNotFound)?;
+        let parent = provider
+            .get_block_by_number(parent_number.into())
+            .await?
+            .ok_or(BlockchainError::BlockNotFound)?;
+        if parent.header().hash() != root.parent_hash() {
+            return Err(BlockchainError::BlockNotFound);
+        }
+        Ok(parent_number)
+    }
+
     pub async fn transaction_receipt(
         &self,
         hash: B256,
@@ -955,6 +1125,15 @@ impl ClientFork {
         }
         Ok(Some(header))
     }
+
+    /// Sends `tempo_simulateV1`.
+    pub async fn tempo_simulate_v1(
+        &self,
+        request: &SimulatePayload<WithOtherFields<TransactionRequest>>,
+        block: BlockId,
+    ) -> Result<TempoSimulateV1Response, TransportError> {
+        self.provider().raw_request("tempo_simulateV1".into(), (request, block)).await
+    }
 }
 
 /// Contains all fork metadata
@@ -970,6 +1149,8 @@ pub struct ClientForkConfig<N: Network = AnyNetwork> {
     pub evm_block_number: u64,
     /// The hash of the forked block
     pub block_hash: B256,
+    /// Whether the fork state is read by block number rather than by block hash.
+    pub state_by_number: bool,
     /// The transaction hash we forked off of, if any.
     pub transaction_hash: Option<B256>,
     pub provider: Arc<RetryProvider<N>>,
@@ -1112,7 +1293,7 @@ pub struct ForkedStorage<N: Network = AnyNetwork> {
     pub transactions: FbHashMap<32, N::TransactionResponse>,
     pub transaction_receipts: FbHashMap<32, FoundryTxReceipt>,
     pub transaction_traces: FbHashMap<32, Vec<Trace>>,
-    pub logs: HashMap<LogsCacheKey, Vec<Log>>,
+    pub logs: HashMap<Filter, Vec<Log>>,
     pub geth_transaction_traces: FbHashMap<32, Vec<(GethDebugTracingOptions, GethTrace)>>,
     pub geth_block_traces: FbHashMap<32, Vec<(GethDebugTracingOptions, Vec<TraceResult>)>>,
     pub block_traces: HashMap<u64, Vec<Trace>>,
@@ -1147,31 +1328,4 @@ impl<N: Network> ForkedStorage<N> {
         // simply replace with a completely new, empty instance
         *self = Self::default()
     }
-}
-
-/// Cache key for a log [`Filter`].
-///
-/// [`Filter`] is not hashable because its address and topic sets iterate in arbitrary order, so
-/// the key stores them sorted.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LogsCacheKey {
-    block_option: FilterBlockOption,
-    address: Vec<Address>,
-    topics: [Vec<B256>; 4],
-}
-
-impl From<&Filter> for LogsCacheKey {
-    fn from(filter: &Filter) -> Self {
-        Self {
-            block_option: filter.block_option,
-            address: sorted_filter_set(&filter.address),
-            topics: filter.topics.each_ref().map(sorted_filter_set),
-        }
-    }
-}
-
-fn sorted_filter_set<T: Copy + Ord + std::hash::Hash>(set: &FilterSet<T>) -> Vec<T> {
-    let mut values = set.iter().copied().collect::<Vec<_>>();
-    values.sort_unstable();
-    values
 }

@@ -6,9 +6,9 @@
 //! operations before the account's first transaction, approves the account's remaining
 //! transactions with the local owners and saves them as [`AwaitingOwners`] in the sequence
 //! instead of sending them. The other owners sign the printed digests elsewhere. `--resume` adds
-//! the approvals given with `--tempo.owner-signature` and, once every saved transaction reaches
-//! the threshold, the broadcast sends them in order with `0x05` signatures built from the
-//! approvals.
+//! the approvals of the local owner keys it is given and those given with
+//! `--tempo.owner-signature` and, once every saved transaction reaches the threshold, the
+//! broadcast sends them in order with `0x05` signatures built from the approvals.
 
 use crate::{
     broadcast::{
@@ -28,7 +28,8 @@ use alloy_rpc_types::simulate::{SimBlock, SimCallResult, SimulatePayload, Simula
 use alloy_signer::Signature;
 use eyre::{Context, ContextCompat, Result, bail};
 use forge_script_sequence::{AwaitingOwners, ScriptSequence};
-use foundry_cli::utils::apply_gas_estimate_multiplier;
+use foundry_cheatcodes::Wallets;
+use foundry_cli::{opts::TempoOpts, utils::apply_gas_estimate_multiplier};
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::ProviderBuilder,
@@ -36,16 +37,21 @@ use foundry_common::{
     tempo::{
         configurable_account::{
             ConfigurableAccountOwnerKey, combine_approvals, decode_unsigned_tx, has_config,
-            parse_owner_signature, prepare_request, reaches_threshold, simulation_spec,
-            updates_config,
+            parse_owner_signature, prepare_request, select_owners, simulation_spec,
+            stored_owner_keys, updates_config,
         },
         resolve_and_set_fee_token,
     },
 };
 use foundry_config::Config;
+use foundry_evm::hardforks::FoundryHardfork;
+use foundry_wallets::wallet_multi::MultiWallet;
 use itertools::Itertools;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tempo_alloy::TempoNetwork;
 use tempo_primitives::{
     TempoTxEnvelope,
@@ -92,7 +98,7 @@ where
     // An entry that does not decode fails when it is sent.
     sequence.sequences().iter().flat_map(|deployment| &deployment.awaiting_owners).any(|entry| {
         decode_entry(entry).is_ok_and(|(_, config, _, approvals)| {
-            !reaches_threshold(&config, &approvals.into_keys().collect::<Vec<_>>())
+            select_owners(&config, |owner| approvals.contains_key(owner)).is_err()
         })
     })
 }
@@ -147,6 +153,7 @@ pub(crate) async fn prepare<'a, N: Network>(
     provider: &RootProvider<N>,
     transactions: &[(SendTransactionKind<'a, N>, bool, usize)],
     gas_estimate_multiplier: u64,
+    hardfork: Option<FoundryHardfork>,
 ) -> Result<Vec<Awaiting<'a, N>>>
 where
     N::TxEnvelope: for<'de> serde::Deserialize<'de> + serde::Serialize,
@@ -275,8 +282,16 @@ where
         // `eth_simulateV1`.
         Err(_) if requests.len() == 1 => {
             if adjusted[0] {
-                estimate_gas(&mut requests[0], provider, gas_estimate_multiplier, false, false)
-                    .await?;
+                estimate_gas(
+                    &mut requests[0],
+                    provider,
+                    gas_estimate_multiplier,
+                    hardfork,
+                    false,
+                    false,
+                    None,
+                )
+                .await?;
             }
             return Ok(awaiting(transactions, requests));
         }
@@ -310,16 +325,26 @@ where
     // Gas used is not the gas a call needs to start with, as calls keep back 1/64 of their gas,
     // so the limits are checked together, and the first one that fails is raised to the least
     // that succeeds until they all do.
-    // The gas a call can be given: in one block, what the calls before it leave of it.
+    // The gas a call can be given: in one block, what the calls before it leave of it, up to the
+    // node's per-transaction cap, which the chain ID does not reveal on a local node.
+    let tx_gas_limit_cap = match hardfork {
+        Some(FoundryHardfork::Tempo(hardfork)) => hardfork.tx_gas_limit_cap().unwrap_or(u64::MAX),
+        _ => u64::MAX,
+    };
     let room = |calls: &[SimCallResult], position: usize| {
         let used =
             if per_call { 0 } else { calls[..position].iter().map(|call| call.gas_used).sum() };
-        block_gas_limit.saturating_sub(used)
+        block_gas_limit.saturating_sub(used).min(tx_gas_limit_cap)
     };
     for (position, call) in calls.iter().enumerate() {
         if adjusted[position] {
             let used = call.max_used_gas.unwrap_or_default().max(call.gas_used);
-            let gas_limit = apply_gas_estimate_multiplier(used, Some(gas_estimate_multiplier))?;
+            let gas_limit = apply_gas_estimate_multiplier(
+                used,
+                Some(gas_estimate_multiplier),
+                requests[position].chain_id(),
+                hardfork,
+            )?;
             requests[position].set_gas_limit(gas_limit.min(room(&calls, position)));
         }
     }
@@ -339,6 +364,7 @@ where
             per_call,
             room(&calls, position),
             gas_estimate_multiplier,
+            hardfork,
         )
         .await
         .wrap_err_with(|| format!("cannot fix the gas limit of transaction {index}"))?;
@@ -469,8 +495,9 @@ where
 }
 
 /// Returns the least gas limit with which the last of `requests` succeeds after the ones before
-/// it, found as `eth_estimateGas` does and raised by `multiplier` percent, up to `cap`. The last
-/// request fails with its current gas limit.
+/// it, found as `eth_estimateGas` does and raised by `multiplier` percent, up to `cap` and the
+/// transaction gas cap of the chain or of `hardfork`. The last request fails with its current gas
+/// limit.
 async fn least_gas_limit<N: Network>(
     provider: &RootProvider<N>,
     requests: &mut [N::TransactionRequest],
@@ -478,6 +505,7 @@ async fn least_gas_limit<N: Network>(
     per_call: bool,
     cap: u64,
     multiplier: u64,
+    hardfork: Option<FoundryHardfork>,
 ) -> Result<u64>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N> + serde::Serialize,
@@ -489,8 +517,8 @@ where
     let mut low = requests.last().and_then(|request| request.gas_limit()).unwrap_or_default();
     if low >= cap || !succeeds(requests, cap).await? {
         bail!(
-            "it fails after the transactions before it even with gas limit {cap}, the gas left \
-             in the block; \
+            "it fails after the transactions before it even with gas limit {cap}, the most gas \
+             it can have in the block; \
              {GAS_CAP_HINT}"
         );
     }
@@ -504,13 +532,17 @@ where
             low = middle;
         }
     }
-    Ok(apply_gas_estimate_multiplier(high, Some(multiplier))?.max(high).min(cap))
+    let chain_id = requests.last().and_then(|request| request.chain_id());
+    Ok(apply_gas_estimate_multiplier(high, Some(multiplier), chain_id, hardfork)?
+        .max(high)
+        .min(cap))
 }
 
-/// Adds the owner approvals in `signatures` to the transactions awaiting their owners, and checks
-/// that every one of them that was not sent yet reaches its threshold and can still be sent. The
-/// broadcast then sends them in order, signed with the approvals, recording each as a submission
-/// attempt only then.
+/// Adds the owner approvals in `signatures`, then those of the local owner keys among `wallets`
+/// and `tempo`'s owners where they are still needed, to the transactions awaiting their owners,
+/// and checks that every one of them that was not sent yet reaches its threshold and can still be
+/// sent. The broadcast then sends them in order, signed with the approvals, recording each as a
+/// submission attempt only then.
 ///
 /// The valid approvals are saved first, so that they can be collected over several runs, and the
 /// same signatures can be given again. Fails before anything is sent when a signature approves
@@ -521,6 +553,8 @@ where
 pub(crate) async fn assemble<N: Network>(
     sequence: &mut ScriptSequenceKind<N>,
     signatures: &[String],
+    wallets: &Wallets,
+    tempo: &TempoOpts,
     config: &Config,
 ) -> Result<()>
 where
@@ -564,6 +598,12 @@ where
             position + 1,
             describe(sequence)?
         );
+    }
+    // Local owner keys are opened only for transactions that the signatures leave short of their
+    // threshold, so that a resume that the signatures complete does not need them.
+    if awaits_approvals(sequence) {
+        approve_with_local_owners(sequence, wallets, tempo).await?;
+        sequence.save(true, false)?;
     }
 
     // Every transaction left to send is checked, as its account may have sent others since. One
@@ -640,6 +680,61 @@ where
             describe(sequence)?
         );
     }
+    Ok(())
+}
+
+/// Approves the saved transactions that do not reach their threshold yet with the local keys of
+/// their owners: the wallets, `--tempo.owner` and the Tempo Accounts store, as the broadcast that
+/// saved them did. An owner who resumes with their own key thus approves without signing the
+/// digests separately.
+async fn approve_with_local_owners<N: Network>(
+    sequence: &mut ScriptSequenceKind<N>,
+    wallets: &Wallets,
+    tempo: &TempoOpts,
+) -> Result<()>
+where
+    N::TxEnvelope: for<'de> serde::Deserialize<'de> + serde::Serialize,
+{
+    // The wallets' signers are taken out to approve, and put back for the broadcast.
+    let signers = std::mem::take(&mut wallets.inner.lock().multi_wallet)
+        .into_signers()?
+        .into_values()
+        .map(Arc::new)
+        .collect::<Vec<_>>();
+    let keys = signers
+        .iter()
+        .cloned()
+        .chain(tempo.configurable.owner_signers().await?.into_iter().map(Arc::new))
+        .map(ConfigurableAccountOwnerKey::Wallet)
+        .collect::<Vec<_>>();
+    for deployment in sequence.sequences_mut() {
+        let chain = deployment.chain;
+        for entry in &mut deployment.awaiting_owners {
+            let (_, config, digest, mut approvals) = decode_entry(entry)?;
+            for key in keys.iter().cloned().chain(stored_owner_keys(chain, &config)) {
+                let owner = key.address();
+                if select_owners(&config, |owner| approvals.contains_key(owner)).is_ok() {
+                    break;
+                }
+                if config.owner_weight(owner).is_none() || approvals.contains_key(&owner) {
+                    continue;
+                }
+                let approval = key.sign(&digest).await.wrap_err_with(|| {
+                    format!("owner {owner} failed to approve transaction {}", entry.index)
+                })?;
+                approvals.insert(owner, approval);
+            }
+            entry.approvals = approvals.values().map(PrimitiveSignature::to_bytes).collect();
+        }
+    }
+    drop(keys);
+    wallets.inner.lock().multi_wallet = MultiWallet::new(
+        Vec::new(),
+        signers
+            .into_iter()
+            .map(|signer| Arc::into_inner(signer).expect("the owner keys are dropped"))
+            .collect(),
+    );
     Ok(())
 }
 
@@ -803,8 +898,10 @@ where
          P-256 owner), or with a passkey: a WebAuthn assertion whose challenge is the digest, \
          saved as JSON with the credential's public key. Then send \
          the transactions by running the same command with `--resume` instead of `--broadcast`, \
-         adding `--tempo.owner-signature <SIGNATURE>` for each approval. Approvals are kept once \
-         given, so they can be collected over several runs."
+         adding `--tempo.owner-signature <SIGNATURE>` for each approval. An owner can also \
+         resume with their own key, given with `--tempo.owner`, `--private-key` or a keystore, \
+         which approves the transactions directly. Approvals are kept once given, so they can be \
+         collected over several runs."
             .to_string(),
     );
     Ok(lines.join("\n"))

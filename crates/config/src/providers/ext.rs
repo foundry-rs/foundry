@@ -55,6 +55,7 @@ impl<P: Provider> ProviderExt for P {}
 /// A convenience provider to retrieve a toml file.
 /// This will return an error if the env var is set but the file does not exist
 pub(crate) struct TomlFileProvider {
+    profile: Profile,
     env_var: Option<&'static str>,
     env_val: OnceCell<Option<String>>,
     default: PathBuf,
@@ -62,8 +63,12 @@ pub(crate) struct TomlFileProvider {
 }
 
 impl TomlFileProvider {
-    pub(crate) const fn new(env_var: Option<&'static str>, default: PathBuf) -> Self {
-        Self { env_var, env_val: OnceCell::new(), default, cache: OnceCell::new() }
+    pub(crate) const fn new(
+        env_var: Option<&'static str>,
+        default: PathBuf,
+        profile: Profile,
+    ) -> Self {
+        Self { profile, env_var, env_val: OnceCell::new(), default, cache: OnceCell::new() }
     }
 
     fn env_val(&self) -> Option<&str> {
@@ -100,7 +105,7 @@ impl TomlFileProvider {
         }
 
         // Create a provider for the local config file
-        let local_provider = Toml::file(local_path.clone()).nested();
+        let local_provider = ChainAliasProvider(Toml::file(local_path.clone()).nested());
 
         // Parse the local config to check for extends field
         let local_path_str = local_path.to_string_lossy();
@@ -110,7 +115,7 @@ impl TomlFileProvider {
             .map_err(|e| Error::custom(e.to_string()).with_path(&local_path_str))?;
 
         // Check if the currently active profile has an 'extends' field
-        let selected_profile = Config::selected_profile();
+        let selected_profile = &self.profile;
         let extends_config = partial_config.profile.as_ref().and_then(|profiles| {
             let profile_str = selected_profile.to_string();
             profiles.get(&profile_str).and_then(|cfg| cfg.extends.as_ref())
@@ -194,7 +199,7 @@ impl TomlFileProvider {
             // have the same shape across inherited files.
             let base_provider = NormalizeSymbolicProvider::new(
                 NormalizeTracingProvider::new(
-                    Toml::file(base_path).nested().legacy_labels(),
+                    ChainAliasProvider(Toml::file(base_path).nested()).legacy_labels(),
                     selected_profile.clone(),
                 ),
                 selected_profile.clone(),
@@ -249,7 +254,8 @@ impl TomlFileProvider {
                             if !collisions.is_empty() {
                                 return Err(Error::custom(format!(
                                     "Key collision detected in profile '{profile_str}' when extending '{extends_path}'. \
-                                    Conflicting keys: {collisions:?}. Use 'extends.strategy' or 'extends_strategy' to specify how to handle conflicts."
+                                    Conflicting keys: {collisions:?}. Remove them from one file, or set `strategy` in \
+                                    `extends` to \"extend-arrays\" (the default) or \"replace-arrays\"."
                                 )));
                             }
                         }
@@ -452,37 +458,34 @@ fn snake_case_profile_keys(value: Value) -> Value {
     }
 }
 
-/// A Provider that handles breaking changes in toml files
-pub(crate) struct BackwardsCompatTomlProvider<P>(pub(crate) P);
+/// A Provider that handles breaking changes in toml files.
+pub(crate) struct BackwardsCompatTomlProvider<P> {
+    pub(crate) provider: P,
+    /// Whether `FOUNDRY_SOLC_VERSION` and `DAPP_SOLC_VERSION` override `solc`.
+    pub(crate) solc_env: bool,
+}
 
 impl<P: Provider> Provider for BackwardsCompatTomlProvider<P> {
     fn metadata(&self) -> Metadata {
-        self.0.metadata()
+        self.provider.metadata()
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
-        let mut map = self.0.data()?;
-        let solc_env = std::env::var("FOUNDRY_SOLC_VERSION")
-            .or_else(|_| std::env::var("DAPP_SOLC_VERSION"))
+        let mut map = self.provider.data()?;
+        let solc_env = non_empty_env("FOUNDRY_SOLC_VERSION")
+            .or_else(|| non_empty_env("DAPP_SOLC_VERSION"))
             .map(Value::from)
-            .ok();
-        for (profile, dict) in &mut map {
-            if profile.as_str().as_str() == Config::PROFILE_SECTION {
-                for value in dict.values_mut() {
-                    if let Value::Dict(_, dict) = value {
-                        rewrite_legacy_profile_keys(dict, solc_env.as_ref());
-                    }
-                }
-            } else if !Config::STANDALONE_SECTIONS.contains(&profile.as_ref()) {
-                rewrite_legacy_profile_keys(dict, solc_env.as_ref());
-            }
-        }
+            .filter(|_| self.solc_env);
+        for_each_profile_dict(&mut map, |dict| {
+            rewrite_legacy_profile_keys(dict, solc_env.as_ref())
+        });
+
         normalize_legacy_labels(&mut map);
         Ok(map)
     }
 
     fn profile(&self) -> Option<Profile> {
-        self.0.profile()
+        self.provider.profile()
     }
 }
 
@@ -497,6 +500,65 @@ fn rewrite_legacy_profile_keys(dict: &mut Dict, solc_env: Option<&Value>) {
     }
     if let Some(v) = dict.remove("deny_warnings") {
         dict.entry("deny".to_string()).or_insert(v);
+    }
+    rename_chain_alias(dict);
+}
+
+/// Calls `f` on every profile dictionary in a TOML provider's data.
+fn for_each_profile_dict(map: &mut Map<Profile, Dict>, mut f: impl FnMut(&mut Dict)) {
+    for (profile, dict) in map {
+        if profile.as_str().as_str() == Config::PROFILE_SECTION {
+            for value in dict.values_mut() {
+                if let Value::Dict(_, dict) = value {
+                    f(dict);
+                }
+            }
+        } else if !Config::STANDALONE_SECTIONS.contains(&profile.as_ref()) {
+            f(dict);
+        }
+    }
+}
+
+/// Renames every spelling of `chain` and `chain_id`, such as `chain-id`, to `chain_id`, keeping a
+/// `chain_id` spelling over the `chain` alias when both are set.
+///
+/// Serde rejects a config that holds both `chain` and `chain_id`, which happens whenever `chain`
+/// meets the `chain_id` of the default config or of another source.
+fn rename_chain_alias(dict: &mut Dict) {
+    let (mut chain, mut chain_id) = (None, None);
+    dict.retain(|key, value| match key.to_snake_case().as_str() {
+        "chain" => {
+            chain = Some(value.clone());
+            false
+        }
+        "chain_id" => {
+            chain_id = Some(value.clone());
+            false
+        }
+        _ => true,
+    });
+    if let Some(value) = chain_id.or(chain) {
+        dict.insert("chain_id".to_string(), value);
+    }
+}
+
+/// Renames the `chain` alias in a single config file, so files merged by `extends` override and
+/// collide on `chain_id` like any other key.
+struct ChainAliasProvider<P>(P);
+
+impl<P: Provider> Provider for ChainAliasProvider<P> {
+    fn metadata(&self) -> Metadata {
+        self.0.metadata()
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, Error> {
+        let mut map = self.0.data()?;
+        for_each_profile_dict(&mut map, rename_chain_alias);
+        Ok(map)
+    }
+
+    fn profile(&self) -> Option<Profile> {
+        self.0.profile()
     }
 }
 
@@ -641,6 +703,22 @@ impl Provider for DappHardhatDirProvider<'_> {
     }
 }
 
+/// Environment variables read by [`DappEnvCompatProvider`], and the keys they set.
+#[cfg(test)]
+pub(crate) const DAPP_ENV_COMPAT: &[(&str, &str)] = &[
+    ("DAPP_TEST_NUMBER", "block_number"),
+    ("DAPP_TEST_ADDRESS", "sender"),
+    ("DAPP_FORK_BLOCK", "fork_block_number"),
+    ("DAPP_TEST_NUMBER", "fork_block_number"),
+    ("DAPP_TEST_TIMESTAMP", "block_timestamp"),
+    ("DAPP_BUILD_OPTIMIZE_RUNS", "optimizer_runs"),
+    ("DAPP_BUILD_OPTIMIZE", "optimizer"),
+    ("DAPP_LIBRARIES", "libraries"),
+    ("FOUNDRY_LIBRARIES", "libraries"),
+    ("DAPP_TEST_FUZZ_RUNS", "fuzz.runs"),
+    ("DAPP_TEST_DEPTH", "invariant.depth"),
+];
+
 /// A provider that checks for DAPP_ env vars that are named differently than FOUNDRY_
 pub(crate) struct DappEnvCompatProvider;
 
@@ -651,39 +729,39 @@ impl Provider for DappEnvCompatProvider {
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
         let mut dict = Dict::new();
-        if let Ok(val) = env::var("DAPP_TEST_NUMBER") {
+        if let Some(val) = non_empty_env("DAPP_TEST_NUMBER") {
             dict.insert(
                 "block_number".to_string(),
                 val.parse::<u64>().map_err(figment::Error::custom)?.into(),
             );
         }
-        if let Ok(val) = env::var("DAPP_TEST_ADDRESS") {
+        if let Some(val) = non_empty_env("DAPP_TEST_ADDRESS") {
             dict.insert("sender".to_string(), val.into());
         }
-        if let Ok(val) = env::var("DAPP_FORK_BLOCK") {
+        if let Some(val) = non_empty_env("DAPP_FORK_BLOCK") {
             dict.insert(
                 "fork_block_number".to_string(),
                 val.parse::<u64>().map_err(figment::Error::custom)?.into(),
             );
-        } else if let Ok(val) = env::var("DAPP_TEST_NUMBER") {
+        } else if let Some(val) = non_empty_env("DAPP_TEST_NUMBER") {
             dict.insert(
                 "fork_block_number".to_string(),
                 val.parse::<u64>().map_err(figment::Error::custom)?.into(),
             );
         }
-        if let Ok(val) = env::var("DAPP_TEST_TIMESTAMP") {
+        if let Some(val) = non_empty_env("DAPP_TEST_TIMESTAMP") {
             dict.insert(
                 "block_timestamp".to_string(),
                 val.parse::<u64>().map_err(figment::Error::custom)?.into(),
             );
         }
-        if let Ok(val) = env::var("DAPP_BUILD_OPTIMIZE_RUNS") {
+        if let Some(val) = non_empty_env("DAPP_BUILD_OPTIMIZE_RUNS") {
             dict.insert(
                 "optimizer_runs".to_string(),
                 val.parse::<u64>().map_err(figment::Error::custom)?.into(),
             );
         }
-        if let Ok(val) = env::var("DAPP_BUILD_OPTIMIZE") {
+        if let Some(val) = non_empty_env("DAPP_BUILD_OPTIMIZE") {
             // Activate Solidity optimizer (0 or 1)
             let val = val.parse::<u8>().map_err(figment::Error::custom)?;
             if val > 1 {
@@ -694,13 +772,13 @@ impl Provider for DappEnvCompatProvider {
             dict.insert("optimizer".to_string(), (val == 1).into());
         }
 
-        // libraries in env vars either as `[..]` or single string separated by comma
+        // An empty library list explicitly clears libraries set by a lower-priority provider.
         if let Ok(val) = env::var("DAPP_LIBRARIES").or_else(|_| env::var("FOUNDRY_LIBRARIES")) {
             dict.insert("libraries".to_string(), utils::to_array_value(&val)?);
         }
 
         let mut fuzz_dict = Dict::new();
-        if let Ok(val) = env::var("DAPP_TEST_FUZZ_RUNS") {
+        if let Some(val) = non_empty_env("DAPP_TEST_FUZZ_RUNS") {
             fuzz_dict.insert(
                 "runs".to_string(),
                 val.parse::<u32>().map_err(figment::Error::custom)?.into(),
@@ -709,7 +787,7 @@ impl Provider for DappEnvCompatProvider {
         dict.insert("fuzz".to_string(), fuzz_dict.into());
 
         let mut invariant_dict = Dict::new();
-        if let Ok(val) = env::var("DAPP_TEST_DEPTH") {
+        if let Some(val) = non_empty_env("DAPP_TEST_DEPTH") {
             invariant_dict.insert(
                 "depth".to_string(),
                 val.parse::<u32>().map_err(figment::Error::custom)?.into(),
@@ -1011,4 +1089,11 @@ impl Provider for ProjectRootErrorProvider {
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
         Err(Error::from(format!("could not determine project root: {}", self.0)))
     }
+}
+
+/// Returns an environment variable when it is set to a non-empty value.
+///
+/// Empty values are treated as unset so they do not override `foundry.toml` or fail parsing.
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|value| !value.is_empty())
 }

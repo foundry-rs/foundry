@@ -14,7 +14,7 @@ use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
 use evm2::evm::BlockStateAccumulator;
 use foundry_evm_core::evm::ForkCode;
-use foundry_fork_db::cache::MemDb as RemoteState;
+use foundry_fork_db::{backend::BlockingMode, cache::MemDb as RemoteState};
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 
@@ -33,6 +33,19 @@ impl<N: Network> RemoteDb<N> {
 }
 
 impl<N: Network> DatabaseRef for RemoteDb<N> {
+    fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let backend = self.backend.with_blocking_mode(BlockingMode::Block);
+        for &address in accounts {
+            let backend = backend.clone();
+            runtime.spawn_blocking(move || backend.prefetch_basic(address));
+        }
+        for &(address, slot) in slots {
+            let backend = backend.clone();
+            runtime.spawn_blocking(move || backend.prefetch_storage(address, slot));
+        }
+    }
+
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
         let info = self.backend.account(address)?.map(|info| self.code.account(info));
         Ok(info.filter(|info| !info.is_empty()))
@@ -162,6 +175,10 @@ impl<N: Network> ForkedDatabase<N> {
 }
 
 impl<N: Network> DatabaseRef for ForkedDatabase<N> {
+    fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
+        self.cache_db.prefetch(accounts, slots);
+    }
+
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
         self.cache_db.basic_ref(address)
     }
@@ -252,6 +269,7 @@ impl<N: Network> Db for ForkedDatabase<N> {
             #[cfg(feature = "monad")]
             monad_block_replay_profiles: Default::default(),
             historical_states,
+            fork_replayed_blocks: Default::default(),
         }))
     }
 
@@ -301,6 +319,10 @@ impl<N: Network> MaybeFullDatabase for ForkedDatabase<N> {
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         None
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.cache_db.maybe_full_account(address)
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -390,6 +412,15 @@ impl<N: Network> DatabaseRef for ForkDbStateSnapshot<N> {
 impl<N: Network> MaybeFullDatabase for ForkDbStateSnapshot<N> {
     fn maybe_as_full_db(&self) -> Option<&AddressMap<DbAccount>> {
         Some(self.full.get_or_init(|| self.local.full_db(true)))
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        // Like `CacheDB`, over the fork, which cannot provide full accounts.
+        let account = self.maybe_as_full_db()?.get(&address)?;
+        if account.account_state == AccountState::NotExisting {
+            return Some(DbAccount::default());
+        }
+        account.account_state.is_storage_cleared().then(|| account.clone())
     }
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {

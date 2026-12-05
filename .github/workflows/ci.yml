@@ -82,10 +82,8 @@ jobs:
       - name: Install Linux system dependencies
         run: sudo apt-get update && sudo apt-get install --yes libudev-dev
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          prefix-key: v1-rust-no-default-features
+      # No rust-cache: the restored target of this full workspace build keeps old dependency
+      # artifacts, grew to fill the runner disk, and saved little over sccache.
       - run: cargo build --workspace --no-default-features --locked
 
   touch-id-link:
@@ -132,7 +130,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
+      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
 
   shellcheck:
     runs-on: depot-ubuntu-latest

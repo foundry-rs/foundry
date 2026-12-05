@@ -1,16 +1,19 @@
-use super::{ScriptConfig, ScriptResult};
+use super::{ScriptConfig, ScriptResult, flattened, revert_error};
 use crate::build::ScriptPredeployLibraries;
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes, TxKind, U256, map::AddressHashMap};
 use evm2::interpreter::InstrStop;
 use eyre::Result;
-use foundry_cheatcodes::BroadcastableTransaction;
-use foundry_common::{FoundryTransactionBuilder, LIBRARY_DEPLOYER, TransactionMaybeSigned};
+use foundry_cheatcodes::{BroadcastableTransaction, Cheatcodes};
+use foundry_common::{
+    FoundryTransactionBuilder, LIBRARY_DEPLOYER, TransactionMaybeSigned, provider::RpcFailure,
+};
 use foundry_config::Config;
 use foundry_evm::{
     constants::CALLER,
     core::evm::{EvmEnvFor, FoundryEvmNetwork, TransactionRequestFor},
+    decode::RevertDecoder,
     executors::{DeployResult, EvmError, ExecutionErr, Executor, RawCallResult},
     opts::EvmOpts,
     traces::{TraceKind, Traces},
@@ -68,7 +71,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
             let DeployResult { address, raw } = self
                 .executor
                 .deploy(LIBRARY_DEPLOYER, library.bytecode.clone(), U256::ZERO, None)
-                .map_err(|err| eyre::eyre!("couldn't deploy local library: {err}"))?;
+                .map_err(|err| self.deploy_error(err, "couldn't deploy local library: ", None))?;
             eyre::ensure!(
                 library.address == address,
                 "local library deployed at an unexpected address"
@@ -85,6 +88,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
         &mut self,
         libraries: &ScriptPredeployLibraries,
         code: Bytes,
+        revert_decoder: &RevertDecoder,
         setup: bool,
         script_config: &ScriptConfig<FEN>,
         is_broadcast: bool,
@@ -127,7 +131,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
                     } = self
                         .executor
                         .deploy(self.evm_opts.sender, code.clone(), U256::ZERO, None)
-                        .map_err(|err| eyre::eyre!("couldn't deploy library: {err}"))?
+                        .map_err(|err| self.deploy_error(err, "couldn't deploy library: ", None))?
                         .raw;
 
                     self.extend_debug_bytecodes(&mut debug_bytecodes, deploy_debug_bytecodes);
@@ -173,7 +177,10 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
                             calldata.clone().into(),
                             U256::ZERO,
                         )
-                        .map_err(|err| eyre::eyre!("couldn't deploy library: {err}"))?;
+                        .map_err(|err| {
+                            let message = format!("couldn't deploy library: {err}");
+                            err.wrap_err(message)
+                        })?;
 
                     self.extend_debug_bytecodes(&mut debug_bytecodes, deploy_debug_bytecodes);
 
@@ -205,12 +212,6 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
             }
         };
 
-        let address = CALLER.create(self.executor.get_nonce(CALLER)?);
-
-        // Set the contracts initial balance before deployment, so it is available during the
-        // construction
-        self.executor.set_balance(address, self.evm_opts.initial_balance)?;
-
         // HACK: if the current sender is the default script sender (which is a default value), we
         // set its nonce to a very large value before deploying the script contract. This
         // ensures that the nonce increase during this CREATE does not affect deployment
@@ -222,6 +223,12 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
             self.executor.set_nonce(self.evm_opts.sender, u64::MAX / 2)?;
         }
 
+        let address = CALLER.create(self.executor.get_nonce(CALLER)?);
+
+        // Set the contracts initial balance before deployment, so it is available during the
+        // construction
+        self.executor.set_balance(address, self.evm_opts.initial_balance)?;
+
         // Deploy an instance of the contract
         let DeployResult {
             address,
@@ -232,10 +239,9 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
                     debug_bytecodes: constructor_debug_bytecodes,
                     ..
                 },
-        } = self
-            .executor
-            .deploy(CALLER, code, U256::ZERO, None)
-            .map_err(|err| eyre::eyre!("Failed to deploy script:\n{}", err))?;
+        } = self.executor.deploy(CALLER, code, U256::ZERO, None).map_err(|err| {
+            self.deploy_error(err, "Failed to deploy script:\n", Some(revert_decoder))
+        })?;
 
         if self.evm_opts.sender == CALLER {
             self.executor.set_nonce(self.evm_opts.sender, prev_sender_nonce)?;
@@ -250,12 +256,15 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
         self.extend_debug_bytecodes(&mut debug_bytecodes, constructor_debug_bytecodes);
 
         // Optionally call the `setUp` function
+        let mut rpc_failure = None;
         let (success, returned, exit_reason, gas_used, labeled_addresses, transactions) = if setup {
             let result = match self.executor.setup(Some(self.evm_opts.sender), address, None) {
                 Ok(result) => result,
                 Err(EvmError::Execution(err)) => err.raw,
                 Err(err) => return Err(err.into()),
             };
+            // `setUp` commits, which moves the cheatcode state into the executor.
+            rpc_failure = rpc_failure_of(&result, self.executor.inspector().cheatcodes.as_deref());
             let RawCallResult {
                 reverted,
                 result,
@@ -293,6 +302,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
                 logs,
                 traces,
                 address: None,
+                rpc_failure,
                 ..Default::default()
             },
         ))
@@ -392,23 +402,33 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
         &self,
         res: Result<DeployResult<FEN>, EvmError<FEN>>,
     ) -> Result<ScriptResult<FEN::Network>> {
-        let (address, RawCallResult { gas_used, logs, traces, debug_bytecodes, exit_reason, .. }) =
-            match res {
-                Ok(DeployResult { address, raw }) => (address, raw),
-                Err(EvmError::Execution(err)) => {
-                    let ExecutionErr { raw, reason } = *err;
-                    sh_err!("Failed with `{reason}`:\n")?;
-                    (Address::ZERO, raw)
-                }
-                Err(e) => {
-                    eyre::bail!("Failed deploying contract: {e:?}");
-                }
-            };
+        let (
+            address,
+            RawCallResult {
+                gas_used,
+                gas_refunded,
+                logs,
+                traces,
+                debug_bytecodes,
+                exit_reason,
+                ..
+            },
+        ) = match res {
+            Ok(DeployResult { address, raw }) => (address, raw),
+            Err(EvmError::Execution(err)) => {
+                let ExecutionErr { raw, reason } = *err;
+                sh_err!("Failed with `{reason}`:\n")?;
+                (Address::ZERO, raw)
+            }
+            // Keep how an RPC request failed for `--json`.
+            Err(e) => return Err(flattened(format!("Failed deploying contract: {e:?}"), &e)),
+        };
 
         Ok(ScriptResult {
             returned: Bytes::new(),
             success: !address.is_zero(),
-            gas_used,
+            // A deployment needs the gas it spends before refunds.
+            gas_used: gas_used + gas_refunded,
             logs,
             debug_bytecodes: self.maybe_debug_bytecodes(debug_bytecodes),
             // Manually adjust gas for the trace to add back the stipend/real used gas
@@ -475,6 +495,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
         res: RawCallResult<FEN>,
         gas_used: u64,
     ) -> ScriptResult<FEN::Network> {
+        let rpc_failure = rpc_failure_of(&res, res.cheatcodes.as_deref());
         let RawCallResult {
             result,
             reverted,
@@ -487,7 +508,8 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
             cheatcodes,
             ..
         } = res;
-        let breakpoints = cheatcodes.map(|cheats| cheats.breakpoints).unwrap_or_default();
+        let (breakpoints, chain_labels) =
+            cheatcodes.map(|cheats| (cheats.breakpoints, cheats.chain_labels)).unwrap_or_default();
 
         ScriptResult {
             returned: result,
@@ -507,12 +529,18 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
             exit_reason,
             address: None,
             breakpoints,
+            chain_labels,
+            rpc_failure,
         }
     }
 
     /// The executor will return the _exact_ gas value this transaction consumed, setting this value
     /// as gas limit will result in `OutOfGas` so to come up with a better estimate we search over a
     /// possible range we pick a higher gas limit 3x of a succeeded call should be safe.
+    ///
+    /// The search starts from the gas spent before refunds, which a transaction needs before its
+    /// refund is credited, and which Tempo's uncapped storage credit refunds (TIP-1060) can make
+    /// many times the gas it uses.
     ///
     /// This might result in executing the same script multiple times. Depending on the user's goal,
     /// it might be problematic when using `ffi`.
@@ -524,7 +552,7 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
         calldata: &Bytes,
         value: U256,
     ) -> Result<u64> {
-        let mut gas_used = res.gas_used;
+        let mut gas_used = res.gas_used + res.gas_refunded;
         if res.exit_reason.is_some_and(InstrStop::is_success) {
             // Store the current gas limit and reset it later.
             let init_gas_limit = self.executor.tx().gas_limit();
@@ -585,6 +613,36 @@ impl<FEN: FoundryEvmNetwork> ScriptRunner<FEN> {
         tx.set_chain_id(env.chain_id());
         tx.set_gas_limit(transaction.gas().expect("fixed gas limit missing") as u64);
         (env, tx)
+    }
+
+    /// Returns the error of a failed deployment: a revert keeps its revert data, other errors
+    /// their cause. `decoder` decodes the revert reason reported to `--json`.
+    fn deploy_error(
+        &self,
+        err: EvmError<FEN>,
+        context: &str,
+        decoder: Option<&RevertDecoder>,
+    ) -> eyre::Report {
+        let message = format!("{context}{err}");
+        match err {
+            EvmError::Execution(err) => {
+                // Deployments commit, which moves the cheatcode state into the executor.
+                let cheatcodes = self.executor.inspector().cheatcodes.as_deref();
+                let rpc_failure = rpc_failure_of(&err.raw, cheatcodes);
+                let reason = decoder.map_or_else(
+                    || err.reason.clone(),
+                    |decoder| decoder.decode(&err.raw.result, err.raw.exit_reason),
+                );
+                revert_error(
+                    message,
+                    &err.raw.result,
+                    &reason,
+                    err.raw.exit_reason,
+                    rpc_failure.as_ref(),
+                )
+            }
+            err => eyre::Report::new(err).wrap_err(message),
+        }
     }
 }
 
@@ -653,6 +711,20 @@ impl GasSearch {
 /// Returns whether the gas search treats `exit_reason` as needing more gas.
 pub(crate) const fn needs_more_gas(exit_reason: Option<InstrStop>) -> bool {
     matches!(exit_reason, Some(InstrStop::Revert | InstrStop::OutOfGas | InstrStop::OutOfFunds))
+}
+
+/// Returns how an RPC request failed when a cheatcode error that failure caused is the revert
+/// data of `call`.
+fn rpc_failure_of<FEN: FoundryEvmNetwork>(
+    call: &RawCallResult<FEN>,
+    cheatcodes: Option<&Cheatcodes<FEN>>,
+) -> Option<RpcFailure> {
+    if !call.reverted {
+        return None;
+    }
+    // A script may catch a failure and rethrow it after later ones.
+    let failures = &cheatcodes?.rpc_failures;
+    failures.iter().rev().find(|(data, _)| *data == call.result).map(|(_, rpc)| rpc.clone())
 }
 
 #[cfg(test)]

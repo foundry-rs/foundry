@@ -142,6 +142,12 @@ pub struct NodeArgs {
     #[arg(long, requires = "block_time")]
     pub mixed_mining: bool,
 
+    /// Allow blocks without an explicit timestamp to share their parent's timestamp when the wall
+    /// clock has not advanced past it, as on sub-second chains. By default each block advances at
+    /// least one second.
+    #[arg(long)]
+    pub allow_equal_timestamps: bool,
+
     /// The hosts the server will listen on.
     #[arg(
         long,
@@ -194,7 +200,8 @@ pub struct NodeArgs {
     /// This will save the in-memory states of the chain at particular block hashes.
     ///
     /// These historical states will be loaded into the memory when `--load-state` / `--state`, and
-    /// aids in RPC calls beyond the block at which state was dumped.
+    /// aids in RPC calls beyond the block at which state was dumped. Without them, debug and trace
+    /// calls cannot replay transactions mined before the dump.
     #[arg(long, conflicts_with = "init", default_value = "false")]
     pub preserve_historical_states: bool,
 
@@ -221,6 +228,8 @@ pub struct NodeArgs {
     /// If a number argument is specified, at most this number of states is kept in memory.
     ///
     /// If enabled, no state will be persisted on disk, so `max_persisted_states` will be 0.
+    /// Calls that replay transactions, including the default `debug_traceTransaction`, fail for
+    /// blocks whose state was dropped.
     #[arg(long)]
     pub prune_history: Option<Option<usize>>,
 
@@ -327,6 +336,7 @@ impl NodeArgs {
             ))
             .with_no_mining(self.no_mining)
             .with_mixed_mining(self.mixed_mining, self.block_time)
+            .with_allow_equal_timestamps(self.allow_equal_timestamps)
             .with_account_generator(self.account_generator())?
             .with_genesis_balance(genesis_balance)
             .with_genesis_timestamp(self.timestamp)
@@ -361,7 +371,6 @@ impl NodeArgs {
             .set_config_out(self.config_out)
             .with_transaction_order(self.order)
             .with_genesis(self.init)
-            .with_steps_tracing(self.evm.steps_tracing)
             .with_print_logs(!self.evm.disable_console_log)
             .with_print_traces(self.evm.print_traces)
             .with_auto_impersonate(self.evm.auto_impersonate)
@@ -694,7 +703,7 @@ pub struct AnvilEvmArgs {
     /// Enable the transaction gas limit check as imposed by EIP-7825 (Osaka hardfork).
     ///
     /// From Amsterdam, the cap always applies to regular gas only, and gas above it becomes the
-    /// EIP-8037 state gas reservoir.
+    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap.
     #[arg(long, visible_alias = "tx-gas-limit", help_heading = "Environment config")]
     pub enable_tx_gas_limit: bool,
 
@@ -733,12 +742,10 @@ pub struct AnvilEvmArgs {
     #[arg(long, alias = "chain", help_heading = "Environment config")]
     pub chain_id: Option<Chain>,
 
-    /// Enable steps tracing used for debug calls returning geth-style traces
+    /// Enable steps tracing used for debug calls returning geth-style traces.
     ///
-    /// Steps are recorded by replaying the transaction from its parent block's state, so they
-    /// are unavailable once that state is pruned or when loading a state dump created without
-    /// `--preserve-historical-states`.
-    #[arg(long, visible_alias = "tracing")]
+    /// This noop flag is kept for backwards compatibility, as struct logs no longer depend on it.
+    #[arg(long, alias = "tracing", hide = true)]
     pub steps_tracing: bool,
 
     /// Disable printing of `console.log` invocations to stdout.

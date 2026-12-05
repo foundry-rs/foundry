@@ -2225,6 +2225,29 @@ contract CheckIntervalTest is Test {
         require(handler.counter() == 0 || handler.counter() == 10, "not multiple of depth");
     }
 }
+
+// The first call breaks the invariant and every later call reverts.
+contract BrickingHandler {
+    bool public broken;
+
+    function step() public {
+        require(!broken, "bricked");
+        broken = true;
+    }
+}
+
+contract CheckIntervalRevertTest is Test {
+    BrickingHandler handler;
+
+    function setUp() public {
+        handler = new BrickingHandler();
+        targetContract(address(handler));
+    }
+
+    function invariant_not_broken() public view {
+        require(!handler.broken(), "broken");
+    }
+}
    "#,
     );
 
@@ -2233,6 +2256,18 @@ contract CheckIntervalTest is Test {
 [PASS] invariant_counter_multiple_of_depth() (runs: 1, calls: 10, reverts: 0)
 ...
 "#]]);
+
+    // The last call reverts, and its check still runs.
+    cmd.forge_fuse().args(["test", "--mt", "invariant_not_broken"]).assert_failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: broken]
+[..][Sequence] (original: 1, shrunk: 1)
+[..]calldata=step() args=[]
+ invariant_not_broken() (runs: 1, calls: 10, reverts: 9)
+...
+"#]],
+    );
 }
 
 // Tests that check_interval=1 (default) asserts after every call.
@@ -2270,6 +2305,32 @@ contract CheckIntervalTest is Test {
         require(handler.counter() <= 5, "counter > 5");
     }
 }
+
+// Every call reverts, so only its time delay stays.
+contract RevertingHandler {
+    uint256 public writes;
+
+    function step() public {
+        writes++;
+        revert("always reverts");
+    }
+}
+
+contract CheckIntervalDelayTest is Test {
+    RevertingHandler handler;
+    uint256 start;
+
+    function setUp() public {
+        handler = new RevertingHandler();
+        targetContract(address(handler));
+        start = block.timestamp;
+    }
+
+    /// forge-config: default.invariant.max_time_delay = 1000
+    function invariant_time_does_not_move() public view {
+        require(block.timestamp == start, "time moved");
+    }
+}
    "#,
     );
 
@@ -2281,6 +2342,17 @@ contract CheckIntervalTest is Test {
 ...
 "#
     ]]);
+
+    // A reverted call keeps its time delay, so its check still runs.
+    assert_invariant(cmd.forge_fuse().args(["test", "--mt", "invariant_time"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: time moved]
+	[SEQUENCE]
+ invariant_time_does_not_move() ([RUNS])
+...
+"#]]);
 }
 
 // Tests that check_interval=N checks every N calls AND always on the last call.
@@ -2318,6 +2390,29 @@ contract CheckIntervalTest is Test {
         require(handler.counter() % 5 == 0, "not multiple of 5");
     }
 }
+
+// The first call breaks the invariant and every later call reverts.
+contract BrickingHandler {
+    bool public broken;
+
+    function step() public {
+        require(!broken, "bricked");
+        broken = true;
+    }
+}
+
+contract CheckIntervalRevertTest is Test {
+    BrickingHandler handler;
+
+    function setUp() public {
+        handler = new BrickingHandler();
+        targetContract(address(handler));
+    }
+
+    function invariant_not_broken() public view {
+        require(!handler.broken(), "broken");
+    }
+}
    "#,
     );
 
@@ -2326,6 +2421,18 @@ contract CheckIntervalTest is Test {
 [PASS] invariant_counter_multiple_of_five() (runs: 1, calls: 20, reverts: 0)
 ...
 "#]]);
+
+    // Call 5 reverts, and its check still runs.
+    cmd.forge_fuse().args(["test", "--mt", "invariant_not_broken"]).assert_failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: broken]
+[..][Sequence] (original: 1, shrunk: 1)
+[..]calldata=step() args=[]
+ invariant_not_broken() (runs: 1, calls: 5, reverts: 4)
+...
+"#]],
+    );
 }
 
 // Tests check_interval via inline config annotation.
@@ -4063,6 +4170,179 @@ contract CallGasReplayTest {
 ...
 [FAIL: corpus replay failed:
 corpus entry [..] failed during replay: invariant `invariant_never_low_gas` broken] invariant_never_low_gas() ([GAS])
+...
+"#]]);
+}
+
+// With `max_gas_price`, each handler call reads its own fuzzed `tx.gasprice`, the failure shows and
+// replays it, and invariant checks keep reading the configured price.
+#[forgetest_init]
+fn invariant_max_gas_price(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+
+    function poke() external {
+        seen = tx.gasprice;
+    }
+}
+
+contract GasPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 0, "fuzzed gas price leaked");
+    }
+
+    function invariant_handler_price_is_low() public view {
+        require(probe.seen() <= 100 gwei, "high gas price");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "invariant_handler_price_is_low"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: high gas price]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x[..] gasprice=[..] calldata=poke() args=[]
+...
+"#]]);
+
+    // Without fuzzed prices a new campaign cannot break the invariant, so only the persisted
+    // failure, replayed at its recorded price, still does.
+    prj.update_config(|config| config.invariant.max_gas_price = None);
+    cmd.assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: high gas price]
+...
+"#]]);
+    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
+    cmd.assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_handler_price_is_low() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+}
+
+// Fuzzed gas prices stay within `max_gas_price` even when the configured `gas_price` is higher, a
+// `vm.txGasPrice` override wins over them, and the Solidity repro restores the price it replaced.
+#[forgetest_init]
+fn invariant_max_gas_price_with_configured_and_overridden_prices(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000);
+        config.gas_price = Some(10_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+    bool public called;
+
+    function poke() external {
+        seen = tx.gasprice;
+        called = true;
+    }
+}
+
+contract ConfiguredPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 10 gwei, "fuzzed gas price leaked");
+        require(probe.seen() <= 1 gwei, "gas price above max");
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+
+contract OverriddenPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        vm.txGasPrice(7);
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mc", "OverriddenPriceTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=poke() args=[]
+...
+"#]]);
+
+    prj.update_config(|config| config.invariant.show_solidity = true);
+    cmd.forge_fuse()
+        .args(["test", "--mc", "ConfiguredPriceTest", "--mt", "invariant_never_called"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		{
+			uint256 gasPrice = tx.gasprice;
+			vm.txGasPrice([..]);
+			vm.prank([..]);
+			PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
+			if (tx.gasprice == [..]) vm.txGasPrice(gasPrice);
+		}
 ...
 "#]]);
 }

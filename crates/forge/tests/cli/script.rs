@@ -3919,12 +3919,86 @@ contract SimpleScript is Script {
     ])
     .assert_success()
     .stdout_eq(str![[r#"
-{"logs":[],"returns":{"success":{"internal_type":"bool","value":"true"}},"success":true,"raw_logs":[],"traces":[["Deployment",{"arena":[{"parent":null,"children":[],"idx":0,"trace":{"depth":0,"success":true,"caller":"0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38","address":"0x5b73c5498c1e3b4dba84de0f1833c4a029d90519","maybe_precompile":false,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CREATE","value":"0x0","data":"[..]","output":"[..]","bytecode":null,"gas_used":"{...}","gas_limit":"{...}","gas_refund_counter":0,"status":"Return","steps":[],"step_deltas":[],"decoded":{"label":"SimpleScript","return_data":null,"call_data":null}},"logs":[],"ordering":[]}]}],["Execution",{"arena":[{"parent":null,"children":[1,2],"idx":0,"trace":{"depth":0,"success":true,"caller":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","address":"0x5b73c5498c1e3b4dba84de0f1833c4a029d90519","maybe_precompile":null,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CALL","value":"0x0","data":"0xc0406226","output":"0x0000000000000000000000000000000000000000000000000000000000000001","bytecode":null,"gas_used":"{...}","gas_limit":1073720760,"gas_refund_counter":0,"status":"Return","steps":[],"step_deltas":[],"decoded":{"label":"SimpleScript","return_data":"true","call_data":{"signature":"run()","args":[]}}},"logs":[],"ordering":[{"Call":0},{"Call":1}]},{"parent":0,"children":[],"idx":1,"trace":{"depth":1,"success":true,"caller":"0x5b73c5498c1e3b4dba84de0f1833c4a029d90519","address":"0x7109709ecfa91a80626ff3989d68f67f5b1dd12d","maybe_precompile":null,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CALL","value":"0x0","data":"0x7fb5297f","output":"0x","bytecode":null,"gas_used":"{...}","gas_limit":1056940999,"gas_refund_counter":0,"status":"Return","steps":[],"step_deltas":[],"decoded":{"label":"VM","return_data":null,"call_data":{"signature":"startBroadcast()","args":[]}}},"logs":[],"ordering":[]},{"parent":0,"children":[],"idx":2,"trace":{"depth":1,"success":true,"caller":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","address":"0x0000000000000000000000000000000000000000","maybe_precompile":null,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CALL","value":"0x0","data":"0x","output":"0x","bytecode":null,"gas_used":"{...}","gas_limit":1056940650,"gas_refund_counter":0,"status":"Stop","steps":[],"step_deltas":[],"decoded":{"label":null,"return_data":null,"call_data":null}},"logs":[],"ordering":[]}]}]],"gas_used":"{...}","labeled_addresses":{},"returned":"0x0000000000000000000000000000000000000000000000000000000000000001","address":null}
+{"logs":[],"returns":{"success":{"internal_type":"bool","value":"true"}},"success":true,"raw_logs":[],"traces":[["Deployment",{"arena":[{"parent":null,"children":[],"idx":0,"trace":{"depth":0,"success":true,"caller":"0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38","address":"0x5b73c5498c1e3b4dba84de0f1833c4a029d90519","maybe_precompile":false,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CREATE","value":"0x0","data":"[..]","output":"[..]","bytecode":null,"gas_used":"{...}","gas_limit":"{...}","gas_refund_counter":0,"status":"Return","steps":[],"step_deltas":[],"decoded":{"label":"SimpleScript","return_data":null,"call_data":null}},"logs":[],"ordering":[]}]}],["Execution",{"arena":[{"parent":null,"children":[1,2],"idx":0,"trace":{"depth":0,"success":true,"caller":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","address":"0x5b73c5498c1e3b4dba84de0f1833c4a029d90519","maybe_precompile":null,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CALL","value":"0x0","data":"0xc0406226","output":"0x0000000000000000000000000000000000000000000000000000000000000001","bytecode":null,"gas_used":"{...}","gas_limit":1073720760,"gas_refund_counter":0,"status":"Return","steps":[],"step_deltas":[],"decoded":{"label":"SimpleScript","return_data":"true","call_data":{"signature":"run()","args":[]}}},"logs":[],"ordering":[{"Call":0},{"Call":1}]},{"parent":0,"children":[],"idx":1,"trace":{"depth":1,"success":true,"caller":"0x5b73c5498c1e3b4dba84de0f1833c4a029d90519","address":"0x7109709ecfa91a80626ff3989d68f67f5b1dd12d","maybe_precompile":null,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CALL","value":"0x0","data":"0x7fb5297f","output":"0x","bytecode":null,"gas_used":"{...}","gas_limit":1056940999,"gas_refund_counter":0,"status":"Return","steps":[],"step_deltas":[],"decoded":{"label":"VM","return_data":null,"call_data":{"signature":"startBroadcast()","args":[]}}},"logs":[],"ordering":[]},{"parent":0,"children":[],"idx":2,"trace":{"depth":1,"success":true,"caller":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","address":"0x0000000000000000000000000000000000000000","maybe_precompile":null,"selfdestruct_address":null,"selfdestruct_refund_target":null,"selfdestruct_transferred_value":null,"kind":"CALL","value":"0x0","data":"0x","output":"0x","bytecode":null,"gas_used":"{...}","gas_limit":1056940650,"gas_refund_counter":0,"status":"Stop","steps":[],"step_deltas":[],"decoded":{"label":null,"return_data":null,"call_data":null}},"logs":[],"ordering":[]}]}]],"gas_used":"{...}","labeled_addresses":{},"returned":"0x0000000000000000000000000000000000000000000000000000000000000001","address":null,"broadcastable_transactions":[{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":"0x0000000000000000000000000000000000000000","value":"0x0","input":"0x","nonce":"0x0","chainId":"0x7a69"}]}
 {"chain":31337,"estimated_gas_price":"{...}","estimated_total_gas_used":"{...}","estimated_amount_required":"{...}","token_symbol":"ETH","estimated_max_fee_per_gas":"{...}","estimated_base_fee_per_gas":"{...}","estimated_max_priority_fee_per_gas":"{...}"}
 {"chain":"anvil-hardhat","status":"success","tx_hash":"0x4f78afe915fceb282c7625a68eb350bc0bf78acb59ad893e5c62b710a37f3156","contract_address":null,"block_number":1,"gas_used":"{...}","gas_price":"{...}"}
 {"status":"success","transactions":"[..]/broadcast/Foo.sol/31337/run-latest.json","sensitive":"[..]/cache/Foo.sol/31337/run-latest.json"}
 
 "#]].is_jsonlines());
+}
+
+// `--json` reports the recorded transactions, including when no RPC is given.
+#[forgetest]
+async fn script_json_broadcastable_transactions_fork(prj: _, cmd: _) {
+    prj.add_script(
+        "Foo",
+        r#"
+interface Vm {
+    function startBroadcast() external;
+}
+
+contract Dummy {}
+
+contract SimpleScript {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function run() external {
+        vm.startBroadcast();
+        new Dummy();
+        (bool success, ) = address(0).call("");
+        success;
+    }
+
+    function none() external {}
+}
+   "#,
+    );
+    let sender = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+
+    cmd.args(["script", "SimpleScript", "--sig", "none()", "--sender", sender, "--json"])
+        .assert_success()
+        .stdout_eq(
+            str![[r#"
+{"logs":[],"returns":{},"success":true,"raw_logs":[],"traces":"{...}","gas_used":"{...}","labeled_addresses":{},"returned":"0x","address":null,"broadcastable_transactions":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    // Without an RPC, the sender's nonce starts at 1 and the CREATE has no chain ID.
+    cmd.forge_fuse()
+        .args(["script", "SimpleScript", "--sender", sender, "--json"])
+        .assert_success()
+        .stdout_eq(
+            str![[r#"
+{"logs":[],"returns":{},"success":true,"raw_logs":[],"traces":"{...}","gas_used":"{...}","labeled_addresses":{},"returned":"0x","address":null,"broadcastable_transactions":[{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":null,"value":"0x0","input":"{...}","nonce":"0x1"},{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":"0x0000000000000000000000000000000000000000","value":"0x0","input":"0x","nonce":"0x2","chainId":"0x7a69"}]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    // With an RPC, every unsigned transaction gets the RPC's chain ID, as in the broadcast file.
+    let (_api, handle) = spawn(NodeConfig::test().with_chain_id(Some(1234u64))).await;
+    cmd.forge_fuse()
+        .args([
+            "script",
+            "SimpleScript",
+            "--fork-url",
+            &handle.http_endpoint(),
+            "--sender",
+            sender,
+            "--json",
+        ])
+        .assert_success()
+        .stdout_eq(
+            str![[r#"
+{"logs":[],"returns":{},"success":true,"raw_logs":[],"traces":"{...}","gas_used":"{...}","labeled_addresses":{},"returned":"0x","address":null,"broadcastable_transactions":[{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":null,"value":"0x0","input":"{...}","nonce":"0x0","chainId":"0x4d2"},{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","to":"0x0000000000000000000000000000000000000000","value":"0x0","input":"0x","nonce":"0x1","chainId":"0x4d2"}]}
+{"chain":1234,"estimated_gas_price":"{...}","estimated_total_gas_used":"{...}","estimated_amount_required":"{...}","token_symbol":"ETH","estimated_max_fee_per_gas":"{...}","estimated_base_fee_per_gas":"{...}","estimated_max_priority_fee_per_gas":"{...}"}
+{"status":"success","transactions":"[..]/broadcast/Foo.sol/1234/dry-run/run-latest.json","sensitive":"[..]/cache/Foo.sol/1234/dry-run/run-latest.json"}
+
+"#]]
+            .is_jsonlines(),
+        );
 }
 
 #[forgetest]
@@ -8244,7 +8318,139 @@ Deployed contracts (chain 31337):
     );
 }
 
-// Bundle estimation must preserve script-specified gas and still estimate ordinary transactions.
+// A transaction that changes the sender's stored fee token lands before the fee tokens of later
+// transactions are resolved.
+#[forgetest_init]
+async fn tempo_script_resolves_fee_token_after_set_user_token(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "TempoSetUserToken.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+interface IFeeManager {
+    function setUserToken(address token) external;
+}
+
+contract TempoSetUserTokenTarget {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract TempoSetUserToken is Script {
+    function run() external {
+        vm.startBroadcast();
+        TempoSetUserTokenTarget target = new TempoSetUserTokenTarget();
+        IFeeManager(0xfeEC000000000000000000000000000000000000).setUserToken(
+            0x20C0000000000000000000000000000000000000
+        );
+        target.set(7);
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    cmd.arg("script").arg(&script).args([
+        "--tc",
+        "TempoSetUserToken",
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let fee_tokens = sequence["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|receipt| receipt["feeToken"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fee_tokens,
+        [
+            "0x20c0000000000000000000000000000000000001",
+            "0x20c0000000000000000000000000000000000000",
+            "0x20c0000000000000000000000000000000000000",
+        ]
+    );
+}
+
+// The same holds for a presigned Tempo AA transaction that sets the fee token in a later call.
+#[forgetest_init]
+async fn tempo_script_resolves_fee_token_after_presigned_set_user_token(prj: _, cmd: _) {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let path_usd = address!("0x20c0000000000000000000000000000000000000");
+    let mut set_user_token = keccak256("setUserToken(address)")[..4].to_vec();
+    set_user_token.extend(DynSolValue::Address(path_usd).abi_encode());
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonce": "0x0",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                "maxPriorityFeePerGas": "0x3b9aca00",
+                "calls": [
+                    {"to": "0x000000000000000000000000000000000000beef", "value": "0x0", "input": "0x"},
+                    {
+                        "to": "0xfeEC000000000000000000000000000000000000",
+                        "value": "0x0",
+                        "input": Bytes::from(set_user_token),
+                    },
+                ],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "TempoPresignedSetUserToken.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+contract TempoPresignedSetUserToken is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        vm.broadcastRawTransaction(hex"{}");
+        (bool success,) = address(0xbeef).call("");
+        require(success);
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--network",
+        "tempo",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--non-interactive",
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let receipts = sequence["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[1]["feeToken"], "0x20c0000000000000000000000000000000000000");
+}
+
+// Tempo scripts keep script-specified gas and give ordinary transactions their simulated gas,
+// unless their intrinsic gas is not simulated, as for an expiring nonce.
 #[forgetest_init]
 async fn tempo_script_preserves_fixed_gas_limit(prj: _, cmd: _) {
     let script = prj.add_script(
@@ -8265,15 +8471,11 @@ contract TempoFixedGas is Script {
 "#,
     );
     let (api, handle) = spawn(NodeConfig::test_tempo()).await;
-    // Both calls must be estimable before any transaction has been broadcast.
     api.anvil_set_code(address!("000000000000000000000000000000000000beef"), hex!("00").into())
         .await
         .unwrap();
-    let rpc = spawn_rpc_proxy_mapping_method(handle.http_endpoint(), "eth_estimateGas", |_, _| {
-        Value::from("0x186a0")
-    })
-    .await;
-    let (rpc, estimates) = spawn_rpc_proxy_recording_method(rpc, "eth_estimateGas").await;
+    let (rpc, estimates) =
+        spawn_rpc_proxy_recording_method(handle.http_endpoint(), "eth_estimateGas").await;
     let gas_limits = |dry_run| {
         let path = foundry_common::fs::json_files(&prj.root().join("broadcast"))
             .find(|path| {
@@ -8300,13 +8502,106 @@ contract TempoFixedGas is Script {
         "130",
     ]);
     cmd.assert_success();
-    assert_eq!(gas_limits(true), [(true, 500000), (false, 130000)]);
-    assert_eq!(estimates.lock().unwrap().len(), 1);
+    assert_eq!(gas_limits(true), [(true, 500000), (false, 29005)]);
 
     cmd.arg("--broadcast").assert_success();
-    assert_eq!(gas_limits(false), [(true, 500000), (false, 130000)]);
-    // The second run estimates the ordinary call during bundling and again before sending.
-    assert_eq!(estimates.lock().unwrap().len(), 3);
+    assert_eq!(gas_limits(false), [(true, 500000), (false, 29005)]);
+    assert!(estimates.lock().unwrap().is_empty());
+
+    cmd.args(["--tempo.expires", "30"]).assert_success();
+    assert_eq!(estimates.lock().unwrap().len(), 1);
+}
+
+// Simulated gas covers what a call spends before Tempo's uncapped storage credit refunds (TIP-1060)
+// are credited, such as clearing one slot and creating another.
+#[forgetest_init]
+async fn tempo_script_gas_covers_storage_credit_refunds(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "TempoRefund.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract Slots {
+    uint256 a = 1;
+    uint256 b;
+
+    function swap() external {
+        a = 0;
+        b = 1;
+    }
+}
+
+contract TempoRefund is Script {
+    function run() external {
+        vm.startBroadcast();
+        new Slots().swap();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let (rpc, estimates) =
+        spawn_rpc_proxy_recording_method(handle.http_endpoint(), "eth_estimateGas").await;
+    cmd.arg("script").arg(&script).args([
+        "--tc",
+        "TempoRefund",
+        "--rpc-url",
+        &rpc,
+        "--network",
+        "tempo",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let receipts = sequence["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|receipt| receipt["status"] == "0x1"), "{receipts:?}");
+    assert!(estimates.lock().unwrap().is_empty());
+}
+
+// Simulation at a pinned hardfork older than the chain's prices transactions below it, so Tempo
+// transactions are estimated over RPC instead.
+#[forgetest_init]
+async fn tempo_script_estimates_over_rpc_below_chain_hardfork(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.hardfork = Some("tempo:T0".parse::<foundry_config::FoundryHardfork>().unwrap());
+    });
+    let script = prj.add_script(
+        "TempoPinned.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract C {
+    uint256 x = 1;
+}
+
+contract TempoPinned is Script {
+    function run() external {
+        vm.startBroadcast();
+        new C();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let (rpc, estimates) =
+        spawn_rpc_proxy_recording_method(handle.http_endpoint(), "eth_estimateGas").await;
+    cmd.arg("script").arg(&script).args([
+        "--rpc-url",
+        &rpc,
+        "--network",
+        "tempo",
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    assert_eq!(estimates.lock().unwrap().len(), 1);
 }
 
 #[forgetest_init]
@@ -8457,6 +8752,8 @@ contract TempoResume is Script {
         "tempo",
         "--tempo.fee-token",
         fee_token,
+        // Wait for the first receipt before the second transaction is rejected.
+        "--slow",
     ]);
     let stderr = String::from_utf8_lossy(&cmd.assert_failure().get_output().stderr).into_owned();
     assert!(stderr.contains("method is not allowed"), "{stderr}");
@@ -8502,6 +8799,102 @@ contract TempoResume is Script {
     let target = transactions[0]["contractAddress"].as_str().unwrap().parse::<Address>().unwrap();
     assert!(!provider.get_code_at(target).await.unwrap().is_empty());
     assert_eq!(provider.get_storage_at(target, U256::ZERO).await.unwrap(), U256::from(7));
+}
+
+// A Tempo node's rejection of a batched transaction stops the batch: the sender's later
+// transactions are neither signed nor sent, so none waits behind the nonce gap, and `--resume`
+// retries the rejected one and sends them.
+#[forgetest_init]
+async fn tempo_script_stops_batch_at_rejected_transaction(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "TempoRejected.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract TempoRejectedTarget {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract TempoRejected is Script {
+    function run() external {
+        vm.startBroadcast();
+        TempoRejectedTarget target = new TempoRejectedTarget();
+        for (uint256 i = 1; i <= 4; i++) {
+            target.set(i);
+        }
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let (rejecting_rpc, rejecting) = rpc::spawn_rpc_proxy_method_error_after_when_enabled(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        2,
+        -32003,
+        "fee token rejected",
+    )
+    .await;
+    let (rpc, submissions) =
+        spawn_rpc_proxy_recording_method(rejecting_rpc, "eth_sendRawTransaction").await;
+    let sender = handle.dev_accounts().next().unwrap();
+    let args = [
+        "--tc",
+        "TempoRejected",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--network",
+        "tempo",
+    ];
+
+    cmd.arg("script").arg(&script).args(args).assert_failure().stderr_eq(str![[r#"
+Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
+Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
+Warning: Transactions 3, 4 on chain 31337 were not sent after transaction 2 failed. Add `--resume` to your command to retry transaction 2 and send them.
+Error: Failed to send transaction after 4 attempts Err(server returned an error response: error code -32003: fee token rejected)
+
+"#]]);
+    // The rejected transaction is resent, but nothing after it is submitted.
+    let mut payloads =
+        submissions.lock().unwrap().iter().map(|params| params[0].clone()).collect::<Vec<_>>();
+    payloads.dedup();
+    assert_eq!(payloads.len(), 3);
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let transactions = sequence["transactions"].as_array().unwrap();
+    assert_eq!(transactions.len(), 5);
+    assert!(transactions[..2].iter().all(|tx| tx["hash"].is_string()));
+    assert!(transactions[2..].iter().all(|tx| tx["hash"].is_null()));
+    let recovery_path = foundry_common::fs::json_files(&prj.root().join("cache"))
+        .find(|path| path.to_string_lossy().ends_with(".recovery.json"))
+        .unwrap();
+    let recovery: Value = foundry_common::fs::read_json_file(&recovery_path).unwrap();
+    assert_eq!(recovery["deployments"][0]["attempts"].as_array().unwrap().len(), 3);
+    let provider = handle.http_provider();
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 2);
+
+    rejecting.store(false, Ordering::SeqCst);
+    cmd.forge_fuse().arg("script").arg(&script).args(args).arg("--resume").assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let receipts = sequence["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 5);
+    assert!(receipts.iter().all(|receipt| receipt["status"] == "0x1"), "{receipts:?}");
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 5);
+    let target = sequence["transactions"][0]["contractAddress"]
+        .as_str()
+        .unwrap()
+        .parse::<Address>()
+        .unwrap();
+    assert_eq!(provider.get_storage_at(target, U256::ZERO).await.unwrap(), U256::from(4));
 }
 
 #[forgetest_init]
@@ -8635,6 +9028,168 @@ async fn tempo_script_assigns_expiring_nonce_discriminators(prj: _, cmd: _) {
     assert_eq!(transactions[0], transactions[1]);
 }
 
+// A 2D nonce lane has its own counter: each run's transactions take the lane's next nonces in
+// order, not the protocol nonces they were planned with, and wait on the lane's counter between
+// sends.
+#[forgetest_init]
+async fn tempo_script_uses_nonce_lane_nonces(prj: _, cmd: _) {
+    let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    // The second run plans protocol nonces 0 and 1 while the lane is at 2.
+    for lane_nonces in [["0x0", "0x1"], ["0x2", "0x3"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--broadcast",
+            "--tempo.nonce-key",
+            "42",
+        ]);
+        cmd.assert_success();
+
+        let json: Value =
+            foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+        let mut sent = Vec::new();
+        for transaction in json["transactions"].as_array().unwrap() {
+            let hash = transaction["hash"].as_str().unwrap().to_string();
+            let tx = provider
+                .raw_request::<_, Value>("eth_getTransactionByHash".into(), (hash,))
+                .await
+                .unwrap();
+            sent.push((tx["nonceKey"].clone(), tx["nonce"].clone()));
+        }
+        assert_eq!(sent, lane_nonces.map(|nonce| (Value::from("0x2a"), Value::from(nonce))));
+    }
+    let lane_and_protocol_nonces = async || {
+        (
+            foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+            provider.get_transaction_count(sender).await.unwrap(),
+        )
+    };
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+
+    // A presigned transaction at the lane's next nonce, after a transfer that is assigned the same
+    // nonce, is rejected before either is sent.
+    let mut transfer = keccak256("transfer(address,uint256)")[..4].to_vec();
+    transfer.extend(
+        DynSolValue::Tuple(vec![
+            DynSolValue::Address(address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")),
+            DynSolValue::Uint(U256::from(1), 256),
+        ])
+        .abi_encode_params(),
+    );
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x4",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                "maxPriorityFeePerGas": "0x3b9aca00",
+                "calls": [{
+                    "to": "0x20C0000000000000000000000000000000000000",
+                    "value": "0x0",
+                    "input": Bytes::from(transfer),
+                }],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "LaneReuse.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract LaneReuse is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.forge_fuse().arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: transaction 1 reuses nonce 4 of Tempo nonce key 42 from 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266, which an earlier transaction of this script already uses
+
+"#]]);
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+}
+
+// A lane transaction signed but not sent before `--resume` keeps its lane nonce, so the
+// transactions after it take the lane's following nonces rather than the one it holds.
+#[forgetest_init]
+async fn tempo_script_resume_continues_after_signed_lane_nonce(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "LaneTransfers.s.sol",
+        &TEMPO_IDENTICAL_TRANSFERS_SCRIPT.replace(
+            "vm.stopBroadcast();",
+            "token.transfer(recipient, 1);\n        vm.stopBroadcast();",
+        ),
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Only the first transaction is sent; the second is signed and saved, then rejected.
+    let failing = rpc::spawn_rpc_proxy_internal_error_after(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        1,
+    )
+    .await;
+    let args = [
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ];
+
+    cmd.arg("script").arg(&script).args(args).args(["--rpc-url", &failing]);
+    cmd.assert_failure();
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
+
+    cmd.forge_fuse().arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--resume",
+    ]);
+    cmd.assert_success();
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        3
+    );
+}
+
 // Before T12 the nonce must be 0, so identical expiring nonce transactions are one transaction.
 #[forgetest_init]
 async fn tempo_script_rejects_identical_expiring_nonce_transactions_before_t12(prj: _, cmd: _) {
@@ -8699,12 +9254,90 @@ contract ExpiringCreate is Script {
         .unwrap();
     let nonce = provider.get_transaction_count(sender).await.unwrap();
     assert_eq!(nonce, 1);
-    cmd.args(["--resume", "--tempo.expires", "30"]);
-    cmd.assert_failure().stderr_eq(str![[r#"
+    // A 2D nonce lane's nonce is not the protocol nonce that the CREATE address derives from.
+    for nonce_args in [["--tempo.expires", "30"], ["--tempo.nonce-key", "42"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--resume",
+        ]);
+        cmd.args(nonce_args);
+        cmd.assert_failure().stderr_eq(str![[r#"
 Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
 
 "#]]);
-    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
+        assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
+    }
+}
+
+// A lane CREATE that Forge planned and signed keeps its address check on a `--resume` that does
+// not repeat `--tempo.nonce-key`.
+#[forgetest_init]
+async fn tempo_signed_lane_create_resume_rejects_changed_account_nonce(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "LaneCreate.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract LaneCreateTarget {}
+
+contract LaneCreate is Script {
+    function run() external {
+        vm.startBroadcast();
+        new LaneCreateTarget();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // The CREATE is signed and saved, then rejected.
+    let failing = rpc::spawn_rpc_proxy_internal_error_after(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        0,
+    )
+    .await;
+    let args = [
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ];
+    cmd.arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &failing,
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure();
+
+    provider
+        .send_transaction(TransactionRequest::default().with_from(sender).with_to(sender).into())
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    cmd.forge_fuse().arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--resume",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
+
+"#]]);
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        0
+    );
     assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
     assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
 }
@@ -8760,6 +9393,69 @@ contract PresignedExpiringCreate is Script {{
     cmd.assert_success();
     assert_eq!(provider.get_code_at(sender.create(0)).await.unwrap(), bytes!("00"));
     assert!(provider.get_code_at(sender.create(7)).await.unwrap().is_empty());
+}
+
+// Without `--tempo.nonce-key`, the CREATE address of a presigned lane transaction is not checked
+// against the provider nonce, which does not count the transfer sent before it until it is mined.
+#[forgetest_init]
+async fn tempo_presigned_lane_create_after_pending_transfer(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_blocktime(Some(Duration::from_secs(2)))).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x0",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                // No tip, so the node orders it after the transfer.
+                "maxPriorityFeePerGas": "0x0",
+                "calls": [{"to": null, "value": "0x0", "input": "0x6001600c60003960016000f300"}],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "PresignedLaneCreate.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract PresignedLaneCreate is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_code_at(sender.create(1)).await.unwrap(), bytes!("00"));
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
 }
 
 #[forgetest_init]
@@ -9156,6 +9852,47 @@ async fn script_check_contract_sizes_honors_config_limit(prj: _, cmd: _) {
 Warning: Simulated with Foundry's default sender, so addresses and nonces may not match your deployer. Set your own --sender.
 
 "#]]);
+}
+
+// Tempo caps transactions at 30M gas. Foundry knows no hardfork schedule for a local Tempo chain,
+// so the cap that keeps the default 130% gas estimate margin sendable comes from the node. Anvil
+// lifts the cap by default, so the test checks the gas limits recorded and sent rather than a
+// rejection.
+#[forgetest_init]
+async fn tempo_script_caps_gas_margin_on_unscheduled_chain(prj: _, cmd: _) {
+    const TEMPO_TX_GAS_LIMIT_CAP: u64 = 30_000_000;
+    write_large_runtime_deploy_script(&prj, 24_000);
+    // Only the transaction cap limits the deployment, whatever Anvil's default block gas limit.
+    let (_api, handle) = spawn(NodeConfig::test_tempo().with_gas_limit(Some(500_000_000))).await;
+    let rpc = handle.http_endpoint();
+    let args = [
+        "DeployLarge",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    ];
+    let gas = |value: &Value| u64::from_str_radix(&value.as_str().unwrap()[2..], 16).unwrap();
+
+    cmd.arg("script").args(args).assert_success();
+    let dry_run = foundry_common::fs::json_files(&prj.root().join("broadcast"))
+        .find(|path| path.ends_with("dry-run/run-latest.json"))
+        .expect("no dry-run broadcast artifact");
+    let sequence: Value = foundry_common::fs::read_json_file(&dry_run).unwrap();
+    assert_eq!(gas(&sequence["transactions"][0]["transaction"]["gas"]), TEMPO_TX_GAS_LIMIT_CAP);
+
+    cmd.forge_fuse().arg("script").args(args).arg("--broadcast").assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let receipt = &sequence["receipts"][0];
+    assert_eq!(receipt["status"], "0x1");
+    assert!(gas(&receipt["gasUsed"]) * 130 / 100 > TEMPO_TX_GAS_LIMIT_CAP);
+    let tx = handle
+        .http_provider()
+        .raw_request::<_, Value>("eth_getTransactionByHash".into(), (&receipt["transactionHash"],))
+        .await
+        .unwrap();
+    assert_eq!(gas(&tx["gas"]), TEMPO_TX_GAS_LIMIT_CAP);
 }
 
 // Regression test for https://github.com/foundry-rs/foundry/issues/15207: the broadcast simulation
@@ -10095,6 +10832,122 @@ Deployed contracts (chain 31337):
                 .stderr_eq(str![""]);
         }
     }
+
+    // Labels tell apart the two `Pool` deployments of the latest run.
+    prj.add_test(
+        "DeploymentByLabel.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface LabelVm {
+    function _expectCheatcodeRevert(bytes calldata revertData) external;
+    function getDeployment(string calldata contractName, uint64 chainId) external view returns (address);
+    function getDeploymentByLabel(string calldata label) external view returns (address);
+    function getDeploymentByLabel(string calldata label, uint64 chainId) external view returns (address);
+}
+
+contract DeploymentByLabelTest is Test {
+    LabelVm constant labels = LabelVm(address(vm));
+
+    function test_getDeploymentByLabel() public {
+        assertEq(labels.getDeploymentByLabel("UsdcPool"), 0x5FbDB2315678afecb367f032d93F642f64180aa3);
+        assertEq(labels.getDeploymentByLabel("WethPool", 31337), 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512);
+        assertEq(labels.getDeployment("Pool", 31337), 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512);
+        labels._expectCheatcodeRevert(
+            bytes('no deployment labeled "Pool" on chain 31337; use getDeployment for contract names')
+        );
+        labels.getDeploymentByLabel("Pool");
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().args(["test", "--mc", "DeploymentByLabelTest"]).assert_success();
+}
+
+// One key deploys to the same address on two chains, and each chain's run records the label set
+// on that chain, even through another URL for it. Addresses without a label on their chain keep
+// the script's last label, including configured ones.
+#[forgetest_init]
+async fn multichain_fork_broadcast_records_labels_per_chain(prj: _, cmd: _) {
+    prj.add_script(
+        "DeployPerChain.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract Pool {}
+
+contract DeployPerChain is Script {
+    uint256 constant KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+
+    function run() external {
+        // Set before any fork is active, so it applies to every chain.
+        address shared = vm.computeCreateAddress(vm.addr(KEY), 1);
+        vm.label(shared, "Shared");
+
+        vm.createSelectFork(vm.envString("CHAIN_A"));
+        vm.startBroadcast(KEY);
+        Pool onA = new Pool();
+        require(address(new Pool()) == shared);
+        new Pool();
+        vm.stopBroadcast();
+        // A simulated chain ID does not move the label off the RPC's chain.
+        vm.label(address(onA), "Initial");
+        vm.chainId(12345);
+        vm.label(address(onA), "OnA");
+
+        vm.createSelectFork(vm.envString("CHAIN_B"));
+        vm.startBroadcast(KEY);
+        Pool onB = new Pool();
+        require(address(new Pool()) == shared);
+        vm.stopBroadcast();
+        vm.createSelectFork(vm.envString("CHAIN_B_ALIAS"));
+        vm.label(address(onB), "OnB");
+        require(address(onA) == address(onB));
+    }
+}
+"#,
+    );
+    prj.update_config(|config| {
+        config
+            .tracing
+            .labels
+            .insert(address!("0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0"), "Configured".into());
+    });
+    let (_api_a, chain_a) = spawn(NodeConfig::test().with_chain_id(Some(1001u64))).await;
+    let (_api_b, chain_b) = spawn(NodeConfig::test().with_chain_id(Some(1002u64))).await;
+    cmd.env("CHAIN_A", chain_a.http_endpoint());
+    cmd.env("CHAIN_B", chain_b.http_endpoint());
+    cmd.env("CHAIN_B_ALIAS", chain_b.http_endpoint().replace("127.0.0.1", "localhost"));
+    cmd.args(["script", "DeployPerChain", "--broadcast"]).assert_success();
+
+    let run: Value = foundry_common::fs::read_json_file(
+        &prj.root().join("broadcast/multi/DeployPerChain.s.sol-latest/run.json"),
+    )
+    .unwrap();
+    let labels = run["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|deployment| {
+            let labels = deployment["transactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tx| tx["label"].clone())
+                .collect::<Vec<_>>();
+            (deployment["chain"].clone(), labels)
+        })
+        .collect::<Vec<_>>();
+    assert_data_eq!(
+        serde_json::to_string(&labels).unwrap().is_json(),
+        str![[r#"
+[
+  [1001, ["OnA", "Shared", "Configured"]],
+  [1002, ["OnB", "Shared"]]
+]
+"#]]
+        .is_json(),
+    );
 }
 
 // A local proxy cannot grant forked code cheatcode access, and a rejected call must not interrupt
@@ -10382,6 +11235,114 @@ Deployed contracts (chain 31337):
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 1);
 }
 
+/// An owner that resumes the saved transactions of a configurable account with its own key, as a
+/// `--tempo.owner` or a wallet, approves them with it, instead of signing each digest and passing
+/// it with `--tempo.owner-signature`.
+#[forgetest_init]
+async fn tempo_t14_script_resume_approves_with_local_owner_keys(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    let script = prj.add_script(
+        "CaLocalOwner.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+import {Counter} from "../src/Counter.sol";
+
+contract CaLocalOwnerScript is Script {
+    function run() external {
+        vm.startBroadcast();
+        new Counter();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let (account, config, keys) = crate::utils::tempo_two_of_three_account();
+    let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS;
+    api.anvil_deal_tip20(account, fee_token, U256::from(1_000_000_000_000u64)).await.unwrap();
+    let (account_arg, fee_token) = (account.to_string(), fee_token.to_string());
+    let owner = format!("private-key://{}", keys[1]);
+    for (nonce, local_owner) in
+        [["--tempo.owner", owner.as_str()], ["--private-key", &keys[1]]].into_iter().enumerate()
+    {
+        // One local owner does not reach the threshold, so the transaction is saved.
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            rpc.as_str(),
+            "--sender",
+            &account_arg,
+            "--broadcast",
+            "--network",
+            "tempo",
+            "--tempo.fee-token",
+            &fee_token,
+            "--tempo.config",
+            &config,
+            "--private-key",
+            &keys[0],
+        ]);
+        cmd.assert_success();
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64);
+
+        // The second owner resumes on its own machine with its key.
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            rpc.as_str(),
+            "--resume",
+            "--network",
+            "tempo",
+        ]);
+        cmd.args(local_owner).assert_success();
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64 + 1);
+    }
+
+    // Signatures that complete the approvals are applied before the local owner keys, which are
+    // not opened then: here `--tempo.owner` names an unset environment variable.
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--sender",
+        &account_arg,
+        "--broadcast",
+        "--network",
+        "tempo",
+        "--tempo.fee-token",
+        &fee_token,
+        "--tempo.config",
+        &config,
+        "--private-key",
+        &keys[0],
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let digest = sequence["awaiting_owners"][0]["digest"].as_str().unwrap().to_string();
+    let approval = cmd
+        .cast_fuse()
+        .args(["wallet", "sign", "--no-hash", &digest, "--private-key", &keys[1]])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--resume",
+        "--network",
+        "tempo",
+        "--tempo.owner-signature",
+        &approval,
+        "--tempo.owner",
+        "env://CA_UNSET_OWNER_KEY",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), 3);
+}
+
 /// `--resume` runs the script again when the owner keys that the wallet options provide do not
 /// reach a configurable account's threshold, so that the script can provide the others, here with
 /// `vm.rememberKey`.
@@ -10485,7 +11446,7 @@ contract LinkedDeployScript is Script {
 }
 
 /// A script that broadcasts from an upgraded EOA signs with its owners, also when the EOA's
-/// retired root key is among the wallets.
+/// retired root key is among the wallets or is the account's only owner.
 #[forgetest_init]
 async fn tempo_t14_script_broadcasts_from_upgraded_eoa(prj: _, cmd: _) {
     prj.initialize_default_contracts();
@@ -10515,51 +11476,73 @@ contract UpgradedDeployScript is Script {
     let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS.to_string();
     let upgrade = prj.add_script(
         "Upgrade.s.sol",
-        &format!(
-            r#"
-import {{Script}} from "forge-std/Script.sol";
+        r#"
+import {Script} from "forge-std/Script.sol";
 
-interface IConfigurableAccount {{
-    struct ConfigurableAccountOwner {{
+interface IConfigurableAccount {
+    struct ConfigurableAccountOwner {
         address owner;
         uint8 weight;
-    }}
+    }
 
     function upgradeAccount(uint8 threshold, ConfigurableAccountOwner[] calldata owners) external;
-}}
+}
 
-contract UpgradeScript is Script {{
-    function run() external {{
+contract UpgradeScript is Script {
+    function run() external {
         IConfigurableAccount.ConfigurableAccountOwner[] memory owners =
             new IConfigurableAccount.ConfigurableAccountOwner[](1);
-        owners[0] = IConfigurableAccount.ConfigurableAccountOwner({owner}, 1);
+        owners[0] = IConfigurableAccount.ConfigurableAccountOwner(vm.envAddress("OWNER"), 1);
         vm.startBroadcast();
         (bool ok,) = address(0xAACC000000000000000000000000000000000000).call(
             abi.encodeCall(IConfigurableAccount.upgradeAccount, (1, owners))
         );
         require(ok, "upgrade failed");
         vm.stopBroadcast();
-    }}
-}}
-"#
-        ),
+    }
+}
+"#,
     );
-    cmd.forge_fuse().arg("script").arg(&upgrade).args(["--rpc-url", &rpc, "--broadcast"]);
-    cmd.args(["--network", "tempo", "--tempo.fee-token", &fee_token]);
-    cmd.args(["--private-key", &root_key, "--skip-simulation"]).assert_success();
+    // `cast wallet upgrade` makes the EOA's own key its only owner by default.
+    let self_owned = handle.dev_wallets().nth(4).unwrap();
+    let self_owned_key = hex::encode_prefixed(self_owned.to_bytes());
+    for (key, owner) in [(&root_key, owner), (&self_owned_key, self_owned.address())] {
+        cmd.forge_fuse().arg("script").arg(&upgrade).args(["--rpc-url", &rpc, "--broadcast"]);
+        cmd.args(["--network", "tempo", "--tempo.fee-token", &fee_token]);
+        cmd.args(["--private-key", key, "--skip-simulation"]);
+        cmd.env("OWNER", owner.to_string());
+        cmd.assert_success();
+    }
 
-    // The owner key is a wallet, then a `--tempo.owner`.
+    // The owner key is a wallet, then a `--tempo.owner`, then the self-owned EOA's own key.
+    let root_sender = root.address().to_string();
     let owner_arg = format!("private-key://{}", keys[0]);
-    for owner in [["--private-keys", keys[0].as_str()], ["--tempo.owner", owner_arg.as_str()]] {
+    for (sender, wallets) in [
+        (
+            root.address(),
+            vec!["--sender", &root_sender, "--private-keys", &root_key, "--private-keys", &keys[0]],
+        ),
+        (
+            root.address(),
+            vec![
+                "--sender",
+                &root_sender,
+                "--private-keys",
+                &root_key,
+                "--tempo.owner",
+                &owner_arg,
+            ],
+        ),
+        (self_owned.address(), vec!["--private-key", &self_owned_key]),
+    ] {
         cmd.forge_fuse().arg("script").arg(&script).args(["--rpc-url", &rpc, "--broadcast"]);
         cmd.args(["--network", "tempo", "--tempo.fee-token", &fee_token]);
-        cmd.args(["--sender", &root.address().to_string(), "--private-keys", &root_key]);
-        cmd.args(owner).assert_success();
+        cmd.args(wallets).assert_success();
         let block = provider.get_block_number().await.unwrap();
         let receipts = provider.get_block_receipts(block.into()).await.unwrap().unwrap();
         let receipt = receipts.last().unwrap();
         assert!(receipt.status());
-        assert_eq!(receipt.from(), root.address());
+        assert_eq!(receipt.from(), sender);
         let raw = provider
             .raw_request::<_, Bytes>(
                 "eth_getRawTransactionByHash".into(),
@@ -10572,6 +11555,33 @@ contract UpgradeScript is Script {{
         };
         assert!(signed.signature().as_configurable_account().is_some());
     }
+
+    // An owner key of the upgraded EOA cannot also send on its own in the same script.
+    let conflict = prj.add_script(
+        "UpgradedConflict.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+import {Counter} from "../src/Counter.sol";
+
+contract UpgradedConflictScript is Script {
+    function run() external {
+        vm.broadcast(vm.envAddress("OWNER"));
+        new Counter();
+        vm.broadcast(vm.envAddress("ROOT"));
+        new Counter();
+    }
+}
+"#,
+    );
+    cmd.forge_fuse().arg("script").arg(&conflict).args(["--rpc-url", &rpc, "--broadcast"]);
+    cmd.args(["--network", "tempo", "--tempo.fee-token", &fee_token, "--skip-simulation"]);
+    cmd.args(["--private-keys", &root_key, "--private-keys", &keys[0]]);
+    cmd.env("OWNER", owner.to_string());
+    cmd.env("ROOT", &root_sender);
+    cmd.assert_failure().stderr_eq(str![[r#"
+Error: 0xeD5970f07eea5A9E7b359D3c5d3F82b34a8F1E15 signs both as a sender and as an owner of a Tempo configurable account in this script, which is not supported; broadcast them in separate scripts
+
+"#]]);
 
     // `--resume` with only the retired root key loaded runs the script again to collect the
     // owner key it remembers.
@@ -10709,8 +11719,10 @@ contract CaOfflineScript is Script {
              (`--p256 --private-key <KEY>` for a raw P-256 owner), or with a passkey: a WebAuthn \
              assertion whose challenge is the digest, saved as JSON with the credential's public \
              key. Then send the transactions by running the same command with `--resume` instead \
-             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. \
-             Approvals are kept once given, so they can be collected over several runs.\n",
+             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
+             owner can also resume with their own key, given with `--tempo.owner`, \
+             `--private-key` or a keystore, which approves the transactions directly. Approvals \
+             are kept once given, so they can be collected over several runs.\n",
             missing[0], missing[1]
         )
     };
@@ -11470,7 +12482,7 @@ contract CaChecksScript is Script {
              not fit in one simulated block, and a node simulates at most 256 blocks; split the \
              script so that at most 256 operations run up to the last transaction of a \
              configurable account with offline owners; server returned an error response: error \
-             code -38013: err: intrinsic gas too high -- CallGasCostMoreThanGasLimit"
+             code -38013: err: intrinsic gas too low"
                 .to_string(),
         ),
         (
@@ -11755,4 +12767,751 @@ contract Deploy {
 "#]]
         .is_json(),
     );
+}
+
+// `--skip-simulation` keeps `--json` stdout to JSON lines.
+#[forgetest]
+async fn script_json_skip_simulation_fork(prj: _, cmd: _) {
+    prj.add_script(
+        "Foo",
+        r#"
+interface Vm {
+    function startBroadcast() external;
+}
+
+contract SimpleScript {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function run() external {
+        vm.startBroadcast();
+        (bool success, ) = address(0).call("");
+        success;
+    }
+}
+   "#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+
+    cmd.args([
+        "script",
+        "SimpleScript",
+        "--fork-url",
+        &handle.http_endpoint(),
+        "--sender",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "--skip-simulation",
+        "--json",
+    ])
+    .assert_success()
+    .stdout_eq(
+        str![[r#"
+{"success":true,"...":"{...}"}
+{"status":"success","transactions":"[..]/broadcast/Foo.sol/31337/dry-run/run-latest.json","sensitive":"[..]/cache/Foo.sol/31337/dry-run/run-latest.json"}
+
+"#]]
+        .is_jsonlines(),
+    );
+}
+
+const JSON_FAILURE_SCRIPT: &str = r#"
+interface Vm {
+    function createSelectFork(string calldata url) external returns (uint256);
+    function envString(string calldata name) external view returns (string memory);
+    function getRawBlockHeader(uint256 blockNumber) external view returns (bytes memory);
+    function rpc(string calldata method, string calldata params) external returns (bytes memory);
+    function startBroadcast(uint256 privateKey) external;
+    function stopBroadcast() external;
+    function transact(bytes32 txHash) external;
+}
+
+abstract contract Base {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+}
+
+contract Reverts is Base {
+    function run() external pure {
+        revert("insufficient balance");
+    }
+}
+
+contract Succeeds is Base {
+    function run() external {}
+}
+
+contract RevertsInConstructor is Base {
+    error BadConfig(uint256 code);
+
+    constructor() {
+        revert BadConfig(7);
+    }
+
+    function run() external {}
+}
+
+contract Halts is Base {
+    function run() external pure {
+        assembly { invalid() }
+    }
+}
+
+contract CatchesForkFailure is Base {
+    function run() external {
+        try vm.createSelectFork(vm.envString("FORK_URL")) {} catch {
+            revert("gave up");
+        }
+    }
+}
+
+contract CreatesFork is Base {
+    function run() external {
+        vm.createSelectFork(vm.envString("FORK_URL"));
+    }
+}
+
+contract TransactsUnknown is Base {
+    function run() external {
+        vm.transact(bytes32(uint256(1)));
+    }
+}
+
+contract ReadsMissingHeader is Base {
+    function run() external view {
+        vm.getRawBlockHeader(999999);
+    }
+}
+
+contract ReadsForkStorage is Base {
+    function run() external view returns (bytes memory out) {
+        (, out) = address(0xc0De1).staticcall("");
+    }
+}
+
+contract CallsRpc is Base {
+    function run() external {
+        vm.rpc("eth_blockNumber", "[]");
+    }
+}
+
+contract RethrowsFirstRpcFailure is Base {
+    function run() external {
+        bytes memory first;
+        try vm.rpc("eth_blockNumber", "[]") {} catch (bytes memory err) {
+            first = err;
+        }
+        try vm.createSelectFork(vm.envString("FORK_URL")) {} catch {}
+        assembly { revert(add(first, 32), mload(first)) }
+    }
+}
+
+contract Broadcasts is Base {
+    function run() external {
+        vm.startBroadcast(0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80);
+        payable(address(0xdead)).transfer(1);
+    }
+}
+
+contract BroadcastsTwice is Base {
+    function run() external {
+        vm.startBroadcast(0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80);
+        payable(address(0xdead)).transfer(1);
+        payable(address(0xbeef)).transfer(1);
+    }
+}
+
+contract BroadcastsThroughTwoUrls is Base {
+    function run() external {
+        vm.createSelectFork(vm.envString("FIRST_URL"));
+        vm.startBroadcast(0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80);
+        payable(address(0xdead)).transfer(1);
+        vm.stopBroadcast();
+        vm.createSelectFork(vm.envString("SECOND_URL"));
+        vm.startBroadcast(0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d);
+        payable(address(0xbeef)).transfer(1);
+    }
+}
+"#;
+
+// With `--json`, a failure ends stdout with an envelope whose code tells reverts and config
+// failures apart, while stderr is unchanged.
+#[forgetest]
+async fn script_json_failure_codes(prj: _, cmd: _) {
+    prj.add_script("Failures.s.sol", JSON_FAILURE_SCRIPT);
+
+    cmd.args(["script", "Reverts", "--json"]).assert_failure().stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"script.revert","message":"script failed: insufficient balance","details":{"data":"0x08c379a000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000014696e73756666696369656e742062616c616e6365000000000000000000000000","reason":"insufficient balance"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    cmd.forge_fuse().args(["script", "Halts", "--json"]).assert_failure().stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"script.error","message":"script failed: EvmError: InvalidFEOpcode"}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // A constructor revert is decoded with the script's ABI.
+    cmd.forge_fuse().args(["script", "RevertsInConstructor", "--json"]).assert_failure().stdout_eq(
+        str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"script.revert","message":"Failed to deploy script:\nexecution reverted: custom error 0x0dad7c22: 0000000000000000000000000000000000000000000000000000000000000007 ([GAS])","details":{"data":"0x0dad7c220000000000000000000000000000000000000000000000000000000000000007","reason":"BadConfig(7)"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // Setting up the compiler fails.
+    cmd.forge_fuse()
+        .args(["script", "Succeeds", "--use", "0.8.999", "--offline", "--json"])
+        .assert_failure()
+        .stdout_eq(
+            str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"compiler.error","message":"can't install missing solc 0.8.999 in offline mode"}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    // `cast wallet session` fails before it runs the inner `forge script`, so the outer one
+    // reports the failure.
+    prj.ensure_foundry_bin("cast");
+    cmd.forge_fuse()
+        .args(["script", "Succeeds", "--broadcast", "--session", "--json"])
+        .assert_failure()
+        .stdout_eq(
+            str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"script.error","message":"forge script wallet session exited with code 1"}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    fs::write(
+        prj.root().join("foundry.toml"),
+        "[profile.default]\neth_rpc_url = \"mainnet\"\n[rpc_endpoints]\nmainnet = \"https://x/${MISSING_RPC_KEY}\"\n",
+    )
+    .unwrap();
+    cmd.forge_fuse()
+        .args(["script", "Succeeds", "--json"])
+        .assert_failure()
+        .stdout_eq(
+            str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"config.error","message":"environment variable `MISSING_RPC_KEY` not found; environment variable not found"}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        )
+        .stderr_eq(str![[r#"
+Error: environment variable `MISSING_RPC_KEY` not found
+
+Context:
+- environment variable not found
+
+"#]]);
+    cmd.forge_fuse()
+        .args(["script", "Succeeds", "--broadcast", "--session", "--json"])
+        .assert_failure()
+        .stdout_eq(
+            str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"config.error","message":"environment variable `MISSING_RPC_KEY` not found; environment variable not found"}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+}
+
+// With `--json`, an RPC failure is coded `rpc.error` when the endpoint answered with an error and
+// `rpc.transport` when it did not answer, including inside cheatcodes and when broadcasting.
+#[forgetest]
+async fn script_json_rpc_failure_codes_fork(prj: _, cmd: _) {
+    prj.add_script("Failures.s.sol", JSON_FAILURE_SCRIPT);
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let anvil = handle.http_endpoint();
+
+    // A port that refuses connections.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    // An endpoint that answers `method` with a JSON-RPC error and forwards the rest to anvil.
+    let failing = async |method, message| {
+        rpc::spawn_rpc_proxy_method_error(anvil.clone(), method, -32000, message).await
+    };
+    // The fork cheatcode in `CatchesForkFailure` connects to `FORK_URL`.
+    let mut script = |target: &str, args: &[&str]| {
+        cmd.forge_fuse().args(["script", target, "--json"]).args(args);
+        cmd.env("FORK_URL", &closed);
+        cmd.assert_failure()
+    };
+
+    script("Succeeds", &["--fork-url", &closed]).stdout_eq(
+        str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.transport","message":"{...}","details":{}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    script("CreatesFork", &[]).stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.transport","message":"{...}","details":{"data":"{...}","reason":"{...}"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // The endpoint has no block at the fork's start yet.
+    script("Succeeds", &["--fork-url", &anvil, "--fork-block-number", "999999", "--skip-simulation"])
+        .stdout_eq(
+            str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{}}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    // The endpoint answers that it has no such transaction.
+    script("TransactsUnknown", &["--fork-url", &anvil]).stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{"data":"{...}","reason":"{...}"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // The endpoint answers that it has no such block header.
+    script("ReadsMissingHeader", &["--fork-url", &anvil]).stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"script failed: vm.getRawBlockHeader: block 999999 not found","details":{"data":"{...}","reason":"vm.getRawBlockHeader: block 999999 not found"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // Execution reads storage the endpoint fails to return. The retry layer retries this error and
+    // then wraps it, so the code comes from the innermost error.
+    api.anvil_set_code(
+        address!("0x00000000000000000000000000000000000c0de1"),
+        bytes!("60005460005260206000f3"),
+    )
+    .await
+    .unwrap();
+    let storage_error = failing("eth_getStorageAt", "header not found").await;
+    script("ReadsForkStorage", &["--fork-url", &storage_error]).stdout_eq(
+        str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{"code":-32000}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    let block_number_error = failing("eth_blockNumber", "rejected").await;
+    script("CallsRpc", &["--fork-url", &block_number_error]).stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{"code":-32000,"data":"{...}","reason":"{...}"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // A script that catches an RPC failure and rethrows it after another one reports the first.
+    script("RethrowsFirstRpcFailure", &["--fork-url", &block_number_error]).stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{"code":-32000,"data":"{...}","reason":"{...}"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    let send_error = failing("eth_sendRawTransaction", "rejected").await;
+    script("Broadcasts", &["--fork-url", &send_error, "--broadcast"]).stdout_eq(
+        str![[r#"
+{"success":true,"...":"{...}"}
+{"chain":31337,"...":"{...}"}
+{"status":"success","transactions":"[..]/broadcast/Failures.s.sol/31337/run-latest.json","sensitive":"[..]/cache/Failures.s.sol/31337/run-latest.json"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"Failed to send transaction; server returned an error response: error code -32000: rejected","details":{"code":-32000}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // The endpoint fails to return the receipt of a transaction it still knows.
+    let receipt_error = failing("eth_getTransactionReceipt", "receipt unavailable").await;
+    script("Broadcasts", &["--fork-url", &receipt_error, "--broadcast", "--start-fresh"])
+        .stdout_eq(
+            str![[r#"
+{"success":true,"...":"{...}"}
+{"chain":31337,"...":"{...}"}
+{"status":"success","transactions":"[..]/broadcast/Failures.s.sol/31337/run-latest.json","sensitive":"[..]/cache/Failures.s.sol/31337/run-latest.json"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{"code":-32000}}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    // The endpoint answers with receipts that do not parse.
+    let malformed =
+        spawn_rpc_proxy_mapping_method(anvil.clone(), "eth_getTransactionReceipt", |_, receipt| {
+            if receipt.is_null() { receipt } else { "not a receipt".into() }
+        })
+        .await;
+    script("BroadcastsTwice", &["--fork-url", &malformed, "--broadcast", "--start-fresh"])
+        .stdout_eq(
+            str![[r#"
+{"success":true,"...":"{...}"}
+{"chain":31337,"...":"{...}"}
+{"status":"success","transactions":"[..]/broadcast/Failures.s.sol/31337/run-latest.json","sensitive":"[..]/cache/Failures.s.sol/31337/run-latest.json"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"rpc.error","message":"{...}","details":{}}],"warnings":[]}
+
+"#]]
+            .is_jsonlines(),
+        );
+
+    // One transaction reverted on chain and the other's receipt failed. Sending the transactions
+    // again would not help, so the failure is not coded as an RPC failure.
+    let reverted = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let mixed = spawn_rpc_proxy_mapping_method(
+        anvil.clone(),
+        "eth_getTransactionReceipt",
+        move |params, mut receipt| {
+            if receipt.is_null() {
+                return receipt;
+            }
+            let mut reverted = reverted.lock().unwrap();
+            if *reverted.get_or_insert_with(|| params[0].clone()) == params[0] {
+                receipt["status"] = "0x0".into();
+                receipt
+            } else {
+                "not a receipt".into()
+            }
+        },
+    )
+    .await;
+    script("BroadcastsTwice", &["--fork-url", &mixed, "--broadcast", "--start-fresh"]).stdout_eq(
+        str![[r#"
+{"success":true,"...":"{...}"}
+{"chain":31337,"...":"{...}"}
+{"chain":"anvil-hardhat","status":"failed","...":"{...}"}
+{"status":"success","transactions":"[..]/broadcast/Failures.s.sol/31337/run-latest.json","sensitive":"[..]/cache/Failures.s.sol/31337/run-latest.json"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"script.error","message":"{...}"}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    // A script that catches the failure and reverts on its own reports its revert.
+    script("CatchesForkFailure", &[]).stdout_eq(
+        str![[r#"
+{"success":false,"...":"{...}"}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"script.revert","message":"script failed: gave up","details":{"data":"0x08c379a0000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000076761766520757000000000000000000000000000000000000000000000000000","reason":"gave up"}}],"warnings":[]}
+
+"#]]
+        .is_jsonlines(),
+    );
+}
+
+// `--no-compile` runs a script from cached artifacts, and fails instead of compiling when a source
+// changed.
+#[forgetest]
+fn script_no_compile(prj: _, cmd: _) {
+    let script = prj.add_source("Foo", "contract Demo { function run() external {} }");
+    cmd.arg("build").assert_success();
+    cmd.forge_fuse().arg("script").arg(&script).arg("--no-compile").assert_success().stdout_eq(
+        str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+...
+"#]],
+    );
+
+    // Decoding internal calls does not request outputs the cache lacks, which would compile.
+    cmd.forge_fuse()
+        .arg("script")
+        .arg(&script)
+        .args(["--no-compile", "--decode-internal", "-vvvv"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+Traces:
+...
+Script ran successfully.
+...
+"#]]);
+
+    prj.add_source("Foo", "contract Demo { function run() external pure {} }");
+    cmd.forge_fuse()
+        .arg("script")
+        .arg(&script)
+        .arg("--no-compile")
+        .assert_failure()
+        .stdout_eq(str![[""]])
+        .stderr_eq(str![[r#"
+Error: compilation disabled by --no-compile; sources need compiling:
+src/Foo.sol
+
+"#]]);
+    cmd.forge_fuse()
+        .arg("script")
+        .arg(&script)
+        .args(["--no-compile", "--json"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"compiler.stale","message":"compilation disabled by --no-compile; sources need compiling:\nsrc/Foo.sol","details":{"files":["src/Foo.sol"]}}],"warnings":[]}
+
+"#]].is_jsonlines());
+
+    // The cache is untouched, so a normal run compiles the change.
+    cmd.forge_fuse().arg("script").arg(&script).assert_success().stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+...
+"#]]);
+
+    // `--debug` needs storage layouts the build lacks, and reports them stale without touching
+    // the cache, so a later cached run still works.
+    let script = prj.add_script("Bar.s.sol", "contract Bar { function run() external {} }");
+    cmd.forge_fuse().arg("build").assert_success();
+    let cache = fs::read(prj.cache()).unwrap();
+    cmd.forge_fuse()
+        .arg("script")
+        .arg(&script)
+        .args(["--no-compile", "--debug", "--dump", "dump.json"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: compilation disabled by --no-compile; sources need compiling:
+...
+"#]]);
+    assert_eq!(fs::read(prj.cache()).unwrap(), cache);
+    cmd.forge_fuse().arg("script").arg(&script).arg("--no-compile").assert_success();
+
+    prj.update_config(|config| config.decode_external_storage = true);
+    cmd.forge_fuse().arg("script").arg(&script).arg("--no-compile").assert_failure().stderr_eq(
+        str![[r#"
+Error: `--no-compile` cannot be used with `decode_external_storage`
+
+"#]],
+    );
+}
+
+// `--args-json` encodes structs, struct arrays, and big integers against `--sig`.
+#[forgetest]
+fn can_execute_script_with_args_json(prj: _, cmd: _) {
+    prj.add_source(
+        "Foo",
+        r#"
+contract ArgsJson {
+    struct Leg { address to; uint256 amount; }
+    struct Plan { string name; Leg main; Leg[] extra; }
+
+    function run(Plan memory plan, uint256 big, uint256 small, address owner)
+        external
+        pure
+        returns (Plan memory, uint256, uint256, address)
+    {
+        return (plan, big, small, owner);
+    }
+}
+"#,
+    );
+    let args = prj.root().join("args.json");
+    fs::write(
+        &args,
+        r#"[
+  {
+    "name": "plan",
+    "note": null,
+    "main": { "to": "0x0000000000000000000000000000000000000001", "amount": 1 },
+    "extra": [{ "to": "0x0000000000000000000000000000000000000002", "amount": "2" }]
+  },
+  115792089237316195423570985008687907853269984665640564039457584007913129639935,
+  "42",
+  "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+]"#,
+    )
+    .unwrap();
+    cmd.args(["script", "ArgsJson", "--args-json", args.to_str().unwrap()])
+        .assert_success()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+== Return ==
+0: struct ArgsJson.Plan Plan({ name: "plan", main: Leg({ to: 0x0000000000000000000000000000000000000001, amount: 1 }), extra: [Leg({ to: 0x0000000000000000000000000000000000000002, amount: 2 })] })
+1: uint256 115792089237316195423570985008687907853269984665640564039457584007913129639935 [1.157e77]
+2: uint256 42
+3: address 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+
+"#]]);
+
+    fs::write(
+        &args,
+        r#"[{ "name": "plan", "extra": [] }, 1, 2, "0x0000000000000000000000000000000000000001"]"#,
+    )
+    .unwrap();
+    cmd.assert_failure().stderr_eq(str![[r#"
+Error: argument `plan` (string,(address,uint256),(address,uint256)[]): field "main" not found in JSON object
+
+"#]]);
+
+    // `null` must not be encoded as the string "null".
+    fs::write(
+        &args,
+        r#"[{ "name": null, "main": { "to": "0x0000000000000000000000000000000000000001", "amount": 1 }, "extra": [] }, 1, 2, "0x0000000000000000000000000000000000000001"]"#,
+    )
+    .unwrap();
+    cmd.assert_failure().stderr_eq(str![[r#"
+Error: argument `plan` (string,(address,uint256),(address,uint256)[]): JSON null is not supported
+
+"#]]);
+}
+
+// A relink for a new library deployer reruns the script with the arguments read before the
+// first run, even if the script rewrites its `--args-json` file.
+#[forgetest]
+fn args_json_survives_deployer_relink(prj: _, cmd: _) {
+    prj.add_source(
+        "Foo",
+        r#"
+interface Vm {
+    function writeFile(string calldata path, string calldata data) external;
+    function startBroadcast(address signer) external;
+}
+
+library Lib {
+    function id(uint256 value) external pure returns (uint256) { return value; }
+}
+
+contract Dummy {}
+
+contract Relink {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function run(uint256 value) external returns (uint256) {
+        vm.writeFile("args.json", "[2]");
+        vm.startBroadcast(address(0xBEEF));
+        new Dummy();
+        return Lib.id(value);
+    }
+}
+"#,
+    );
+    prj.update_config(|config| {
+        config.fs_permissions = foundry_config::FsPermissions::new(vec![
+            foundry_config::fs_permissions::PathPermission::read_write("./"),
+        ]);
+    });
+    fs::write(prj.root().join("args.json"), "[1]").unwrap();
+    cmd.args(["script", "Relink", "--args-json", "args.json"]).assert_success().stdout_eq(str![[
+        r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+== Return ==
+0: uint256 1
+
+If you wish to simulate on-chain transactions pass a RPC URL.
+
+"#
+    ]]);
+}
+
+// Tests that the default-sender script contract receives `initial_balance` during construction.
+#[forgetest]
+fn script_default_sender_initial_balance(prj: _, cmd: _) {
+    let script = prj.add_source(
+        "Foo",
+        r#"
+contract Demo {
+    constructor() {
+        require(address(this).balance == 0xFFFFFFFFFFFFFFFFFFFFFFFF, "wrong balance");
+    }
+
+    function run() external {}
+}
+"#,
+    );
+
+    cmd.arg("script").arg(script).assert_success().stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+"#]]);
+}
+
+// A pool may reject a transaction until an earlier one of the same batch is mined, such as reth's
+// in-flight limit for an EIP-7702 delegated sender, so such a rejection is retried.
+#[forgetest]
+async fn script_retries_rejection_behind_pending_transaction_fork(prj: _, cmd: _) {
+    prj.add_script("Failures.s.sol", JSON_FAILURE_SCRIPT);
+    let (api, handle) =
+        spawn(NodeConfig::test().with_blocktime(Some(Duration::from_secs(1)))).await;
+    let (proxy, rejections) =
+        rpc::spawn_rpc_proxy_one_pooled_transaction(handle.http_endpoint()).await;
+
+    cmd.args(["script", "BroadcastsTwice", "--fork-url", &proxy, "--broadcast"]).assert_success();
+    let sender = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+    assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(2));
+    assert!(rejections.load(Ordering::Relaxed) > 0);
+}
+
+// Each transaction sent with `--slow` is the first of its batch. A rejection after an earlier one
+// was mined may still depend on it, such as from a pool or backend that has not dropped it yet, so
+// it is retried.
+#[forgetest]
+async fn script_retries_rejection_after_mined_transaction_fork(prj: _, cmd: _) {
+    prj.add_script("Failures.s.sol", JSON_FAILURE_SCRIPT);
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let proxy = rpc::spawn_rpc_proxy_method_error_once(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        1,
+        -32000,
+        "in-flight transaction limit reached for delegated accounts",
+    )
+    .await;
+
+    cmd.args(["script", "BroadcastsTwice", "--fork-url", &proxy, "--broadcast", "--slow"])
+        .assert_success();
+    let sender = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+    assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(2));
+}
+
+// A script that broadcasts through two endpoints of one chain sends a sequence per endpoint. The
+// second sequence's first transaction is sent after the first sequence's, so its rejection is
+// retried.
+#[forgetest]
+async fn script_retries_rejection_in_later_sequence_on_chain_fork(prj: _, cmd: _) {
+    prj.add_script("Failures.s.sol", JSON_FAILURE_SCRIPT);
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let second = rpc::spawn_rpc_proxy_method_error_once(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        0,
+        -32000,
+        "in-flight transaction limit reached for delegated accounts",
+    )
+    .await;
+
+    cmd.env("FIRST_URL", handle.http_endpoint());
+    cmd.env("SECOND_URL", &second);
+    cmd.args(["script", "BroadcastsThroughTwoUrls", "--broadcast"]).assert_success();
+    let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
+    assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(1));
 }
