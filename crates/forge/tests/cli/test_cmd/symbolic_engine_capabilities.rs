@@ -1031,8 +1031,9 @@ Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
 }
 
 // A ternary whose arms are distinct constants keeps forking, so a value that is concrete on every
-// path, such as an allocation size, stays concrete, and so does a ternary on the remaining gas,
-// which a model cannot assign. A ternary over words does not fork, also when it runs in a loop.
+// path, such as an allocation size, stays concrete, also when the constants are `0` and `1`, and so
+// does a ternary on the remaining gas, which a model cannot assign. A ternary over words does not
+// fork, also when it runs in a loop.
 #[forgetest_init]
 fn constant_ternary_stays_concrete(prj: _, cmd: _) {
     skip_unless_z3!("constant_ternary_stays_concrete");
@@ -1062,6 +1063,13 @@ contract ConstantTernary is Test {
         uint256 x = gasleft() > 100000 ? a : b;
         assert(x == a || x == b);
     }
+
+    function checkZeroOneTernaryLength(uint256 x) public pure {
+        uint256 n = x > 5 ? 1 : 0;
+        uint256[] memory xs = new uint256[](n);
+        uint256[] memory ys = new uint256[](n);
+        assertEq(xs, ys);
+    }
 }
 "#,
     );
@@ -1070,10 +1078,11 @@ contract ConstantTernary is Test {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/ConstantTernary.t.sol:ConstantTernary
+Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
 [PASS] checkConstantTernaryLength(bool) ([METRICS])
 [PASS] checkGasTernary(uint256,uint256) ([METRICS])
 [PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
+[PASS] checkZeroOneTernaryLength(uint256) ([METRICS])
 ...
 "#]]);
 }

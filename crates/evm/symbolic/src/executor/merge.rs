@@ -159,7 +159,10 @@ impl SymbolicExecutor {
                 continue;
             }
             merged_words += 1;
+            // A word that is concrete on both arms, such as a return address, a memory offset, or
+            // an allocation size, may be needed concrete later, also when it is `0` or `1`.
             if merged_words > MAX_MERGED_WORDS
+                || (taken_word.as_const().is_some() && fallthrough_word.as_const().is_some())
                 || [taken_word, fallthrough_word]
                     .into_iter()
                     .any(|word| word.visit_bool(is_decided_by_forking))
@@ -177,10 +180,6 @@ impl SymbolicExecutor {
                 }
                 let condition = self.merge_bools(taken, taken_value, fallthrough_value);
                 SymExpr::bool_word(&mut self.cx, condition)
-            } else if taken_word.as_const().is_some() && fallthrough_word.as_const().is_some() {
-                // A word that is concrete on both arms, such as a return address, a memory
-                // offset, or an allocation size, may be needed concrete later.
-                return None;
             } else {
                 SymExpr::ite(
                     &mut self.cx,

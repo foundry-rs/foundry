@@ -296,7 +296,8 @@ Ran 6 tests for test/MergedShortCircuit.t.sol:MergedShortCircuit
 
 // A loop that merges a toggled flag on every iteration must stay exact and bounded: the merged flag
 // refers to its previous value twice, so its size as a tree doubles per iteration until merging
-// stops and the remaining iterations fork.
+// stops and the remaining iterations fork. The flags start from an input bit, since a toggle of a
+// constant flag leaves the constants `0` and `1`, which fork.
 #[forgetest_init]
 fn merged_toggle_loop_stays_bounded(prj: _, cmd: _) {
     skip_unless_z3!("merged_toggle_loop_stays_bounded");
@@ -309,11 +310,11 @@ import "forge-std/Test.sol";
 contract MergedToggleLoop is Test {
     /// forge-config: default.symbolic.max_paths = 1
     function checkToggledParity(uint256 x) public pure {
-        bool p;
+        bool p = (x >> 8) & 1 == 1;
         for (uint256 i; i < 8; i++) {
             if ((x >> i) & 1 == 1) p = !p;
         }
-        bool parity;
+        bool parity = (x >> 8) & 1 == 1;
         for (uint256 i; i < 8; i++) {
             parity = parity != ((x >> i) & 1 == 1);
         }
@@ -323,7 +324,7 @@ contract MergedToggleLoop is Test {
     /// forge-config: default.symbolic.exploration_order = "dfs"
     /// forge-config: default.symbolic.max_paths = 64
     function checkLongToggle(uint256 x) public pure {
-        bool p;
+        bool p = (x >> 64) & 1 == 1;
         for (uint256 i; i < 64; i++) {
             if ((x >> i) & 1 == 1) p = !p;
         }
