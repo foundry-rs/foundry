@@ -21,9 +21,12 @@ use foundry_common::{
     fs,
     fs::canonicalize_path,
     sh_println, shell,
-    tempo::configurable_account::{
-        LINKED_ACCOUNT_SUFFIX, ca_error, ensure_link_available, link_keystore, parse_p256_key,
-        sign_p256, unlink_keystore,
+    tempo::{
+        configurable_account::{
+            LINKED_ACCOUNT_SUFFIX, ca_error, ensure_link_available, link_keystore, parse_p256_key,
+            sign_p256, unlink_keystore,
+        },
+        pq::{PqKeyType, PqSigningKey},
     },
 };
 use foundry_config::Config;
@@ -79,6 +82,7 @@ pub enum WalletSubcommands {
     /// - cast wallet new ~/.foundry/keystores dev (save to an encrypted keystore)
     /// - cast wallet new --chain tempo (create a Tempo configurable account)
     /// - cast wallet new --chain tempo --eoa (create a plain key on Tempo)
+    /// - cast wallet new --key-type ml-dsa-87 (create a post-quantum ML-DSA-87 key)
     #[command(verbatim_doc_comment, visible_alias = "n")]
     New {
         /// If provided, then keypair will be written to an encrypted JSON keystore.
@@ -134,6 +138,17 @@ pub enum WalletSubcommands {
         #[arg(long, value_parser = ChainValueParser::default())]
         chain: Option<Chain>,
 
+        /// Create a post-quantum Tempo key of this type instead of a secp256k1 key.
+        ///
+        /// The key's address is derived from its public key. Post-quantum keys are printed, never
+        /// written to a keystore.
+        #[arg(
+            long,
+            value_name = "TYPE",
+            conflicts_with_all = ["path", "unsafe_password", "password", "touch_id"]
+        )]
+        key_type: Option<PqKeyType>,
+
         #[command(flatten)]
         rpc: RpcOpts,
     },
@@ -164,6 +179,11 @@ pub enum WalletSubcommands {
         /// If provided, the address will be derived from the specified private key.
         #[arg(value_name = "PRIVATE_KEY")]
         private_key_override: Option<String>,
+
+        /// Treat the private key as a post-quantum Tempo key of this type and print the address
+        /// derived from its public key.
+        #[arg(long, value_name = "TYPE", requires = "private_key_override")]
+        key_type: Option<PqKeyType>,
 
         #[command(flatten)]
         wallet: WalletOpts,
@@ -199,6 +219,7 @@ pub enum WalletSubcommands {
     /// - cast wallet sign "hello" --private-key $PK
     /// - cast wallet sign --data --from-file typed_data.json --ledger
     /// - cast wallet sign --no-hash --p256 $DIGEST --private-key $P256_KEY
+    /// - cast wallet sign --no-hash --key-type ml-dsa-87 $HASH --private-key $ML_DSA_KEY
     #[command(verbatim_doc_comment, visible_alias = "s")]
     Sign {
         /// The message, typed data, or hash to sign.
@@ -240,6 +261,20 @@ pub enum WalletSubcommands {
             ]
         )]
         p256: bool,
+
+        /// Sign the hash with a raw post-quantum Tempo private key of this type, from
+        /// `--private-key` or `--interactive`, and print the Tempo signature (type byte, public
+        /// key and signature) that `ISignatureVerifier.recover` and `verify` accept for the hash.
+        /// Requires `--no-hash`.
+        #[arg(
+            long,
+            value_name = "TYPE",
+            requires = "no_hash",
+            conflicts_with_all = [
+                "p256", "browser", "ledger", "trezor", "mnemonic", "aws", "gcp", "turnkey",
+            ]
+        )]
+        key_type: Option<PqKeyType>,
 
         #[command(flatten)]
         wallet: WalletOpts,
@@ -493,6 +528,7 @@ impl WalletSubcommands {
                 configurable_account,
                 eoa,
                 chain,
+                key_type,
                 rpc,
             } => {
                 ensure_touch_id_available(touch_id)?;
@@ -518,8 +554,9 @@ impl WalletSubcommands {
                     ensure_account_name_available(name)?;
                 }
 
-                let json = match path {
-                    Some(path) => new_keystores(
+                let json = match (key_type, path) {
+                    (Some(key_type), _) => new_pq_keypairs(key_type, number, configurable)?,
+                    (None, Some(path)) => new_keystores(
                         &path,
                         account_name.as_deref(),
                         unsafe_password,
@@ -528,7 +565,7 @@ impl WalletSubcommands {
                         touch_id,
                         configurable,
                     )?,
-                    None => new_keypairs(number, configurable)?,
+                    (None, None) => new_keypairs(number, configurable)?,
                 };
                 if shell::is_json() {
                     print_json_success(json)?;
@@ -597,8 +634,10 @@ impl WalletSubcommands {
             Self::Vanity(cmd) => {
                 cmd.run()?;
             }
-            Self::Address { wallet, browser, private_key_override } => {
-                let addr = if let Some(pk) = private_key_override {
+            Self::Address { wallet, browser, private_key_override, key_type } => {
+                let addr = if let (Some(key_type), Some(pk)) = (key_type, &private_key_override) {
+                    PqSigningKey::from_hex(key_type, pk)?.address()
+                } else if let Some(pk) = private_key_override {
                     raw_wallet(RawWalletOpts { private_key: Some(pk), ..Default::default() })
                         .signer()
                         .await?
@@ -661,14 +700,29 @@ impl WalletSubcommands {
                 };
                 print_scalar(hex::encode_prefixed(wallet.public_key()))?;
             }
-            Self::Sign { message, data, from_file, no_hash, p256, wallet, browser } => {
+            Self::Sign { message, data, from_file, no_hash, p256, key_type, wallet, browser } => {
                 if browser.browser && no_hash {
                     eyre::bail!("Raw hash signing is not supported with a browser wallet");
                 }
 
                 let typed_data = data.then(|| parse_typed_data(&message, from_file)).transpose()?;
 
-                let (signature, address) = if p256 {
+                let (signature, address) = if let Some(key_type) = key_type {
+                    let private_key = match wallet.raw.private_key {
+                        _ if wallet.raw.interactive => {
+                            rpassword::prompt_password(format!("Enter {key_type} private key: "))?
+                        }
+                        Some(private_key) => private_key,
+                        None => eyre::bail!(
+                            "--key-type signs with a raw post-quantum private key; pass it with \
+                             --private-key or --interactive"
+                        ),
+                    };
+                    let hash = B256::from_str(&message).wrap_err("invalid 32-byte hash")?;
+                    let sig = PqSigningKey::from_hex(key_type, &private_key)?.sign_message(hash);
+                    let address = sig.recover_message_signer(&hash).map_err(ca_error)?;
+                    (sig.to_bytes().to_vec(), address)
+                } else if p256 {
                     let private_key = match wallet.raw.private_key {
                         _ if wallet.raw.interactive => {
                             rpassword::prompt_password("Enter P-256 private key: ")?
@@ -1204,6 +1258,49 @@ fn new_keypairs(number: u32, configurable: bool) -> Result<Vec<Value>> {
 
 /// Returns the checksummed address of the configurable account that `owner` alone controls when
 /// `configurable` is set.
+/// Creates `number` post-quantum keys of `key_type`, each the only owner of a configurable
+/// account when `configurable`.
+fn new_pq_keypairs(key_type: PqKeyType, number: u32, configurable: bool) -> Result<Vec<Value>> {
+    let mut json_values = Vec::new();
+    for _ in 0..number {
+        let key = PqSigningKey::random(key_type);
+        let owner = key.address().to_checksum(None);
+        let account = new_account(key.address(), configurable)?;
+        let private_key = key.private_key().to_string();
+        let public_key = key.public_key().to_string();
+        if shell::is_json() {
+            let mut result = json!({
+                "address": account.as_deref().unwrap_or(&owner),
+                "key_type": key_type.to_string(),
+                "public_key": public_key,
+                "private_key": private_key,
+            });
+            if account.is_some() {
+                result["owner"] = json!(owner);
+            }
+            json_values.push(result);
+        } else {
+            if account.is_some() {
+                sh_status!("Successfully created new Tempo configurable account.")?;
+            } else {
+                sh_status!("Successfully created new {key_type} keypair.")?;
+            }
+            print_new_addresses(&owner, account.as_deref(), "Address:     ", "Owner key:   ")?;
+            if shell::verbosity() > 0 {
+                sh_status!("Public key:  {public_key}")?;
+            }
+            sh_status!("Private key: {private_key}")?;
+            if !shell::is_out_tty() {
+                match &account {
+                    Some(account) => sh_println!("{account}\t{private_key}\t{owner}")?,
+                    None => sh_println!("{owner}\t{private_key}")?,
+                }
+            }
+        }
+    }
+    Ok(json_values)
+}
+
 fn new_account(owner: Address, configurable: bool) -> Result<Option<String>> {
     configurable
         .then(|| {

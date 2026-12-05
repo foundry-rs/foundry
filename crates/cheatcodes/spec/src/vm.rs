@@ -427,14 +427,19 @@ interface Vm {
         P256,
         /// A P-256 passkey, signing a WebAuthn assertion (`0x02` signature) with the RP ID
         /// `localhost` and the origin `http://localhost`.
-        WebAuthn
+        WebAuthn,
+        /// An ML-DSA-87 key (`0x0a` signature), signing the `verifyConfigurableAccount` role payload
+        /// `digest || account || configVersion` under the context
+        /// `tempo:configurable-account:message:v1`.
+        MlDsa87
     }
 
     /// A private key of a configurable account owner.
     struct OwnerKey {
         /// The key type.
         OwnerKeyType keyType;
-        /// The private key, on secp256k1 or P-256 depending on `keyType`.
+        /// The private key, on secp256k1 or P-256 depending on `keyType`, or the 32-byte FIPS 204 key
+        /// generation seed of an ML-DSA-87 key.
         uint256 privateKey;
     }
 
@@ -3271,7 +3276,7 @@ interface Vm {
     function signConfigurableAccount(uint256[] calldata privateKeys, address account, ConfigurableAccountConfig calldata config, bytes32 digest) external pure returns (bytes memory signature);
 
     /// Signs `digest` as the configurable account `account` with its current configuration `config`,
-    /// using secp256k1, P-256 or WebAuthn owner keys.
+    /// using secp256k1, P-256, WebAuthn or ML-DSA-87 owner keys.
     ///
     /// Signs with the fewest keys that form a quorum the node accepts: at most 8 approvals, sorted
     /// by owner address, the last of which reaches the threshold. Reverts if `config` is invalid,
@@ -3345,6 +3350,19 @@ interface Vm {
     /// Derives secp256r1 public key from the provided `privateKey`.
     #[cheatcode(group = Crypto)]
     function publicKeyP256(uint256 privateKey) external pure returns (uint256 publicKeyX, uint256 publicKeyY);
+
+    /// Signs `digest` with the ML-DSA-87 key whose 32-byte FIPS 204 key generation seed is
+    /// `privateKey`, deterministically under the context `tempo:message:v1`.
+    ///
+    /// Returns the Tempo signature (`0x0a || publicKey || signature`) accepted by
+    /// `SignatureVerifier.recover` and `verify`.
+    #[cheatcode(group = Crypto)]
+    function signMlDsa87(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);
+
+    /// Derives the ML-DSA-87 public key, and the Tempo address derived from it, of the key whose
+    /// 32-byte FIPS 204 key generation seed is `privateKey`.
+    #[cheatcode(group = Crypto)]
+    function publicKeyMlDsa87(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddress);
 
     /// Converts the secp256k1 affine point `(pointX, pointY)` to projective coordinates.
     /// The point at infinity is converted from `(0, 0)` to `(0, 1, 0)`.

@@ -25,6 +25,8 @@ pub enum KeyType {
     ConfigurableAccount,
     /// An SLH-DSA-SHA2-128s key (TIP-1190).
     SlhDsa128,
+    /// An ML-DSA-87 key (FIPS 204).
+    MlDsa87,
 }
 
 impl From<SignatureType> for KeyType {
@@ -35,6 +37,7 @@ impl From<SignatureType> for KeyType {
             SignatureType::WebAuthn => Self::WebAuthn,
             SignatureType::ConfigurableAccount => Self::ConfigurableAccount,
             SignatureType::SlhDsa128s => Self::SlhDsa128,
+            SignatureType::MlDsa87 => Self::MlDsa87,
         }
     }
 }

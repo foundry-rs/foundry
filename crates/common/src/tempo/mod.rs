@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod configurable_account;
+pub mod pq;
 
 use crate::FoundryTransactionBuilder;
 use alloy_network::{Network, TransactionBuilder};

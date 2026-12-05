@@ -1106,3 +1106,62 @@ Private key: [..]
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+/// `cast wallet new`, `address` and `sign` make post-quantum keys whose signatures the T15
+/// signature verifier recovers.
+#[casttest]
+async fn tempo_t15_wallet_post_quantum_keys(cmd: _) {
+    let (_api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let hash = keccak256("tempo t15 post-quantum keys").to_string();
+    for (key_type, type_byte, signature_len) in
+        [("ml-dsa-87", "0a", 1 + 2_592 + 4_627), ("slh-dsa-128s", "06", 1 + 32 + 7_856)]
+    {
+        let new = cmd
+            .cast_fuse()
+            .args(["wallet", "new", "--eoa", "--key-type", key_type])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let (address, private_key) = new.trim().split_once('\t').unwrap();
+
+        let derived = cmd
+            .cast_fuse()
+            .args(["wallet", "address", "--key-type", key_type, private_key])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(derived.trim(), address);
+
+        let signature = cmd
+            .cast_fuse()
+            .args(["wallet", "sign", "--no-hash", "--key-type", key_type, &hash])
+            .args(["--private-key", private_key])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let signature = signature.trim();
+        assert_eq!(signature.len(), 2 + 2 * signature_len, "{key_type}");
+        assert_eq!(&signature[2..4], type_byte);
+
+        let recovered = cmd
+            .cast_fuse()
+            .args(["call", "0x5165300000000000000000000000000000000000"])
+            .args(["recover(bytes32,bytes)(address)", &hash, signature, "--rpc-url", &rpc])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(recovered.trim(), address, "{key_type}");
+    }
+
+    // A post-quantum key needs its own key format.
+    cmd.cast_fuse()
+        .args(["wallet", "sign", "--no-hash", "--key-type", "ml-dsa-87", &hash])
+        .args(["--private-key", "0x1234"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: invalid ml-dsa-87 private key: expected the 32-byte seed
+
+"#]]);
+}

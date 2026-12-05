@@ -5,6 +5,8 @@
 
 use super::*;
 use alloy_provider::PendingTransactionBuilder;
+use foundry_common::tempo::pq::PqSigningKey;
+use tempo_primitives::crypto::SlhDsaPayload;
 
 /// A configuration over `owners`, given as keys and their weights.
 fn weighted_config(
@@ -333,4 +335,47 @@ async fn test_tempo_t14_configurable_account_as_access_key() {
     assert_eq!(receipt.gas_used, gas);
     assert_eq!(provider.get_transaction_count(root).await.unwrap(), 2);
     assert_eq!(config_commitment(&provider, account.address).await, VIEM_CA_COMMITMENT_V0);
+}
+
+/// At T15 an ML-DSA-87 owner's `mlDsa87` witness estimates at least the gas that the owner-signed
+/// transaction then uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_t15_ml_dsa_87_owner_estimate_bounds_signed_gas() {
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let provider = handle.http_provider();
+    let key = PqSigningKey::from_ml_dsa_87_seed(B256::repeat_byte(0x54));
+    let config = ConfigurableAccountConfig {
+        salt: B256::repeat_byte(0x03),
+        version: 0,
+        threshold: 1,
+        owners: vec![ConfigurableAccountOwner { owner: key.address(), weight: 1 }],
+    };
+    let account = config.derive_account().unwrap();
+    deal(&provider, account).await;
+
+    let mut simulated = request(account, 0);
+    simulated["configurableAccountSimulation"] = serde_json::json!({
+        "config": Bytes::from(alloy_rlp::encode(&config)),
+        "approvals": [{ "owner": key.address(), "keyType": "mlDsa87" }],
+    });
+    let gas = estimate(&provider, simulated).await.unwrap();
+
+    let mut tx = configurable_account_tx(&provider, 0, vec![noop()]).await;
+    tx.gas_limit = gas;
+    let payload = SlhDsaPayload::configurable_tx(&tx.encoded_for_signing(), account, 0);
+    let signature = tempo_primitives::transaction::ConfigurableAccountSignature::try_new(
+        account,
+        config,
+        vec![key.sign_payload(&payload)],
+    )
+    .unwrap();
+    let receipt =
+        send_signed_tempo_tx(&provider, tx, TempoSignature::ConfigurableAccount(signature))
+            .await
+            .unwrap();
+    assert!(receipt.status(), "owner-signed transaction should succeed: {receipt:?}");
+    assert_eq!(receipt.from, account);
+    // The mock approval prices every signature byte as nonzero, so it bounds the real one.
+    assert!(receipt.gas_used <= gas, "{} > {gas}", receipt.gas_used);
 }
