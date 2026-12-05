@@ -27,7 +27,6 @@ use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::BlockId;
 use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
-use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
@@ -1423,7 +1422,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Wallet { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Safe { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Completions { shell }) => {
-            generate(shell, &mut CastArgs::command(), "cast", &mut std::io::stdout())
+            foundry_cli::clap::print_completions(shell, &mut CastArgs::command(), "cast")?
         }
         CastSubcommand::Misc(MiscSubcommand::Logs(cmd)) => cmd.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Events(cmd)) => cmd.run().await?,
