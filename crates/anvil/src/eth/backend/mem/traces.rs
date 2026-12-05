@@ -1062,16 +1062,20 @@ where
                     GethDebugBuiltInTracerType::CallTracer => {
                         let call_config = call_config_from_tracer_config(tracer_config)
                             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                        let inspector = TracingInspector::new(
-                            TracingInspectorConfig::from_geth_call_config(&call_config),
-                        );
                         return self.replay_tx_with_inspector(
                             tx.info.transaction_hash,
-                            |_| inspector,
-                            |_, _, inspector, prepared, _| {
+                            |inspector| {
+                                inspector.with_tracing_config(
+                                    TracingInspectorConfig::from_geth_call_config(&call_config),
+                                )
+                            },
+                            |_, _, mut inspector, prepared, _| {
                                 inspector
+                                    .tracer
+                                    .take()
+                                    .expect("call tracer")
                                     .with_transaction_gas_limit(prepared.tx.gas_limit())
-                                    .geth_builder()
+                                    .into_geth_builder()
                                     .geth_call_traces(call_config, tx.info.gas_used)
                                     .into()
                             },
