@@ -1317,15 +1317,15 @@ fn fmt_timestamp(timestamp: u64) -> String {
     // Tue Jan 19 2038 03:14:07 GMT+0000
     if timestamp > 2147483647 {
         // assume this is in millis, incorrectly set to millis by a node
-        chrono::DateTime::from_timestamp_millis(timestamp as i64)
-            .expect("block timestamp in range")
-            .to_rfc3339()
+        i64::try_from(timestamp)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|datetime| datetime.to_rfc3339())
     } else {
         // assume this is still in seconds
-        chrono::DateTime::from_timestamp(timestamp as i64, 0)
-            .expect("block timestamp in range")
-            .to_rfc2822()
+        chrono::DateTime::from_timestamp(timestamp as i64, 0).map(|datetime| datetime.to_rfc2822())
     }
+    .unwrap_or_else(|| "out of range".to_string())
 }
 
 #[cfg(test)]
@@ -1349,6 +1349,12 @@ mod tests {
         assert_eq!(datetime, "Fri, 29 Aug 2025 08:05:38 +0000");
         let datetime = fmt_timestamp(timestamp * 1000);
         assert_eq!(datetime, "2025-08-29T08:05:38+00:00");
+    }
+
+    #[test]
+    fn format_out_of_range_timestamp() {
+        assert_eq!(fmt_timestamp(10_000_000_000_000_000), "out of range");
+        assert_eq!(fmt_timestamp(u64::MAX), "out of range");
     }
 
     #[test]
