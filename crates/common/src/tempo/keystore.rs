@@ -23,7 +23,7 @@ pub enum KeyType {
     WebAuthn,
     /// A configurable account (owner quorum) acting as an access key, from T14.
     ConfigurableAccount,
-    /// An SLH-DSA-SHA2-128s key (TIP-1190).
+    /// An SLH-DSA-SHAKE-128s key (TIP-1190).
     SlhDsa128,
 }
 
