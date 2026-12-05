@@ -1400,7 +1400,7 @@ mod tests {
     // A `PUSH32` constant can hold bytes that look like an IPFS hash entry. They are code, so
     // constants that differ there are different contracts.
     #[test]
-    fn find_by_creation_code_prefix_unlinked_compares_metadata_look_alikes() {
+    fn find_by_creation_code_prefix_unlinked_compares_metadata_lookalikes() {
         // `PUSH32` of the constant, then `POP`.
         let push =
             |value| [&[0x7f, 0x64][..], b"ipfs", &[0x58, 0x19], &[value; 25], &[0x50]].concat();
