@@ -5840,18 +5840,21 @@ contract HelperTest {
     );
     cmd.args(["coverage", "--report=bytecode"]).assert_success();
     assert!(!prj.root().join("bytecode-coverage/Helper.asm").exists());
+    // Creation code is listed next to the runtime listing of the same contract.
+    assert!(prj.root().join("bytecode-coverage/src/A.sol/Helper.creation.asm").exists());
+    assert!(prj.root().join("bytecode-coverage/src/B.sol/Helper.creation.asm").exists());
     let a = fs::read_to_string(prj.root().join("bytecode-coverage/src/A.sol/Helper.asm")).unwrap();
     assert_data_eq!(
         a,
         str![[r#"
-[002] 00000000: PUSH1 0x80                     // src/A.sol: 3:1-3:79 (71-149)
-[002] 00000002: PUSH1 0x40                     // src/A.sol: 3:1-3:79 (71-149)
-[002] 00000004: MSTORE                         // src/A.sol: 3:1-3:79 (71-149)
-[002] 00000005: CALLVALUE                      // src/A.sol: 3:1-3:79 (71-149)
-[002] 00000006: DUP1                           // src/A.sol: 3:1-3:79 (71-149)
-[002] 00000007: ISZERO                         // src/A.sol: 3:1-3:79 (71-149)
-[002] 00000008: PUSH1 0x0e                     // src/A.sol: 3:1-3:79 (71-149)
-[002] 0000000a: JUMPI                          // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000000: PUSH1 0x80                     // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000002: PUSH1 0x40                     // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000004: MSTORE                         // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000005: CALLVALUE                      // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000006: DUP1                           // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000007: ISZERO                         // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000008: PUSH1 0x0e                     // src/A.sol: 3:1-3:79 (71-149)
+[001] 0000000a: JUMPI                          // src/A.sol: 3:1-3:79 (71-149)
       0000000b: PUSH0                          // src/A.sol: 3:1-3:79 (71-149)
 ...
 "#]]
@@ -5860,14 +5863,14 @@ contract HelperTest {
     assert_data_eq!(
         b,
         str![[r#"
-[002] 00000000: PUSH1 0x80                     // src/B.sol: 3:1-3:79 (71-149)
-[002] 00000002: PUSH1 0x40                     // src/B.sol: 3:1-3:79 (71-149)
-[002] 00000004: MSTORE                         // src/B.sol: 3:1-3:79 (71-149)
-[002] 00000005: CALLVALUE                      // src/B.sol: 3:1-3:79 (71-149)
-[002] 00000006: DUP1                           // src/B.sol: 3:1-3:79 (71-149)
-[002] 00000007: ISZERO                         // src/B.sol: 3:1-3:79 (71-149)
-[002] 00000008: PUSH1 0x0e                     // src/B.sol: 3:1-3:79 (71-149)
-[002] 0000000a: JUMPI                          // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000000: PUSH1 0x80                     // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000002: PUSH1 0x40                     // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000004: MSTORE                         // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000005: CALLVALUE                      // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000006: DUP1                           // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000007: ISZERO                         // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000008: PUSH1 0x0e                     // src/B.sol: 3:1-3:79 (71-149)
+[001] 0000000a: JUMPI                          // src/B.sol: 3:1-3:79 (71-149)
       0000000b: PUSH0                          // src/B.sol: 3:1-3:79 (71-149)
 ...
 "#]]
@@ -5946,7 +5949,10 @@ contract SharedTest {
         .filter(|name| name.starts_with("Shared."))
         .collect::<Vec<_>>();
     listings.sort();
-    assert_eq!(listings, ["Shared.asm", "Shared.via-ir.asm"]);
+    assert_eq!(
+        listings,
+        ["Shared.asm", "Shared.creation.asm", "Shared.via-ir.asm", "Shared.via-ir.creation.asm"]
+    );
 }
 
 // Gaps report offsets and snippets do not depend on CRLF line endings or multibyte text.
