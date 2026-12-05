@@ -1836,6 +1836,18 @@ fn run_solver_process(
             return (SolverProcessOutcome::Cancelled, true);
         }
 
+        // A solver that finished during the last wait counts even if the timeout just passed.
+        if output.closed() {
+            match child.child_mut().try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(err) => {
+                    let err = format!("failed to wait for solver process: {err}");
+                    return (SolverProcessOutcome::Error(err), true);
+                }
+            }
+        }
+
         let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
             return (SolverProcessOutcome::Unknown, true);
         };
@@ -1893,18 +1905,21 @@ fn is_z3_model_unavailable(
         && lines.next().is_none()
 }
 
-/// Standard output and error of a running solver process, read while it runs so that output
-/// larger than a pipe buffer cannot block it.
-#[cfg(unix)]
+/// Standard output and error of a running solver process, read on the waiting thread while it
+/// runs, so output larger than a pipe buffer cannot block it, and dropped on a timeout without
+/// leaving a reader behind, even when a wrapper's descendants keep the pipes open.
 struct SolverOutput {
     pipes: [Option<std::fs::File>; 2],
     bytes: [Vec<u8>; 2],
 }
 
-#[cfg(unix)]
 impl SolverOutput {
     fn new(child: &mut Child) -> Self {
-        let pipe = |fd: Option<std::os::fd::OwnedFd>| fd.map(std::fs::File::from);
+        #[cfg(unix)]
+        type Pipe = std::os::fd::OwnedFd;
+        #[cfg(windows)]
+        type Pipe = std::os::windows::io::OwnedHandle;
+        let pipe = |pipe: Option<Pipe>| pipe.map(std::fs::File::from);
         Self {
             pipes: [
                 pipe(child.stdout.take().map(Into::into)),
@@ -1919,8 +1934,8 @@ impl SolverOutput {
         self.pipes.iter().all(Option::is_none)
     }
 
-    /// Waits up to `wait` for output and reads what arrived. Dropping the pipes on a timeout
-    /// leaves nothing behind, even when a wrapper's descendants keep writing.
+    /// Waits up to `wait` for output and reads what arrived.
+    #[cfg(unix)]
     fn read(&mut self, wait: Duration) -> std::io::Result<()> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -1936,70 +1951,78 @@ impl SolverOutput {
             Err(rustix::io::Errno::INTR) => return Ok(()),
             Err(err) => return Err(err.into()),
         }
-        let mut ready =
-            fds.iter().map(|fd| !fd.revents().is_empty()).collect::<Vec<_>>().into_iter();
-        for (pipe, bytes) in self.pipes.iter_mut().zip(&mut self.bytes) {
-            let Some(file) = pipe else { continue };
-            if !ready.next().unwrap_or_default() {
-                continue;
+        let ready = fds.iter().map(|fd| !fd.revents().is_empty()).collect::<Vec<_>>();
+        let mut ready = ready.into_iter();
+        for index in 0..self.pipes.len() {
+            if self.pipes[index].is_some() && ready.next().unwrap_or_default() {
+                self.read_pipe(index)?;
             }
-            let mut chunk = [0; 1 << 16];
-            match file.read(&mut chunk) {
-                Ok(0) => *pipe = None,
-                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    /// Waits up to `wait` for output and reads what arrived. Anonymous pipes cannot be polled on
+    /// Windows, so this peeks at each pipe and sleeps briefly between peeks.
+    #[cfg(windows)]
+    fn read(&mut self, wait: Duration) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_BROKEN_PIPE, GetLastError},
+            System::Pipes::PeekNamedPipe,
+        };
+
+        let deadline = Instant::now() + wait;
+        loop {
+            let mut progressed = false;
+            for index in 0..self.pipes.len() {
+                let Some(pipe) = &self.pipes[index] else { continue };
+                let mut available = 0u32;
+                // SAFETY: the handle is an open pipe owned by `pipe`, and the call reads no data.
+                let peeked = unsafe {
+                    PeekNamedPipe(
+                        pipe.as_raw_handle(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut available,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if peeked == 0 {
+                    // SAFETY: reads the calling thread's last error code.
+                    if unsafe { GetLastError() } != ERROR_BROKEN_PIPE {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    self.pipes[index] = None;
+                    progressed = true;
+                } else if available > 0 {
+                    self.read_pipe(index)?;
+                    progressed = true;
+                }
             }
+            let now = Instant::now();
+            if progressed || self.closed() || now >= deadline {
+                return Ok(());
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
+    }
+
+    /// Reads from a pipe that has data or reached its end, so the read does not block.
+    fn read_pipe(&mut self, index: usize) -> std::io::Result<()> {
+        let Some(pipe) = &mut self.pipes[index] else { return Ok(()) };
+        let mut chunk = [0; 1 << 16];
+        match pipe.read(&mut chunk) {
+            Ok(0) => self.pipes[index] = None,
+            Ok(read) => self.bytes[index].extend_from_slice(&chunk[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
         Ok(())
     }
 
     fn finish(self) -> std::io::Result<(String, String)> {
         Ok(self.bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).into())
-    }
-}
-
-/// Standard output and error of a running solver process, drained by reader threads so that
-/// output larger than a pipe buffer cannot block it.
-#[cfg(not(unix))]
-struct SolverOutput {
-    readers: [JoinHandle<std::io::Result<Vec<u8>>>; 2],
-}
-
-#[cfg(not(unix))]
-impl SolverOutput {
-    fn new(child: &mut Child) -> Self {
-        fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
-            thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    pipe.read_to_end(&mut bytes)?;
-                }
-                Ok(bytes)
-            })
-        }
-        Self { readers: [drain(child.stdout.take()), drain(child.stderr.take())] }
-    }
-
-    /// Whether every writer closed both pipes.
-    fn closed(&self) -> bool {
-        self.readers.iter().all(JoinHandle::is_finished)
-    }
-
-    /// Waits up to `wait` while the readers drain the pipes.
-    fn read(&mut self, wait: Duration) -> std::io::Result<()> {
-        thread::sleep(wait);
-        Ok(())
-    }
-
-    fn finish(self) -> std::io::Result<(String, String)> {
-        let [stdout, stderr] = self.readers.map(|reader| {
-            reader
-                .join()
-                .map_err(|_| std::io::Error::other("solver output reader panicked"))?
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        });
-        Ok((stdout?, stderr?))
     }
 }
 
