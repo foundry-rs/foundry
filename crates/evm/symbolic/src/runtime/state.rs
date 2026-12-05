@@ -6,7 +6,7 @@ use foundry_evm::{
     core::backend::GLOBAL_FAIL_SLOT,
     inspectors::cheatcodes::{Error, ExpectedCallType, expect_revert_mismatch},
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
@@ -185,6 +185,12 @@ impl PathState {
         }
         for &(target, source) in &executor.arbitrary_storage_copies {
             Arc::make_mut(&mut self.world.state).arbitrary_storage_copies.insert(target, source);
+        }
+        for &(address, slot) in &executor.arbitrary_storage_explicit_slots {
+            self.world.mark_cheatcode_stored_slot(address, Some(slot));
+        }
+        for &(address, slot) in &executor.arbitrary_storage_cached_slots {
+            self.world.mark_setup_drawn_slot(cx, address, slot);
         }
         self.storage_load_hooks.extend(executor.storage_load_hooks.iter().copied());
         self.storage_store_hooks.extend(executor.storage_store_hooks.iter().copied());
@@ -411,6 +417,15 @@ impl PathState {
         })
     }
 
+    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
+    pub(crate) fn link_slot_symbols(&mut self) {
+        for link in self.world.take_slot_symbol_links() {
+            if !self.constraints.contains(&link) {
+                self.constraints.push(link);
+            }
+        }
+    }
+
     pub(crate) fn constrained_expr_value(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
         if let Some(value) = expr.eval() {
             return Some(value);
@@ -538,6 +553,7 @@ impl PathState {
     pub(crate) fn take_reverted_top_level_effects(&mut self, mut reverted: Self) {
         let recorded_logs_len = self.recorded_logs.as_ref().map_or(0, Vec::len);
         let recorded_logs_generation = self.recorded_logs_generation;
+        self.world.keep_copy_source_draws_from(&reverted.world);
         self.take_noncommitting_check_state(&mut reverted);
         self.take_inspector_state(&mut reverted);
         self.world.take_snapshots_from(&mut reverted.world);
@@ -973,8 +989,10 @@ impl PathState {
                 .upper_bound_usize(cx, &exponent)
                 .filter(|exponent| *exponent <= exponent_limit as usize)
                 .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
-            let mut expr = SymExpr::zero(cx);
-            for candidate in (0..=max_exponent).rev() {
+            // The exponent is at most `max_exponent`, so its power ends the chain without a
+            // condition. An unreachable zero there would let `x / 10 ** decimals` divide by zero.
+            let mut expr = exp_expr_for_concrete_exponent(cx, base.clone(), max_exponent);
+            for candidate in (0..max_exponent).rev() {
                 let candidate_expr = SymExpr::constant(cx, U256::from(candidate));
                 let condition = SymBoolExpr::eq(cx, exponent.clone(), candidate_expr);
                 let value = exp_expr_for_concrete_exponent(cx, base.clone(), candidate);
@@ -986,7 +1004,7 @@ impl PathState {
     }
 
     pub(crate) fn balance(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -1030,6 +1048,109 @@ impl PathState {
         size: usize,
     ) -> Result<SymBytes, SymbolicError> {
         self.world.extcode_bytes_word(cx, executor, address_expr, offset, size)
+    }
+
+    /// Ends the alias of each address word the path constraints now fix, so the state that
+    /// cheatcodes wrote through the word onto its representative account lands on the account
+    /// the word names. The representative account stands for the accounts the run did not know
+    /// when that state was written, so the state moves onto an account the run still does not
+    /// know, and is dropped for one that a guarded write already reached. An account the run came
+    /// to know since holds state of its own that the earlier writes would precede, which is not
+    /// modeled.
+    pub(crate) fn settle_fixed_addresses(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<(), SymbolicError> {
+        for (word, representative) in self.world.symbolic_address_aliases() {
+            let address = word.clone().address_operand(cx);
+            let Some(value) = self.constrained_word(cx, &address) else { continue };
+            // A contract created at the representative account, as with a symbolic CREATE2
+            // salt, stays there, since its constructor may still run at that address.
+            if self.world.created_accounts.contains(&representative) {
+                continue;
+            }
+            // Code on the representative account may run in a caller frame, which keeps its
+            // address.
+            if self.call_depth > 0 && self.world.has_written_code(representative) {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic address with code fixed below the root frame",
+                ));
+            }
+            let account = word_to_address(value);
+            // The word names its own representative, a real account such as the default sender,
+            // so the state written on it is already where it belongs.
+            if account == representative {
+                self.world.settle_symbolic_address(cx, &word, representative, Some(representative));
+                continue;
+            }
+            let persistent = self.persistent_accounts.contains(&representative);
+            let to = if !persistent && !self.world.alias_holds_state(&word) {
+                None
+            } else if !persistent
+                && self.world.is_guarded_against(&word, account)
+                && !self.world.holds_unguarded_state(representative)
+            {
+                // The guarded writes, which set balances and storage, reached the account.
+                None
+            } else if self.world.knows_account(executor, account, representative)
+                || self.persistent_accounts.contains(&account)
+            {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic address fixed to an account the run knew only after state was \
+                     written through the address",
+                ));
+            } else {
+                Some(account)
+            };
+            if self.persistent_accounts.remove(&representative)
+                && let Some(to) = to
+            {
+                self.persistent_accounts.insert(to);
+            }
+            // A failed frame replays these writes on a world that may not know the alias, so they
+            // follow the state. A dropped write becomes a no-op in place, since frames replay from
+            // their index into the list. A write before a snapshot restore is not in the state
+            // the settle moves or drops, yet a failed frame still replays it, so it moves onto
+            // the account unless a guarded write may also have reached the account.
+            let last_restore = self
+                .persistent_writes
+                .iter()
+                .rposition(|write| matches!(write, PersistentWrite::Restore));
+            let guarded = self.world.is_guarded_at_all(&word, account);
+            for (index, write) in self.persistent_writes.iter_mut().enumerate() {
+                if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
+                    write
+                    && *address == representative
+                {
+                    let restored = last_restore.is_some_and(|restore| index < restore);
+                    match to {
+                        Some(to) => *address = to,
+                        None if restored && guarded => {
+                            return Err(SymbolicError::Unsupported(
+                                "symbolic address fixed after a snapshot restore undid state \
+                                 written through it",
+                            ));
+                        }
+                        None if restored => *address = account,
+                        None => *write = PersistentWrite::Nonce(representative, 0),
+                    }
+                }
+            }
+            self.world.settle_symbolic_address(cx, &word, representative, to);
+            let frame = &mut self.frame;
+            for frame_address in [
+                &mut frame.address,
+                &mut frame.storage_address,
+                &mut frame.caller,
+                &mut self.origin,
+            ] {
+                if *frame_address == representative {
+                    *frame_address = account;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn address_or_symbolic_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
@@ -1186,7 +1307,7 @@ impl PathState {
                     })
                     .collect::<Vec<_>>();
                 if !precompiles.is_empty() {
-                    self.world.guard_symbolic_address(word, &precompiles);
+                    self.world.guard_symbolic_address(word, &precompiles, false);
                 }
             }
         }
@@ -1298,7 +1419,7 @@ impl PathState {
         // A precompile nothing touched yet is left out: guarding a word for every precompile
         // would make each later cheatcode or pranked call that takes it fork over all of them.
         let candidates = self.world.concrete_alias_candidates(executor);
-        self.world.guard_symbolic_address(word, &candidates);
+        self.world.guard_symbolic_address(word, &candidates, true);
         candidates
             .into_iter()
             .map(|address| {
@@ -2268,6 +2389,13 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose code was written during the run; `code_cache` also holds backend reads.
     written_code: HashSet<Address>,
     nonces: HashMap<Address, u64>,
+    /// Accounts whose balance, nonce, storage, or persistence the run read, recorded where the
+    /// world answers each query, so every opcode and cheatcode observation is covered. State
+    /// written later through an alias of the account would change these answers.
+    state_reads: HashSet<Address>,
+    /// Accounts whose code was ever written during the run, which a snapshot restore does not
+    /// clear, since a read made while the code was in place may still be held in a local.
+    code_write_history: HashSet<Address>,
     existing_accounts: HashSet<Address>,
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
@@ -2283,11 +2411,31 @@ pub(crate) struct SymbolicWorldState {
     symbolic_accounts: bool,
     symbolic_address_aliases: HashMap<SymExpr, Address>,
     /// Aliased words that a guarded cheatcode write went through, with the concrete accounts
-    /// each may still denote. Such a word does not resolve to its representative account,
-    /// which only stands for it where it names none of these accounts.
-    guarded_symbolic_addresses: HashMap<SymExpr, BTreeSet<Address>>,
+    /// each may still denote and whether it received every write through the word. Such a word
+    /// does not resolve to its representative account, which only stands for it where it names
+    /// none of these accounts.
+    guarded_symbolic_addresses: HashMap<SymExpr, BTreeMap<Address, bool>>,
     replay_storage_slots: HashMap<Symbol, Vec<SymbolicReplayStorageSlot>>,
     replay_symbolic_storage_keys: HashMap<Symbol, Vec<(Address, SymExpr)>>,
+    /// The symbol of the first read of each arbitrary slot at a concrete key. A symbolic key that
+    /// the path constraints fix reads at a concrete key too, so key terms that differ but name
+    /// the same slot, such as an address word with and without its cleanup mask, read one value.
+    concrete_slot_symbols: HashMap<(Address, U256), Symbol>,
+    /// Slots that `vm.store` wrote, or every slot of an account for a slot the path does not fix.
+    /// Like Forge's explicit slots, they stay marked across reverts. Their reads keep their own
+    /// symbols without the first reads or the links.
+    stored_slots: HashSet<(Address, Option<U256>)>,
+    /// Symbols that links tied to other reads of their slot.
+    linked_symbols: HashSet<Symbol>,
+    /// Symbols that links in reverted code tied together. A stored slot no longer reads what
+    /// those reads drew, so its reads use other symbols, until a later read saves it again.
+    reverted_linked_symbols: HashSet<Symbol>,
+    /// First symbols kept from reverted code that no read since saved, as Forge saves the value
+    /// a read draws, so a stored slot may no longer read them.
+    unsaved_first_symbols: HashSet<Symbol>,
+    /// Where Forge's arbitrary storage holds a drawn value for each slot of a copy source, kept
+    /// across reverts like Forge's cache. A copy read writes its source only where it does not.
+    copy_source_draws: HashMap<(Address, U256), SymBoolExpr>,
 }
 
 #[derive(Clone, Debug)]
@@ -2310,6 +2458,28 @@ pub(crate) struct SymbolicWorld {
     state: Arc<SymbolicWorldState>,
     snapshots: HashMap<U256, SymbolicSnapshot>,
     next_snapshot_id: u64,
+    /// Equalities between the value a read at a fixed symbolic key draws and the first value of
+    /// its slot, for the path to add to its constraints.
+    slot_symbol_links: Vec<SymBoolExpr>,
+    /// While a read through a symbolic address reads one account it may denote, the condition
+    /// that it denotes that account. The read happens only where the condition holds.
+    symbolic_account_guard: Option<SymBoolExpr>,
+    /// How Forge makes the current storage read, which decides whether it draws.
+    read_kind: StorageReadKind,
+    /// While an untracked read runs, the fresh value it reads where arbitrary storage would draw.
+    untracked_value: Option<SymExpr>,
+}
+
+/// How Forge makes a storage read, for whether it draws an arbitrary value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StorageReadKind {
+    /// An `SLOAD`, which overwrite mode redraws.
+    #[default]
+    Opcode,
+    /// A `vm.load`, which draws only at a cold and zero slot.
+    Load,
+    /// A read Forge makes untracked, such as a store hook's old value, which never draws.
+    Untracked,
 }
 
 impl SymbolicWorldState {
@@ -2357,6 +2527,7 @@ impl SymbolicWorld {
         key: SymExpr,
         concrete_key: Option<U256>,
     ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
         let base = self.storage_base(cx, executor, address, &key, concrete_key)?;
         let read_key = concrete_key.map(|key| SymExpr::constant(cx, key)).unwrap_or(key);
         Ok(StorageWrite::select_from(cx, &self.storage, address, read_key, base))
@@ -2402,6 +2573,18 @@ impl SymbolicWorld {
             }
         }
         keys
+    }
+
+    /// Returns the key of every storage write in this world, only of writes to `address` when
+    /// given.
+    pub(crate) fn written_storage_keys(
+        &self,
+        address: Option<Address>,
+    ) -> impl Iterator<Item = &SymExpr> {
+        self.storage
+            .iter()
+            .filter(move |write| address.is_none_or(|address| write.address == address))
+            .map(|write| &write.key)
     }
 
     /// Returns every account whose balance this world changed or destroyed.
@@ -2511,7 +2694,18 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn enable_arbitrary_storage(&mut self, address: Address, overwrite: bool) {
-        Arc::make_mut(&mut self.state).arbitrary_storage_accounts.insert(address, overwrite);
+        let state = Arc::make_mut(&mut self.state);
+        state.arbitrary_storage_accounts.insert(address, overwrite);
+        // Forge starts the account's arbitrary values afresh.
+        state.copy_source_draws.retain(|(source, _), _| *source != address);
+    }
+
+    pub(crate) fn has_arbitrary_storage_copies(&self) -> bool {
+        !self.arbitrary_storage_copies.is_empty()
+    }
+
+    fn is_copy_source(&self, address: Address) -> bool {
+        self.arbitrary_storage_copies.values().any(|source| *source == address)
     }
 
     pub(crate) fn replay_storage_symbols(&self) -> SymbolicVars {
@@ -2522,43 +2716,49 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns the storage values of `model` at the slots replay applies. With `reject_aliases`,
-    /// symbolic keys that resolve to one slot but need different values are an error; otherwise
-    /// the first value wins.
+    /// Returns the storage values of `model` at the slots replay applies. A slot read at a
+    /// concrete key takes that read's value. Where symbolic keys resolve to one slot but need
+    /// different values, the first value wins, or with `reject_aliases` none does.
     pub(crate) fn replay_storage_assignments(
         &self,
+        cx: &SymCx,
         model: &SymbolicModel,
         reject_aliases: bool,
     ) -> Result<Vec<SymbolicStorageAssignment>, SymbolicError> {
-        let mut assignments = std::collections::BTreeMap::<(Address, U256), U256>::new();
-        let mut assign = |address, slot, value, reject_conflict: bool| match assignments
-            .entry((address, slot))
-        {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(value);
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(entry)
-                if *entry.get() == value || !reject_conflict =>
-            {
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(_) => Err(SymbolicError::Solver(
-                "conflicting symbolic storage replay assignments".to_string(),
-            )),
-        };
+        let mut assignments = BTreeMap::<(Address, U256), U256>::new();
         for (symbol, slots) in &self.replay_storage_slots {
             let Some(value) = model.get(symbol).copied() else { continue };
             for slot in slots {
-                assign(slot.address, slot.slot, value, true)?;
+                if *assignments.entry((slot.address, slot.slot)).or_insert(value) != value {
+                    return Err(SymbolicError::Solver(
+                        "conflicting symbolic storage replay assignments".to_string(),
+                    ));
+                }
             }
         }
+        // Each key expression reads its own symbol, so keys that resolve to one slot can disagree.
+        let mut symbolic = BTreeMap::<(Address, U256), Option<U256>>::new();
         for (symbol, reads) in &self.replay_symbolic_storage_keys {
             let Some(value) = model.get(symbol).copied() else { continue };
             for (address, key) in reads {
-                if let Some(slot) = key.eval_model_if_complete(model)? {
-                    assign(*address, slot, value, reject_aliases)?;
+                // Calldata materialization sets unassigned input words to zero. Use the same
+                // defaults here, while keeping reads that depend on unknown internal values out.
+                let mut vars = SymbolicVars::default();
+                key.collect_eval_vars(&mut vars);
+                if vars.iter().any(|var| !model.contains_key(var) && !cx.is_replayable_input(*var))
+                {
+                    continue;
                 }
+                let slot = key.eval_model(model)?;
+                let entry = symbolic.entry((*address, slot)).or_insert(Some(value));
+                if reject_aliases && *entry != Some(value) {
+                    *entry = None;
+                }
+            }
+        }
+        for (slot, value) in symbolic {
+            if let Some(value) = value {
+                assignments.entry(slot).or_insert(value);
             }
         }
         Ok(assignments
@@ -2601,39 +2801,28 @@ impl SymbolicWorld {
     }
 
     /// Marks the aliased word `expr` as written under guards, so it may still denote any of
-    /// `candidates`.
-    pub(crate) fn guard_symbolic_address(&mut self, expr: &SymExpr, candidates: &[Address]) {
-        let Some((alias, _)) = self.alias_entry(expr) else { return };
-        let alias = alias.clone();
-        Arc::make_mut(&mut self.state)
-            .guarded_symbolic_addresses
-            .entry(alias)
-            .or_default()
-            .extend(candidates);
-    }
-
-    /// Returns the accounts in `candidates` that the alias of the address word `expr` is not
-    /// guarded against, when its representative account holds state, such as one of
-    /// `persistent_accounts`. A branch that fixes the word to one of them would not see that
-    /// state.
-    pub(crate) fn unguarded_alias_candidates(
-        &self,
+    /// `candidates`. A new candidate received every write through the word only if nothing was
+    /// written yet. A guarded `write` reaches only `candidates`, so the accounts guarded before
+    /// that it skips miss it.
+    pub(crate) fn guard_symbolic_address(
+        &mut self,
         expr: &SymExpr,
         candidates: &[Address],
-        persistent_accounts: &HashSet<Address>,
-    ) -> Vec<Address> {
-        let Some((alias, representative)) = self.alias_entry(expr) else { return Vec::new() };
-        if !self.representative_holds_state(representative)
-            && !persistent_accounts.contains(&representative)
-        {
-            return Vec::new();
+        write: bool,
+    ) {
+        let Some((alias, representative)) = self.alias_entry(expr) else { return };
+        let alias = alias.clone();
+        let holds_state = self.representative_holds_state(representative);
+        let state = Arc::make_mut(&mut self.state);
+        let guarded = state.guarded_symbolic_addresses.entry(alias).or_default();
+        if write {
+            for (address, complete) in guarded.iter_mut() {
+                *complete &= candidates.contains(address);
+            }
         }
-        let guarded = self.guarded_symbolic_addresses.get(alias);
-        candidates
-            .iter()
-            .copied()
-            .filter(|candidate| guarded.is_none_or(|guarded| !guarded.contains(candidate)))
-            .collect()
+        for candidate in candidates {
+            guarded.entry(*candidate).or_insert(!holds_state);
+        }
     }
 
     /// Returns whether the address word `expr` has an alias whose representative account holds
@@ -2656,7 +2845,7 @@ impl SymbolicWorld {
                     && self
                         .guarded_symbolic_addresses
                         .get(*alias)
-                        .is_none_or(|guarded| !guarded.contains(&address))
+                        .is_none_or(|guarded| !guarded.contains_key(&address))
             })
             .map(|(alias, _)| alias)
     }
@@ -2679,6 +2868,172 @@ impl SymbolicWorld {
             || self.written_code.contains(&representative)
             || self.storage.iter().any(|write| write.address == representative)
             || self.arbitrary_storage_accounts.contains_key(&representative)
+    }
+
+    pub(crate) fn record_state_read(&mut self, address: Address) {
+        if !self.state_reads.contains(&address) {
+            Arc::make_mut(&mut self.state).state_reads.insert(address);
+        }
+    }
+
+    pub(crate) fn has_written_code(&self, address: Address) -> bool {
+        self.written_code.contains(&address)
+    }
+
+    /// Returns whether `address` holds state that guarded writes, which set balances and storage,
+    /// do not make, such as a nonce or code.
+    pub(crate) fn holds_unguarded_state(&self, address: Address) -> bool {
+        self.nonces.contains_key(&address)
+            || self.written_code.contains(&address)
+            || self.arbitrary_storage_accounts.contains_key(&address)
+    }
+
+    /// Returns every aliased address word with its representative account.
+    pub(crate) fn symbolic_address_aliases(&self) -> Vec<(SymExpr, Address)> {
+        self.symbolic_address_aliases
+            .iter()
+            .map(|(word, address)| (word.clone(), *address))
+            .collect()
+    }
+
+    /// Returns whether the guarded cheatcode writes through the aliased word `expr` wrote
+    /// `address` from the first write on.
+    pub(crate) fn is_guarded_against(&self, expr: &SymExpr, address: Address) -> bool {
+        self.guarded_symbolic_addresses
+            .get(expr)
+            .is_some_and(|guarded| guarded.get(&address) == Some(&true))
+    }
+
+    /// Returns whether a guarded cheatcode write through the aliased word `expr` reached
+    /// `address`.
+    pub(crate) fn is_guarded_at_all(&self, expr: &SymExpr, address: Address) -> bool {
+        self.guarded_symbolic_addresses
+            .get(expr)
+            .is_some_and(|guarded| guarded.contains_key(&address))
+    }
+
+    /// Returns whether the run knows `address`, wrote state to it, or read state of it that the
+    /// state written on `representative` would change. A backend read that found no code there
+    /// only saw its code, so it conflicts only with code written on `representative`.
+    pub(crate) fn knows_account(
+        &self,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        representative: Address,
+    ) -> bool {
+        if self.representative_holds_state(address) || self.state_reads.contains(&address) {
+            return true;
+        }
+        if self.code_cache.get(&address).is_some_and(|code| code.is_empty())
+            && !self.existing_accounts.contains(&address)
+            && !executor.account_addresses.contains(&address)
+            && address != CHEATCODE_ADDRESS
+        {
+            return self.code_write_history.contains(&representative);
+        }
+        self.concrete_alias_candidates(executor).contains(&address)
+    }
+
+    /// Ends the alias of the word `expr`, which the path fixed to an account: the state written
+    /// on its `representative` account moves onto `to`, or is dropped without it.
+    pub(crate) fn settle_symbolic_address(
+        &mut self,
+        cx: &mut SymCx,
+        expr: &SymExpr,
+        representative: Address,
+        to: Option<Address>,
+    ) {
+        let state = Arc::make_mut(&mut self.state);
+        state.symbolic_address_aliases.remove(expr);
+        state.guarded_symbolic_addresses.remove(expr);
+        if !state.written_code.contains(&representative) {
+            // A backend read of the representative account caches its empty code.
+            state.code_cache.remove(&representative);
+        }
+        move_account_entry(&mut state.balances, representative, to);
+        move_account_entry(&mut state.code_cache, representative, to);
+        move_account_entry(&mut state.nonces, representative, to);
+        move_account_entry(&mut state.arbitrary_storage_accounts, representative, to);
+        move_account_entry(&mut state.arbitrary_storage_copies, representative, to);
+        for source in state.arbitrary_storage_copies.values_mut() {
+            if *source == representative
+                && let Some(to) = to
+            {
+                *source = to;
+            }
+        }
+        for set in [
+            &mut state.created_accounts,
+            &mut state.current_transaction_created_accounts,
+            &mut state.written_code,
+            &mut state.existing_accounts,
+            &mut state.destroyed_accounts,
+            &mut state.pending_selfdestructs,
+        ] {
+            move_account_member(set, representative, to);
+        }
+        for writes in [&mut state.storage, &mut state.transient_storage] {
+            match to {
+                Some(to) => writes
+                    .iter_mut()
+                    .filter(|write| write.address == representative)
+                    .for_each(|write| write.address = to),
+                None => writes.retain(|write| write.address != representative),
+            }
+        }
+        state.symbolic_key_base_reads = std::mem::take(&mut state.symbolic_key_base_reads)
+            .into_iter()
+            .filter_map(|((address, key), value)| match (address == representative, to) {
+                (false, _) => Some(((address, key), value)),
+                (true, Some(to)) => Some(((to, key), value)),
+                (true, None) => None,
+            })
+            .collect();
+        state.stored_slots = std::mem::take(&mut state.stored_slots)
+            .into_iter()
+            .filter_map(|(address, slot)| match (address == representative, to) {
+                (false, _) => Some((address, slot)),
+                (true, Some(to)) => Some((to, slot)),
+                (true, None) => None,
+            })
+            .collect();
+        let moved_slots = state
+            .concrete_slot_symbols
+            .keys()
+            .filter(|(address, _)| *address == representative)
+            .copied()
+            .collect::<Vec<_>>();
+        for (address, slot) in moved_slots {
+            let symbol = state.concrete_slot_symbols.remove(&(address, slot));
+            if let (Some(to), Some(symbol)) = (to, symbol) {
+                state.concrete_slot_symbols.entry((to, slot)).or_insert(symbol);
+            }
+        }
+        let moved_draws = state
+            .copy_source_draws
+            .extract_if(|(address, _), _| *address == representative)
+            .collect::<Vec<_>>();
+        if let Some(to) = to {
+            for ((_, slot), drawn) in moved_draws {
+                let drawn = match state.copy_source_draws.remove(&(to, slot)) {
+                    Some(other) => SymBoolExpr::or(cx, vec![other, drawn]),
+                    None => drawn,
+                };
+                state.copy_source_draws.insert((to, slot), drawn);
+            }
+        }
+        if let Some(to) = to {
+            for slot in state.replay_storage_slots.values_mut().flatten() {
+                if slot.address == representative {
+                    slot.address = to;
+                }
+            }
+            for (address, _) in state.replay_symbolic_storage_keys.values_mut().flatten() {
+                if *address == representative {
+                    *address = to;
+                }
+            }
+        }
     }
 
     /// Returns whether a guarded cheatcode write went through any address word.
@@ -2708,7 +3063,7 @@ impl SymbolicWorld {
             })
             .map(|(word, candidates)| {
                 let representative = self.symbolic_address_aliases.get(word).copied();
-                (representative, word.clone(), candidates.iter().copied().collect())
+                (representative, word.clone(), candidates.keys().copied().collect())
             })
             .collect::<Vec<_>>();
         words.sort_by_key(|(representative, ..)| *representative);
@@ -2722,7 +3077,7 @@ impl SymbolicWorld {
         let alias = alias.clone();
         let state = Arc::make_mut(&mut self.state);
         let Some(guarded) = state.guarded_symbolic_addresses.get_mut(&alias) else { return };
-        guarded.retain(|address| !excluded.contains(address));
+        guarded.retain(|address, _| !excluded.contains(address));
         if guarded.is_empty() {
             state.guarded_symbolic_addresses.remove(&alias);
         }
@@ -2751,7 +3106,7 @@ impl SymbolicWorld {
         let mut conditions = vec![SymBoolExpr::eq(cx, expr.clone(), word.clone())];
         if let Some(guarded) = self.guarded_symbolic_addresses.get(&word) {
             let word = word.address_operand(cx);
-            for candidate in guarded {
+            for candidate in guarded.keys() {
                 let eq = SymBoolExpr::eq_word_const(cx, &word, address_word(*candidate));
                 conditions.push(eq.not(cx));
             }
@@ -2774,8 +3129,15 @@ impl SymbolicWorld {
     /// Restores the world state of snapshot `id` and returns its block environment and gas price.
     pub(crate) fn restore_snapshot(&mut self, id: U256) -> Option<(SymbolicBlock, SymExpr)> {
         let snapshot = self.snapshots.get(&id)?;
-        self.state = Arc::clone(&snapshot.state);
-        Some((snapshot.block.clone(), snapshot.gas_price.clone()))
+        let current = std::mem::replace(&mut self.state, Arc::clone(&snapshot.state));
+        let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
+        // Reverting state does not undo what the run observed.
+        self.keep_concrete_slot_symbols_from(&current);
+        self.keep_copy_source_draws_from(&current);
+        let state = Arc::make_mut(&mut self.state);
+        state.state_reads.extend(&current.state_reads);
+        state.code_write_history.extend(&current.code_write_history);
+        Some(restored)
     }
 
     pub(crate) fn delete_snapshot(&mut self, id: U256) -> bool {
@@ -2829,7 +3191,7 @@ impl SymbolicWorld {
             let mut value = if self.zero_init_symbolic_storage {
                 SymExpr::zero(cx)
             } else {
-                let name = symbolic_storage_symbol(cx, address, key);
+                let name = symbolic_storage_symbol(cx, address, key, false);
                 SymExpr::get_var(cx, name)
             };
             for (slot, slot_value) in executor.backend.storage_slots(address) {
@@ -2855,28 +3217,63 @@ impl SymbolicWorld {
         key: &SymExpr,
         concrete_key: Option<U256>,
     ) -> Result<Option<SymExpr>, SymbolicError> {
-        if let Some(slot) = concrete_key.or_else(|| key.as_const())
+        let fixed_slot = concrete_key.or_else(|| key.as_const());
+        let copied_source = self.arbitrary_storage_copies.get(&address).copied();
+        // Whether a read draws decides whether a copy read writes its source, and the world only
+        // records draws at slots the path fixes.
+        if fixed_slot.is_none() && (copied_source.is_some() || self.is_copy_source(address)) {
+            return Err(SymbolicError::Unsupported(
+                "symbolic key reads of copied arbitrary storage",
+            ));
+        }
+        if let Some(slot) = fixed_slot
             && !self.arbitrary_storage_all
         {
-            let overwrite_arbitrary_storage =
-                self.arbitrary_storage_accounts.get(&address).copied();
-            let has_arbitrary_storage = overwrite_arbitrary_storage.is_some();
-            let is_copied_storage =
-                !has_arbitrary_storage && self.arbitrary_storage_copies.contains_key(&address);
-            let preserve_nonzero_slot =
-                overwrite_arbitrary_storage == Some(false) || is_copied_storage;
-            if preserve_nonzero_slot {
-                let concrete = executor
+            let concrete = || {
+                executor
                     .backend
                     .storage(address, slot)
-                    .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+                    .map_err(|err| SymbolicError::Backend(err.to_string()))
+            };
+            // Forge reads a slot `vm.store` wrote before the run from storage, and no read draws
+            // there.
+            if executor.arbitrary_storage_explicit_slots.contains(&(address, slot)) {
+                return Ok(Some(SymExpr::constant(cx, concrete()?)));
+            }
+            let overwrite_arbitrary_storage =
+                self.arbitrary_storage_accounts.get(&address).copied();
+            let preserve_nonzero_slot = overwrite_arbitrary_storage == Some(false)
+                || (overwrite_arbitrary_storage.is_none() && copied_source.is_some());
+            if preserve_nonzero_slot {
+                let concrete = concrete()?;
                 if !concrete.is_zero() {
                     return Ok(Some(SymExpr::constant(cx, concrete)));
                 }
             }
         }
-
-        Ok(self.unchecked_arbitrary_storage_base(cx, address, key, concrete_key))
+        // A copy read of a slot whose value `setUp` drew returns that cached value, which the
+        // world does not know.
+        if let Some(slot) = fixed_slot
+            && let Some(source) = copied_source
+            && executor.arbitrary_storage_cached_slots.contains(&(source, slot))
+            && !self.stored_slots.contains(&(address, Some(slot)))
+            && self.read_kind != StorageReadKind::Untracked
+        {
+            return Err(SymbolicError::Unsupported(
+                "symbolic copy reads of arbitrary values drawn in setUp",
+            ));
+        }
+        // Only a read that draws makes later copy reads skip their source write.
+        let records_draw = match (self.read_kind, fixed_slot) {
+            (StorageReadKind::Opcode, _) => true,
+            (StorageReadKind::Load, Some(slot)) => executor
+                .backend
+                .storage(address, slot)
+                .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                .is_zero(),
+            _ => false,
+        };
+        Ok(self.unchecked_arbitrary_storage_base(cx, address, key, concrete_key, records_draw))
     }
 
     fn unchecked_arbitrary_storage_base(
@@ -2885,9 +3282,9 @@ impl SymbolicWorld {
         address: Address,
         key: &SymExpr,
         concrete_key: Option<U256>,
+        records_draw: bool,
     ) -> Option<SymExpr> {
-        let overwrite_arbitrary_storage = self.arbitrary_storage_accounts.get(&address).copied();
-        let has_arbitrary_storage = overwrite_arbitrary_storage.is_some();
+        let has_arbitrary_storage = self.arbitrary_storage_accounts.contains_key(&address);
         let copied_source = (!has_arbitrary_storage)
             .then(|| self.arbitrary_storage_copies.get(&address).copied())
             .flatten();
@@ -2896,26 +3293,267 @@ impl SymbolicWorld {
         } else {
             copied_source?
         };
-        let symbol = symbolic_storage_symbol(cx, symbol_address, key);
+        // Forge's untracked read returns what storage holds, which is a drawn value only where a
+        // read saved it, and draws nothing. So it reads a value of its own, writes no copy
+        // source, and records nothing a later read relies on.
+        if self.read_kind == StorageReadKind::Untracked {
+            return Some(self.untracked_value.take().expect("untracked read value"));
+        }
+        let mut symbol = symbolic_storage_symbol(cx, symbol_address, key, false);
+        // A read through a symbolic address happens only where the address denotes this account.
+        // The world's records of drawn and saved values cannot hold that condition, so such a
+        // read changes none of them.
+        let guard = self.symbolic_account_guard.clone();
+        // Where a copy read writes the value into its source.
+        let mut source_write = guard.clone().unwrap_or_else(|| SymBoolExpr::constant(cx, true));
         if let Some(slot) = concrete_key.or_else(|| key.as_const()) {
-            if self.arbitrary_storage_all || has_arbitrary_storage {
+            let stored = |address| {
+                self.stored_slots.contains(&(address, Some(slot)))
+                    || self.stored_slots.contains(&(address, None))
+            };
+            let (address_stored, source_stored) = (stored(address), stored(symbol_address));
+            // A `vm.store` at a slot the path does not fix marks every slot of the account for
+            // reads, but Forge's copy draws for every slot of the copy but that one.
+            let draw_explicit = if copied_source.is_some() {
+                self.stored_slots.contains(&(address, Some(slot)))
+            } else {
+                address_stored
+            };
+            let source = copied_source.unwrap_or(address);
+            if copied_source.is_some() || self.is_copy_source(source) {
+                // Forge's copy writes the source only where it draws the slot's value, and a read
+                // draws only where its slot is not explicit and, unless arbitrary storage
+                // overwrites it, no write serves it. Forge caches the value across reverts.
+                let drawn = match self.copy_source_draws.get(&(source, slot)) {
+                    Some(drawn) => drawn.clone(),
+                    None => SymBoolExpr::constant(cx, false),
+                };
+                // `draws` may overstate where Forge draws, which only writes the source more often,
+                // while `recorded` may only understate it, as a recorded draw stops later writes.
+                // A slot written to zero in an earlier transaction is cold and zero again, so
+                // only a nonzero current value surely stops a copy's draw, and any write may.
+                let (draws, recorded) = if draw_explicit || drawn.as_const() == Some(true) {
+                    let never = SymBoolExpr::constant(cx, false);
+                    (never.clone(), never)
+                } else if self.arbitrary_storage_accounts.get(&address) == Some(&true)
+                    && self.read_kind == StorageReadKind::Opcode
+                {
+                    (source_write.clone(), source_write.clone())
+                } else {
+                    let unwritten = self.slot_unwritten(cx, address, slot, false);
+                    let recorded = SymBoolExpr::and(cx, vec![source_write.clone(), unwritten]);
+                    let draws = if copied_source.is_some() {
+                        let unset = self.slot_unwritten(cx, address, slot, true);
+                        SymBoolExpr::and(cx, vec![source_write.clone(), unset])
+                    } else {
+                        recorded.clone()
+                    };
+                    (draws, recorded)
+                };
+                if copied_source.is_some() {
+                    let undrawn = drawn.clone().not(cx);
+                    source_write = SymBoolExpr::and(cx, vec![draws, undrawn]);
+                }
+                // Where a `vm.store` at a slot the path does not fix wrote this slot of the copy,
+                // Forge draws nothing, so the read records no draw.
+                if records_draw
+                    && recorded.as_const() != Some(false)
+                    && !self.stored_slots.contains(&(address, None))
+                {
+                    let drawn = SymBoolExpr::or(cx, vec![drawn, recorded]);
+                    Arc::make_mut(&mut self.state).copy_source_draws.insert((source, slot), drawn);
+                }
+            }
+            let mut replayed = true;
+            if address_stored || source_stored {
+                // Reads of a slot `vm.store` wrote keep their own symbols, as before the first
+                // reads, unless links of reverted code tied them to reads that no longer apply.
+                // Forge draws no value for such a read, so it seeds no replay value either. A key
+                // term the path fixes reads its own symbol, which a copy read may have linked to
+                // the slot's first value, so an unsaved first value counts too.
+                let first_unsaved = self
+                    .concrete_slot_symbols
+                    .get(&(symbol_address, slot))
+                    .is_some_and(|first| self.unsaved_first_symbols.contains(first));
+                if first_unsaved
+                    || self.reverted_linked_symbols.contains(&symbol)
+                    || self.unsaved_first_symbols.contains(&symbol)
+                {
+                    symbol = symbolic_storage_symbol(cx, symbol_address, key, true);
+                    replayed = false;
+                }
+            } else {
+                // Other reads of this key term, such as one made before the path fixed it, drew
+                // its own value, so keep it and equate it with the slot's first value.
+                // A read through a symbolic address saves its value only where the address
+                // denotes this account, so a first read it makes stays unsaved, and a stored slot
+                // reads it only once an unguarded read saves it.
+                let known = self.concrete_slot_symbols.contains_key(&(symbol_address, slot));
+                let first = self.concrete_slot_symbol(symbol_address, slot, symbol);
+                if guard.is_some() && !known {
+                    Arc::make_mut(&mut self.state).unsaved_first_symbols.insert(first);
+                }
+                // A copy read saves the value in the copy, not in its source.
+                let saves = guard.is_none() && copied_source.is_none();
+                if saves && self.unsaved_first_symbols.contains(&first) {
+                    Arc::make_mut(&mut self.state).unsaved_first_symbols.remove(&first);
+                }
+                // This read saves that value again, so a later `vm.store` mark reads it too. Copies
+                // share their source's symbols but save per account, so they keep the marks.
+                if saves
+                    && (self.reverted_linked_symbols.contains(&first)
+                        || self.reverted_linked_symbols.contains(&symbol))
+                    && !self.is_copy_source(address)
+                {
+                    let state = Arc::make_mut(&mut self.state);
+                    state.reverted_linked_symbols.remove(&first);
+                    state.reverted_linked_symbols.remove(&symbol);
+                }
+                if first != symbol {
+                    let own = SymExpr::get_var(cx, symbol);
+                    let first_value = SymExpr::get_var(cx, first);
+                    let mut link = SymBoolExpr::eq(cx, own, first_value);
+                    if let Some(guard) = guard {
+                        let elsewhere = guard.not(cx);
+                        link = SymBoolExpr::or(cx, vec![elsewhere, link]);
+                        // Elsewhere the two symbols may differ, so they would seed one slot with
+                        // two values. Where the link holds, the first symbol seeds it already.
+                        replayed = false;
+                    }
+                    self.slot_symbol_links.push(link);
+                    let state = Arc::make_mut(&mut self.state);
+                    state.linked_symbols.extend([symbol, first]);
+                }
+            }
+            if replayed && (self.arbitrary_storage_all || has_arbitrary_storage) {
                 self.record_replay_storage_slot(symbol, address, slot);
             }
-            if let Some(source) = copied_source {
+            if let Some(source) = copied_source.filter(|_| replayed) {
                 self.record_replay_storage_slot(symbol, source, slot);
                 self.record_replay_storage_slot(symbol, address, slot);
             }
-        } else if copied_source.is_none()
-            && (self.arbitrary_storage_all || overwrite_arbitrary_storage == Some(true))
-        {
-            // Storage that ignores setUp values replays reads at symbolic keys too.
+        } else if copied_source.is_none() && (self.arbitrary_storage_all || has_arbitrary_storage) {
+            // Replay only draws a modeled value where arbitrary storage would draw a random one,
+            // so storage that keeps its setUp values replays reads at symbolic keys too.
             self.record_replay_symbolic_storage_key(symbol, address, key);
         }
         let value = SymExpr::get_var(cx, symbol);
         if let Some(source) = copied_source {
-            self.sstore(source, key.clone(), value.clone());
+            match source_write.as_const() {
+                Some(false) => {}
+                Some(true) => self.sstore(source, key.clone(), value.clone()),
+                None => self.guarded_sstore(source, key.clone(), value.clone(), source_write),
+            }
         }
         Some(value)
+    }
+
+    /// Returns where no write of the current state serves `slot` of `address`, so that a read
+    /// may find the slot cold and zero, or with `zero_only` where the slot holds zero.
+    fn slot_unwritten(
+        &self,
+        cx: &mut SymCx,
+        address: Address,
+        slot: U256,
+        zero_only: bool,
+    ) -> SymBoolExpr {
+        let key = SymExpr::constant(cx, slot);
+        if zero_only {
+            let zero = SymExpr::zero(cx);
+            let value = StorageWrite::select_from(cx, &self.storage, address, key, zero);
+            return SymBoolExpr::eq_word_const(cx, &value, U256::ZERO);
+        }
+        let mut unwritten = Vec::new();
+        for write in self.storage.iter().filter(|write| write.address == address) {
+            let mut serves = key.storage_key_eq(cx, &write.key);
+            if let Some(guard) = &write.guard {
+                serves = SymBoolExpr::and(cx, vec![guard.clone(), serves]);
+            }
+            unwritten.push(serves.not(cx));
+        }
+        SymBoolExpr::and(cx, unwritten)
+    }
+
+    /// Returns the symbol of the first read of `slot` of `address` at a concrete key, and records
+    /// `symbol` as that symbol if this is the first read.
+    fn concrete_slot_symbol(&mut self, address: Address, slot: U256, symbol: Symbol) -> Symbol {
+        if let Some(first) = self.concrete_slot_symbols.get(&(address, slot)) {
+            return *first;
+        }
+        Arc::make_mut(&mut self.state).concrete_slot_symbols.insert((address, slot), symbol);
+        symbol
+    }
+
+    /// Returns the equalities that reads at fixed symbolic keys made since the last call.
+    pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
+        std::mem::take(&mut self.slot_symbol_links)
+    }
+
+    /// Marks `slot` of `address` as holding a value that `setUp` drew, so later reads draw
+    /// nothing there.
+    pub(crate) fn mark_setup_drawn_slot(&mut self, cx: &mut SymCx, address: Address, slot: U256) {
+        if self.is_copy_source(address) {
+            let drawn = SymBoolExpr::constant(cx, true);
+            Arc::make_mut(&mut self.state).copy_source_draws.insert((address, slot), drawn);
+        }
+    }
+
+    /// Marks `slot` of `address`, or every slot of it without `slot`, as written by `vm.store`.
+    pub(crate) fn mark_cheatcode_stored_slot(&mut self, address: Address, slot: Option<U256>) {
+        if !self.stored_slots.contains(&(address, slot)) {
+            Arc::make_mut(&mut self.state).stored_slots.insert((address, slot));
+        }
+    }
+
+    /// Keeps the first concrete slot reads, `vm.store` marks, and links of reverted code
+    /// `other`. A revert does not change the storage those reads drew from, unless `vm.store`
+    /// wrote it.
+    fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
+        // A settled alias moves or drops slots, so an equal count does not mean the same slots.
+        if other
+            .concrete_slot_symbols
+            .keys()
+            .all(|slot| self.concrete_slot_symbols.contains_key(slot))
+            && other.stored_slots.is_subset(&self.stored_slots)
+            && other.linked_symbols.is_subset(&self.linked_symbols)
+            && other.reverted_linked_symbols.is_subset(&self.reverted_linked_symbols)
+        {
+            return;
+        }
+        // A first read this world saved still holds after the revert, so its links hold here,
+        // until this world reverts too.
+        let saved = self
+            .concrete_slot_symbols
+            .values()
+            .filter(|symbol| !self.unsaved_first_symbols.contains(symbol))
+            .collect::<HashSet<_>>();
+        let (held, mut reverted) = other
+            .linked_symbols
+            .difference(&self.linked_symbols)
+            .copied()
+            .partition::<Vec<_>, _>(|symbol| saved.contains(symbol));
+        reverted.extend(&other.reverted_linked_symbols);
+        let state = Arc::make_mut(&mut self.state);
+        state.linked_symbols.extend(held);
+        for (slot, symbol) in &other.concrete_slot_symbols {
+            if !state.concrete_slot_symbols.contains_key(slot) {
+                state.concrete_slot_symbols.insert(*slot, *symbol);
+                state.unsaved_first_symbols.insert(*symbol);
+            }
+        }
+        state.stored_slots.extend(other.stored_slots.iter().copied());
+        state.reverted_linked_symbols.extend(reverted);
+    }
+
+    /// Keeps the draws of copy sources that `other`, reverted state that branched from this
+    /// world, made, as Forge keeps its arbitrary storage values across reverts. Forge drops the
+    /// values that invariant checks draw, so their merge does not keep them.
+    pub(crate) fn keep_copy_source_draws_from(&mut self, other: &SymbolicWorldState) {
+        if other.copy_source_draws == self.copy_source_draws {
+            return;
+        }
+        let draws = other.copy_source_draws.clone();
+        Arc::make_mut(&mut self.state).copy_source_draws = draws;
     }
 
     fn record_replay_storage_slot(&mut self, symbol: Symbol, address: Address, slot: U256) {
@@ -2960,12 +3598,18 @@ impl SymbolicWorld {
                 self.record_replay_symbolic_storage_key(*symbol, *address, key);
             }
         }
+        self.keep_concrete_slot_symbols_from(&other.state);
         let state = Arc::make_mut(&mut self.state);
+        state.state_reads.extend(&other.state_reads);
+        state.code_write_history.extend(&other.code_write_history);
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);
         }
         for (expr, candidates) in &other.guarded_symbolic_addresses {
-            state.guarded_symbolic_addresses.entry(expr.clone()).or_default().extend(candidates);
+            let guarded = state.guarded_symbolic_addresses.entry(expr.clone()).or_default();
+            for (address, complete) in candidates {
+                guarded.entry(*address).and_modify(|own| *own &= complete).or_insert(*complete);
+            }
         }
     }
 
@@ -2982,11 +3626,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn balance_word_for_address(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
+        self.record_state_read(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(SymExpr::zero(cx));
         }
@@ -3052,10 +3697,11 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn nonce(
-        &self,
+        &mut self,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<u64, SymbolicError> {
+        self.record_state_read(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(self.nonces.get(&address).copied().unwrap_or_default());
         }
@@ -3122,6 +3768,7 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.code_cache.insert(address, code);
         state.written_code.insert(address);
+        state.code_write_history.insert(address);
         state.existing_accounts.insert(address);
         state.destroyed_accounts.remove(&address);
     }
@@ -3350,13 +3997,35 @@ impl SymbolicWorld {
         key: SymExpr,
         concrete_key: Option<U256>,
     ) -> Result<SymExpr, SymbolicError> {
-        self.select_symbolic_account(
+        self.read_kind = StorageReadKind::Load;
+        let value = self.select_symbolic_account(
             cx,
             executor,
             address_expr,
             |world, address| world.storage.iter().any(|write| write.address == address),
             |world, cx, address| world.sload(cx, executor, address, key.clone(), concrete_key),
-        )
+        );
+        self.read_kind = StorageReadKind::Opcode;
+        value
+    }
+
+    /// Reads storage as Forge does where it draws no arbitrary value, such as for a store hook's
+    /// old value. Where arbitrary storage would draw, the read returns `fresh`.
+    pub(crate) fn sload_untracked(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: SymExpr,
+        concrete_key: Option<U256>,
+        fresh: SymExpr,
+    ) -> Result<SymExpr, SymbolicError> {
+        self.read_kind = StorageReadKind::Untracked;
+        self.untracked_value = Some(fresh);
+        let value = self.sload(cx, executor, address, key, concrete_key);
+        self.read_kind = StorageReadKind::Opcode;
+        self.untracked_value = None;
+        value
     }
 
     /// Selects `value_for` over the accounts an address operand may denote: its representative
@@ -3378,9 +4047,11 @@ impl SymbolicWorld {
         let representative = address_expr.representative_symbolic_address();
         let mut result = value_for(self, cx, representative)?;
         for address in self.candidate_addresses(executor, has_state) {
-            let value = value_for(self, cx, address)?;
             let condition = self.symbolic_address_condition(cx, &address_expr, address);
-            result = SymExpr::ite(cx, condition, value, result);
+            let outer = self.symbolic_account_guard.replace(condition.clone());
+            let value = value_for(self, cx, address);
+            self.symbolic_account_guard = outer;
+            result = SymExpr::ite(cx, condition, value?, result);
         }
         Ok(result)
     }
@@ -3425,6 +4096,20 @@ impl SymbolicWorld {
         addresses
     }
 
+    /// Accounts where a guarded storage write alone cannot model `vm.store`: precompiles
+    /// revert, and arbitrary storage also records the actual slot as explicitly written.
+    pub(crate) fn arbitrary_store_candidates(&self, executor: &ExecutorView<'_>) -> Vec<Address> {
+        if self.arbitrary_storage_all {
+            return self.concrete_alias_candidates_with_precompiles(executor);
+        }
+        let mut candidates = active_precompile_addresses(executor.spec_id);
+        candidates.extend(self.arbitrary_storage_accounts.keys().copied());
+        candidates.extend(self.arbitrary_storage_copies.keys().copied());
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+    }
+
     /// Returns the accounts a symbolic address may alias, in address order.
     ///
     /// Includes accounts that exist only in the backend, such as contracts deployed in `setUp`,
@@ -3456,12 +4141,37 @@ impl SymbolicWorld {
     }
 }
 
-fn symbolic_storage_symbol(cx: &mut SymCx, address: Address, key: &SymExpr) -> Symbol {
+/// Names the arbitrary value at `key` of `address`, or its value at a stored slot after the
+/// links of reverted code tied the plain name to reads that no longer apply.
+fn symbolic_storage_symbol(
+    cx: &mut SymCx,
+    address: Address,
+    key: &SymExpr,
+    stored: bool,
+) -> Symbol {
     stable_symbol(
         cx,
-        "storage",
+        if stored { "stored storage" } else { "storage" },
         format!("{address:?}:{:?}", ExpressionDigests::identity([key])).as_bytes(),
     )
+}
+
+/// Moves the entry of `from` in `map` to `to`, or drops it without `to`.
+fn move_account_entry<V>(map: &mut HashMap<Address, V>, from: Address, to: Option<Address>) {
+    if let Some(value) = map.remove(&from)
+        && let Some(to) = to
+    {
+        map.insert(to, value);
+    }
+}
+
+/// Moves the membership of `from` in `set` to `to`, or drops it without `to`.
+fn move_account_member(set: &mut HashSet<Address>, from: Address, to: Option<Address>) {
+    if set.remove(&from)
+        && let Some(to) = to
+    {
+        set.insert(to);
+    }
 }
 
 #[derive(Clone, Debug)]

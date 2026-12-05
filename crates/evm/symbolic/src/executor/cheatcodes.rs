@@ -313,7 +313,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         selector: [u8; 4],
         in_offset: usize,
         out_offset: SymExpr,
@@ -353,7 +353,7 @@ impl SymbolicExecutor {
             executor,
             state,
             worklist,
-            completed_paths,
+            used_paths,
             artifact,
             constructor_args,
             out_offset,
@@ -368,7 +368,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         artifact: String,
         constructor_args: Vec<u8>,
         out_offset: SymExpr,
@@ -454,7 +454,7 @@ impl SymbolicExecutor {
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
 
-        let outcomes = self.execute_external_call(executor, child, &initcode, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -701,8 +701,9 @@ impl SymbolicExecutor {
     /// with the known accounts to fork it over.
     ///
     /// `vm.etch` and the nonce cheatcodes through a free address fork over every known account
-    /// and precompile, since they need concrete code and nonces, and `vm.store` over the
-    /// precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and
+    /// and precompile, since they need concrete code and nonces. `vm.store` also decides arbitrary
+    /// storage targets, where its explicit-slot mark survives a revert, and precompiles, where
+    /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
     /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
@@ -804,12 +805,12 @@ impl SymbolicExecutor {
             }
             let store = selector == storeCall::SELECTOR;
             if store {
-                // `vm.store` writes the target under guards, except on the precompiles, where it
-                // reverts; the other arguments may still be guarded words.
+                // The explicit-slot mark on an arbitrary account survives a revert. Decide
+                // which of those accounts receives it before dispatching the write.
                 first_scanned = 1;
                 let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
                 if state.constrained_word(&mut self.cx, &word).is_none() {
-                    words.push((word, active_precompile_addresses(executor.spec_id)));
+                    words.push((word, state.world.arbitrary_store_candidates(executor)));
                 }
             }
             if [
@@ -943,39 +944,16 @@ impl SymbolicExecutor {
     /// Guards each of `words` for the candidates a fork is about to decide.
     ///
     /// An alias another cheatcode gave a word stands for the accounts the fork rules out, so a
-    /// branch that fixes the word to a known account sees that account. An alias may hold state
-    /// written while that account was not known yet, which such a branch would drop, so that
-    /// reports incomplete.
+    /// branch that fixes the word to a known account sees that account once the path settles
+    /// the word.
     pub(super) fn guard_free_address_words(
         &mut self,
         state: &mut PathState,
         words: &[(SymExpr, Vec<Address>)],
-    ) -> Result<(), SymbolicError> {
+    ) {
         for (word, candidates) in words {
-            let unguarded = state.world.unguarded_alias_candidates(
-                word,
-                candidates,
-                &state.persistent_accounts,
-            );
-            if !unguarded.is_empty() {
-                let address = word.clone().address_operand(&mut self.cx);
-                let names_candidate = unguarded
-                    .iter()
-                    .map(|&candidate| {
-                        SymBoolExpr::eq_word_const(&mut self.cx, &address, address_word(candidate))
-                    })
-                    .collect();
-                let names_candidate = SymBoolExpr::or(&mut self.cx, names_candidate);
-                if self.constraints_for_condition(state, names_candidate)?.is_some() {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic address whose representative account holds state from \
-                         before the run knew an account it may name",
-                    ));
-                }
-            }
-            state.world.guard_symbolic_address(word, candidates);
+            state.world.guard_symbolic_address(word, candidates, false);
         }
-        Ok(())
     }
 
     /// Forks an address word over `candidates`, concrete accounts the run knows, so a cheatcode
@@ -1954,6 +1932,8 @@ impl SymbolicExecutor {
                 }
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
+                self.resolve_folded_slot(&state.world, None, &slot);
+                let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
@@ -1962,15 +1942,18 @@ impl SymbolicExecutor {
                         state.world.guarded_sstore(address, slot.clone(), value.clone(), condition);
                     }
                 }
+                state.world.mark_cheatcode_stored_slot(target, concrete_slot);
                 state.world.sstore(target, slot, value);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
+                self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                state.link_slot_symbols();
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
             getNonce_0Call::SELECTOR => {
@@ -2186,6 +2169,7 @@ impl SymbolicExecutor {
                 let word = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?
                     .address_operand(&mut self.cx);
                 let exists = if let Some(account) = state.world.resolve_address(&word) {
+                    state.world.record_state_read(account);
                     let exists = state.persistent_accounts.contains(&account);
                     SymExpr::constant(&mut self.cx, U256::from(exists))
                 } else {
@@ -2194,6 +2178,9 @@ impl SymbolicExecutor {
                     let mut accounts =
                         state.persistent_accounts.iter().copied().collect::<Vec<_>>();
                     accounts.sort_unstable();
+                    for &account in &accounts {
+                        state.world.record_state_read(account);
+                    }
                     let conditions = accounts
                         .into_iter()
                         .map(|account| {
@@ -2493,6 +2480,16 @@ impl SymbolicExecutor {
             lastFrameGasCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.lastFrameGas not modeled"))
             }
+            // Warmth decides whether a read draws an arbitrary value, and with it whether a copy
+            // read writes its source, but the world does not track it.
+            accessListCall::SELECTOR
+            | warmSlotCall::SELECTOR
+            | coolCall::SELECTOR
+            | coolSlotCall::SELECTOR
+                if state.world.has_arbitrary_storage_copies() =>
+            {
+                Err(SymbolicError::Unsupported("symbolic warmth of copied arbitrary storage"))
+            }
             snapshotGasLastCall_0Call::SELECTOR | snapshotGasLastCall_1Call::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.snapshotGasLastCall not modeled"))
             }
@@ -2529,7 +2526,9 @@ impl SymbolicExecutor {
                 abi_concrete_bytes_return(&mut self.cx, SEMVER_VERSION.as_bytes()),
             )),
             verbosityCall::SELECTOR => {
-                let level = SymExpr::constant(&mut self.cx, U256::from(shell::verbosity()));
+                let verbosity = shell::verbosity()
+                    .max(executor.cheatcodes.map_or(0, |cheatcodes| cheatcodes.config.verbosity));
+                let level = SymExpr::constant(&mut self.cx, U256::from(verbosity));
                 Ok(CheatcodeOutcome::Continue(vec![level]))
             }
             projectRootCall::SELECTOR => {

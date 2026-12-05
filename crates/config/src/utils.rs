@@ -198,7 +198,7 @@ pub(crate) fn deserialize_stringified_percent<'de, D>(deserializer: D) -> Result
 where
     D: Deserializer<'de>,
 {
-    let num: U256 = Numeric::deserialize(deserializer)?.into();
+    let num = deserialize_u64_to_u256(deserializer)?;
     let num: u64 = num.try_into().map_err(serde::de::Error::custom)?;
     if num <= 100 {
         num.try_into().map_err(serde::de::Error::custom)
@@ -257,19 +257,76 @@ where
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum NumericValue {
-        U256(U256),
         U64(u64),
         String(String),
+        U256(U256),
     }
 
     match NumericValue::deserialize(deserializer)? {
         NumericValue::U64(n) => Ok(U256::from(n)),
         NumericValue::U256(n) => Ok(n),
-        NumericValue::String(s) => {
-            // Handle decimal strings (e.g., "18446744073709551615")
-            U256::from_str(&s).map_err(D::Error::custom)
+        NumericValue::String(s) => parse_u256(&s).map_err(D::Error::custom),
+    }
+}
+
+/// Deserializes a [`U256`] from an unsigned integer or a decimal or hex string, like its
+/// `Deserialize` impl, but rejects strings without digits instead of reading them as zero.
+pub fn deserialize_u256<'de, D>(deserializer: D) -> Result<U256, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct U256Visitor;
+
+    impl Visitor<'_> for U256Visitor {
+        type Value = U256;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a decimal or hex integer string")
+        }
+
+        fn visit_u64<E: Error>(self, v: u64) -> Result<U256, E> {
+            Ok(U256::from(v))
+        }
+
+        fn visit_u128<E: Error>(self, v: u128) -> Result<U256, E> {
+            Ok(U256::from(v))
+        }
+
+        fn visit_str<E: Error>(self, v: &str) -> Result<U256, E> {
+            parse_u256(v).map_err(E::custom)
         }
     }
+
+    deserializer.deserialize_any(U256Visitor)
+}
+
+/// [`deserialize_u256`] for an optional value.
+pub fn deserialize_u256_opt<'de, D>(deserializer: D) -> Result<Option<U256>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Checked(#[serde(deserialize_with = "deserialize_u256")] U256);
+
+    Ok(Option::<Checked>::deserialize(deserializer)?.map(|Checked(n)| n))
+}
+
+/// Returns whether `s` is a number without digits, such as `""`, `0x` or `_`, which `ruint`'s
+/// `FromStr` reads as zero (<https://github.com/alloy-rs/ruint/issues/348>).
+pub fn is_empty_number(s: &str) -> bool {
+    let digits = ["0x", "0X", "0o", "0O", "0b", "0B"]
+        .iter()
+        .find_map(|prefix| s.strip_prefix(prefix))
+        .unwrap_or(s);
+    digits.bytes().all(|b| b == b'_')
+}
+
+/// Parses a [`U256`], rejecting input without digits instead of reading it as zero.
+fn parse_u256(s: &str) -> Result<U256, String> {
+    if is_empty_number(s) {
+        return Err("cannot parse integer from empty string".to_string());
+    }
+    U256::from_str(s).map_err(|err| err.to_string())
 }
 
 /// Serialize `U256` as `u64` if it fits, otherwise as a hex string.
@@ -289,37 +346,6 @@ where
         serializer.serialize_str(&n_u64.to_string())
     } else {
         serializer.serialize_str(&format!("{n:#x}"))
-    }
-}
-
-/// Helper type to parse both `u64` and `U256`
-#[derive(Clone, Copy, Deserialize)]
-#[serde(untagged)]
-pub enum Numeric {
-    /// A [U256] value.
-    U256(U256),
-    /// A `u64` value.
-    Num(u64),
-}
-
-impl From<Numeric> for U256 {
-    fn from(n: Numeric) -> Self {
-        match n {
-            Numeric::U256(n) => n,
-            Numeric::Num(n) => Self::from(n),
-        }
-    }
-}
-
-impl FromStr for Numeric {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.starts_with("0x") {
-            U256::from_str_radix(s, 16).map(Numeric::U256).map_err(|err| err.to_string())
-        } else {
-            U256::from_str(s).map(Numeric::U256).map_err(|err| err.to_string())
-        }
     }
 }
 

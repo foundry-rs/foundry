@@ -62,12 +62,18 @@ scoped to the modeled EVM surface and configured bounds.
 
 Cover symbolic behavior with end-to-end Forge CLI tests under
 `crates/forge/tests/cli/test_cmd/symbolic*.rs`; do not add crate-level unit
-tests or standalone test harnesses. Run:
+tests or standalone test harnesses. The one exception is differential soundness
+tests of an SMT encoding against the bit-vector writer, such as
+`src/runtime/solver/smt/int/tests.rs`, which no CLI test can express: they live
+in the encoder's `#[cfg(test)]` module, run a fixed sample in PR CI, and run a
+large random sample when `SYMBOLIC_INT_DIFFERENTIAL` is set, as the nightly
+`test-flaky` workflow does. Run:
 
 ```bash
 cargo nextest run -p forge --test cli test_cmd::symbolic
 SYMBOLIC_CONFORMANCE=1 cargo nextest run -p forge --test cli symbolic_conformance
 SYMBOLIC_LIMITS=1 cargo nextest run -p forge --test cli symbolic_limits
+cargo nextest run -p foundry-evm-symbolic
 ```
 
 The conformance and limits suites require a local solver and are intentionally

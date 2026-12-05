@@ -442,8 +442,6 @@ pub(super) async fn get_logs_chunked<P: Provider<N>, N: Network>(
     filter: &Filter,
     chunk_size: u64,
 ) -> Result<Vec<Log>> {
-    // Only chunk a finite block-number range larger than one chunk; `chunk_size == 0`
-    // disables chunking and falls back to a single request.
     let Some((from, to)) = resolve_block_range(provider, filter).await? else {
         return provider.get_logs(filter).await.map_err(Into::into);
     };
@@ -454,8 +452,12 @@ pub(super) async fn get_logs_chunked<P: Provider<N>, N: Network>(
         )?;
         return Ok(vec![]);
     }
-    if chunk_size == 0 || to - from < chunk_size {
+    // A zero chunk size disables chunking.
+    if chunk_size == 0 {
         return provider.get_logs(filter).await.map_err(Into::into);
+    }
+    if to - from < chunk_size {
+        return get_logs_bisecting(provider, filter, from, to).await;
     }
 
     get_logs_chunked_concurrent(provider, filter, from, to, chunk_size).await
@@ -938,7 +940,7 @@ mod logs_bisecting {
 
     // A range-limit failure splits depth-first into [0,1]/[2,3] and aggregates in range order.
     #[tokio::test]
-    async fn bisects_failed_range_and_aggregates_in_order() {
+    async fn bisects_single_chunk_and_aggregates_in_order() {
         let asserter = Asserter::new();
         asserter.push_failure_msg("query returned more than 10000 results");
         asserter.push_success(&vec![log_at(0)]);
@@ -949,7 +951,8 @@ mod logs_bisecting {
         let provider = ProviderBuilder::<_, _, AnyNetwork>::default()
             .connect_client(RpcClient::new(transport, true));
 
-        let logs = get_logs_bisecting(&provider, &Filter::new(), 0, 3).await.unwrap();
+        let filter = Filter::new().from_block(0).to_block(3);
+        let logs = get_logs_chunked(&provider, &filter, 4).await.unwrap();
         let blocks: Vec<_> = logs.iter().map(|l| l.block_number).collect();
         assert_eq!(blocks, vec![Some(0), Some(2)]);
 

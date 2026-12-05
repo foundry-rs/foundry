@@ -516,6 +516,7 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
             },
         };
         let retained = |pool: &StateSnapshots<EthEvmNetwork>| {

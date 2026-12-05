@@ -932,7 +932,7 @@ mod tests {
     use super::*;
     use alloy_primitives::U256;
     use foundry_compilers::artifacts::sourcemap;
-    use foundry_evm_traces::{CallKind, CallTraceStepExtra};
+    use foundry_evm_traces::{CallKind, CallTraceStepExtra, OpNaming};
     use soldb_ethdebug::SourceMapEnvironment;
 
     /// A step as debug mode records it: the full stack, without pushes.
@@ -940,6 +940,7 @@ mod tests {
         CallTraceStep {
             pc,
             op,
+            op_naming: OpNaming::Table,
             stack: Some(stack.iter().map(|word| U256::from(*word)).collect()),
             push_stack: None,
             memory: None,

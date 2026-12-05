@@ -11,7 +11,9 @@ use alloy_network::{
     AnyRpcBlock, AnyRpcHeader, AnyRpcTransaction, AnyTransactionReceipt, AnyTxEnvelope,
     BlockResponse, Network, ReceiptResponse, primitives::HeaderResponse,
 };
-use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, I256, Signature, U64, U256, Uint, hex};
+use alloy_primitives::{
+    Address, B256, Bloom, Bytes, FixedBytes, I256, Signature, U64, U256, Uint, hex,
+};
 use alloy_rpc_types::{
     AccessListItem, Block, BlockTransactions, Header, Log, Transaction, TransactionReceipt,
 };
@@ -862,11 +864,13 @@ impl<T: UIfmt> UIfmt for WithOtherFields<T> {
     }
 }
 
-/// Various numerical ethereum types used for pretty printing
+/// Various ethereum value types used for pretty printing.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 #[expect(missing_docs)]
 pub enum EthValue {
+    // Must stay first: `U64` and `U256` also accept 64-digit hex strings.
+    B256(B256),
     U64(U64),
     Address(Address),
     U256(U256),
@@ -887,6 +891,7 @@ impl UIfmt for EthValue {
             Self::U64(num) => num.pretty(),
             Self::U256(num) => num.pretty(),
             Self::Address(addr) => addr.pretty(),
+            Self::B256(hash) => hash.pretty(),
             Self::U64Array(arr) => arr.pretty(),
             Self::U256Array(arr) => arr.pretty(),
             Self::Other(val) => val.to_string().trim_matches('"').to_string(),
@@ -1010,6 +1015,11 @@ pub trait UIfmtReceiptExt {
     fn logs_pretty(&self) -> String;
     fn logs_bloom_pretty(&self) -> String;
     fn tx_type_pretty(&self) -> String;
+
+    /// Returns a network-specific field that is not part of the standard receipt.
+    fn other_field_pretty(&self, _key: &str) -> Option<String> {
+        None
+    }
 }
 
 fn receipt_logs_pretty<T: TxReceipt>(receipt: &TransactionReceipt<T>) -> String
@@ -1063,6 +1073,10 @@ impl UIfmtReceiptExt for AnyTransactionReceipt {
 
     fn tx_type_pretty(&self) -> String {
         self.inner.inner.r#type.to_string()
+    }
+
+    fn other_field_pretty(&self, key: &str) -> Option<String> {
+        self.other.get(key).map(|value| EthValue::from(value.clone()).pretty())
     }
 }
 
@@ -1144,7 +1158,7 @@ where
         }
         "from" => Some(alloy_network::TransactionResponse::from(transaction).pretty()),
         "gas" => Some(TxTrait::gas_limit(transaction).pretty()),
-        "gasPrice" | "gas_price" => Some(TxTrait::max_fee_per_gas(transaction).pretty()),
+        "gasPrice" | "gas_price" => Some(rpc_gas_price(transaction).pretty()),
         "hash" => Some(alloy_network::TransactionResponse::tx_hash(transaction).pretty()),
         "input" => Some(TxTrait::input(transaction).pretty()),
         "nonce" => Some(TxTrait::nonce(transaction).to_string()),
@@ -1158,6 +1172,15 @@ where
         "value" => Some(TxTrait::value(transaction).pretty()),
         _ => None,
     }
+}
+
+/// Returns the `gasPrice` of a transaction response: the price paid once the transaction is
+/// included, or its fee cap while it is pending, as in geth.
+fn rpc_gas_price<T: Serialize + TxTrait>(transaction: &T) -> U256 {
+    serde_json::to_value(transaction)
+        .ok()
+        .and_then(|tx| serde_json::from_value(tx.get("gasPrice")?.clone()).ok())
+        .unwrap_or_else(|| U256::from(TxTrait::max_fee_per_gas(transaction)))
 }
 
 pub fn get_pretty_block_attr<N>(block: &N::BlockResponse, attr: &str) -> Option<String>
@@ -1191,6 +1214,10 @@ where
         "blobGasUsed" | "blob_gas_used" => Some(block.header().blob_gas_used().pretty()),
         "excessBlobGas" | "excess_blob_gas" => Some(block.header().excess_blob_gas().pretty()),
         "requestsHash" | "requests_hash" => Some(block.header().requests_hash().pretty()),
+        "withdrawalsRoot" | "withdrawals_root" => Some(block.header().withdrawals_root().pretty()),
+        "parentBeaconBlockRoot" | "parent_beacon_block_root" | "parentBeaconRoot" => {
+            Some(block.header().parent_beacon_block_root().pretty())
+        }
         other => {
             if let Some(value) = block.other_fields().and_then(|fields| fields.get(other)) {
                 let val = EthValue::from(value.clone());
@@ -1224,7 +1251,7 @@ where
         "type" | "transaction_type" => Some(receipt.tx_type_pretty()),
         "blobGasPrice" | "blob_gas_price" => Some(receipt.blob_gas_price().pretty()),
         "blobGasUsed" | "blob_gas_used" => Some(receipt.blob_gas_used().pretty()),
-        _ => None,
+        other => receipt.other_field_pretty(other),
     }
 }
 
@@ -1306,7 +1333,7 @@ mod tests {
 
     use super::*;
     use alloy_network::{AnyNetwork, Ethereum};
-    use alloy_primitives::{B256, address, bytes};
+    use alloy_primitives::{address, bytes};
     use alloy_rpc_types::Authorization;
     use similar_asserts::assert_eq;
 
@@ -1843,6 +1870,15 @@ yParity              0"
         );
         assert_eq!(Some("37".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "v"));
         assert_eq!(Some("0".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "value"));
+
+        // Mainnet tx 0x236f0ae4...c885: `gasPrice` is the price paid, below `maxFeePerGas`.
+        let tx = r#"{"blockHash":"0x94b1ee0c6f34bf555689361709ec1013e6106815bec78e9439c4b9c2c0601274","blockNumber":"0x192f769","from":"0x8bfc3e2cd47f66fd8c2ed867956df6d5c3c55205","gas":"0x5208","gasPrice":"0x62c8862","maxFeePerGas":"0x7018d4f","maxPriorityFeePerGas":"0x84db0f","hash":"0x236f0ae44623be852a90278456a0b47f3f768648abe9661e49b0ed3adc63c885","input":"0x","nonce":"0x7","to":"0x307576dd4f73f91bb8c4a2edb762938e8e067d31","transactionIndex":"0x7","value":"0x237d0e3bd0c200","type":"0x2","accessList":[],"chainId":"0x1","v":"0x1","r":"0x466177edfc4ed59d060a0dfa1a9efef23ba2feee4a5fbaca53c317e287cfcb35","s":"0x24985e434af12672ae1add1d7f0e5ddeaff7a81ec54dc4645620b6d6ecf60447","yParity":"0x1"}"#;
+        let mut tx: Transaction = serde_json::from_str(tx).unwrap();
+        assert_eq!(Some("103581794".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
+
+        // A pending dynamic-fee transaction has no price paid yet, so it reports its fee cap.
+        tx.effective_gas_price = None;
+        assert_eq!(Some("117542223".to_string()), get_pretty_tx_attr::<Ethereum>(&tx, "gasPrice"));
     }
 
     #[test]
@@ -1864,6 +1900,38 @@ yParity              0"
         assert_eq!(None, get_pretty_tx_attr::<AnyNetwork>(&tx, "v"));
         assert_eq!(None, get_pretty_tx_attr::<AnyNetwork>(&tx, "r"));
         assert_eq!(None, get_pretty_tx_attr::<AnyNetwork>(&tx, "s"));
+    }
+
+    #[test]
+    fn test_pretty_other_fields_hash() {
+        // Arbitrum One block 0x1f522371 and OP Mainnet deposit
+        // 0xda2d64c8acafb7f8f8d21da48d2791bce2191279525563d7e6808d335790c6be.
+        let fields: OtherFields = serde_json::from_value(serde_json::json!({
+            "sendCount": "0x29027",
+            "sendRoot": "0x01792d292f41d0057682f0b7179026f90a3a43639781e466e63158c6264e94a7",
+            "sourceHash": "0x81eb2a6760bd5a843c3a3e8c02bc5643c95b778d6923e05acb504ae8ed426816",
+        }))
+        .unwrap();
+        assert_eq!(
+            fields.pretty(),
+            "
+sendCount            167975
+sendRoot             0x01792d292f41d0057682f0b7179026f90a3a43639781e466e63158c6264e94a7
+sourceHash           0x81eb2a6760bd5a843c3a3e8c02bc5643c95b778d6923e05acb504ae8ed426816
+"
+        );
+
+        // Arbitrum Sepolia block 0x1, before the first L2 to L1 send.
+        let fields: OtherFields = serde_json::from_value(serde_json::json!({
+            "sendRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .unwrap();
+        assert_eq!(
+            fields.pretty(),
+            "
+sendRoot             0x0000000000000000000000000000000000000000000000000000000000000000
+"
+        );
     }
 
     #[test]
@@ -1896,6 +1964,8 @@ yParity              0"
             "timestamp": "0x54e34e8e",
             "transactions": [],
             "uncles": [],
+            "withdrawalsRoot": "0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd",
+            "parentBeaconBlockRoot": "0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4",
           }
         );
 
@@ -1967,6 +2037,15 @@ yParity              0"
             get_pretty_block_attr::<Ethereum>(&block, "totalDifficulty")
         );
 
+        assert_eq!(
+            Some("0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "withdrawalsRoot")
+        );
+        assert_eq!(
+            Some("0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "parentBeaconBlockRoot")
+        );
+
         let pretty = pretty_generic_header_response(block.header());
         assert!(pretty.contains("difficulty           1"), "{pretty}");
         assert!(pretty.contains("totalDifficulty      163591"), "{pretty}");
@@ -2028,6 +2107,12 @@ l1GasUsed            1600
 "#;
 
         assert_eq!(formatted.trim(), expected.trim());
+
+        assert_eq!(
+            Some("350739202003".to_string()),
+            get_pretty_receipt_attr::<AnyNetwork>(&receipt, "l1Fee")
+        );
+        assert_eq!(None, get_pretty_receipt_attr::<AnyNetwork>(&receipt, "l2Fee"));
     }
 
     #[test]

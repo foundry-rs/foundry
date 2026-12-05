@@ -8,7 +8,10 @@
 #[macro_use]
 extern crate tracing;
 
-use crate::{cache::StorageCachingConfig, etherscan::EtherscanEnvProvider};
+use crate::{
+    cache::StorageCachingConfig,
+    etherscan::{EtherscanEnvProvider, FoundryEtherscanEnvProvider},
+};
 use alloy_primitives::{Address, B256, U256, address, map::AddressHashMap};
 use eyre::{ContextCompat, WrapErr};
 use figment::{
@@ -123,7 +126,9 @@ mod invariant;
 pub use invariant::{InvariantConfig, InvariantDepthMode, InvariantWorkers};
 
 mod symbolic;
-pub use symbolic::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+pub use symbolic::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 
 mod coverage;
 pub use coverage::{CoverageConfig, CoverageReportKind, parse_lcov_version};
@@ -1127,6 +1132,7 @@ pub struct Config {
     /// deployer accounts to it. Write it as a decimal or hexadecimal string, such as
     /// `"0xffffffffffffffffffffffff"`; TOML integers are rejected. The `--initial-balance` flag
     /// overrides it.
+    #[serde(deserialize_with = "crate::deserialize_u256")]
     pub initial_balance: U256,
     /// The `block.number` value during local EVM execution.
     ///
@@ -2067,12 +2073,17 @@ impl Config {
     pub(crate) const DAPP_TEST_ENV_IGNORED: &'static [&'static str] =
         &["CACHE", "FUZZ_RUNS", "DEPTH", "FFI", "FS_PERMISSIONS"];
 
+    /// Top-level keys whose names start with a standalone section's name.
+    const FOUNDRY_ENV_TOP_LEVEL: &'static [&'static str] = &["ETHERSCAN_API_KEY", "MUTATION_DIR"];
+
     /// Maps the name of a `FOUNDRY_` environment variable, without its prefix, to the config key
-    /// it sets: a variable that starts with a standalone section's name sets a key in that section.
+    /// it sets: a variable that starts with a standalone section's name sets a key in that section,
+    /// unless it names a top-level key.
     pub(crate) fn foundry_env_key(key: &str) -> String {
-        if Self::STANDALONE_SECTIONS
-            .iter()
-            .any(|section| key.starts_with(&format!("{}_", section.to_ascii_uppercase())))
+        if !Self::FOUNDRY_ENV_TOP_LEVEL.iter().any(|k| key.eq_ignore_ascii_case(k))
+            && Self::STANDALONE_SECTIONS
+                .iter()
+                .any(|section| key.starts_with(&format!("{}_", section.to_ascii_uppercase())))
         {
             key.replacen('_', ".", 1)
         } else if key.eq_ignore_ascii_case("CHAIN") {
@@ -2093,6 +2104,7 @@ impl Config {
     pub const FILE_NAME: &'static str = "foundry.toml";
 
     const DEFAULT_SRC: &'static str = "src";
+    const DEFAULT_TEST: &'static str = "test";
 
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";
@@ -2256,6 +2268,7 @@ impl Config {
         allowed.invariant.max_block_delay = self.invariant.max_block_delay;
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
+        allowed.invariant.max_gas_price = self.invariant.max_gas_price;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;
@@ -2387,28 +2400,9 @@ impl Config {
 
         let root = self.root.as_path();
         let profile = Self::selected_profile();
-        let mut figment = Figment::default()
+        let figment = Figment::default()
             .merge(DappHardhatDirProvider { root, detect_src: self.uses_default_src() });
-
-        // merge global foundry.toml file
-        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
-            figment = Self::merge_toml_provider(
-                figment,
-                TomlFileProvider::new(None, global_toml),
-                profile.clone(),
-                !providers.is_dependency(),
-            );
-        }
-        // merge local foundry.toml file
-        figment = Self::merge_toml_provider(
-            figment,
-            TomlFileProvider::new(
-                (!providers.is_dependency()).then_some("FOUNDRY_CONFIG"),
-                root.join(Self::FILE_NAME),
-            ),
-            profile.clone(),
-            !providers.is_dependency(),
-        );
+        let mut figment = self.merge_toml_files(figment, &profile, !providers.is_dependency());
 
         // merge environment variables
         if !providers.is_dependency() {
@@ -2435,13 +2429,17 @@ impl Config {
                         .ignore_empty(true)
                         // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
                         .filter(|key| {
-                            key != "CHAIN"
-                                || Env::var("FOUNDRY_CHAIN_ID").is_none_or(|value| value.is_empty())
+                            // `FoundryEtherscanEnvProvider` routes this one by its value.
+                            key != "ETHERSCAN_API_KEY"
+                                && (key != "CHAIN"
+                                    || Env::var("FOUNDRY_CHAIN_ID")
+                                        .is_none_or(|value| value.is_empty()))
                         })
                         .map(|key| Self::foundry_env_key(key.as_str()).into())
                         .global()
                         .legacy_labels(),
                 )
+                .merge(FoundryEtherscanEnvProvider)
                 .select(profile.clone());
         }
 
@@ -4273,6 +4271,49 @@ impl Config {
         }
     }
 
+    /// Returns whether config overrides can exclude tests from the default suite.
+    pub fn has_test_selection_override(&self) -> bool {
+        if !self.skip.is_empty()
+            && ["FOUNDRY_SKIP", "DAPP_TEST_SKIP", "DAPP_SKIP"]
+                .iter()
+                .any(|key| Env::var(key).is_some_and(|value| !value.is_empty()))
+        {
+            return true;
+        }
+        if self.profile == Self::DEFAULT_PROFILE
+            && ["FOUNDRY_TEST", "DAPP_TEST_TEST", "DAPP_TEST"]
+                .iter()
+                .all(|key| Env::var(key).is_none())
+        {
+            return false;
+        }
+
+        let defaults = self.merge_toml_files(Figment::new(), &Self::DEFAULT_PROFILE, true);
+        if self.profile != Self::DEFAULT_PROFILE && !self.skip.is_empty() {
+            let default_skip =
+                defaults.extract_inner::<Vec<GlobMatcher>>("skip").unwrap_or_default();
+            if self.skip.iter().any(|pattern| !default_skip.contains(pattern)) {
+                return true;
+            }
+        }
+        let default_test =
+            defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
+        let default_test = canonic(self.root.join(default_test));
+        let test = canonic(self.root.join(&self.test));
+        !default_test.starts_with(test)
+    }
+
+    fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
+        let merge = |figment, env, path| {
+            let provider = TomlFileProvider::new(env, path, profile.clone());
+            Self::merge_toml_provider(figment, provider, profile.clone(), use_env)
+        };
+        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
+            figment = merge(figment, None, global_toml);
+        }
+        merge(figment, use_env.then_some("FOUNDRY_CONFIG"), self.get_config_path())
+    }
+
     /// Merges `toml_provider` for `profile` into `figment`.
     ///
     /// If `solc_env` is set, `FOUNDRY_SOLC_VERSION` and `DAPP_SOLC_VERSION` override its `solc`.
@@ -4568,7 +4609,7 @@ impl Default for Config {
             root: root_default(),
             extends: None,
             src: Self::DEFAULT_SRC.into(),
-            test: "test".into(),
+            test: Self::DEFAULT_TEST.into(),
             script: "script".into(),
             out: "out".into(),
             libs: vec!["lib".into()],
@@ -4983,7 +5024,7 @@ mod tests {
     use crate::{
         cache::{CachedChains, CachedEndpoints},
         endpoints::RpcEndpointType,
-        etherscan::ResolvedEtherscanConfigs,
+        etherscan::{EtherscanApiKey, ResolvedEtherscanConfigs},
         fmt::IndentStyle,
     };
     use NamedChain::Moonbeam;
@@ -7008,6 +7049,74 @@ mod tests {
     }
 
     #[test]
+    fn rejects_numbers_without_digits() {
+        let keys = [
+            "initial_balance",
+            "block_number",
+            "block_timestamp",
+            "fuzz.seed",
+            "fuzz.dictionary_weight",
+        ];
+        let expected = "cannot parse integer from empty string";
+        for key in keys {
+            // An empty env var is ignored, so only the other values reach the deserializer there.
+            for value in ["", "0x", "0X", "0b", "0x_", "_"] {
+                figment::Jail::expect_with(|jail| {
+                    jail.create_file(
+                        "foundry.toml",
+                        &format!("[profile.default]\n{key} = {value:?}"),
+                    )?;
+                    let err = Config::load().unwrap_err().to_string();
+                    assert!(err.contains(expected), "{key} = {value:?}: {err}");
+                    if !value.is_empty() {
+                        jail.create_file("foundry.toml", "")?;
+                        jail.set_env(
+                            format!("FOUNDRY_{}", key.replace('.', "_").to_uppercase()),
+                            value,
+                        );
+                        let err = Config::load().unwrap_err().to_string();
+                        assert!(err.contains(expected), "env {key} = {value:?}: {err}");
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                initial_balance = "1_000"
+                block_number = 16
+                block_timestamp = "0x10"
+
+                [profile.default.fuzz]
+                seed = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                dictionary_weight = 10
+            "#,
+            )?;
+            let config = Config::load().unwrap();
+            assert_eq!(config.initial_balance, U256::from(1000));
+            assert_eq!(config.block_number, U256::from(16));
+            assert_eq!(config.block_timestamp, U256::from(16));
+            assert_eq!(config.fuzz.seed, Some(U256::MAX));
+            assert_eq!(config.fuzz.dictionary.dictionary_weight, 10);
+
+            jail.set_env("FOUNDRY_INITIAL_BALANCE", "0x10");
+            jail.set_env("FOUNDRY_BLOCK_NUMBER", "1_0");
+            jail.set_env("FOUNDRY_FUZZ_SEED", "0");
+            jail.set_env("FOUNDRY_FUZZ_DICTIONARY_WEIGHT", "0x20");
+            let config = Config::load().unwrap();
+            assert_eq!(config.initial_balance, U256::from(16));
+            assert_eq!(config.block_number, U256::from(10));
+            assert_eq!(config.fuzz.seed, Some(U256::ZERO));
+            assert_eq!(config.fuzz.dictionary.dictionary_weight, 32);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn can_handle_deviating_dapp_aliases() {
         figment::Jail::expect_with(|jail| {
             let addr = Address::ZERO;
@@ -7689,15 +7798,23 @@ mod tests {
         figment::Jail::expect_with(|jail| {
             jail.create_file(
                 "foundry.toml",
-                r"
+                r#"
                 [fuzz]
                 runs = 100
 
                 [invariant]
                 depth = 1
-            ",
+
+                [etherscan]
+                mainnet = { key = "K", chain = 1 }
+            "#,
             )?;
 
+            // An empty case variant listed first is ignored and must not affect routing.
+            jail.set_env("foundry_etherscan_api_key", "");
+            jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "ABC");
+            jail.set_env("FOUNDRY_MUTATION_DIR", "out/mutation");
+            jail.set_env("FOUNDRY_MUTATION_TIMEOUT", "11");
             jail.set_env("FOUNDRY_FMT_LINE_LENGTH", "95");
             jail.set_env("FOUNDRY_FUZZ_DICTIONARY_WEIGHT", "99");
             jail.set_env("FOUNDRY_FUZZ_MAX_FUZZ_DICTIONARY_VALUES", "max");
@@ -7712,6 +7829,10 @@ mod tests {
             jail.set_env("FOUNDRY_SYMBOLIC_DUMP_SMT", "true");
 
             let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key.as_deref(), Some("ABC"));
+            assert_eq!(config.etherscan.len(), 1);
+            assert_eq!(config.mutation_dir, PathBuf::from("out/mutation"));
+            assert_eq!(config.mutation.timeout, Some(11));
             assert_eq!(config.fmt.line_length, 95);
             assert_eq!(config.fuzz.dictionary.dictionary_weight, 99);
             assert_eq!(config.fuzz.dictionary.max_fuzz_dictionary_values, usize::MAX);
@@ -7729,8 +7850,31 @@ mod tests {
             assert_eq!(config.symbolic.max_paths, 64);
             assert!(config.symbolic.dump_smt);
 
+            // Case variants of the variable merge their tables field by field. Windows treats
+            // them as one variable, so it sets the whole table at once.
+            if cfg!(windows) {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\",chain=10}");
+            } else {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\"}");
+                jail.set_env("FOUNDRY_ETHERSCAN_api_key", "{chain=10}");
+            }
+            let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key, None);
+            assert_eq!(config.etherscan["api_key"].key, EtherscanApiKey::Key("T".to_string()));
+            assert_eq!(config.etherscan["api_key"].chain, Some(Chain::optimism_mainnet()));
+            assert_eq!(config.etherscan.len(), 2);
+
             Ok(())
         });
+    }
+
+    #[test]
+    fn foundry_env_key_keeps_top_level_keys() {
+        let data = Config::default().data().unwrap();
+        for key in data[&Config::DEFAULT_PROFILE].keys() {
+            let mapped = Config::foundry_env_key(&key.to_uppercase());
+            assert!(!mapped.contains('.'), "FOUNDRY_{} maps to `{mapped}`", key.to_uppercase());
+        }
     }
 
     #[test]
@@ -8928,6 +9072,75 @@ mod tests {
                     recursive_deps: true,
                 })
             );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_parse_soldeer_dependencies() {
+        use crate::soldeer::{MapDependency, SoldeerDependencyValue};
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = "1.9.7"
+                my-lib = { version = "1.0.0", git = "https://github.com/example/lib.git", tag = "v1.0.0" }
+            "#,
+            )?;
+
+            let deps = Config::load().unwrap().dependencies.unwrap().0;
+            assert_eq!(deps["forge-std"], SoldeerDependencyValue::Str("1.9.7".to_string()));
+            assert_eq!(
+                deps["my-lib"],
+                SoldeerDependencyValue::Map(MapDependency {
+                    version: "1.0.0".to_string(),
+                    url: None,
+                    git: Some("https://github.com/example/lib.git".to_string()),
+                    rev: None,
+                    branch: None,
+                    tag: Some("v1.0.0".to_string()),
+                    project_root: None,
+                })
+            );
+
+            Ok(())
+        });
+    }
+
+    // <https://github.com/foundry-rs/foundry/issues/18929>
+    #[test]
+    fn test_soldeer_dependency_error_names_the_problem() {
+        figment::Jail::expect_with(|jail| {
+            // A table without `version`.
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = { git = "https://github.com/foundry-rs/forge-std.git", tag = "v1.9.7" }
+            "#,
+            )?;
+            let err = Config::load().unwrap_err().to_string();
+            assert!(err.contains("missing field `version`"), "{err}");
+            assert!(err.contains("dependencies.forge-std"), "{err}");
+            assert!(!err.contains("untagged enum"), "{err}");
+
+            // Neither a string nor a table.
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [dependencies]
+                forge-std = 197
+            "#,
+            )?;
+            let err = Config::load().unwrap_err().to_string();
+            assert!(
+                err.contains("expected a version string or a table with a `version` key"),
+                "{err}"
+            );
+            assert!(!err.contains("untagged enum"), "{err}");
 
             Ok(())
         });

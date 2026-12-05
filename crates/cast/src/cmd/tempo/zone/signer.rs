@@ -5,73 +5,13 @@ use alloy_consensus::SignableTransaction;
 use alloy_network::NetworkWallet;
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_signer::Signer;
-use clap::Parser;
 use eyre::{Result, ensure};
-use foundry_cli::opts::TempoOpts;
+use foundry_cli::opts::{ConfigurableAccountOpts, TempoOpts};
 use foundry_common::{sh_status, tempo::configurable_account::ConfigurableAccountSigner};
 use foundry_config::Config;
 use foundry_wallets::{WalletOpts, WalletSigner};
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionRequest};
 use tempo_primitives::{TempoTxEnvelope, transaction::TempoTypedTransaction};
-
-/// Tempo configurable account options of the zone commands, as `cast send` takes them.
-#[derive(Clone, Debug, Default, Parser)]
-#[command(next_help_heading = "Configurable account (T14)")]
-pub(super) struct ConfigurableAccountOpts {
-    /// Send as this Tempo configurable account (T14), failing unless it is one.
-    ///
-    /// Not needed for a sender named with `--from` other than the wallet's key: a configurable
-    /// account sender is detected from Tempo L1, and the local owner keys (the wallet options,
-    /// `--tempo.owner`, and owner keys in the Tempo Accounts store) sign its `0x05` transactions
-    /// and zone RPC authorization tokens. An EOA upgraded to a configurable account names itself
-    /// here to withdraw.
-    #[arg(long = "tempo.configurable-account", value_name = "ADDRESS")]
-    configurable_account: Option<Address>,
-
-    /// The configuration of the configurable account sender, instead of rebuilding it from
-    /// Tempo L1.
-    ///
-    /// JSON, inline or in a file, as `cast wallet owners --json` prints it.
-    #[arg(long = "tempo.config", value_name = "CONFIG")]
-    config: Option<String>,
-
-    /// An owner key of the configurable account sender, in addition to the wallet options.
-    ///
-    /// Repeat for several owners. Takes the forms of `cast send --tempo.owner`.
-    #[arg(long = "tempo.owner", value_name = "SIGNER")]
-    owners: Vec<String>,
-
-    /// Send from the key itself instead of the Tempo configurable account linked to its
-    /// keystore.
-    #[arg(long, conflicts_with = "configurable_account")]
-    eoa: bool,
-}
-
-impl ConfigurableAccountOpts {
-    fn tempo(&self) -> TempoOpts {
-        TempoOpts {
-            configurable_account: self.configurable_account,
-            configurable_account_config: self.config.clone(),
-            owners: self.owners.clone(),
-            eoa: self.eoa,
-            ..Default::default()
-        }
-    }
-
-    /// Returns whether the sender may be a configurable account: the options select one,
-    /// `--from` names a sender other than the wallet's key `local`, or the wallet's keystore is
-    /// linked to one.
-    pub(super) fn may_select(
-        &self,
-        wallet: &WalletOpts,
-        local: Option<&WalletSigner>,
-    ) -> Result<bool> {
-        let tempo = self.tempo();
-        Ok(tempo.has_configurable_account_options()
-            || wallet.from.is_some_and(|from| local.is_none_or(|key| key.address() != from))
-            || tempo.linked_account(wallet)?.is_some())
-    }
-}
 
 /// Signs zone transactions and RPC authorization tokens as the wallet's key or, as `cast send`
 /// does, as the Tempo configurable account the sender is.
@@ -92,8 +32,8 @@ impl ZoneSigner {
         l1: Option<&Config>,
     ) -> Result<Self> {
         if let Some(config) = l1 {
-            let account = opts
-                .tempo()
+            let tempo = TempoOpts { configurable: opts.clone(), ..Default::default() };
+            let account = tempo
                 .configurable_account_signer(config, wallet, &mut signer, CAST_LOCAL_OWNERS_HINT)
                 .await?;
             if let Some(account) = account {
@@ -184,6 +124,7 @@ impl NetworkWallet<TempoNetwork> for ZoneSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[derive(Parser)]
     struct Args {
@@ -205,7 +146,7 @@ mod tests {
             (&[][..], false),
             (&["--private-key", key], false),
             (&["--private-key", key, "--from", &address], false),
-            (&["--private-key", key, "--eoa"], false),
+            (&["--private-key", key, "--tempo.eoa"], false),
             (&["--private-key", key, "--from", &other], true),
             (&["--from", &other], true),
             (&["--tempo.configurable-account", &other], true),

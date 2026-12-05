@@ -1484,6 +1484,100 @@ contract CoveragePrefixTest is Test {
     assert_eq!(sequence.len(), 1);
 }
 
+// Deploying a Solidity or Vyper contract with another immutable takes the same edges, in the
+// deploying call and in later ones, so the corpus does not admit a run for each new value.
+#[forgetest_init]
+fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.vyper.path = Some(foundry_test_utils::util::get_vyper().path);
+        config.invariant.runs = 300;
+        config.invariant.depth = 5;
+        // The Vyper deployment must succeed for the test to cover it.
+        config.invariant.fail_on_revert = true;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    prj.add_raw_source(
+        "VyperChild.vy",
+        r#"
+X: immutable(uint256)
+
+@deploy
+def __init__(x: uint256):
+    X = x
+
+@external
+@view
+def poke(y: uint256) -> bool:
+    return y > X
+"#,
+    );
+    prj.add_test(
+        "ImmutableChildTest.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Child {
+    uint256 immutable X;
+
+    constructor(uint256 x) {
+        X = x;
+    }
+
+    function poke(uint256 y) external view returns (bool) {
+        return y > X;
+    }
+}
+
+contract ChildFactory {
+    bytes vyperChild;
+    Child last;
+    bool poked;
+
+    constructor(bytes memory vyperChild_) {
+        vyperChild = vyperChild_;
+    }
+
+    function deployAndPoke(uint256 x, uint256 y) external {
+        last = new Child(x);
+        poked = last.poke(y);
+    }
+
+    function deployVyperAndPoke(uint256 x, uint256 y) external {
+        bytes memory initcode = abi.encodePacked(vyperChild, x);
+        Child child;
+        assembly {
+            child := create(0, add(initcode, 0x20), mload(initcode))
+        }
+        require(address(child) != address(0));
+        last = child;
+        poked = last.poke(y);
+    }
+
+    function pokeLast(uint256 y) external {
+        if (address(last) != address(0)) poked = last.poke(y);
+    }
+}
+
+contract ImmutableChildTest is Test {
+    function setUp() public {
+        targetContract(address(new ChildFactory(vm.getCode("VyperChild.vy"))));
+    }
+
+    function invariant_ok() public pure {}
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "ImmutableChildTest", "--fuzz-seed", "7"]).assert_success();
+
+    let corpus_dir = prj.root().join("invariant_corpus/ImmutableChildTest/worker0/corpus");
+    let entries = std::fs::read_dir(corpus_dir).unwrap().count();
+    assert!(entries < 20, "{entries} corpus entries");
+}
+
 #[forgetest_init]
 fn invariant_corpus_reuses_comparison_hints(prj: _, cmd: _) {
     prj.update_config(|config| {
@@ -4170,6 +4264,179 @@ contract CallGasReplayTest {
 ...
 [FAIL: corpus replay failed:
 corpus entry [..] failed during replay: invariant `invariant_never_low_gas` broken] invariant_never_low_gas() ([GAS])
+...
+"#]]);
+}
+
+// With `max_gas_price`, each handler call reads its own fuzzed `tx.gasprice`, the failure shows and
+// replays it, and invariant checks keep reading the configured price.
+#[forgetest_init]
+fn invariant_max_gas_price(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+
+    function poke() external {
+        seen = tx.gasprice;
+    }
+}
+
+contract GasPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 0, "fuzzed gas price leaked");
+    }
+
+    function invariant_handler_price_is_low() public view {
+        require(probe.seen() <= 100 gwei, "high gas price");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "invariant_handler_price_is_low"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: high gas price]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x[..] gasprice=[..] calldata=poke() args=[]
+...
+"#]]);
+
+    // Without fuzzed prices a new campaign cannot break the invariant, so only the persisted
+    // failure, replayed at its recorded price, still does.
+    prj.update_config(|config| config.invariant.max_gas_price = None);
+    cmd.assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: high gas price]
+...
+"#]]);
+    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
+    cmd.assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_handler_price_is_low() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+}
+
+// Fuzzed gas prices stay within `max_gas_price` even when the configured `gas_price` is higher, a
+// `vm.txGasPrice` override wins over them, and the Solidity repro restores the price it replaced.
+#[forgetest_init]
+fn invariant_max_gas_price_with_configured_and_overridden_prices(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000);
+        config.gas_price = Some(10_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+    bool public called;
+
+    function poke() external {
+        seen = tx.gasprice;
+        called = true;
+    }
+}
+
+contract ConfiguredPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 10 gwei, "fuzzed gas price leaked");
+        require(probe.seen() <= 1 gwei, "gas price above max");
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+
+contract OverriddenPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        vm.txGasPrice(7);
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mc", "OverriddenPriceTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=poke() args=[]
+...
+"#]]);
+
+    prj.update_config(|config| config.invariant.show_solidity = true);
+    cmd.forge_fuse()
+        .args(["test", "--mc", "ConfiguredPriceTest", "--mt", "invariant_never_called"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		{
+			uint256 gasPrice = tx.gasprice;
+			vm.txGasPrice([..]);
+			vm.prank([..]);
+			PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
+			if (tx.gasprice == [..]) vm.txGasPrice(gasPrice);
+		}
 ...
 "#]]);
 }
