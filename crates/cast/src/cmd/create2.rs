@@ -130,7 +130,13 @@ pub struct Create2Args {
     init_code: Option<String>,
 
     /// Init code hash of the contract to be deployed.
-    #[arg(alias = "ch", long, value_name = "HASH", required_unless_present = "init_code")]
+    #[arg(
+        alias = "ch",
+        long,
+        value_name = "HASH",
+        required_unless_present = "init_code",
+        conflicts_with = "init_code"
+    )]
     init_code_hash: Option<String>,
 
     /// Number of threads to use. Specifying 0 defaults to the number of logical cores.
@@ -381,6 +387,18 @@ mod tests {
         // Non-hex and misplaced prefixes are rejected.
         assert!(run(&[ZERO_HASH, "--starts-with", "0xerr"]).is_err());
         assert!(run(&[ZERO_HASH, "--starts-with", "x00"]).is_err());
+    }
+
+    #[test]
+    fn init_code_conflicts_with_init_code_hash() {
+        let err = Create2Args::try_parse_from([
+            "foundry-cli",
+            ZERO_HASH,
+            "--init-code=0x00",
+            "--starts-with=cc",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

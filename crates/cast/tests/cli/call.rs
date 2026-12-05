@@ -879,10 +879,81 @@ Context:
         ])
         .assert_failure()
         .stdout_eq(str![[r#"
-{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"cast.error","message":"execution reverted: RequestLimitExceeded(5, 3)"},{"level":"error","code":"cast.error.context","message":"server returned an error response:[..]"}],"warnings":[]}
+{"schema_version":1,"success":false,"data":null,"errors":[{"level":"error","code":"cast.revert","message":"execution reverted: RequestLimitExceeded(5, 3)","details":{"data":"0x[..]","reason":"RequestLimitExceeded(5, 3)"}},{"level":"error","code":"cast.error.context","message":"server returned an error response:[..]"}],"warnings":[]}
 
 "#]])
         .stderr_eq(str![""]);
+}
+
+// <https://github.com/foundry-rs/foundry/issues/18003>
+#[casttest]
+async fn cast_json_failure_codes(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+
+    // Runtime bytecode that reverts with `Error("nope")`.
+    let revert_data = [&hex!("08c379a0")[..], &"nope".abi_encode()].concat();
+    let payload_len = u8::try_from(revert_data.len()).unwrap();
+    let mut runtime =
+        vec![0x60, payload_len, 0x60, 0x0a, 0x5f, 0x39, 0x60, payload_len, 0x5f, 0xfd];
+    runtime.extend(&revert_data);
+    let target = "0x000000000000000000000000000000000000dead";
+    api.anvil_set_code(target.parse().unwrap(), runtime.into()).await.unwrap();
+    let revert = json!({"data": hex::encode_prefixed(&revert_data), "reason": "nope"});
+
+    cmd.args(["call", target, "--rpc-url", &endpoint, "--json"]).assert_json_stdout_with_status(
+        false,
+        json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+            {"level": "error", "code": "cast.revert", "message": "execution reverted: nope", "details": revert},
+            {"level": "error", "code": "cast.error.context", "message": "server returned an error response: [..]"},
+        ]}).to_string(),
+    );
+
+    cmd.cast_fuse().args(["estimate", target, "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "server returned an error response: [..]", "details": revert},
+            ]}).to_string(),
+        );
+
+    cmd.cast_fuse()
+        .args(["send", target, "--rpc-url", &endpoint, "--json"])
+        .args(["--private-key", "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "Failed to estimate gas: [..]", "details": revert},
+                {"level": "error", "code": "cast.error.context", "message": "server returned an error response: [..]"},
+            ]}).to_string(),
+        );
+
+    // Typed contract calls wrap the transport error in a contract error.
+    cmd.cast_fuse().args(["erc20", "name", target, "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "cast.revert", "message": "server returned an error response: [..]", "details": revert},
+            ]}).to_string(),
+        );
+
+    cmd.cast_fuse().args(["rpc", "eth_doesNotExist", "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "rpc.error", "message": "server returned an error response: error code -32601: [..]", "details": {"code": -32601}},
+            ]}).to_string(),
+        );
+
+    cmd.cast_fuse().args(["call", target, "--rpc-url", "http://127.0.0.1:1", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            json!({"schema_version": 1, "success": false, "data": null, "warnings": [], "errors": [
+                {"level": "error", "code": "rpc.transport", "message": "failed to retrieve chain ID from fork endpoint", "details": {}},
+                {"level": "error", "code": "cast.error.context", "message": "MPP HTTP request to http://127.0.0.1:1/ failed: [..]"},
+                {"level": "error", "code": "cast.error.context", "message": "MPP HTTP request to http://127.0.0.1:1/ failed: [..]"},
+            ]}).to_string(),
+        );
 }
 
 // <https://github.com/foundry-rs/foundry/issues/10705>

@@ -15,7 +15,11 @@ use crate::{
 };
 use alloy_chains::{Chain, NamedChain};
 use alloy_network::{Network, TransactionBuilder};
-use alloy_primitives::{Address, U256, map::HashMap, utils::format_units};
+use alloy_primitives::{
+    Address, U256,
+    map::{AddressHashMap, HashMap},
+    utils::format_units,
+};
 use alloy_provider::Provider;
 use dialoguer::Confirm;
 use eyre::{Context, Result};
@@ -204,22 +208,11 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
 
     fn into_filled(
         self,
-        mut transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
+        transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
     ) -> FilledTransactionsState<FEN> {
-        // Use the final script labels, including labels set after a deployment. Additional
-        // contracts are only known after transaction simulation.
-        let labels = &self.execution_result.labeled_addresses;
-        for transaction in &mut transactions {
-            if transaction.call_kind.is_any_create() {
-                transaction.label =
-                    transaction.contract_address.and_then(|address| labels.get(&address)).cloned();
-            }
-            for contract in &mut transaction.additional_contracts {
-                contract.label = labels.get(&contract.address).cloned();
-            }
-        }
-
         FilledTransactionsState {
+            labels: self.execution_result.labeled_addresses,
+            chain_labels: self.execution_result.chain_labels,
             args: self.args,
             script_config: self.script_config,
             script_wallets: self.script_wallets,
@@ -691,6 +684,10 @@ pub struct FilledTransactionsState<FEN: FoundryEvmNetwork> {
     pub build_data: LinkedBuildData,
     pub execution_artifacts: ExecutionArtifacts,
     pub transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
+    /// The script's final address labels, including configured ones.
+    pub labels: AddressHashMap<String>,
+    /// The script's labels by the chain ID active when they were set.
+    pub chain_labels: HashMap<(u64, Address), String>,
 }
 
 impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
@@ -734,6 +731,23 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                 tx.set_chain_id(provider_info.chain);
             }
 
+            // Record the final label set on this chain, including labels set after a deployment,
+            // so an address deployed on several chains keeps each chain's label. Otherwise use
+            // the script's last label for the address. Additional contracts are only known after
+            // transaction simulation.
+            let label = |address| {
+                self.chain_labels
+                    .get(&(provider_info.chain, address))
+                    .or_else(|| self.labels.get(&address))
+                    .cloned()
+            };
+            if tx.call_kind.is_any_create() {
+                tx.label = tx.contract_address.and_then(label);
+            }
+            for contract in &mut tx.additional_contracts {
+                contract.label = label(contract.address);
+            }
+
             if !self.args.skip_simulation {
                 let is_fixed_gas_limit = tx.is_fixed_gas_limit;
                 let tx = tx.tx_mut();
@@ -766,6 +780,7 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                             self.execution_artifacts.rpc_data.hardforks.get(&tx_rpc).copied(),
                             false,
                             self.script_config.tempo.is_sponsored(),
+                            self.script_config.tempo.sponsor,
                         )
                         .await
                         {
