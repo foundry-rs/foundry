@@ -5,7 +5,7 @@ use alloy_eips::{
     BlockNumberOrTag,
     eip7691::BLOB_GASPRICE_UPDATE_FRACTION_PECTRA as BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE,
 };
-use alloy_network::{ReceiptResponse, TransactionBuilder};
+use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, U256, Uint, address, b256, bytes, utils::Unit};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
@@ -1589,6 +1589,27 @@ async fn test_backward_compatibility_state_dump_deserialization_v1_2() {
     // Verify contract code is preserved.
     let contract_code = provider.get_code_at(contract_addr).await.unwrap();
     assert!(!contract_code.is_empty());
+
+    // After a reload without historical states, the new block 2 cannot be traced. Otterscan scans
+    // skip it and still find the saved traces of block 1.
+    let tx =
+        TransactionRequest::default().from(deployer_addr).to(Address::random()).value(U256::ONE);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    let state = api.anvil_dump_state(None).await.unwrap();
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    let create_hash = b256!("0x9e4846328caa09cbe8086d11b7e115adf70390e79ff203d8e5f37785c2a890be");
+    let before = api.ots_search_transactions_before(deployer_addr, 0, 10).await.unwrap();
+    assert_eq!(before.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [create_hash]);
+    assert!(before.last_page);
+    let after = api.ots_search_transactions_after(deployer_addr, 0, 10).await.unwrap();
+    assert_eq!(after.txs, before.txs);
+    assert!(after.last_page);
+    let after = api.ots_search_transactions_after(deployer_addr, 1, 10).await.unwrap();
+    assert!(after.txs.is_empty());
+    assert!(!after.last_page);
+    let creator = api.ots_get_contract_creator(contract_addr).await.unwrap().unwrap();
+    assert_eq!((creator.hash, creator.creator), (create_hash, deployer_addr));
 }
 
 // Ensures the BLOCKHASH opcode sees the real hashes of loaded blocks after

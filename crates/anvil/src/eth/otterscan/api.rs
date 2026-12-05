@@ -240,12 +240,9 @@ impl EthApi<FoundryNetwork> {
                         .unique();
                     res.extend(hashes);
                 }
-                Ok(None) => {}
-                // Blocks without a parent state cannot be traced, so the history ends here.
-                Err(BlockchainError::HistoricalStateUnavailable(_)) => {
-                    last_page = true;
-                    break;
-                }
+                // A block without saved traces or a parent state cannot be traced. Older blocks
+                // can still have saved traces, so the search goes on.
+                Ok(None) | Err(BlockchainError::HistoricalStateUnavailable(_)) => {}
                 Err(err) => return Err(err),
             }
 
@@ -298,9 +295,8 @@ impl EthApi<FoundryNetwork> {
                         .unique();
                     res.extend(hashes);
                 }
-                Ok(None) => {}
-                // Blocks without a parent state cannot be traced, so the history starts later.
-                Err(BlockchainError::HistoricalStateUnavailable(_)) => last_page = true,
+                // Skip the blocks that the search before skips.
+                Ok(None) | Err(BlockchainError::HistoricalStateUnavailable(_)) => {}
                 Err(err) => return Err(err),
             }
 
@@ -354,10 +350,21 @@ impl EthApi<FoundryNetwork> {
             .unwrap_or_else(|| self.backend.genesis_number());
         let to = self.backend.best_number();
 
+        // A block without saved traces or a parent state cannot be traced, but older blocks can
+        // still have saved traces. Such a block may have created the address, so without an older
+        // creation return the error of the newest one.
+        let mut untraceable = None;
         // loop in reverse, since we want the latest deploy to the address
         for n in (from..=to).rev() {
-            // A block without a parent state may have created the address, so return its error.
-            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
+            let traces = match self.backend.mined_parity_trace_block(n) {
+                Ok(traces) => traces,
+                Err(err @ BlockchainError::HistoricalStateUnavailable(_)) => {
+                    untraceable.get_or_insert(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(traces) = traces {
                 for trace in traces.into_iter().rev() {
                     match (trace.trace.action, trace.trace.result) {
                         (
@@ -375,7 +382,7 @@ impl EthApi<FoundryNetwork> {
             }
         }
 
-        Ok(None)
+        untraceable.map_or(Ok(None), Err)
     }
     /// The response for ots_getBlockDetails includes an `issuance` object that requires computing
     /// the total gas spent in a given block.

@@ -4714,6 +4714,11 @@ impl<N: Network> Backend<N> {
         if block.body.transactions.is_empty() {
             return Ok(Vec::new());
         }
+        // Check the parent state before the records are read, so scans that skip blocks without
+        // it pay one lookup per block.
+        if !self.states.read().contains(&block.header.parent_hash) {
+            return Err(BlockchainError::HistoricalStateUnavailable(block.header.number()));
+        }
 
         let mined = self.mined_block_transactions(block)?;
         let mut replay = |parent_state: &StateDb| -> Result<Vec<T>, BlockchainError> {
