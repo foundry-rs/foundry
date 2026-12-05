@@ -593,7 +593,8 @@ fn bundle_programs(mapping: &serde_json::Value, address: &str) -> Vec<String> {
 }
 
 // Runtimes of one contract that differ only in immutables keep separate bundle entries when one
-// replaces the other at an address.
+// replaces the other at an address. A runtime that another contract's constructor returns keeps
+// its entry without the creation, which belongs to another artifact.
 #[forgetest]
 fn debugger_soldb_dump_keeps_etched_runtimes(prj: _, cmd: _) {
     prj.add_test(
@@ -615,6 +616,21 @@ contract Variant {
     }
 }
 
+contract Plain {
+    function get() external pure returns (uint256) {
+        return 3;
+    }
+}
+
+contract Mimic {
+    constructor() {
+        bytes memory code = type(Plain).runtimeCode;
+        assembly {
+            return(add(code, 32), mload(code))
+        }
+    }
+}
+
 contract VariantTest {
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
@@ -624,6 +640,7 @@ contract VariantTest {
         require(first.get() == 1);
         vm.etch(address(first), address(second).code);
         require(first.get() == 2);
+        require(Plain(address(new Mimic())).get() == 3);
     }
 }
 "#,
@@ -640,6 +657,17 @@ contract VariantTest {
     assert_eq!(
         bundle_programs(&mapping, "0x5615deb798bb3e4dfa0139dfa1b3d433cc23b72f"),
         ["Variant", "Variant"]
+    );
+    let mimic = "0xf62849f9a0b5bf2913b396098f7c7019b51a820a";
+    assert_eq!(bundle_programs(&mapping, mimic), ["Plain"]);
+    let combined = serde_json::from_slice::<serde_json::Value>(
+        &std::fs::read(dump_dir.join(mimic).join("combined.json")).unwrap(),
+    )
+    .unwrap();
+    let fields = combined["contracts"]["test/Variant.t.sol:Plain"].as_object().unwrap();
+    assert_eq!(
+        fields.keys().collect::<Vec<_>>(),
+        ["srcmap-runtime", "bin-runtime", "storage-layout"]
     );
 }
 
