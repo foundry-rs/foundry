@@ -1590,8 +1590,9 @@ async fn test_backward_compatibility_state_dump_deserialization_v1_2() {
     let contract_code = provider.get_code_at(contract_addr).await.unwrap();
     assert!(!contract_code.is_empty());
 
-    // After a reload without historical states, the new block 2 cannot be traced. Otterscan scans
-    // skip it and still find the saved traces of block 1.
+    // After a reload without historical states, the new block 2 cannot be traced. Otterscan
+    // searches skip it and still find the saved traces of block 1. The creator lookup cannot skip
+    // it, because block 2 may hold a newer deployment.
     let tx =
         TransactionRequest::default().from(deployer_addr).to(Address::random()).value(U256::ONE);
     provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
@@ -1608,8 +1609,8 @@ async fn test_backward_compatibility_state_dump_deserialization_v1_2() {
     let after = api.ots_search_transactions_after(deployer_addr, 1, 10).await.unwrap();
     assert!(after.txs.is_empty());
     assert!(!after.last_page);
-    let creator = api.ots_get_contract_creator(contract_addr).await.unwrap().unwrap();
-    assert_eq!((creator.hash, creator.creator), (create_hash, deployer_addr));
+    let err = api.ots_get_contract_creator(contract_addr).await.unwrap_err();
+    assert_eq!(err.to_string(), "historical state needed to replay block 2 is not available");
 }
 
 // Ensures the BLOCKHASH opcode sees the real hashes of loaded blocks after
