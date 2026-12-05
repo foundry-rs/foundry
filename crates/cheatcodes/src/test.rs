@@ -35,9 +35,9 @@ impl Cheatcode for getFoundryVersionCall {
 }
 
 impl Cheatcode for verbosityCall {
-    fn apply_context_free(&self) -> Result {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self {} = self;
-        Ok(U256::from(shell::verbosity()).abi_encode())
+        Ok(U256::from(shell::verbosity().max(state.config.verbosity)).abi_encode())
     }
 }
 

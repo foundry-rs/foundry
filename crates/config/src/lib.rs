@@ -126,7 +126,9 @@ mod invariant;
 pub use invariant::{InvariantConfig, InvariantDepthMode, InvariantWorkers};
 
 mod symbolic;
-pub use symbolic::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+pub use symbolic::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 
 mod coverage;
 pub use coverage::{CoverageConfig, CoverageReportKind, parse_lcov_version};
@@ -2265,6 +2267,7 @@ impl Config {
         allowed.invariant.max_block_delay = self.invariant.max_block_delay;
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
+        allowed.invariant.max_gas_price = self.invariant.max_gas_price;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;

@@ -27,6 +27,18 @@ pub enum SymbolicExplorationOrder {
     Dfs,
 }
 
+/// When symbolic tests race an integer encoding of solver queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolicIntegerEncoding {
+    /// Send queries only to the configured solvers.
+    Off,
+    /// Race the integer encoding of queries with nonlinear arithmetic against the configured
+    /// solver.
+    #[default]
+    Auto,
+}
+
 /// Configuration for symbolic testing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolicConfig {
@@ -184,6 +196,25 @@ pub struct SymbolicConfig {
     /// order, launch delay and per-query outcome for comparison.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solver_portfolio: Vec<String>,
+    /// Whether to race an integer encoding of queries with nonlinear arithmetic against the
+    /// configured solver.
+    ///
+    /// - `off`: queries go only to the configured solver.
+    /// - `auto`: a query that multiplies, divides or takes a remainder between symbolic values or
+    ///   uses `addmod` or `mulmod`, and that the integer encoding covers, also goes to z3 on that
+    ///   encoding, which starts first. The first `sat` or `unsat` answer wins and cancels the
+    ///   other solver, after validating any model it returns; when an integer model fails
+    ///   validation and the bit-vector query is `unsat`, the query fails instead. Other queries go
+    ///   only to the configured solver.
+    ///
+    /// The integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping
+    /// operators reduce modulo `2^256`, so both queries have the same answers and models. Integer
+    /// solving decides many products and quotients that bit-vector solving times out on. The race
+    /// runs `z3` from `PATH`, is skipped when `z3` is not installed, and is ignored when
+    /// `solver_command` or `solver_portfolio` is set. The `int_encoding_races` and
+    /// `int_encoding_unsat` result counters record how often it ran and decided `unsat`.
+    #[serde(default)]
+    pub integer_encoding: SymbolicIntegerEncoding,
     /// Solver timeout in seconds.
     ///
     /// It bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless
@@ -324,6 +355,7 @@ impl Default for SymbolicConfig {
             solver: "z3".to_string(),
             solver_command: None,
             solver_portfolio: Vec::new(),
+            integer_encoding: SymbolicIntegerEncoding::default(),
             timeout: Some(30),
             loop_bound: None,
             depth: None,
@@ -399,6 +431,7 @@ mod tests {
         let config: SymbolicConfig = serde_json::from_value(value).unwrap();
 
         assert_eq!(config.exploration_order, SymbolicExplorationOrder::Bfs);
+        assert_eq!(config.integer_encoding, SymbolicIntegerEncoding::Auto);
         assert!(!config.live);
     }
 }

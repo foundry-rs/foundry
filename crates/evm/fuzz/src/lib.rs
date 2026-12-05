@@ -82,6 +82,9 @@ pub struct CallDetails {
     /// Uses `#[serde(default)]` for backwards compatibility with existing corpus files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<U256>,
+    /// `tx.gasprice` the call reads, drawn when `invariant.max_gas_price` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u64>,
 }
 
 impl BasicTxDetails {
@@ -115,6 +118,9 @@ pub struct BaseCounterExample {
     /// Ether value sent with the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<U256>,
+    /// `tx.gasprice` the call reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u64>,
     /// Contract name if it exists.
     pub contract_name: Option<String>,
     /// Function name if it exists.
@@ -151,6 +157,7 @@ impl BaseCounterExample {
         let target = tx.call_details.target;
         let bytes = &tx.call_details.calldata;
         let value = tx.call_details.value;
+        let gas_price = tx.call_details.gas_price;
         let warp = tx.warp;
         let roll = tx.roll;
         if let Some((name, abi)) = &contracts.get(&target)
@@ -165,6 +172,7 @@ impl BaseCounterExample {
                     addr: Some(target),
                     calldata: bytes.clone(),
                     value,
+                    gas_price,
                     contract_name: Some(name.clone()),
                     func_name: Some(func.name.clone()),
                     signature: Some(func.signature()),
@@ -187,6 +195,7 @@ impl BaseCounterExample {
             addr: Some(target),
             calldata: bytes.clone(),
             value,
+            gas_price,
             contract_name: None,
             func_name: None,
             signature: None,
@@ -212,6 +221,7 @@ impl BaseCounterExample {
             addr: None,
             calldata: bytes,
             value: None,
+            gas_price: None,
             contract_name: None,
             func_name: None,
             signature: None,
@@ -237,6 +247,7 @@ impl BaseCounterExample {
             addr: Some(tx.call_details.target),
             calldata: tx.call_details.calldata.clone(),
             value: tx.call_details.value,
+            gas_price: tx.call_details.gas_price,
             contract_name: None,
             func_name: None,
             signature: None,
@@ -269,29 +280,32 @@ impl fmt::Display for BaseCounterExample {
             if let Some(roll) = &self.roll {
                 writeln!(f, "\t\tvm.roll(block.number + {roll});")?;
             }
-            writeln!(f, "\t\tvm.prank({sender});")?;
+            // The call reads its gas price through `vm.txGasPrice` inside a block that restores
+            // the price the test read before, so the invariant checks and later calls keep it. A
+            // price the handler set itself with `vm.txGasPrice` persists, as in the campaign.
+            let indent = if self.gas_price.is_some() { "\t\t\t" } else { "\t\t" };
+            if let Some(gas_price) = &self.gas_price {
+                writeln!(f, "\t\t{{")?;
+                writeln!(f, "{indent}uint256 gasPrice = tx.gasprice;")?;
+                writeln!(f, "{indent}vm.txGasPrice({gas_price});")?;
+            }
+            writeln!(f, "{indent}vm.prank({sender});")?;
+            let contract =
+                contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract);
+            write!(f, "{indent}{contract}({address}).{func_name}")?;
             // Use value syntax for payable calls.
             if let Some(value) = &self.value
                 && !value.is_zero()
             {
+                write!(f, "{{value: {value}}}")?;
+            }
+            write!(f, "({args});")?;
+            if let Some(gas_price) = &self.gas_price {
                 write!(
                     f,
-                    "\t\t{}({}).{}{{value: {value}}}({});",
-                    contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract),
-                    address,
-                    func_name,
-                    args
+                    "\n{indent}if (tx.gasprice == {gas_price}) vm.txGasPrice(gasPrice);\n\t\t}}"
                 )?;
-                return Ok(());
             }
-            write!(
-                f,
-                "\t\t{}({}).{}({});",
-                contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract),
-                address,
-                func_name,
-                args
-            )?;
 
             return Ok(());
         }
@@ -320,6 +334,9 @@ impl fmt::Display for BaseCounterExample {
         }
         if let Some(roll) = &self.roll {
             write!(f, "roll={roll} ")?;
+        }
+        if let Some(gas_price) = &self.gas_price {
+            write!(f, "gasprice={gas_price} ")?;
         }
 
         // Display value if non-zero (for payable calls).

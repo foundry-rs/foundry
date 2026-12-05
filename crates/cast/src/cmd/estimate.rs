@@ -1,4 +1,7 @@
-use super::{auth::confirm_and_build, print_result_line};
+use super::{
+    auth::{confirm_and_build, confirm_auth_rpc_disclosure},
+    print_result_line,
+};
 use crate::{
     tempo,
     tx::{CastTxBuilder, SenderKind, read_only_sender},
@@ -15,8 +18,9 @@ use foundry_cli::{
     utils::{LoadConfig, parse_ether_value},
 };
 use foundry_common::{
-    FoundryTransactionBuilder, provider::ProviderBuilder,
-    tempo::configurable_account::prepare_request,
+    FoundryTransactionBuilder,
+    provider::ProviderBuilder,
+    tempo::{configurable_account::prepare_request, estimate_sponsored_gas},
 };
 use foundry_config::Config;
 use foundry_wallets::{BrowserWalletOpts, WalletOpts};
@@ -100,7 +104,9 @@ pub enum EstimateSubcommands {
 impl EstimateArgs {
     pub async fn run(self) -> Result<()> {
         let config = self.rpc.load_config()?;
-        let requires_tempo = self.tx.tempo.is_tempo() || self.tx.tempo.session_id()?.is_some();
+        let requires_tempo = self.tx.tempo.is_tempo()
+            || self.tx.tempo.session_id()?.is_some()
+            || self.wallet.tempo_access_key.is_some();
         let network = super::resolve_transaction_network(&config, requires_tempo).await?;
         if network.is_tempo() {
             return self.run_with_network::<TempoNetwork>(config).await;
@@ -139,10 +145,21 @@ impl EstimateArgs {
         tempo::ensure_configurable_account_is_from(&tx.tempo, wallet.from)?;
         let as_access_key = tx.tempo.configurable_access_key.is_some();
         let simulation_wallet = wallet.clone();
-        let (sender, is_browser) = read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
+        let (sender, is_browser, access_key) =
+            read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
         if is_browser {
             tempo::ensure_no_configurable_account(&tx.tempo, "--browser")?;
         }
+        // Like `cast send`, an access key signs for its root account and is estimated with its key.
+        if let Some(access_key) = &access_key {
+            tempo::ensure_no_configurable_account(&tx.tempo, "an access key")?;
+            if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = access_key.key_id().ok();
+            }
+        }
+        // `--curl` prints only the first request, which must be the estimate itself.
+        let sponsored = tx.tempo.is_sponsored() && !config.eth_rpc_curl;
+        let sponsor = tx.tempo.sponsor;
         // Share the resolved signer with the configurable account lookup.
         let (sender, signer) = match sender {
             SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),
@@ -154,7 +171,7 @@ impl EstimateArgs {
             (_, None) => SenderKind::Signer(signer.as_deref().expect("an owned signer")),
         };
         // A configurable account sender is estimated with its owners' approvals.
-        let simulation = if is_browser || sender.address().is_zero() {
+        let simulation = if is_browser || access_key.is_some() || sender.address().is_zero() {
             None
         } else {
             tempo::configurable_account_simulation::<N>(
@@ -203,12 +220,29 @@ impl EstimateArgs {
             };
             prepare_request::<N>(builder.tx_mut(), from, simulation);
         }
-        let Some(tx) = confirm_and_build(builder, sender, force, None, true).await? else {
-            return Ok(());
+        let tx = if let Some(access_key) = &access_key {
+            // The estimate sends every authorization to the RPC, however the request is built.
+            if builder.has_auth()
+                && !confirm_auth_rpc_disclosure(&builder, &access_key.account().into(), force)?
+            {
+                return Ok(());
+            }
+            builder.build_with_tempo_wallet(access_key).await?.0
+        } else {
+            let Some(tx) = confirm_and_build(builder, sender, force, None, true).await? else {
+                return Ok(());
+            };
+            tx
         };
 
         let tx = if is_browser { tx.browser_wallet_gas_estimation_request() } else { tx };
-        let gas = provider.estimate_gas(tx).block(block.unwrap_or_default()).await?;
+        let block = block.unwrap_or_default();
+        // Estimated as `cast send` estimates a sponsored transaction.
+        let gas = if sponsored {
+            estimate_sponsored_gas(&provider, tx, sponsor, Some(block)).await?.0
+        } else {
+            provider.estimate_gas(tx).block(block).await?
+        };
         if cost {
             let cost = provider.get_gas_price().await? * gas as u128;
             print_result_line(cost as f64 / 1e18)

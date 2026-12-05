@@ -109,6 +109,41 @@ async fn can_get_pending_transactions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pending_transactions_report_max_fee_as_gas_price() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    let sender = handle.dev_accounts().next().unwrap();
+    let max_fee = 100_000_000_000u128;
+    let tip = 1_000_000_000u128;
+    let tx = TransactionRequest::default()
+        .from(sender)
+        .to(Address::random())
+        .value(U256::ONE)
+        .max_fee_per_gas(max_fee)
+        .max_priority_fee_per_gas(tip);
+    let tx = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let hash = *tx.tx_hash();
+
+    let by_hash = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+    let by_sender_nonce =
+        provider.get_transaction_by_sender_nonce(sender, 0).await.unwrap().unwrap();
+    let pending: Vec<AnyRpcTransaction> =
+        provider.client().request("eth_pendingTransactions", ()).await.unwrap();
+    for tx in [&by_hash, &by_sender_nonce, &pending[0]] {
+        assert_eq!(tx.effective_gas_price, Some(max_fee));
+    }
+
+    api.mine_one().await.unwrap();
+    let mined = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+    let block = provider.get_block(mined.block_number.unwrap().into()).await.unwrap().unwrap();
+    let base_fee = block.header.base_fee_per_gas.unwrap() as u128;
+    assert_eq!(mined.effective_gas_price, Some(base_fee + tip));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn can_order_transactions() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();

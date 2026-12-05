@@ -2480,6 +2480,16 @@ impl SymbolicExecutor {
             lastFrameGasCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.lastFrameGas not modeled"))
             }
+            // Warmth decides whether a read draws an arbitrary value, and with it whether a copy
+            // read writes its source, but the world does not track it.
+            accessListCall::SELECTOR
+            | warmSlotCall::SELECTOR
+            | coolCall::SELECTOR
+            | coolSlotCall::SELECTOR
+                if state.world.has_arbitrary_storage_copies() =>
+            {
+                Err(SymbolicError::Unsupported("symbolic warmth of copied arbitrary storage"))
+            }
             snapshotGasLastCall_0Call::SELECTOR | snapshotGasLastCall_1Call::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.snapshotGasLastCall not modeled"))
             }
@@ -2516,7 +2526,9 @@ impl SymbolicExecutor {
                 abi_concrete_bytes_return(&mut self.cx, SEMVER_VERSION.as_bytes()),
             )),
             verbosityCall::SELECTOR => {
-                let level = SymExpr::constant(&mut self.cx, U256::from(shell::verbosity()));
+                let verbosity = shell::verbosity()
+                    .max(executor.cheatcodes.map_or(0, |cheatcodes| cheatcodes.config.verbosity));
+                let level = SymExpr::constant(&mut self.cx, U256::from(verbosity));
                 Ok(CheatcodeOutcome::Continue(vec![level]))
             }
             projectRootCall::SELECTOR => {

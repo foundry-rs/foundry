@@ -44,7 +44,7 @@ fn path_usd() -> String {
     PATH_USD_ADDRESS.to_string()
 }
 
-fn signed_eip7702_authorization() -> String {
+pub(crate) fn signed_eip7702_authorization() -> String {
     let signer: PrivateKeySigner = accounts::PK2.parse().unwrap();
     let authorization = Authorization {
         chain_id: U256::from(31337),
@@ -1101,6 +1101,10 @@ async fn send_with_accounts_store_and_remote_sponsor_sync_succeeds(cmd: _) {
             &rpc,
             "--sponsor-url",
             &sponsor_url,
+            // The relay pays with PathUSD. Estimating for it spares a second signing request,
+            // which this relay does not serve.
+            "--tempo.fee-token",
+            &path_usd,
             "--sync",
             "--json",
         ])

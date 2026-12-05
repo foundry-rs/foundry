@@ -335,6 +335,7 @@ impl SymbolicExecutor {
             // The path keeps the failed call's constraints, so keep its replay metadata too,
             // including the symbolic address aliases the replayed writes resolve through.
             parent.world.merge_replay_metadata_from(&outcome.state.world);
+            parent.world.keep_copy_source_draws_from(&outcome.state.world);
             parent.replay_persistent_writes(
                 &mut self.cx,
                 executor,

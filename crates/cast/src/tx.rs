@@ -28,8 +28,8 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active, lane_nonce,
-        mark_sponsored_gas_estimation, resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+        is_tempo_hardfork_active, lane_nonce, resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -177,23 +177,32 @@ impl SenderKind<'_> {
     /// needs a signer. Otherwise returns the configured signer (or Tempo wallet account), falling
     /// back to the zero address.
     pub async fn from_wallet_opts(
-        mut opts: WalletOpts,
+        opts: WalletOpts,
         authorizations: &[CliAuthorizationList],
     ) -> Result<Self> {
+        Ok(Self::from_wallet_opts_with_access_key(opts, authorizations).await?.0)
+    }
+
+    /// [`Self::from_wallet_opts`], also returning the Tempo access key that signs for the sender
+    /// when the wallet options select one.
+    pub async fn from_wallet_opts_with_access_key(
+        mut opts: WalletOpts,
+        authorizations: &[CliAuthorizationList],
+    ) -> Result<(Self, Option<TempoAccountsWallet>)> {
         let from = opts.from.take();
         if let Some(from) = from
             && opts.tempo_access_key.is_none()
             && !authorizations.iter().any(|auth| matches!(auth, CliAuthorizationList::Address(_)))
         {
-            return Ok(from.into());
+            return Ok((from.into(), None));
         }
         let (signer, tempo_wallet) = foundry_common::tempo::maybe_signer(&opts, None).await?;
         Ok(if let Some(signer) = signer {
-            signer.into()
+            (signer.into(), None)
         } else if let Some(tempo_wallet) = tempo_wallet {
-            tempo_wallet.account().into()
+            (tempo_wallet.account().into(), Some(tempo_wallet))
         } else {
-            from.unwrap_or_default().into()
+            (from.unwrap_or_default().into(), None)
         })
     }
 
@@ -226,22 +235,27 @@ impl From<WalletSigner> for SenderKind<'_> {
 }
 
 /// Resolves the sender of a read-only request: the browser wallet address when `--browser` is
-/// set, otherwise the wallet options. Also returns whether the browser wallet was used.
+/// set, otherwise the wallet options. Also returns whether the browser wallet was used, and the
+/// Tempo access key of a session or the wallet options that signs for the sender.
 pub(crate) async fn read_only_sender<N: Network>(
     browser: &BrowserWalletOpts,
     wallet: WalletOpts,
     tx: &TransactionOpts,
     chain_id: u64,
-) -> Result<(SenderKind<'static>, bool)> {
+) -> Result<(SenderKind<'static>, bool, Option<TempoAccountsWallet>)> {
     crate::tempo::ensure_session_not_browser(&tx.tempo, browser.browser)?;
     if let Some(session) = tx.tempo.session_signer_for_wallet(&wallet, chain_id)? {
         crate::tempo::ensure_no_configurable_account(&tx.tempo, "a Tempo session")?;
-        return Ok((session.access_key.account().into(), false));
+        return Ok((session.access_key.account().into(), false, Some(session.access_key)));
     }
 
     Ok(match browser.run::<N>().await? {
-        Some(browser) => (browser.address().into(), true),
-        None => (SenderKind::from_wallet_opts(wallet, &tx.auth).await?, false),
+        Some(browser) => (browser.address().into(), true, None),
+        None => {
+            let (sender, access_key) =
+                SenderKind::from_wallet_opts_with_access_key(wallet, &tx.auth).await?;
+            (sender, false, access_key.map(|access_key| access_key.with_chain_id(chain_id)))
+        }
     })
 }
 
@@ -506,6 +520,9 @@ struct TxBuilderInner<N: Network, P> {
     gas_estimate_multiplier: Option<u64>,
     /// Whether a Tempo fee payer will sponsor the transaction.
     sponsored: bool,
+    /// The Tempo fee payer sponsoring the transaction, whose fee token the gas estimate runs with.
+    /// `None` when it is not known, or the RPC must not be queried for it.
+    sponsor: Option<Address>,
     /// Whether to resolve the sender's Tempo fee token while filling, see
     /// [`CastTxBuilder::with_fee_token_resolution`].
     resolve_fee_token: bool,
@@ -625,6 +642,7 @@ where
                 eip1559_fee_estimate: config.eip1559_fee_estimate,
                 gas_estimate_multiplier: None,
                 sponsored: tx_opts.tempo.is_sponsored(),
+                sponsor: tx_opts.tempo.sponsor.filter(|_| !config.eth_rpc_curl),
                 resolve_fee_token: false,
                 chain,
                 etherscan_api_key,
@@ -801,14 +819,14 @@ where
             // The fee token only depends on fields that are final before filling, since this path
             // requires no EIP-7702 authorizations and no Tempo wallet key authorization.
             let fee_token_request = resolve_fee_token.then(|| self.tx.clone());
-            let (blob, legacy, browser, eip1559_fee_estimate, gas_estimate_multiplier, sponsored) = (
+            let (blob, legacy, browser, eip1559_fee_estimate, gas_estimate_multiplier) = (
                 self.blob,
                 self.legacy,
                 self.browser,
                 self.eip1559_fee_estimate,
                 self.gas_estimate_multiplier,
-                self.sponsored,
             );
+            let (sponsored, sponsor) = (self.sponsored, self.sponsor);
             let Self { provider, tx, .. } = &mut self;
             let provider = &*provider;
             let (tx_nonce, (), gas_limit, fee_token) = tokio::try_join!(
@@ -821,6 +839,7 @@ where
                             request,
                             gas_estimate_multiplier,
                             sponsored,
+                            sponsor,
                         )
                         .await
                         .map(Some),
@@ -880,6 +899,7 @@ where
                 self.gas_estimation_request(),
                 self.gas_estimate_multiplier,
                 self.sponsored,
+                self.sponsor,
             )
             .await?;
             self.tx.set_gas_limit(estimated);
@@ -981,23 +1001,34 @@ where
     }
 
     /// Estimate tx gas from provider call. Tries to decode custom error if execution reverted.
+    ///
+    /// A transaction a fee payer sponsors is estimated with the fee token `sponsor` pays with, when
+    /// known, see [`estimate_sponsored_gas`].
     async fn estimate_gas(
         provider: &P,
-        mut request: N::TransactionRequest,
+        request: N::TransactionRequest,
         multiplier: Option<u64>,
         sponsored: bool,
+        sponsor: Option<Address>,
     ) -> Result<u64> {
-        let resolved = if sponsored {
-            mark_sponsored_gas_estimation(provider, &mut request).await
-        } else {
-            None
-        };
         let chain_id = request.chain_id();
-        let estimate = async { provider.estimate_gas(request).await };
-        let cap_hardfork =
-            async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, resolved).await) };
-        // The hardfork only caps a successful estimate, so a failed one returns without it.
-        let err = match tokio::try_join!(estimate, cap_hardfork) {
+        let estimated = if sponsored {
+            // The sponsored estimate reads the hardfork, which the cap reuses.
+            match estimate_sponsored_gas(provider, request, sponsor, None).await {
+                Ok((estimated, resolved)) => Ok((
+                    estimated,
+                    gas_cap_hardfork(provider, chain_id, multiplier, resolved).await,
+                )),
+                Err(err) => Err(err),
+            }
+        } else {
+            let estimate = async { provider.estimate_gas(request).await };
+            let cap_hardfork =
+                async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
+            // The hardfork only caps a successful estimate, so a failed one returns without it.
+            tokio::try_join!(estimate, cap_hardfork)
+        };
+        let err = match estimated {
             Ok((estimated, hardfork)) => {
                 return apply_gas_estimate_multiplier(estimated, multiplier, chain_id, hardfork);
             }
@@ -1022,6 +1053,20 @@ where
     fn gas_estimation_request(&self) -> N::TransactionRequest {
         if self.browser { self.tx.browser_wallet_gas_estimation_request() } else { self.tx.clone() }
     }
+}
+
+/// Estimates the gas limit of `request` the way [`CastTxBuilder`] fills it, for a transaction a
+/// Tempo fee payer signs afterwards when `sponsored`.
+pub(crate) async fn estimate_gas_limit<N: Network, P: Provider<N>>(
+    provider: &P,
+    request: N::TransactionRequest,
+    multiplier: Option<u64>,
+    sponsored: bool,
+) -> Result<u64>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    TxBuilderInner::<N, P>::estimate_gas(provider, request, multiplier, sponsored, None).await
 }
 
 /// Fills gas price or EIP-1559 fee fields from the provider and validates the final pair.
@@ -1556,10 +1601,15 @@ mod tests {
         let mut request = <TempoNetwork as Network>::TransactionRequest::default();
         request.set_chain_id(31337);
 
-        let gas =
-            TxBuilderInner::<TempoNetwork, _>::estimate_gas(&provider, request, Some(130), true)
-                .await
-                .unwrap();
+        let gas = TxBuilderInner::<TempoNetwork, _>::estimate_gas(
+            &provider,
+            request,
+            Some(130),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(gas, 30_000_000);
         assert!(asserter.read_q().is_empty());
@@ -1601,7 +1651,13 @@ mod tests {
 
         let err = timeout(
             Duration::from_secs(1),
-            TxBuilderInner::<TempoNetwork, _>::estimate_gas(&provider, request, Some(130), false),
+            TxBuilderInner::<TempoNetwork, _>::estimate_gas(
+                &provider,
+                request,
+                Some(130),
+                false,
+                None,
+            ),
         )
         .await
         .expect("the estimation error waited for the hardfork lookup")

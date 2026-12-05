@@ -243,7 +243,7 @@ impl TimeManager {
         let (mut next_timestamp, update_offset) = if let Some(next) = exact_timestamp {
             (next.timestamp, true)
         } else if let Some(interval) = state.interval {
-            (last_timestamp.saturating_add(interval), false)
+            (last_timestamp.saturating_add(interval).saturating_add(state.time_increase), false)
         } else {
             // A burst of blocks within one wall-clock second leaves `last_timestamp` ahead of
             // `wall + offset`; keep a pending explicit increase on top of the logical clock so the
@@ -564,6 +564,21 @@ mod tests {
         let state = TimeState { last_timestamp: 1_000, interval: Some(12), ..Default::default() };
 
         assert_eq!(TimeManager::compute_next_timestamp(&state, 1_000, true).0, 1_012);
+    }
+
+    #[test]
+    fn interval_honours_time_increase() {
+        let time = TimeManager::new(1_000);
+        time.set_block_timestamp_interval(10);
+        let last = time.next_timestamp();
+
+        time.increase_time(3_600);
+        assert_eq!(time.next_timestamp(), last + 3_610);
+        assert_eq!(time.next_timestamp(), last + 3_620);
+
+        // The increase was already applied, so removing the interval does not apply it again.
+        time.remove_block_timestamp_interval();
+        assert_eq!(time.next_timestamp(), last + 3_621);
     }
 
     #[test]
