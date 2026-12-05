@@ -1314,6 +1314,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 Inspector::<TypesFor<FEN>>::create_end(&mut **printer, interp, message, result);
             }
         }
+        // Sees the code the create finally deploys.
+        if let Some(edge_coverage) = &mut self.inner.edge_coverage {
+            Inspector::<TypesFor<FEN>>::create_end(&mut **edge_coverage, interp, message, result);
+        }
     }
 
     /// Executes `message` on a frame EVM with the spec and chain ID requested while the
@@ -3191,12 +3195,12 @@ mod tests {
             ])
         );
 
-        // Edge coverage steps jumps, and the script inspector steps `ADDRESS`.
+        // Edge coverage steps jumps and `CODECOPY`, and the script inspector steps `ADDRESS`.
         let mut campaign = InspectorStack::<EthEvmNetwork>::new();
         campaign.collect_edge_coverage(true);
-        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI]));
+        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI, op::CODECOPY]));
         campaign.script(Address::with_last_byte(1));
-        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI, op::ADDRESS]));
+        assert_eq!(steps(&mut campaign), set(&[op::JUMP, op::JUMPI, op::CODECOPY, op::ADDRESS]));
 
         // An inspector without its own config steps every opcode.
         stack.print(true);

@@ -3986,13 +3986,45 @@ async fn test_tempo_simulate_reverted_batch_discards_logs() {
     });
 
     let response = provider
-        .raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload,))
+        .raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload.clone(),))
         .await
         .unwrap();
     assert_eq!(response[0]["calls"][0]["status"], "0x0");
     assert_eq!(response[0]["calls"][0]["logs"], serde_json::json!([]));
     assert_eq!(response[0]["calls"][1]["status"], "0x1");
-    assert_eq!(response[0]["calls"][1]["logs"][0]["logIndex"], "0x1");
+    assert_eq!(response[0]["calls"][1]["logs"][0]["logIndex"], "0x0");
+
+    // A reverted call that pays fees keeps its fee transfer log, as its receipt does.
+    let mut payload = payload;
+    let max_fee = U256::from(provider.get_gas_price().await.unwrap() * 2);
+    for call in payload["blockStateCalls"][0]["calls"].as_array_mut().unwrap() {
+        call["maxFeePerGas"] = serde_json::json!(max_fee);
+    }
+    payload["validation"] = serde_json::json!(true);
+    let response = provider
+        .raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload,))
+        .await
+        .unwrap();
+    let calls = response[0]["calls"].as_array().unwrap();
+    assert_eq!(calls[0]["status"], "0x0");
+    assert_eq!(calls[1]["status"], "0x1");
+    let logs = calls
+        .iter()
+        .flat_map(|call| call["logs"].as_array().unwrap())
+        .map(|log| (log["transactionIndex"].clone(), log["logIndex"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        logs,
+        [
+            (serde_json::json!("0x0"), serde_json::json!("0x0")),
+            (serde_json::json!("0x1"), serde_json::json!("0x1")),
+            (serde_json::json!("0x1"), serde_json::json!("0x2")),
+        ]
+    );
+    assert_eq!(
+        calls[0]["logs"][0]["topics"][2],
+        serde_json::json!(TIP_FEE_MANAGER_ADDRESS.into_word())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4784,6 +4816,42 @@ async fn test_tempo_simulate_increments_protocol_nonce_for_call_batches() {
     let second: AASigned = serde_json::from_value(response[0]["transactions"][1].clone()).unwrap();
     assert_eq!(first.tx().nonce, 0);
     assert_eq!(second.tx().nonce, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_simulate_rejects_max_protocol_nonce() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let create = Call { to: TxKind::Create, value: U256::ZERO, input: Bytes::new() };
+
+    // Nonce key zero spends the protocol nonce even for a creation, which Tempo would otherwise
+    // run as a no-op. 2D nonce lanes do not spend it.
+    for (nonce_key, rejected) in [(U256::ZERO, true), (U256::ONE, false)] {
+        let mut request = tempo_call_request(from, [create.clone()]);
+        request["nonceKey"] = serde_json::json!(nonce_key);
+        let payload = serde_json::json!({
+            "blockStateCalls": [{
+                "stateOverrides": {(from.to_string()): {"nonce": "0xffffffffffffffff"}},
+                "calls": [request],
+            }],
+            "validation": false,
+        });
+        let response =
+            provider.raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload,)).await;
+        if rejected {
+            let error = response.unwrap_err();
+            let error = error.as_error_resp().unwrap();
+            assert_eq!(error.code, -32603, "{nonce_key}");
+            assert_eq!(
+                error.message,
+                format!("nonce has max value: address {from}, nonce: {}", u64::MAX),
+                "{nonce_key}"
+            );
+        } else {
+            response.unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10100,4 +10168,45 @@ async fn test_tempo_init_genesis_without_ousd() {
     let tx = TransactionRequest::default().from(sender).to(Address::random());
     let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
+}
+
+// A transaction sent without a gas limit is not estimated after transactions in other nonce lanes,
+// which may be mined after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let slot = NonceManager::new().nonces[from][U256::from(2)].slot();
+    api.anvil_set_storage_at(NONCE_PRECOMPILE_ADDRESS, slot, B256::with_last_byte(1))
+        .await
+        .unwrap();
+    let max_fee = provider.get_gas_price().await.unwrap() * 10;
+    let send = async |nonce_key: u64, nonce: u64, tip: u128, gas: Option<u64>| {
+        let mut request = serde_json::json!({
+            "from": from,
+            "type": "0x76",
+            "nonceKey": U256::from(nonce_key),
+            "nonce": format!("{nonce:#x}"),
+            "maxFeePerGas": format!("{max_fee:#x}"),
+            "maxPriorityFeePerGas": format!("{tip:#x}"),
+            "calls": [{"to": contract, "value": "0x0", "input": "0x"}],
+        });
+        if let Some(gas) = gas {
+            request["gas"] = format!("{gas:#x}").into();
+        }
+        provider.raw_request::<_, B256>("eth_sendTransaction".into(), (request,)).await.unwrap()
+    };
+
+    let low = send(1, 0, 1, Some(1_000_000)).await;
+    // Mined first because of its higher tip, so it writes the empty slot.
+    let high = send(2, 1, 2, None).await;
+    api.mine_one().await.unwrap();
+
+    for hash in [high, low] {
+        assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
+    }
 }

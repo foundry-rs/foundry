@@ -1,13 +1,15 @@
 //! Monad-specific execution and context helpers for the in-memory backend.
 
-use super::{Backend, ClientFork, MonadExecutionContext, storage::BlockchainStorage};
+use super::{
+    Backend, ClientFork, MonadExecutionContext,
+    storage::{BlockchainStorage, MinedTransaction},
+};
 use crate::eth::{
     backend::{
         cheats::CheatsManager,
         db::MonadBlockReplayProfile,
         env::{BlobExcessGasAndPrice, EvmEnv, SpecId},
         evm::PreparedTx,
-        replay::HistoricalReplayTransaction,
     },
     error::{BlockchainError, InvalidTransactionError},
     fees::FeeManager,
@@ -16,11 +18,11 @@ use crate::eth::{
 use alloy_consensus::{BlockHeader, Header, Transaction, constants::EMPTY_ROOT_HASH};
 use alloy_eips::eip1559::BaseFeeParams;
 use alloy_network::{BlockResponse, Network, TransactionResponse};
-use alloy_primitives::{Address, B256, U256, map::HashSet};
+use alloy_primitives::{Address, B256, Bytes, U256, map::HashSet};
 use alloy_rpc_types::{AccessList, BlockNumberOrTag as BlockNumber, BlockTransactions};
 use anvil_core::eth::{
     block::Block,
-    transaction::{MaybeImpersonatedTransaction, PendingTransaction},
+    transaction::{MaybeImpersonatedTransaction, PendingTransaction, TransactionInfo},
 };
 use evm2::AccountInfo;
 use eyre::Result;
@@ -40,7 +42,13 @@ struct Participant {
 }
 
 impl Participant {
-    fn new(sender: Address, tx: &impl Transaction, cheats: &CheatsManager) -> Self {
+    /// Returns the participant of `tx`, whose authorizations that do not recover use the address
+    /// that `recover_override` returns for their signature.
+    fn new(
+        sender: Address,
+        tx: &impl Transaction,
+        recover_override: impl Fn(&Bytes) -> Option<Address>,
+    ) -> Self {
         let authorities = tx
             .authorization_list()
             .unwrap_or_default()
@@ -48,18 +56,17 @@ impl Participant {
             .filter_map(|authorization| {
                 authorization.recover_authority().ok().or_else(|| {
                     let signature = authorization.signature().ok()?;
-                    cheats.get_recover_override(&signature.as_bytes().into())
+                    recover_override(&signature.as_bytes().into())
                 })
             })
             .collect();
         Self { sender, authorities }
     }
 
-    fn from_pending(
-        pending: &PendingTransaction<FoundryTxEnvelope>,
-        cheats: &CheatsManager,
-    ) -> Self {
-        Self::new(*pending.sender(), pending.transaction.as_ref(), cheats)
+    /// Returns the participant of the mined `tx` from its stored record `mined`, which keeps the
+    /// sender and the ecrecover overrides that mining used.
+    fn mined(tx: &impl Transaction, mined: &TransactionInfo) -> Self {
+        Self::new(mined.from, tx, |signature| mined.recover_overrides.get(signature).copied())
     }
 }
 
@@ -71,17 +78,25 @@ fn participants_of(transactions: &[Participant]) -> MonadBlockParticipants {
         .collect()
 }
 
-/// Collects all senders and EIP-7702 authorities of the given pending transactions.
-pub(super) fn block_participants<'a>(
-    transactions: impl IntoIterator<Item = &'a PendingTransaction<FoundryTxEnvelope>>,
-    cheats: &CheatsManager,
+/// Returns the participants of mined transactions from their stored records `mined`.
+fn mined_participants<'a>(
+    transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
+    mined: impl IntoIterator<Item = &'a TransactionInfo>,
+) -> Vec<Participant> {
+    transactions
+        .iter()
+        .zip(mined)
+        .map(|(tx, mined)| Participant::mined(tx.as_ref(), mined))
+        .collect()
+}
+
+/// Collects all senders and EIP-7702 authorities of mined transactions from their stored records
+/// `mined`.
+pub(super) fn mined_block_participants(
+    transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
+    mined: &[TransactionInfo],
 ) -> MonadBlockParticipants {
-    participants_of(
-        &transactions
-            .into_iter()
-            .map(|tx| Participant::from_pending(tx, cheats))
-            .collect::<Vec<_>>(),
-    )
+    participants_of(&mined_participants(transactions, mined))
 }
 
 /// Builds Monad context from cached ancestor participants and the current block transactions.
@@ -113,7 +128,6 @@ fn is_protocol_system_envelope(tx: &FoundryTxEnvelope) -> bool {
 pub(super) struct ForkReplay {
     hardfork: FoundryHardfork,
     context: Option<MonadChainContext>,
-    participants: MonadBlockParticipants,
     execution_chain_id: u64,
     source_chain_id: u64,
     timestamp: u64,
@@ -129,15 +143,18 @@ impl ForkReplay {
         self.context.take()
     }
 
+    /// Stores the metadata of the replayed block, whose transactions have the participants
+    /// `participants`.
     pub(super) fn store_metadata<N: Network>(
-        &mut self,
+        &self,
         storage: &mut BlockchainStorage<N>,
         block_hash: B256,
+        participants: MonadBlockParticipants,
     ) {
         store_block_metadata(
             storage,
             block_hash,
-            std::mem::take(&mut self.participants),
+            participants,
             self.execution_chain_id,
             self.hardfork,
         );
@@ -186,7 +203,8 @@ pub(super) async fn cache_fork_context(fork: &ClientFork) -> Result<(), Blockcha
 
 /// Adds a candidate transaction to the current Monad block context.
 fn append_transaction(chain: &mut MonadChainContext, tx: &PreparedTx, cheats: &CheatsManager) {
-    let participant = Participant::new(tx.sender, &tx.tx, cheats);
+    let participant =
+        Participant::new(tx.sender, &tx.tx, |signature| cheats.get_recover_override(signature));
     chain.current_tx_index = chain.current_block_senders.len();
     chain.current_block_senders.push(participant.sender);
     chain.current_block_authorities.push(participant.authorities);
@@ -256,7 +274,6 @@ impl<N: Network> Backend<N> {
         execution_chain_id: u64,
         timestamp: u64,
         parent_hash: B256,
-        transactions: &[HistoricalReplayTransaction],
     ) -> Result<Option<ForkReplay>> {
         if !self.is_monad() {
             return Ok(None);
@@ -272,13 +289,10 @@ impl<N: Network> Backend<N> {
             })
             .unwrap_or_else(|| self.hardfork());
         let context = self.monad_context_for_child_of_block_hash(parent_hash).await?;
-        let participants =
-            participants_of(&self.monad_historical_replay_participants(transactions));
 
         Ok(Some(ForkReplay {
             hardfork,
             context: Some(context),
-            participants,
             execution_chain_id,
             source_chain_id,
             timestamp,
@@ -502,50 +516,20 @@ impl<N: Network> Backend<N> {
         self.is_monad() && is_protocol_system_envelope(tx)
     }
 
-    /// Reconstructs a locally mined transaction using its authoritative stored sender.
-    pub(super) fn monad_pending_mined_transaction_from_storage(
-        storage: &BlockchainStorage<N>,
-        transaction: MaybeImpersonatedTransaction<FoundryTxEnvelope>,
-    ) -> Result<PendingTransaction<FoundryTxEnvelope>, BlockchainError> {
-        let transaction_hash = transaction.hash();
-        let mined =
-            storage.transactions.get(&transaction_hash).ok_or(BlockchainError::DataUnavailable)?;
-        Ok(PendingTransaction::with_sender(transaction, mined.info.from))
-    }
-
-    /// Collects retained local transactions' participants using their authoritative mined
-    /// senders.
+    /// Collects retained local transactions' participants from their stored records, which keep
+    /// the senders and the ecrecover overrides that mining used.
     fn monad_participants_from_storage(
-        &self,
         storage: &BlockchainStorage<N>,
         transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
     ) -> Result<Vec<Participant>, BlockchainError> {
         transactions
             .iter()
             .map(|transaction| {
-                let pending = Self::monad_pending_mined_transaction_from_storage(
-                    storage,
-                    transaction.clone(),
-                )?;
-                Ok(Participant::from_pending(&pending, self.cheats()))
-            })
-            .collect()
-    }
-
-    /// Collects a historical replay prefix's participants using its prepared authoritative
-    /// senders.
-    fn monad_historical_replay_participants(
-        &self,
-        transactions: &[HistoricalReplayTransaction],
-    ) -> Vec<Participant> {
-        transactions
-            .iter()
-            .map(|replay| {
-                Participant::new(
-                    replay.transaction.signer(),
-                    replay.transaction.inner(),
-                    self.cheats(),
-                )
+                let mined = storage
+                    .transactions
+                    .get(&transaction.hash())
+                    .ok_or(BlockchainError::DataUnavailable)?;
+                Ok(Participant::mined(transaction.as_ref(), &mined.info))
             })
             .collect()
     }
@@ -564,9 +548,10 @@ impl<N: Network> Backend<N> {
                 {
                     return Err(BlockchainError::DataUnavailable);
                 }
-                None => participants_of(
-                    &self.monad_participants_from_storage(storage, &block.body.transactions)?,
-                ),
+                None => participants_of(&Self::monad_participants_from_storage(
+                    storage,
+                    &block.body.transactions,
+                )?),
             };
             return Ok((block.header.number(), block.header.parent_hash, participants));
         }
@@ -582,9 +567,10 @@ impl<N: Network> Backend<N> {
         let BlockTransactions::Full(transactions) = block.transactions() else {
             return Err(BlockchainError::DataUnavailable);
         };
+        // The source chain executed these transactions without local ecrecover overrides.
         let participants = transactions
             .iter()
-            .map(|tx| Participant::new(tx.from(), tx, self.cheats()))
+            .map(|tx| Participant::new(tx.from(), tx, |_| None))
             .collect::<Vec<_>>();
         Ok((block.header().number(), block.header().parent_hash(), participants_of(&participants)))
     }
@@ -611,7 +597,7 @@ impl<N: Network> Backend<N> {
             })
             .map(|(hash, block)| (*hash, block.body.transactions.clone()))
             .map(|(hash, transactions)| {
-                let participants = self.monad_participants_from_storage(storage, &transactions)?;
+                let participants = Self::monad_participants_from_storage(storage, &transactions)?;
                 Ok((hash, participants_of(&participants)))
             })
             .collect::<Result<Vec<_>, BlockchainError>>()?;
@@ -698,55 +684,37 @@ impl<N: Network> Backend<N> {
         Ok(context_from_participants(grandparent, parent, current, current_tx_index))
     }
 
-    fn monad_context_for_mined_block(
-        &self,
-        block: &Block,
-    ) -> Result<MonadChainContext, BlockchainError> {
-        let current = self.monad_participants_from_storage(
-            &self.blockchain.storage.read(),
-            &block.body.transactions,
-        )?;
-        self.monad_context_for_mined_transactions(block.header.parent_hash, &current, 0)
-    }
-
+    /// Returns the replay context of the mined `block`, whose transactions have the stored records
+    /// `mined`.
     pub(super) fn active_monad_context_for_mined_block(
         &self,
         block: &Block,
+        mined: &[MinedTransaction<N>],
     ) -> Result<Option<MonadChainContext>, BlockchainError> {
-        self.is_monad().then(|| self.monad_context_for_mined_block(block)).transpose()
+        self.is_monad()
+            .then(|| {
+                let current =
+                    mined_participants(&block.body.transactions, mined.iter().map(|tx| &tx.info));
+                self.monad_context_for_mined_transactions(block.header.parent_hash, &current, 0)
+            })
+            .transpose()
     }
 
-    fn monad_context_before_mined_transaction(
+    /// Returns the context before transaction `current_tx_index` of a block with `parent_hash`,
+    /// whose executed `transactions` have the records `mined`.
+    pub(super) fn active_monad_context_before_mined_transaction<'a>(
         &self,
         parent_hash: B256,
         transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
-        current_tx_index: usize,
-    ) -> Result<MonadChainContext, BlockchainError> {
-        let current =
-            self.monad_participants_from_storage(&self.blockchain.storage.read(), transactions)?;
-        if current_tx_index > current.len() {
-            return Err(BlockchainError::DataUnavailable);
-        }
-        self.monad_context_for_mined_transactions(
-            parent_hash,
-            &current[..current_tx_index],
-            current_tx_index,
-        )
-    }
-
-    pub(super) fn active_monad_context_before_mined_transaction(
-        &self,
-        parent_hash: B256,
-        transactions: &[MaybeImpersonatedTransaction<FoundryTxEnvelope>],
+        mined: impl IntoIterator<Item = &'a TransactionInfo>,
         current_tx_index: usize,
     ) -> Result<Option<MonadChainContext>, BlockchainError> {
         self.is_monad()
             .then(|| {
-                self.monad_context_before_mined_transaction(
-                    parent_hash,
-                    transactions,
-                    current_tx_index,
-                )
+                let current = mined_participants(transactions, mined);
+                let current =
+                    current.get(..current_tx_index).ok_or(BlockchainError::DataUnavailable)?;
+                self.monad_context_for_mined_transactions(parent_hash, current, current_tx_index)
             })
             .transpose()
     }

@@ -375,7 +375,10 @@ terms are emitted to SMT as 512-bit bit-vector arithmetic. Local order rules
 prove that the quotient is monotone in its factors when the larger quotient fits
 a word, that `floor(a * b / d) * d <= a * b`, and that full products ordered
 this way order their high words, and their low words when the high words are
-equal or the products are equal. They also use the Euclidean relation
+equal or the products are equal. A quotient fits a word when the path states
+the library's check, or when `a * b` cannot wrap by the ranges of its factors
+or by a guard on the path such as solc's checked multiplication or
+`x <= n / y`. They also use the Euclidean relation
 `a * b == q * d + mulmod(a, b, d)` with `mulmod(a, b, d) < d`. When the path
 asserts a zero remainder, a quotient `q` that fits a word is also the ceiling;
 when it asserts a nonzero one, `q + 1` is at most the ceiling. A `q + 1` that
@@ -786,10 +789,28 @@ FOUNDRY_SYMBOLIC_TIMEOUT=120 forge test --symbolic
 ```
 
 Known solver names are `z3`, `yices`, `cvc5`, `cvc5-int`, `bitwuzla`, and
-`bitwuzla-abs`. Unknown `symbolic.solver` values are treated as z3-compatible
-executables and are invoked with `-in -smt2` to preserve the old
-`symbolic.solver = "/path/to/z3"` behavior. Use `symbolic.solver_command` for
-non-z3-compatible command lines or wrapper tools.
+`bitwuzla-abs`. Unknown `symbolic.solver` values are
+treated as z3-compatible executables and are invoked with `-in -smt2` to
+preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
+`symbolic.solver_command` for non-z3-compatible command lines or wrapper tools.
+
+`symbolic.integer_encoding = "auto"`, the default, races z3 on an integer
+(`QF_NIA`) encoding of each query that multiplies, divides, or takes a remainder
+between symbolic words or uses `addmod` or `mulmod`. Each word becomes an integer in `[0, 2^256)`;
+wrapping operators reduce modulo `2^256`, division and remainder by zero keep
+the bit-vector results, and signed operators reinterpret words. The encoding is
+exact, so both queries have the same answer and models, but it covers bitwise
+operators only against a constant mask or a `0`/`1` word and shifts only by a
+constant; other queries stay bit-vector. Integer solvers decide many products
+and quotients that bit-blasting times out on, and lose on most other queries,
+so linear queries never take part. The integer query starts first and the
+configured solver's bit-vector query shortly after; the first `sat` or `unsat`
+wins and cancels the other, after validating any model it returns, and an
+`unsat` after an invalid integer model fails the query. The race uses `z3` from `PATH`, is skipped when `z3` is
+not installed, and is ignored with `symbolic.solver_command` or
+`symbolic.solver_portfolio`, which keep their own policy. The
+`int_encoding_races` and `int_encoding_unsat` solver stats count raced queries
+and `unsat` answers that came from the integer encoding.
 
 `symbolic.solver_portfolio` runs solvers in configured order with staged starts:
 the first entry starts immediately, the second starts shortly after if the query
