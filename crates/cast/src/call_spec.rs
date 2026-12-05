@@ -94,7 +94,10 @@ impl CallSpec {
                     }
                 }
             }
-            _ => {}
+            Some((_, tail)) => {
+                eyre::ensure!(tail.is_empty(), "Unexpected empty field in call specification");
+            }
+            None => {}
         }
 
         Ok(spec)
@@ -283,6 +286,33 @@ mod tests {
                 "Unexpected trailing field(s) after raw calldata"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_field_before_sig() {
+        let address = "0x1234567890123456789012345678901234567890";
+
+        for spec in [
+            format!("{address}:::f()"),
+            format!("{address}:1ether::f()"),
+            format!("{address}:::transfer(address,uint256):{address},1"),
+        ] {
+            assert_eq!(
+                CallSpec::parse(&spec).unwrap_err().to_string(),
+                "Unexpected empty field in call specification"
+            );
+        }
+
+        let spec = CallSpec::parse(&format!("{address}::f()")).unwrap();
+        assert_eq!(spec.sig.as_deref(), Some("f()"));
+
+        let spec = CallSpec::parse(&format!("{address}::")).unwrap();
+        assert_eq!(spec.value, U256::ZERO);
+        assert!(spec.sig.is_none() && spec.data.is_none());
+
+        let spec = CallSpec::parse(&format!("{address}:1ether")).unwrap();
+        assert_eq!(spec.value, parse_ether_value("1ether").unwrap());
+        assert!(spec.sig.is_none() && spec.data.is_none());
     }
 
     #[test]

@@ -253,15 +253,18 @@ impl RuntimeTransport {
         };
 
         // Add any custom headers.
+        // Errors never echo the entry: header values, and malformed names, may hold credentials.
         for header in &self.headers {
-            let make_err = || RuntimeTransportError::BadHeader(header.clone());
+            let (key, val) = header.split_once(':').ok_or_else(|| {
+                RuntimeTransportError::BadHeader("expected `name: value`".to_string())
+            })?;
+            let name = HeaderName::from_str(key.trim())
+                .map_err(|_| RuntimeTransportError::BadHeader("invalid name".to_string()))?;
+            let value = HeaderValue::from_str(val.trim()).map_err(|_| {
+                RuntimeTransportError::BadHeader(format!("invalid value for `{name}`"))
+            })?;
 
-            let (key, val) = header.split_once(':').ok_or_else(make_err)?;
-
-            headers.insert(
-                HeaderName::from_str(key.trim()).map_err(|_| make_err())?,
-                HeaderValue::from_str(val.trim()).map_err(|_| make_err())?,
-            );
+            headers.insert(name, value);
         }
 
         if !headers.contains_key(reqwest::header::USER_AGENT) {
@@ -726,5 +729,25 @@ mod tests {
         pending.await.unwrap().unwrap();
         server.abort();
         result.expect("another runtime waited for an in-flight request").unwrap();
+    }
+
+    #[test]
+    fn bad_header_errors_omit_header_contents() {
+        for (header, expected) in [
+            ("Authorization Bearer secret", "Invalid HTTP header: expected `name: value`"),
+            ("x-api-key=secret: value", "Invalid HTTP header: invalid name"),
+            (
+                "Authorization: Bearer\nsecret",
+                "Invalid HTTP header: invalid value for `authorization`",
+            ),
+        ] {
+            let transport = RuntimeTransportBuilder::new(Url::parse("http://127.0.0.1").unwrap())
+                .with_headers(vec![header.to_string()])
+                .build();
+
+            let error = transport.reqwest_headers().unwrap_err().to_string();
+
+            assert_eq!(error, expected, "for {header:?}");
+        }
     }
 }

@@ -9,6 +9,7 @@ use super::{
 use crate::{
     debug::{ensure_remote_trace_context_unchanged, handle_traces, resolve_remote_trace_hardfork},
     rpc_trace::{call_frame_to_arena, call_tracer_config},
+    tempo,
     traces::TraceKind,
     tx::{CastTxBuilder, SenderKind, read_only_sender},
 };
@@ -45,12 +46,9 @@ use foundry_config::{
     },
 };
 use foundry_evm::{
-    core::{
-        decode::RevertDecoder,
-        evm::{
-            BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, FoundryEvmFactory,
-            FoundryEvmNetwork, FoundryTxConversion, TempoEvmNetwork, TxFor, TypesFor,
-        },
+    core::evm::{
+        BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, FoundryEvmFactory,
+        FoundryEvmNetwork, FoundryTxConversion, TempoEvmNetwork, TxFor, TypesFor,
     },
     executors::{Executor, ExecutorBuilder, TracingExecutor},
     opts::EvmOpts,
@@ -448,9 +446,19 @@ impl CallArgs {
                     Some(chain) => chain.id(),
                     None => provider.get_chain_id().await?,
                 };
-                read_only_sender::<FEN::Network>(&browser, wallet, &tx, chain_id).await?.0
+                read_only_sender::<FEN::Network>(&browser, wallet.clone(), &tx, chain_id).await?.0
             }
         };
+        let sender = tempo::read_only_configurable_account_sender::<FEN::Network>(
+            &tx.tempo,
+            &config,
+            &wallet,
+            sender,
+            browser.browser,
+            // Without `--block`, a trace forks at the configured `fork_block_number`.
+            block.or_else(|| trace.then_some(config.fork_block_number?.into())).unwrap_or_default(),
+        )
+        .await?;
         let from = sender.address();
 
         // A `delegatecall` runs the destination's code against the caller's storage, which
@@ -631,14 +639,39 @@ impl CallArgs {
         }
 
         if trace {
-            if let Some(BlockId::Number(BlockNumberOrTag::Number(block_number))) = block {
-                // Override Config `fork_block_number` (if set) with CLI value.
-                config.fork_block_number = Some(block_number);
+            // Override Config `fork_block_number` (if set) with the CLI block. The local fork is
+            // pinned by number, so resolve hashes and tags such as `safe` to their block, and
+            // check below that the fork landed on that exact block.
+            let mut resolved_block = None;
+            match block {
+                Some(BlockId::Number(BlockNumberOrTag::Number(number))) => {
+                    config.fork_block_number = Some(number);
+                }
+                Some(block) if !block.is_pending() && !block.is_latest() => {
+                    let fetched = provider
+                        .get_block(block)
+                        .await?
+                        .ok_or_else(|| eyre::eyre!("block {block} not found"))?;
+                    let resolved = block_num_hash(&fetched);
+                    config.fork_block_number = Some(resolved.number);
+                    resolved_block = Some(resolved);
+                }
+                _ => {}
             }
 
             let create2_deployer = evm_opts.create2_deployer;
             let fork_prefetch = evm_opts.fork_prefetch;
             let mut fork = TracingExecutor::<FEN>::get_fork(&mut config, evm_opts).await?;
+            if let Some(resolved) = resolved_block {
+                let forked = fork.block_hash();
+                eyre::ensure!(
+                    forked == Some(resolved.hash),
+                    "block {} at {} is not canonical: the trace fork resolved that height to {}; retry the command",
+                    resolved.hash,
+                    resolved.number,
+                    forked.map_or_else(|| "no block".to_string(), |hash| hash.to_string()),
+                );
+            }
             // Modify settings usually set in eth_call while keeping execution gas bounded.
             fork.evm_env.set_feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK, false);
             fork.evm_env.version.tx_gas_limit_cap = u64::MAX;
@@ -767,14 +800,10 @@ impl CallArgs {
             Ok(res) => res,
             Err(err) => {
                 let data = err.as_error_resp().and_then(|payload| payload.as_revert_data());
-                if let Some(data) = data {
-                    let decoded = match RevertDecoder::new().maybe_decode_known(&data) {
-                        Some(decoded) => Some(decoded),
-                        None => crate::tx::decode_custom_error(&data).await.ok().flatten(),
-                    };
-                    if let Some(decoded) = decoded {
-                        return Err(err).wrap_err(format!("execution reverted: {decoded}"));
-                    }
+                if let Some(data) = data
+                    && let Some(decoded) = crate::tx::decode_revert(&data, false).await
+                {
+                    return Err(err).wrap_err(format!("execution reverted: {decoded}"));
                 }
                 return Err(err.into());
             }
@@ -839,6 +868,10 @@ impl CallArgs {
         if has_tempo_session {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --curl");
         }
+        tempo::ensure_no_configurable_account(
+            &self.tx.tempo,
+            "--browser, --curl or a Tempo access key",
+        )?;
         let url = config.get_rpc_url_or_localhost_http()?;
         let jwt = config.get_rpc_jwt_secret()?;
 

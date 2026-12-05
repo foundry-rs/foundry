@@ -2226,9 +2226,9 @@ mod tests {
     #[test]
     fn collision_free_edge_merge_uses_stable_indices() {
         let first =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
         let second =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
         let mut history = Vec::new();
         let mut edge_indices = EdgeIndexMap::default();
 
@@ -2254,9 +2254,9 @@ mod tests {
     #[test]
     fn collision_free_edge_merge_handles_sparse_observation_indices() {
         let first =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
         let second =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
         let mut edge_indices = EdgeIndexMap::default();
         edge_indices.edge_index(first);
         edge_indices.edge_index(second);

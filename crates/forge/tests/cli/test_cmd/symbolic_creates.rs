@@ -974,8 +974,29 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]])
     .get_output()
     .stdout_lossy();
-    // `[METRICS]` hides the path count that `--symbolic-width 2` must cap.
-    assert!(stdout.contains("(paths: 2,"), "{stdout}");
+    // Nested CREATE aborts on the third initcode outcome before any top-level path completes.
+    assert!(stdout.contains("(paths: 0,"), "{stdout}");
+
+    // With room for all three outcomes, each path is counted once at the top level.
+    let stdout = assert_symbolic(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "3",
+        "--match-test",
+        "checkCreateSizeRespectsPathWidth",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCreateSize.t.sol:SymbolicCreateSize
+[PASS] checkCreateSizeRespectsPathWidth(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+    assert!(stdout.contains("(paths: 3,"), "{stdout}");
 }
 
 #[forgetest_init]

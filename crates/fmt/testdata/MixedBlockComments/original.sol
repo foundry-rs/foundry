@@ -17,4 +17,17 @@ more text. */ > 0) { return 1; }
                     Column B.
                   Column C. */ + 1;
     }
+
+    function operandWithBreak(bool a, uint256 x, uint256 y, uint256 z) external pure returns (bool) {
+        bool r = a && /* m1 */ x > y + /* m2 */
+            z;
+        r = a && /* m1 */ /* m2 */x > y + // m3
+            z;
+        x += /* m1 */ h(x, // m2
+            y);
+        uint256 s = x + /* m1 */ h(x, // m2
+            y);
+        s += /** A long doc comment with many words that cannot fit on a narrow line */ y;
+        return r;
+    }
 }

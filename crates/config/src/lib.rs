@@ -8,7 +8,10 @@
 #[macro_use]
 extern crate tracing;
 
-use crate::{cache::StorageCachingConfig, etherscan::EtherscanEnvProvider};
+use crate::{
+    cache::StorageCachingConfig,
+    etherscan::{EtherscanEnvProvider, FoundryEtherscanEnvProvider},
+};
 use alloy_primitives::{Address, B256, U256, address, map::AddressHashMap};
 use eyre::{ContextCompat, WrapErr};
 use figment::{
@@ -123,7 +126,9 @@ mod invariant;
 pub use invariant::{InvariantConfig, InvariantDepthMode, InvariantWorkers};
 
 mod symbolic;
-pub use symbolic::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+pub use symbolic::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 
 mod coverage;
 pub use coverage::{CoverageConfig, CoverageReportKind, parse_lcov_version};
@@ -2067,12 +2072,17 @@ impl Config {
     pub(crate) const DAPP_TEST_ENV_IGNORED: &'static [&'static str] =
         &["CACHE", "FUZZ_RUNS", "DEPTH", "FFI", "FS_PERMISSIONS"];
 
+    /// Top-level keys whose names start with a standalone section's name.
+    const FOUNDRY_ENV_TOP_LEVEL: &'static [&'static str] = &["ETHERSCAN_API_KEY", "MUTATION_DIR"];
+
     /// Maps the name of a `FOUNDRY_` environment variable, without its prefix, to the config key
-    /// it sets: a variable that starts with a standalone section's name sets a key in that section.
+    /// it sets: a variable that starts with a standalone section's name sets a key in that section,
+    /// unless it names a top-level key.
     pub(crate) fn foundry_env_key(key: &str) -> String {
-        if Self::STANDALONE_SECTIONS
-            .iter()
-            .any(|section| key.starts_with(&format!("{}_", section.to_ascii_uppercase())))
+        if !Self::FOUNDRY_ENV_TOP_LEVEL.iter().any(|k| key.eq_ignore_ascii_case(k))
+            && Self::STANDALONE_SECTIONS
+                .iter()
+                .any(|section| key.starts_with(&format!("{}_", section.to_ascii_uppercase())))
         {
             key.replacen('_', ".", 1)
         } else if key.eq_ignore_ascii_case("CHAIN") {
@@ -2093,6 +2103,7 @@ impl Config {
     pub const FILE_NAME: &'static str = "foundry.toml";
 
     const DEFAULT_SRC: &'static str = "src";
+    const DEFAULT_TEST: &'static str = "test";
 
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";
@@ -2256,6 +2267,7 @@ impl Config {
         allowed.invariant.max_block_delay = self.invariant.max_block_delay;
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
+        allowed.invariant.max_gas_price = self.invariant.max_gas_price;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;
@@ -2387,38 +2399,24 @@ impl Config {
 
         let root = self.root.as_path();
         let profile = Self::selected_profile();
-        let mut figment = Figment::default()
+        let figment = Figment::default()
             .merge(DappHardhatDirProvider { root, detect_src: self.uses_default_src() });
-
-        // merge global foundry.toml file
-        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
-            figment = Self::merge_toml_provider(
-                figment,
-                TomlFileProvider::new(None, global_toml),
-                profile.clone(),
-                !providers.is_dependency(),
-            );
-        }
-        // merge local foundry.toml file
-        figment = Self::merge_toml_provider(
-            figment,
-            TomlFileProvider::new(
-                (!providers.is_dependency()).then_some("FOUNDRY_CONFIG"),
-                root.join(Self::FILE_NAME),
-            ),
-            profile.clone(),
-            !providers.is_dependency(),
-        );
+        let mut figment = self.merge_toml_files(figment, &profile, !providers.is_dependency());
 
         // merge environment variables
         if !providers.is_dependency() {
             figment = figment
                 .merge(
-                    Env::prefixed("DAPP_").ignore(Self::DAPP_ENV_IGNORED).global().legacy_labels(),
+                    Env::prefixed("DAPP_")
+                        .ignore(Self::DAPP_ENV_IGNORED)
+                        .ignore_empty(true)
+                        .global()
+                        .legacy_labels(),
                 )
                 .merge(
                     Env::prefixed("DAPP_TEST_")
                         .ignore(Self::DAPP_TEST_ENV_IGNORED)
+                        .ignore_empty(true)
                         .global()
                         .legacy_labels(),
                 )
@@ -2427,12 +2425,20 @@ impl Config {
                 .merge(
                     Env::prefixed("FOUNDRY_")
                         .ignore(Self::FOUNDRY_ENV_IGNORED)
+                        .ignore_empty(true)
                         // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
-                        .filter(|key| key != "CHAIN" || Env::var("FOUNDRY_CHAIN_ID").is_none())
+                        .filter(|key| {
+                            // `FoundryEtherscanEnvProvider` routes this one by its value.
+                            key != "ETHERSCAN_API_KEY"
+                                && (key != "CHAIN"
+                                    || Env::var("FOUNDRY_CHAIN_ID")
+                                        .is_none_or(|value| value.is_empty()))
+                        })
                         .map(|key| Self::foundry_env_key(key.as_str()).into())
                         .global()
                         .legacy_labels(),
                 )
+                .merge(FoundryEtherscanEnvProvider)
                 .select(profile.clone());
         }
 
@@ -4264,6 +4270,49 @@ impl Config {
         }
     }
 
+    /// Returns whether config overrides can exclude tests from the default suite.
+    pub fn has_test_selection_override(&self) -> bool {
+        if !self.skip.is_empty()
+            && ["FOUNDRY_SKIP", "DAPP_TEST_SKIP", "DAPP_SKIP"]
+                .iter()
+                .any(|key| Env::var(key).is_some_and(|value| !value.is_empty()))
+        {
+            return true;
+        }
+        if self.profile == Self::DEFAULT_PROFILE
+            && ["FOUNDRY_TEST", "DAPP_TEST_TEST", "DAPP_TEST"]
+                .iter()
+                .all(|key| Env::var(key).is_none())
+        {
+            return false;
+        }
+
+        let defaults = self.merge_toml_files(Figment::new(), &Self::DEFAULT_PROFILE, true);
+        if self.profile != Self::DEFAULT_PROFILE && !self.skip.is_empty() {
+            let default_skip =
+                defaults.extract_inner::<Vec<GlobMatcher>>("skip").unwrap_or_default();
+            if self.skip.iter().any(|pattern| !default_skip.contains(pattern)) {
+                return true;
+            }
+        }
+        let default_test =
+            defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
+        let default_test = canonic(self.root.join(default_test));
+        let test = canonic(self.root.join(&self.test));
+        !default_test.starts_with(test)
+    }
+
+    fn merge_toml_files(&self, mut figment: Figment, profile: &Profile, use_env: bool) -> Figment {
+        let merge = |figment, env, path| {
+            let provider = TomlFileProvider::new(env, path, profile.clone());
+            Self::merge_toml_provider(figment, provider, profile.clone(), use_env)
+        };
+        if let Some(global_toml) = Self::foundry_dir_toml().filter(|p| p.exists()) {
+            figment = merge(figment, None, global_toml);
+        }
+        merge(figment, use_env.then_some("FOUNDRY_CONFIG"), self.get_config_path())
+    }
+
     /// Merges `toml_provider` for `profile` into `figment`.
     ///
     /// If `solc_env` is set, `FOUNDRY_SOLC_VERSION` and `DAPP_SOLC_VERSION` override its `solc`.
@@ -4559,7 +4608,7 @@ impl Default for Config {
             root: root_default(),
             extends: None,
             src: Self::DEFAULT_SRC.into(),
-            test: "test".into(),
+            test: Self::DEFAULT_TEST.into(),
             script: "script".into(),
             out: "out".into(),
             libs: vec!["lib".into()],
@@ -4974,7 +5023,7 @@ mod tests {
     use crate::{
         cache::{CachedChains, CachedEndpoints},
         endpoints::RpcEndpointType,
-        etherscan::ResolvedEtherscanConfigs,
+        etherscan::{EtherscanApiKey, ResolvedEtherscanConfigs},
         fmt::IndentStyle,
     };
     use NamedChain::Moonbeam;
@@ -5165,6 +5214,8 @@ mod tests {
             assert_eq!(Config::load().unwrap().chain, Some(Chain::goerli()));
 
             jail.set_env("FOUNDRY_CHAIN", "10");
+            assert_eq!(Config::load().unwrap().chain, Some(Chain::optimism_mainnet()));
+            jail.set_env("FOUNDRY_CHAIN_ID", "");
             assert_eq!(Config::load().unwrap().chain, Some(Chain::optimism_mainnet()));
             jail.set_env("FOUNDRY_CHAIN_ID", "137");
             assert_eq!(Config::load().unwrap().chain, Some(Chain::from_id(137)));
@@ -7678,15 +7729,23 @@ mod tests {
         figment::Jail::expect_with(|jail| {
             jail.create_file(
                 "foundry.toml",
-                r"
+                r#"
                 [fuzz]
                 runs = 100
 
                 [invariant]
                 depth = 1
-            ",
+
+                [etherscan]
+                mainnet = { key = "K", chain = 1 }
+            "#,
             )?;
 
+            // An empty case variant listed first is ignored and must not affect routing.
+            jail.set_env("foundry_etherscan_api_key", "");
+            jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "ABC");
+            jail.set_env("FOUNDRY_MUTATION_DIR", "out/mutation");
+            jail.set_env("FOUNDRY_MUTATION_TIMEOUT", "11");
             jail.set_env("FOUNDRY_FMT_LINE_LENGTH", "95");
             jail.set_env("FOUNDRY_FUZZ_DICTIONARY_WEIGHT", "99");
             jail.set_env("FOUNDRY_FUZZ_MAX_FUZZ_DICTIONARY_VALUES", "max");
@@ -7701,6 +7760,10 @@ mod tests {
             jail.set_env("FOUNDRY_SYMBOLIC_DUMP_SMT", "true");
 
             let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key.as_deref(), Some("ABC"));
+            assert_eq!(config.etherscan.len(), 1);
+            assert_eq!(config.mutation_dir, PathBuf::from("out/mutation"));
+            assert_eq!(config.mutation.timeout, Some(11));
             assert_eq!(config.fmt.line_length, 95);
             assert_eq!(config.fuzz.dictionary.dictionary_weight, 99);
             assert_eq!(config.fuzz.dictionary.max_fuzz_dictionary_values, usize::MAX);
@@ -7718,8 +7781,31 @@ mod tests {
             assert_eq!(config.symbolic.max_paths, 64);
             assert!(config.symbolic.dump_smt);
 
+            // Case variants of the variable merge their tables field by field. Windows treats
+            // them as one variable, so it sets the whole table at once.
+            if cfg!(windows) {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\",chain=10}");
+            } else {
+                jail.set_env("FOUNDRY_ETHERSCAN_API_KEY", "{key=\"T\"}");
+                jail.set_env("FOUNDRY_ETHERSCAN_api_key", "{chain=10}");
+            }
+            let config = Config::load().unwrap();
+            assert_eq!(config.etherscan_api_key, None);
+            assert_eq!(config.etherscan["api_key"].key, EtherscanApiKey::Key("T".to_string()));
+            assert_eq!(config.etherscan["api_key"].chain, Some(Chain::optimism_mainnet()));
+            assert_eq!(config.etherscan.len(), 2);
+
             Ok(())
         });
+    }
+
+    #[test]
+    fn foundry_env_key_keeps_top_level_keys() {
+        let data = Config::default().data().unwrap();
+        for key in data[&Config::DEFAULT_PROFILE].keys() {
+            let mapped = Config::foundry_env_key(&key.to_uppercase());
+            assert!(!mapped.contains('.'), "FOUNDRY_{} maps to `{mapped}`", key.to_uppercase());
+        }
     }
 
     #[test]
@@ -11625,5 +11711,175 @@ mod tests {
             err.to_string(),
             "failed to extract foundry config:\nfoundry config error: could not determine project root: permission denied\n"
         );
+    }
+
+    // Empty `FOUNDRY_*` values must not override `foundry.toml` (issue #18153).
+    #[test]
+    fn empty_foundry_env_does_not_override_toml() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                optimizer = true
+                optimizer_runs = 999
+                evm_version = "cancun"
+                src = "contracts"
+                "#,
+            )?;
+
+            // A set-but-empty numeric var used to fall back to the 200 default.
+            jail.set_env("FOUNDRY_OPTIMIZER_RUNS", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.optimizer, Some(true));
+            assert_eq!(config.optimizer_runs, Some(999));
+
+            // A set-but-empty string var used to extract as a unit and fail the load.
+            jail.set_env("FOUNDRY_EVM_VERSION", "");
+            jail.set_env("FOUNDRY_SRC", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.optimizer_runs, Some(999));
+            assert_eq!(config.evm_version, EvmVersion::Cancun);
+            assert_eq!(config.src, PathBuf::from("contracts"));
+
+            Ok(())
+        });
+    }
+
+    // Empty `FOUNDRY_SOLC_VERSION` is read directly and must not replace toml `solc`.
+    #[test]
+    fn empty_foundry_solc_version_keeps_toml_solc() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                solc = "0.8.20"
+                "#,
+            )?;
+
+            jail.set_env("FOUNDRY_SOLC_VERSION", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.solc, Some(SolcReq::Version(Version::new(0, 8, 20))));
+
+            Ok(())
+        });
+    }
+
+    // Empty `DAPP_SOLC_VERSION` is read directly and must not replace toml `solc`.
+    #[test]
+    fn empty_dapp_solc_version_keeps_toml_solc() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                solc = "0.8.20"
+                "#,
+            )?;
+
+            jail.set_env("DAPP_SOLC_VERSION", "");
+            let config = Config::load().unwrap();
+            assert_eq!(config.solc, Some(SolcReq::Version(Version::new(0, 8, 20))));
+
+            Ok(())
+        });
+    }
+
+    // Empty values parsed from direct `DAPP_*` reads must not fail the load or override toml.
+    #[test]
+    fn empty_dapp_parsed_env_does_not_fail_load() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                optimizer = true
+                optimizer_runs = 999
+                block_number = 1
+                block_timestamp = 2
+                fork_block_number = 100
+                sender = "0x0000000000000000000000000000000000000001"
+                libraries = ["src/Lib.sol:Lib:0x0000000000000000000000000000000000000002"]
+
+                [fuzz]
+                runs = 64
+
+                [invariant]
+                depth = 15
+                "#,
+            )?;
+
+            let sender = address!("0x0000000000000000000000000000000000000001");
+            let libraries =
+                vec!["src/Lib.sol:Lib:0x0000000000000000000000000000000000000002".to_string()];
+
+            let baseline = Config::load().unwrap();
+            assert_eq!(baseline.optimizer, Some(true));
+            assert_eq!(baseline.optimizer_runs, Some(999));
+            assert_eq!(baseline.block_number, U256::from(1));
+            assert_eq!(baseline.block_timestamp, U256::from(2));
+            assert_eq!(baseline.fork_block_number, Some(100));
+            assert_eq!(baseline.sender, sender);
+            assert_eq!(baseline.fuzz.runs, 64);
+            assert_eq!(baseline.invariant.depth, 15);
+            assert_eq!(baseline.libraries, libraries);
+
+            // Report every empty var in one run so a parse failure does not hide the rest.
+            let mut failures = Vec::new();
+            for env in [
+                "DAPP_BUILD_OPTIMIZE_RUNS",
+                "DAPP_BUILD_OPTIMIZE",
+                "DAPP_TEST_NUMBER",
+                "DAPP_TEST_ADDRESS",
+                "DAPP_FORK_BLOCK",
+                "DAPP_TEST_TIMESTAMP",
+                "DAPP_TEST_FUZZ_RUNS",
+                "DAPP_TEST_DEPTH",
+            ] {
+                jail.clear_env();
+                jail.set_env(env, "");
+                match Config::load() {
+                    Err(err) => failures.push(format!("{env}: {err}")),
+                    Ok(config) => {
+                        let mut mismatched = Vec::new();
+                        if config.optimizer != Some(true) {
+                            mismatched.push(format!("optimizer={:?}", config.optimizer));
+                        }
+                        if config.optimizer_runs != Some(999) {
+                            mismatched.push(format!("optimizer_runs={:?}", config.optimizer_runs));
+                        }
+                        if config.block_number != U256::from(1) {
+                            mismatched.push(format!("block_number={}", config.block_number));
+                        }
+                        if config.block_timestamp != U256::from(2) {
+                            mismatched.push(format!("block_timestamp={}", config.block_timestamp));
+                        }
+                        if config.fork_block_number != Some(100) {
+                            mismatched
+                                .push(format!("fork_block_number={:?}", config.fork_block_number));
+                        }
+                        if config.sender != sender {
+                            mismatched.push(format!("sender={:?}", config.sender));
+                        }
+                        if config.fuzz.runs != 64 {
+                            mismatched.push(format!("fuzz.runs={}", config.fuzz.runs));
+                        }
+                        if config.invariant.depth != 15 {
+                            mismatched.push(format!("invariant.depth={}", config.invariant.depth));
+                        }
+                        if config.libraries != libraries {
+                            mismatched.push(format!("libraries={:?}", config.libraries));
+                        }
+                        if !mismatched.is_empty() {
+                            failures.push(format!("{env}: {}", mismatched.join(", ")));
+                        }
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "empty env overrode config:\n{}", failures.join("\n"));
+
+            Ok(())
+        });
     }
 }

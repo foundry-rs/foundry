@@ -67,6 +67,7 @@ const SYMBOLIC_KEYS: &[&str] = &[
     "solver",
     "solver_command",
     "solver_portfolio",
+    "integer_encoding",
     "timeout",
     "loop",
     "depth",
