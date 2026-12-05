@@ -5,7 +5,7 @@ use super::{
         evm::PrecompileOverrides,
         mem::{
             BlockRequest, CallOutcome, ConsoleLogs, GasEstimateCallOptions, MonadReplayContext,
-            halt_reason, sanitize_simulation_blocks,
+            call_gas_limit, halt_reason, sanitize_simulation_blocks,
         },
     },
     preserve_simulation_request_fields,
@@ -2045,7 +2045,7 @@ impl EthApi<FoundryNetwork> {
             request.fee_payer_signature = None;
             // Reserve the access from the search bound, so the estimate stays within the block
             // gas limit when the request sets no gas limit.
-            let bound = request.inner.gas.unwrap_or(block_env.gas_limit);
+            let bound = request.inner.gas.unwrap_or_else(|| call_gas_limit(block_env.gas_limit));
             request.inner.gas = Some(bound.saturating_sub(fee_payer_access));
         }
         let estimate = self.estimate_unsponsored_gas_with_state(
@@ -2086,7 +2086,11 @@ impl EthApi<FoundryNetwork> {
         #[cfg(feature = "base")]
         if self.backend.is_base() && request.is_base() {
             self.backend.ensure_base_eip8130_active_at(block_env.timestamp.saturating_to())?;
-            let gas_limit = block_env.gas_limit;
+            let gas_limit = if request.as_ref().gas.is_some() {
+                block_env.gas_limit
+            } else {
+                call_gas_limit(block_env.gas_limit)
+            };
             let result = self
                 .backend
                 .call_with_state_typed_gas_limit(
@@ -2117,7 +2121,8 @@ impl EthApi<FoundryNetwork> {
 
         // get the highest possible gas limit, either the request's set value or the currently
         // configured gas limit
-        let mut highest_gas_limit = inner.gas.map_or(block_env.gas_limit.into(), |g| g as u128);
+        let mut highest_gas_limit =
+            inner.gas.map_or(call_gas_limit(block_env.gas_limit).into(), |g| g as u128);
         // A limit above the per-transaction cap, such as Tempo's, is rejected when sent.
         if let Some(cap) = self.backend.enforced_tx_gas_limit_cap(&self.backend.evm_env().read()) {
             highest_gas_limit = highest_gas_limit.min(cap.into());
