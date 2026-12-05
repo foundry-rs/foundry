@@ -375,7 +375,10 @@ terms are emitted to SMT as 512-bit bit-vector arithmetic. Local order rules
 prove that the quotient is monotone in its factors when the larger quotient fits
 a word, that `floor(a * b / d) * d <= a * b`, and that full products ordered
 this way order their high words, and their low words when the high words are
-equal or the products are equal. They also use the Euclidean relation
+equal or the products are equal. A quotient fits a word when the path states
+the library's check, or when `a * b` cannot wrap by the ranges of its factors
+or by a guard on the path such as solc's checked multiplication or
+`x <= n / y`. They also use the Euclidean relation
 `a * b == q * d + mulmod(a, b, d)` with `mulmod(a, b, d) < d`. When the path
 asserts a zero remainder, a quotient `q` that fits a word is also the ceiling;
 when it asserts a nonzero one, `q + 1` is at most the ceiling. A `q + 1` that
