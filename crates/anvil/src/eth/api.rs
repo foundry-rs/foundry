@@ -5,7 +5,7 @@ use super::{
         evm::PrecompileOverrides,
         mem::{
             BlockRequest, CallOutcome, ConsoleLogs, GasEstimateCallOptions, MonadReplayContext,
-            halt_reason, sanitize_simulation_blocks,
+            call_gas_limit, halt_reason, sanitize_simulation_blocks,
         },
     },
     preserve_simulation_request_fields,
@@ -2045,7 +2045,7 @@ impl EthApi<FoundryNetwork> {
             request.fee_payer_signature = None;
             // Reserve the access from the search bound, so the estimate stays within the block
             // gas limit when the request sets no gas limit.
-            let bound = request.inner.gas.unwrap_or(block_env.gas_limit);
+            let bound = request.inner.gas.unwrap_or_else(|| call_gas_limit(block_env.gas_limit));
             request.inner.gas = Some(bound.saturating_sub(fee_payer_access));
         }
         let estimate = self.estimate_unsponsored_gas_with_state(
@@ -2086,7 +2086,11 @@ impl EthApi<FoundryNetwork> {
         #[cfg(feature = "base")]
         if self.backend.is_base() && request.is_base() {
             self.backend.ensure_base_eip8130_active_at(block_env.timestamp.saturating_to())?;
-            let gas_limit = block_env.gas_limit;
+            let gas_limit = if request.as_ref().gas.is_some() {
+                block_env.gas_limit
+            } else {
+                call_gas_limit(block_env.gas_limit)
+            };
             let result = self
                 .backend
                 .call_with_state_typed_gas_limit(
@@ -2117,7 +2121,8 @@ impl EthApi<FoundryNetwork> {
 
         // get the highest possible gas limit, either the request's set value or the currently
         // configured gas limit
-        let mut highest_gas_limit = inner.gas.map_or(block_env.gas_limit.into(), |g| g as u128);
+        let mut highest_gas_limit =
+            inner.gas.map_or(call_gas_limit(block_env.gas_limit).into(), |g| g as u128);
         // A limit above the per-transaction cap, such as Tempo's, is rejected when sent.
         if let Some(cap) = self.backend.enforced_tx_gas_limit_cap(&self.backend.evm_env().read()) {
             highest_gas_limit = highest_gas_limit.min(cap.into());
@@ -3695,16 +3700,11 @@ impl EthApi<FoundryNetwork> {
             request.max_fee_per_blob_gas,
         )?
         .or_zero_fees();
-        // this can be blocking for a bit, especially in forking mode
-        // <https://github.com/foundry-rs/foundry/issues/6036>
-        self.on_blocking_task(|this| async move {
-            let CallOutcome { exit, output, gas_used, .. } =
-                this.backend.call(request, fees, Some(block_request), overrides).await?;
-            trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
+        let CallOutcome { exit, output, gas_used, .. } =
+            self.backend.call_from_runtime(request, fees, Some(block_request), overrides).await?;
+        trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
 
-            ensure_return_ok(exit, output)
-        })
-        .await
+        ensure_return_ok(exit, output)
     }
 
     pub async fn call_many(
@@ -5560,10 +5560,14 @@ impl EthApi<FoundryNetwork> {
                     .max_fee_per_gas()
                     .is_none()
                     .then(|| request.set_max_fee_per_gas(gas_price()));
-                request
-                    .max_priority_fee_per_gas()
-                    .is_none()
-                    .then(|| request.set_max_priority_fee_per_gas(MIN_SUGGESTED_PRIORITY_FEE));
+                request.max_priority_fee_per_gas().is_none().then(|| {
+                    let tip = if self.backend.is_min_priority_fee_enforced() {
+                        MIN_SUGGESTED_PRIORITY_FEE
+                    } else {
+                        0
+                    };
+                    request.set_max_priority_fee_per_gas(tip)
+                });
             }
             if tx_type.is_eip4844() {
                 request.as_ref().max_fee_per_blob_gas().is_none().then(|| {
@@ -6493,6 +6497,44 @@ mod tests {
             assert_eq!(result.is_ok(), to == succeeds);
             assert_eq!(std::fs::read_to_string(file.path()).unwrap(), expected);
         }
+    }
+
+    // A call that can block on more than its own EVM work keeps the blocking task. Trace printing
+    // uses `block_in_place`, which panics in a `LocalSet` even on a multi-thread runtime. Calls at
+    // a past block wait for each other on the `states` lock, and a pending call builds the pending
+    // block first. A fork that `anvil_reset` installs after the first check is seen under the
+    // database guard of the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn call_keeps_blocking_task_when_it_can_block_or_forks() {
+        let local = tokio::task::LocalSet::new();
+        let (api, handle) = spawn(NodeConfig::test().with_print_traces(true)).await;
+        let from = handle.dev_accounts().next().unwrap();
+        let request = WithOtherFields::new(
+            TransactionRequest::default().from(from).to(Address::repeat_byte(0x42)),
+        );
+        local.run_until(api.call(request.clone(), None, Default::default())).await.unwrap();
+
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        api.mine_one().await.unwrap();
+        assert!(api.backend.call_may_block(Some(&BlockRequest::Number(0))));
+        assert!(!api.backend.call_may_block(Some(&BlockRequest::Number(1))));
+        assert!(!api.backend.call_may_block(None));
+        assert!(api.backend.call_may_block(Some(&BlockRequest::Pending(Vec::new()))));
+
+        // Queue the reset on the database before the call, so the call passes the first check
+        // without a fork and reads the database after the reset installs one.
+        let (_source, source) = spawn(NodeConfig::test()).await;
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let forking = Forking { json_rpc_url: Some(source.http_endpoint()), block_number: None };
+        let staged = api.backend.prepare_fork_reset(forking, api.instance_id()).await.unwrap();
+        let db = api.backend.get_db().write().await;
+        let mut commit = Box::pin(api.backend.commit_fork_reset(staged));
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        let mut call = Box::pin(api.call(request, None, Default::default()));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        drop(db);
+        commit.await.unwrap();
+        local.run_until(call).await.unwrap();
     }
 
     // The pending block executes the queued transactions again for every request that reads it.

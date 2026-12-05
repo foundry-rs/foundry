@@ -26,6 +26,14 @@ slow-timeout = { period = "5m", terminate-after = 4 }
 filter = "test(/symbolic_conformance::|symbolic_limits::/)"
 slow-timeout = { period = "5m", terminate-after = 4 }
 
+# The integer encoding's differential tests run a fixed sample in PR CI and a much larger one when
+# the nightly test-flaky workflow sets SYMBOLIC_INT_DIFFERENTIAL. That sample uses a new seed on
+# each run, so a retry would hide a mismatch.
+[[profile.default.overrides]]
+filter = "package(=foundry-evm-symbolic) & test(/int_encoding_matches_bit_vectors/)"
+slow-timeout = { period = "5m", terminate-after = 4 }
+retries = 0
+
 # Integration-style CLI tests can exceed the default 90s timeout on slower
 # Windows, macOS, and ARM runners while shelling out to forge/solc/git.
 [[profile.default.overrides]]

@@ -1882,6 +1882,21 @@
       "description": "Solver names or commands to race in parallel.\n\nSolvers start in the listed order with staged starts: the first immediately, the second\nshortly after if the query is still unresolved, and later ones as rescue solvers. The first\nvalidated `sat` result wins; `unsat` is used only once every solver needed to rule out\n`sat` has finished. A nonempty portfolio overrides `solver` and is ignored when\n`solver_command` is set. Entries without whitespace, quotes or backslashes are resolved\nlike `solver`; others are split into arguments like `solver_command`, never run through a\nshell.\n\nStart with a small portfolio such as `[\"yices\", \"z3\"]`: broader ones can use more CPU and\nbe slower when one solver already handles most queries. `dump_smt` prints each solver's\norder, launch delay and per-query outcome for comparison."
     },
     {
+      "key": "symbolic.integer_encoding",
+      "section": "symbolic",
+      "type": "string",
+      "table": false,
+      "default": "\"auto\"",
+      "values": [
+        "off",
+        "auto"
+      ],
+      "env": [
+        "FOUNDRY_SYMBOLIC_INTEGER_ENCODING"
+      ],
+      "description": "Whether to race an integer encoding of queries with nonlinear arithmetic against the\nconfigured solver.\n\n- `off`: queries go only to the configured solver.\n- `auto`: a query that multiplies, divides or takes a remainder between symbolic values or\n  uses `addmod` or `mulmod`, and that the integer encoding covers, also goes to z3 on that\n  encoding, which starts first. The first `sat` or `unsat` answer wins and cancels the\n  other solver, after validating any model it returns; when an integer model fails\n  validation and the bit-vector query is `unsat`, the query fails instead. Other queries go\n  only to the configured solver.\n\nThe integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping\noperators reduce modulo `2^256`, so both queries have the same answers and models. Integer\nsolving decides many products and quotients that bit-vector solving times out on. The race\nruns `z3` from `PATH`, is skipped when `z3` is not installed, and is ignored when\n`solver_command` or `solver_portfolio` is set. The `int_encoding_races` and\n`int_encoding_unsat` result counters record how often it ran and decided `unsat`."
+    },
+    {
       "key": "symbolic.timeout",
       "section": "symbolic",
       "type": "integer",

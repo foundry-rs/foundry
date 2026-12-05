@@ -529,7 +529,7 @@ Gas Limit
                         if self.fork_choice.is_some() {
                             "Forked".to_string()
                         } else {
-                            self.default_gas_limit().to_string()
+                            self.gas_limit().to_string()
                         }
                     })
                 }
@@ -2561,13 +2561,16 @@ latest block number: {latest_block}"
 
     /// Returns the gas limit for a non forked anvil instance
     ///
-    /// Checks the config for the `disable_block_gas_limit` flag
+    /// Checks the config for the `disable_block_gas_limit` flag, then `--gas-limit`, then the
+    /// genesis gas limit.
     pub(crate) fn gas_limit(&self) -> u64 {
         if self.disable_block_gas_limit {
             return u64::MAX;
         }
 
-        self.gas_limit.unwrap_or_else(|| self.default_gas_limit())
+        self.gas_limit
+            .or_else(|| self.genesis.as_ref().map(|g| g.gas_limit).filter(|&l| l > 0))
+            .unwrap_or_else(|| self.default_gas_limit())
     }
 
     /// Returns the block gas limit of a non-forked node without `--gas-limit`.
