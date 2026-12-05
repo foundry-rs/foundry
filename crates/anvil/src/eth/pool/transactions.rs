@@ -709,6 +709,38 @@ impl<T> ReadyTransactions<T> {
 
         removed
     }
+
+    /// Makes the ready transaction `hash` require only `marker`, so it is mined after the ready
+    /// transaction that provides it, or nothing. It keeps its arrival order.
+    pub fn relink(&mut self, hash: &TxHash, marker: Option<TxMarker>)
+    where
+        T: Clone,
+    {
+        let mut ready = self.ready_tx.write();
+        let Some(mut tx) = ready.remove(hash) else { return };
+        for mark in &tx.transaction.transaction.requires {
+            if let Some(provider_hash) = self.provided_markers.get(mark)
+                && let Some(provider_tx) = ready.get_mut(provider_hash)
+                && let Some(idx) = provider_tx.unlocks.iter().position(|i| i == hash)
+            {
+                provider_tx.unlocks.swap_remove(idx);
+            }
+        }
+        self.independent_transactions.remove(&tx.transaction);
+
+        let provider = marker.as_ref().and_then(|mark| self.provided_markers.get(mark));
+        let requires = marker.into_iter().collect::<Vec<_>>();
+        tx.requires_offset = if provider.is_some() { 0 } else { requires.len() };
+        let transaction = PoolTransaction { requires, ..(*tx.transaction.transaction).clone() };
+        tx.transaction.transaction = Arc::new(transaction);
+        match provider.and_then(|provider| ready.get_mut(provider)) {
+            Some(provider) => provider.unlocks.push(*hash),
+            None => {
+                self.independent_transactions.insert(tx.transaction.clone());
+            }
+        }
+        ready.insert(*hash, tx);
+    }
 }
 
 impl<T: Transaction> ReadyTransactions<T> {

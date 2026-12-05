@@ -60,6 +60,11 @@ pub struct BatchSendArgs {
 impl BatchSendArgs {
     pub async fn run(self) -> Result<()> {
         let Self { calls, send_tx, mut tx, force, unlocked } = self;
+        eyre::ensure!(
+            !tx.tempo.is_sponsored(),
+            "sponsored batch transactions are not supported by cast batch-send; remove the Tempo \
+             sponsor options"
+        );
         // Tempo sessions must sign with the session key; these modes route signing through a
         // node-managed account or browser wallet instead.
         if tx.tempo.session_id()?.is_some() && unlocked {
@@ -79,11 +84,7 @@ impl BatchSendArgs {
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &send_tx.eth.wallet, chain.id())
                 .await?;
         let configurable_account = if unlocked || tempo_access_key.is_some() {
-            eyre::ensure!(
-                tx.tempo.configurable_access_key.is_none(),
-                "--tempo.configurable-access-key cannot be combined with --unlocked or a Tempo \
-                 access key"
-            );
+            tempo::ensure_no_configurable_account(&tx.tempo, "--unlocked or a Tempo access key")?;
             None
         } else {
             tempo::resolve_configurable_account::<TempoNetwork>(
@@ -95,9 +96,14 @@ impl BatchSendArgs {
             .await?
         };
 
-        // Preserve key_id for modes that do not call build_with_tempo_wallet, such as unlocked.
+        // An access-key send keeps the account's first unscoped key, which an unlocked send
+        // requires. Without one, wallet preparation selects a key from the encoded calls.
         if let Some(access_key) = &tempo_access_key {
-            tx.tempo.key_id = Some(access_key.key_id()?);
+            if unlocked {
+                tx.tempo.key_id = Some(access_key.key_id()?);
+            } else if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = access_key.key_id().ok();
+            }
         }
 
         let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;

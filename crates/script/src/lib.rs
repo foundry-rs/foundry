@@ -257,8 +257,10 @@ pub struct ScriptArgs {
     /// `--broadcast` saves its transactions unsigned and prints the digest of each. Owners sign
     /// the digests with `cast wallet sign --no-hash <DIGEST>` or with a passkey, and `--resume`
     /// sends the transactions once their approvals reach the threshold. Repeat for each approval,
-    /// in any order. Takes a hex signature, a JSON signature, or a browser WebAuthn assertion, as
-    /// `cast wallet assemble` does; a value naming a file is read from it.
+    /// in any order. An owner who resumes with their own key, such as `--tempo.owner`,
+    /// `--private-key` or a keystore, approves without this option. Takes a hex signature, a JSON
+    /// signature, or a browser WebAuthn assertion, as `cast wallet assemble` does; a value naming
+    /// a file is read from it.
     #[arg(
         long = "tempo.owner-signature",
         value_name = "SIGNATURE",
@@ -459,7 +461,7 @@ impl ScriptArgs {
 
         // An explicit configurable account is the sender of a bare `vm.startBroadcast()`, as
         // `--sender` would make it; its owner keys must not broadcast in its place.
-        if let Some(account) = args.tempo.configurable_account
+        if let Some(account) = args.tempo.configurable.account
             && !args.resume
         {
             if let Some(sender) = args.evm.sender {
@@ -473,7 +475,7 @@ impl ScriptArgs {
         } else if !args.resume
             && !args.batch
             && args.evm.sender.is_none()
-            && !args.tempo.eoa
+            && !args.tempo.configurable.eoa
             && let Some((account, owner)) = args.linked_account_sender(&config, &evm_opts).await?
         {
             // `vm.startBroadcast()` without an address broadcasts from the provided sender, and
@@ -874,7 +876,7 @@ impl ScriptArgs {
                 .wrap_err_with(|| {
                     format!(
                         "could not check the configurable account {account} linked to the \
-                             keystore; pass --sender {owner} or --eoa to send from the key"
+                             keystore; pass --sender {owner} or --tempo.eoa to send from the key"
                     )
                 })?;
                 return Ok(config.map(|_| (account, owner)));
@@ -1156,6 +1158,9 @@ pub struct ScriptResult<N: Network> {
     pub address: Option<Address>,
     #[serde(skip)]
     pub breakpoints: Breakpoints,
+    /// Labels by the chain ID of the RPC fork active when they were set.
+    #[serde(skip)]
+    pub chain_labels: HashMap<(u64, Address), String>,
     /// How the RPC request failed when a cheatcode error that failure caused is the revert data.
     #[serde(skip)]
     pub rpc_failure: Option<RpcFailure>,
@@ -1175,6 +1180,7 @@ impl<N: Network> Default for ScriptResult<N> {
             exit_reason: Default::default(),
             address: Default::default(),
             breakpoints: Default::default(),
+            chain_labels: Default::default(),
             rpc_failure: Default::default(),
         }
     }

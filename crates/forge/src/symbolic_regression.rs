@@ -622,6 +622,7 @@ mod tests {
             target,
             calldata: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
             value: Some(U256::from(10)),
+            gas_price: None,
             contract_name: None,
             function_name: None,
             signature: None,

@@ -866,7 +866,8 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         let test_matcher = self.test_matcher();
         // Skip suites with no selected tests in this network pass before deploying the
         // contract or executing `setUp`. Fuzz-only mode also excludes unit and symbolic tests.
-        if !self.matching_test_functions(filter, &test_matcher).into_iter().any(|func| {
+        let selected_functions = self.matching_test_functions(filter, &test_matcher);
+        if !selected_functions.iter().any(|func| {
             !self.mcr.tcfg.fuzz_only
                 || matches!(
                     test_matcher.test_function_kind(self.name, func, generated_symbolic_regression),
@@ -895,6 +896,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             return self.failed_suite(
                 start,
                 warnings,
+                &selected_functions,
                 [("setUp()".to_string(), TestResult::fail("multiple setUp functions".to_string()))],
             );
         }
@@ -906,6 +908,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             return self.failed_suite(
                 start,
                 warnings,
+                &selected_functions,
                 [(
                     "afterInvariant()".to_string(),
                     TestResult::fail("multiple afterInvariant functions".to_string()),
@@ -948,7 +951,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             })
             .collect::<Vec<_>>();
         if !invalid_invariants.is_empty() {
-            return self.failed_suite(start, warnings, invalid_invariants);
+            return self.failed_suite(start, warnings, &selected_functions, invalid_invariants);
         }
 
         for invariant in &invariant_fns {
@@ -994,9 +997,11 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             return if skipped {
                 SuiteResult::new(start.elapsed(), results.into(), warnings)
             } else {
-                self.failed_suite(start, warnings, results)
+                self.failed_suite(start, warnings, &selected_functions, results)
             };
         }
+        // A failed setup returns one result that owns the logs, so share them only now.
+        setup.logs.share_setup();
 
         // Filter out functions sequentially since it's very fast and there is no need to do it
         // in parallel.
@@ -1078,7 +1083,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             })
             .collect::<Vec<_>>();
         if !test_fail_results.is_empty() {
-            return self.failed_suite(start, warnings, test_fail_results);
+            return self.failed_suite(start, warnings, &functions, test_fail_results);
         }
 
         if functions.iter().any(|func| {
@@ -1192,14 +1197,43 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     /// Returns a suite that failed before its tests could run, tripping the global fail-fast
     /// flag so sibling parallel suites (notably long-running invariant campaigns) observe
     /// `should_stop()` and exit at their next run boundary instead of running to their timeout.
+    ///
+    /// When the suite failed, the runnable `selected` tests without a result are recorded as
+    /// blocked so `--rerun` runs them again. A skipped suite blocks nothing.
     fn failed_suite(
         &self,
         start: Instant,
         warnings: Vec<String>,
+        selected: &[&Function],
         results: impl IntoIterator<Item = (String, TestResult)>,
     ) -> SuiteResult {
         self.tcfg.early_exit.record_failure();
-        SuiteResult::new(start.elapsed(), results.into_iter().collect(), warnings)
+        let mut suite = SuiteResult::new(start.elapsed(), results.into_iter().collect(), warnings);
+        if suite.failed() == 0 {
+            return suite;
+        }
+        // In showmap replay mode and `forge fuzz`, only fuzz and invariant tests are runnable.
+        let fuzz_engine_only = self.mcr.tcfg.fuzz_only || self.mcr.tcfg.showmap.is_some();
+        let test_matcher = self.test_matcher();
+        let generated_symbolic_regression =
+            is_generated_symbolic_regression_contract(&self.contract.abi);
+        suite.blocked_tests = selected
+            .iter()
+            .filter(|func| {
+                !fuzz_engine_only
+                    || matches!(
+                        test_matcher.test_function_kind(
+                            self.name,
+                            func,
+                            generated_symbolic_regression
+                        ),
+                        TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
+                    )
+            })
+            .map(|func| func.signature())
+            .filter(|signature| !suite.test_results.contains_key(signature))
+            .collect();
+        suite
     }
 }
 
@@ -1667,7 +1701,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             target_invariant,
             &self.cr.mcr.known_contracts,
             identified_contracts.clone(),
-            &mut self.result.logs,
+            &mut self.result.logs.execution,
             &mut self.result.traces,
             &mut self.result.debug_bytecodes,
             &mut self.result.line_coverage,
@@ -2015,14 +2049,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     let _ = sh_warn!(
                         "Replayed handler-side assertion bug from {path:?}. \nRun `forge clean` or remove file to ignore."
                     );
-                    if let Some((target, selector, fingerprint)) = expected_site {
+                    if let Some((target, selector, _)) = expected_site {
                         let canonical_handler = target == outcome.handler_target;
                         let legacy_handler = target == outcome.reverter;
                         let different_handler =
                             (!canonical_handler && !legacy_handler) || selector != outcome.selector;
-                        let verified_fingerprint_mismatch = fingerprint_provenance.is_some()
-                            && fingerprint != outcome.anchor_fingerprint;
-                        if different_handler || verified_fingerprint_mismatch {
+                        // The same handler still asserts, so keep the failure even if its edge
+                        // fingerprint changed, as it does when the handler is recompiled with
+                        // other metadata. It is persisted again with the new fingerprint.
+                        if different_handler {
                             if !keep_stale {
                                 let _ = std::fs::remove_file(&path);
                             }
@@ -3608,6 +3643,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         target: candidate.step.address,
                         calldata: candidate.step.calldata,
                         value: None,
+                        gas_price: None,
                     },
                 };
                 let mut sequence = Vec::with_capacity(prefix.len() + 1);
@@ -4024,6 +4060,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     target: self.address,
                     calldata,
                     value: Some(U256::ZERO),
+                    gas_price: None,
                 },
             }],
         )
@@ -5107,7 +5144,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 self.clone_invariant_executor(),
                 &self.cr.mcr.known_contracts,
                 identified_contracts.clone(),
-                &mut self.result.logs,
+                &mut self.result.logs.execution,
                 &mut self.result.traces,
                 &mut self.result.debug_bytecodes,
                 &mut self.result.line_coverage,
@@ -6136,6 +6173,7 @@ fn base_counterexample_to_tx(seq: &BaseCounterExample) -> BasicTxDetails {
             target: seq.addr.unwrap_or_default(),
             calldata: seq.calldata.clone(),
             value: seq.value,
+            gas_price: seq.gas_price,
         },
     }
 }
@@ -6156,6 +6194,7 @@ fn symbolic_invariant_counterexample_calls(
                     target: step.address,
                     calldata: step.calldata.clone(),
                     value: None,
+                    gas_price: None,
                 },
             };
             let counterexample = BaseCounterExample::from_invariant_call(
@@ -6555,6 +6594,9 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.has_delay() {
         return Some("symbolic invariant execution does not model warp/roll delays");
+    }
+    if invariant_config.max_gas_price.is_some_and(|max| max > 0) {
+        return Some("symbolic invariant execution does not model fuzzed gas prices");
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");

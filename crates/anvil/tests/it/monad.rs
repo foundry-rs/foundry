@@ -1575,11 +1575,25 @@ async fn monad_mining_tracks_eip7702_authorities() {
         .await
         .unwrap();
     let slot = B256::with_last_byte(6);
-    let state_diff = replay.state_diff.unwrap();
+    let state_diff = replay.state_diff.as_ref().unwrap();
     let delta = &state_diff.get(&RESERVE_PROBE_ADDRESS).unwrap().storage[&slot];
     let replayed_value =
         delta.as_added().copied().or_else(|| delta.as_changed().map(|change| change.to)).unwrap();
     assert_eq!(replayed_value, B256::with_last_byte(1));
+    let traces = provider.trace_transaction(probe_hash).await.unwrap();
+
+    // Replays use the authority that mining recovered after the override changes.
+    let override_signature = Signature::new(U256::ZERO, U256::ZERO, true);
+    api.anvil_impersonate_signature(override_signature.as_bytes().into(), wallets[3].address())
+        .await
+        .unwrap();
+    let remapped: TraceResults = provider
+        .client()
+        .request("trace_replayTransaction", (probe_hash, vec![TraceType::StateDiff]))
+        .await
+        .unwrap();
+    assert_eq!(remapped, replay);
+    assert_eq!(provider.trace_transaction(probe_hash).await.unwrap(), traces);
 
     let state = api.serialized_state(false).await.unwrap();
     let authorization_block_hash = state
@@ -1595,6 +1609,49 @@ async fn monad_mining_tracks_eip7702_authorities() {
             .await;
     let loaded_state = loaded_api.serialized_state(false).await.unwrap();
     assert!(loaded_state.monad_block_participants[&authorization_block_hash].contains(&authority));
+
+    // A load without participants rebuilds them with the overrides that mining used.
+    let remapped_authority = wallets[3].address();
+    let delegation =
+        Authorization { chain_id: U256::from(31337), address: Address::ZERO, nonce: 0 };
+    let mut tx = TxEip7702 {
+        chain_id: 31337,
+        nonce: 1,
+        gas_limit: 100_000,
+        max_fee_per_gas: 2_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        to: wallets[2].address(),
+        authorization_list: vec![delegation.into_signed(override_signature)],
+        ..Default::default()
+    };
+    let signature = wallets[1].sign_transaction_sync(&mut tx).unwrap();
+    let mut encoded = Vec::new();
+    tx.into_signed(signature).eip2718_encode(&mut encoded);
+    let delegation =
+        PendingTransaction::new(FoundryTxEnvelope::decode_2718(&mut encoded.as_slice()).unwrap())
+            .unwrap();
+    let delegation_hash = *delegation.hash();
+    let outcome =
+        api.backend.mine_block(vec![Arc::new(PoolTransaction::new(delegation))]).await.unwrap();
+    assert_eq!(outcome.included.len(), 1);
+
+    let mut state = api.serialized_state(false).await.unwrap();
+    let delegation_block_hash = state
+        .transactions
+        .iter()
+        .find(|transaction| transaction.info.transaction_hash == delegation_hash)
+        .unwrap()
+        .block_hash;
+    assert!(state.monad_block_participants[&delegation_block_hash].contains(&remapped_authority));
+    state.monad_block_participants.clear();
+    let (rebuilt_api, _) =
+        spawn(monad_nine_config().with_genesis_accounts(Vec::new()).with_init_state(Some(state)))
+            .await;
+    let rebuilt_state = rebuilt_api.serialized_state(false).await.unwrap();
+    assert!(
+        rebuilt_state.monad_block_participants[&delegation_block_hash]
+            .contains(&remapped_authority)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2985,4 +3042,42 @@ async fn monad_bundle_separates_consumption_from_charged_fees() {
     }
     assert_eq!(provider.get_balance(coinbase).await.unwrap(), balance);
     assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn monad_transfer_receipts_match_charged_fees() {
+    let (api, handle) = spawn(NodeConfig::test_monad()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let to = Address::repeat_byte(0x55);
+    let transfer = TransactionRequest::default().from(sender).to(to).value(U256::from(1));
+    assert_eq!(
+        provider.estimate_gas(WithOtherFields::new(transfer.clone())).await.unwrap(),
+        21_000
+    );
+
+    let limits = [100_000, 200_000];
+    let balance = provider.get_balance(sender).await.unwrap();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut hashes = Vec::new();
+    for (nonce, limit) in limits.into_iter().enumerate() {
+        let tx = transfer.clone().nonce(nonce as u64).gas_limit(limit);
+        hashes.push(api.send_transaction(WithOtherFields::new(tx)).await.unwrap());
+    }
+    api.mine_one().await.unwrap();
+
+    // Receipts, cumulative gas, block gas and the sender debit all use the charged limit.
+    let mut cumulative = 0;
+    let mut fees = U256::ZERO;
+    for (hash, limit) in hashes.into_iter().zip(limits) {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+        cumulative += limit;
+        assert_eq!(receipt.gas_used(), limit);
+        assert_eq!(receipt.cumulative_gas_used(), cumulative);
+        fees += U256::from(receipt.gas_used()) * U256::from(receipt.effective_gas_price());
+    }
+    let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert_eq!(block.header.gas_used, cumulative);
+    assert_eq!(balance - provider.get_balance(sender).await.unwrap(), fees + U256::from(2));
 }
