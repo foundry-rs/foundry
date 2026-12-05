@@ -17816,10 +17816,12 @@ contract SymbolicIntegerEncoding {
         assert((uint256(r0) + amountIn) * (uint256(r1) - out) >= uint256(r0) * r1);
     }
 
+    // Written as the remainder: z3 5.3.2 on aarch64 Linux returns unknown for the integer query of
+    // the equivalent `p / d * d + 12345 != p`, while it finds this model at once.
     function checkRoundedDownProduct(uint128 a, uint128 b, uint128 d) public pure {
         require(d > 1e6 && a > 1e9 && b > 1e9);
         uint256 p = uint256(a) * b;
-        assert(p / d * d + 12345 != p);
+        assert(p - p / d * d != 12345);
     }
 }
 "#,
