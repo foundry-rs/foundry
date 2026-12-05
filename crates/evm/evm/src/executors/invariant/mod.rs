@@ -1275,12 +1275,19 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                             call_new_coverage = corpus_manager.merge_edge_coverage(call_result);
                             // The call is not committed yet, so its shifted runs see the same
                             // pre-state. Calls rejected by `vm.assume` are popped, so they are
-                            // not solved.
+                            // not solved. With `call_override`, shifted runs would pick random
+                            // callbacks from the shared call generator, so they are skipped.
                             call_patches.clear();
                             if call_new_coverage
                                 && !discarded
                                 && collect_corpus_cmp
                                 && config.corpus.mutates_evm_comparisons()
+                                && current_run
+                                    .executor
+                                    .inspector()
+                                    .fuzzer
+                                    .as_ref()
+                                    .is_none_or(|fuzzer| fuzzer.call_generator.is_none())
                                 && let Some(function) = invariant_test
                                     .targeted_contracts
                                     .targets()
