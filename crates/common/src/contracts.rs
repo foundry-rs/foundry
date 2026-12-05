@@ -122,10 +122,19 @@ fn is_same_contract(a: &ArtifactId, b: &ArtifactId) -> bool {
 /// Returns where the runtime code `runtime` starts in `code`, and the range of the metadata that
 /// ends the runtime code, read from the length the compiler appends.
 fn runtime_metadata(runtime: &[u8], code: &[u8]) -> Option<(usize, Offsets)> {
-    let metadata = find_metadata(runtime)?;
+    let metadata = find_solc_metadata(runtime)?;
     let start = memmem::find(code, runtime)?;
     let offsets = Offsets { start: (start + metadata.start) as u32, length: metadata.len() as u32 };
     Some((start, offsets))
+}
+
+/// Returns the range of the metadata that ends the Solidity code `code`, without its length.
+/// Solidity encodes the metadata as a CBOR map. Code built with `cbor_metadata = false` can end
+/// with bytes that decode as another CBOR value, and those bytes are code.
+fn find_solc_metadata(code: &[u8]) -> Option<Range<usize>> {
+    let metadata = find_metadata(code)?;
+    matches!(ciborium::from_reader(&code[metadata.clone()]), Ok(ciborium::Value::Map(_)))
+        .then_some(metadata)
 }
 
 /// How deployed-code lookups handle exact matches of several contracts.
@@ -370,7 +379,7 @@ impl ContractsByArtifact {
             candidates().filter_map(|((id, contract), code, creation, mut ignored)| {
                 // Without metadata in the runtime code, the build has none to skip.
                 let runtime = contract.deployed_bytecode_without_placeholders()?;
-                find_metadata(&runtime)?;
+                find_solc_metadata(&runtime)?;
                 // A constructor that returns other code, e.g. from assembly, drops its own runtime
                 // code.
                 let own = runtime_metadata(&runtime, &creation);
@@ -419,7 +428,7 @@ impl ContractsByArtifact {
                     let mut ranges = self.embedded_metadata(other, &embedded);
                     if is_creation {
                         creations.extend(starts.iter().map(|&start| start..start + embedded.len()));
-                    } else if let Some(metadata) = find_metadata(&embedded) {
+                    } else if let Some(metadata) = find_solc_metadata(&embedded) {
                         ranges.push(Offsets {
                             start: metadata.start as u32,
                             length: metadata.len() as u32,
@@ -1423,6 +1432,15 @@ mod tests {
             creation(0x11),
             runtime(&push(0x11)),
         )]);
+        assert!(contracts.find_by_creation_code_prefix_unlinked(&creation(0x22)).is_none());
+
+        // Code without metadata, under `cbor_metadata = false`, ends with `ISZERO PUSH1 <value> POP
+        // STOP DIV`. Its last two bytes read as a length of 4, and `ISZERO` decodes as the CBOR
+        // integer 21, which is not metadata.
+        let runtime = |value| Bytes::from(vec![0x15, 0x60, value, 0x50, 0x00, 0x04]);
+        let creation = |value| -> Bytes { [&[0x60, 0x01][..], &runtime(value)].concat().into() };
+        let contracts =
+            ContractsByArtifact::new([contract_artifact("A", creation(0x11), runtime(0x11))]);
         assert!(contracts.find_by_creation_code_prefix_unlinked(&creation(0x22)).is_none());
     }
 

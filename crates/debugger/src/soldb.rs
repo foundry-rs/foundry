@@ -35,7 +35,7 @@ use soldb_ethdebug::{EthdebugInfo, Instruction, SourceLocation, SourceMapContext
 use soldb_repl::{BreakpointTarget, DebuggerCommand, DebuggerState, Output, Renderer, Session};
 use soldb_tui::Exit;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map},
     io::{self, IsTerminal, Write},
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -778,27 +778,23 @@ pub(crate) fn write_bundle(
     known_contracts: &ContractsByArtifact,
 ) -> Result<()> {
     ensure_dump_dir(dir)?;
-    // One entry per deployed code, so code replaced at an address keeps its own source maps.
-    let mut contracts = BTreeMap::<(Address, B256), CombinedJson>::new();
+    // The creation and the runtime of each deployed code, with the artifact each came from. A
+    // creation or runtime that two artifacts claim has no reliable source map.
+    let mut programs = BTreeMap::<(Address, B256, bool), (&ArtifactData, CombinedJson)>::new();
     let mut written_sources = HashSet::<PathBuf>::default();
-    // A contract's creation and runtime share an entry, which can't hold two artifacts.
-    let mut artifacts = HashMap::<(Address, B256), &ArtifactData>::new();
-    let mut conflicting = HashSet::<(Address, B256)>::default();
+    let mut conflicting = HashSet::<(Address, B256, bool)>::default();
     for program in executed_programs(&arenas, contract_identities, sources, known_contracts) {
         // soldb reads legacy source maps by instruction counter, which Vyper's are not.
         if !program.solc {
             continue;
         }
-        let key = (program.address, program.deployed_hash);
-        if !std::ptr::eq(*artifacts.entry(key).or_insert(program.artifact), program.artifact) {
-            conflicting.insert(key);
-        }
-        let contract = contracts.entry(key).or_insert_with(|| {
+        let key = (program.address, program.deployed_hash, program.init);
+        let (artifact, contract) = programs.entry(key).or_insert_with(|| {
             let path = |id: &u32| {
                 program.build_sources.get(id).map(|source| source.path.to_string_lossy())
             };
             let max_id = program.build_sources.keys().max().copied().unwrap_or_default();
-            CombinedJson {
+            let contract = CombinedJson {
                 name: program.name.to_string(),
                 key: format!(
                     "{}:{}",
@@ -810,8 +806,12 @@ pub(crate) fn write_bundle(
                     .map(|id| path(&id).map_or_else(|| format!("<missing-{id}>"), Into::into))
                     .collect(),
                 fields: Map::new(),
-            }
+            };
+            (program.artifact, contract)
         });
+        if !std::ptr::eq(*artifact, program.artifact) {
+            conflicting.insert(key);
+        }
         let (source_map_key, bytecode_key) =
             if program.init { ("srcmap", "bin") } else { ("srcmap-runtime", "bin-runtime") };
         let source_map = program
@@ -852,13 +852,31 @@ pub(crate) fn write_bundle(
         }
     }
 
-    contracts.retain(|key, _| !conflicting.contains(key));
+    programs.retain(|key, _| !conflicting.contains(key));
+    // One entry per deployed code, so code replaced at an address keeps its own source maps. The
+    // entry holds one artifact. A constructor can return the runtime code of another artifact; the
+    // entry then keeps the runtime, the code at the address, and drops the creation. The runtime
+    // sorts first, since `false < true`.
+    let mut contracts = BTreeMap::<(Address, B256), (&ArtifactData, CombinedJson)>::new();
+    for ((address, code_hash, _), (artifact, contract)) in programs {
+        match contracts.entry((address, code_hash)) {
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert((artifact, contract));
+            }
+            btree_map::Entry::Occupied(mut entry) => {
+                let (runtime_artifact, runtime) = entry.get_mut();
+                if std::ptr::eq(*runtime_artifact, artifact) {
+                    runtime.fields.extend(contract.fields);
+                }
+            }
+        }
+    }
     let mut programs_at = HashMap::<Address, usize>::new();
     for (address, _) in contracts.keys() {
         *programs_at.entry(*address).or_default() += 1;
     }
     let mut mapping = Vec::new();
-    for ((address, code_hash), contract) in contracts {
+    for ((address, code_hash), (_, contract)) in contracts {
         let debug_dir = if programs_at[&address] > 1 {
             format!("{}-{}", hex::encode_prefixed(address), hex::encode(&code_hash[..4]))
         } else {
