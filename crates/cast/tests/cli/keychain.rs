@@ -44,7 +44,7 @@ fn path_usd() -> String {
     PATH_USD_ADDRESS.to_string()
 }
 
-fn signed_eip7702_authorization() -> String {
+pub(crate) fn signed_eip7702_authorization() -> String {
     let signer: PrivateKeySigner = accounts::PK2.parse().unwrap();
     let authorization = Authorization {
         chain_id: U256::from(31337),
@@ -1101,6 +1101,10 @@ async fn send_with_accounts_store_and_remote_sponsor_sync_succeeds(cmd: _) {
             &rpc,
             "--sponsor-url",
             &sponsor_url,
+            // The relay pays with PathUSD. Estimating for it spares a second signing request,
+            // which this relay does not serve.
+            "--tempo.fee-token",
+            &path_usd,
             "--sync",
             "--json",
         ])
@@ -1452,6 +1456,32 @@ fn tempo_import_access_key_writes_accounts_store(prj: _, cmd: _) {
     assert_eq!(keys[0].chain_id(), 42431);
     assert!(keys[0].key_authorization().is_some());
     assert!(keys[0].is_locally_signable());
+}
+
+/// A malformed access key is rejected without echoing the secret value.
+#[casttest]
+fn tempo_import_access_key_rejects_malformed_key_without_echoing_it(prj: _, cmd: _) {
+    // PK2 with its last nibble replaced by a non-hex character.
+    let malformed = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.env("TEMPO_HOME", prj.root().join("tempo-home"));
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", malformed, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
+
+    // An unprefixed input that names an existing env var is not echoed either.
+    let named = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690z";
+    cmd.cast_fuse().env(named, "1");
+    cmd.args(["tempo", "import-access-key", "--account", accounts::ADDR1])
+        .args(["--access-key", named, "--authorization", "0x"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Failed to decode private key
+
+"#]]);
 }
 
 #[casttest]

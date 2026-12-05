@@ -3,7 +3,7 @@
 //! `cast keychain` commands send from the account in a `0x05` transaction, as `cast send` does.
 //! `cast key-authorization sign` signs an inline key authorization: the owners approve
 //! `configurable_account_digest(authorization.signature_hash(), account, version)`, and their
-//! approvals form its `0x05` signature. An unregistered multisig supplies its initial
+//! approvals form its `0x05` signature. An unregistered configurable account supplies its initial
 //! configuration with `--tempo.config`.
 
 use crate::tempo::tempo_provider;
@@ -25,7 +25,7 @@ use tempo_primitives::transaction::{
 };
 
 /// Sign a key authorization as a Tempo configurable account's owners (T14, TIP-1111).
-#[derive(Clone, Debug, Args)]
+#[derive(Clone, Debug, Default, Args)]
 #[command(next_help_heading = "Configurable account (T14)")]
 pub struct ConfigurableAccountArgs {
     /// Sign as this configurable account's owners.
@@ -37,8 +37,9 @@ pub struct ConfigurableAccountArgs {
     #[arg(long = "tempo.configurable-account", value_name = "ADDRESS")]
     configurable_account: Option<Address>,
 
-    /// Current owner configuration (JSON or file). Supply the initial config for a fresh
-    /// multisig. It must derive the account before registration or match its onchain commitment.
+    /// Current owner configuration (JSON or file). Supply the initial config for an unregistered
+    /// configurable account. It must derive the account before registration or match its onchain
+    /// commitment.
     #[arg(
         long = "tempo.config",
         value_name = "CONFIG",
@@ -106,13 +107,18 @@ impl ConfigurableAccountArgs {
         if let Some(owner) = owner {
             approvals.push(PrimitiveSignature::Secp256k1(owner.sign_hash(&digest).await?));
         }
-        let signature =
-            combine_approvals(account, &config, inner, approvals).wrap_err_with(|| {
+        let signature = combine_approvals(account, &config, inner, approvals);
+        // Only a command with these options takes approvals made elsewhere.
+        let signature = if self.configurable_account.is_some() {
+            signature.wrap_err_with(|| {
                 format!(
                     "other owners sign the owner digest with `cast wallet sign --no-hash \
                      {digest}`; pass their signatures with --tempo.owner-signature"
                 )
-            })?;
+            })?
+        } else {
+            signature?
+        };
         Ok(authorization.into_signed(signature))
     }
 }

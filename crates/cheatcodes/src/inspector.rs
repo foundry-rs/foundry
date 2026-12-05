@@ -461,16 +461,16 @@ impl ArbitraryStorage {
         self.copies.iter().map(|(target, source)| (*target, *source))
     }
 
-    /// Returns the slots of arbitrary-storage addresses with a generated value.
-    fn cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
-        self.values.iter().flat_map(|(address, values)| values.keys().map(|slot| (*address, *slot)))
-    }
-
     /// Returns the slots explicitly written with `vm.store`, by address.
-    fn explicit_slot_entries(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+    fn explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
         self.explicit_slots
             .iter()
             .flat_map(|(address, slots)| slots.iter().map(|slot| (*address, *slot)))
+    }
+
+    /// Returns the slots that hold a generated arbitrary value, by address.
+    fn cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.values.iter().flat_map(|(address, values)| values.keys().map(|slot| (*address, *slot)))
     }
 
     /// Returns a cached arbitrary value for a slot.
@@ -1821,18 +1821,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .flat_map(ArbitraryStorage::copied_target_sources)
     }
 
-    /// Returns the slots of arbitrary-storage addresses with a generated value.
-    pub fn arbitrary_storage_cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::cached_slots)
+    /// Returns the slots of arbitrary-storage addresses and copies explicitly written with
+    /// `vm.store`.
+    pub fn arbitrary_storage_explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::explicit_slots)
     }
 
-    /// Returns the arbitrary-storage slots explicitly written with `vm.store`, by address.
-    pub fn arbitrary_storage_explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
-        self.core
-            .arbitrary_storage
-            .as_ref()
-            .into_iter()
-            .flat_map(ArbitraryStorage::explicit_slot_entries)
+    /// Returns the slots of arbitrary-storage addresses that hold a generated value.
+    pub fn arbitrary_storage_cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::cached_slots)
     }
 
     /// Sets the value that arbitrary storage draws for a slot instead of a random one, so a replay

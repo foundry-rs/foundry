@@ -510,7 +510,7 @@ pub struct TestArgs {
     /// If the matching test is a fuzz test, then it will open the debugger on the first failure
     /// case. If the fuzz test does not fail, it will open the debugger on the last fuzz case.
     #[arg(long, conflicts_with_all = ["flamegraph", "flamechart", "evm_profile", "decode_internal", "rerun"])]
-    debug: bool,
+    pub(super) debug: bool,
 
     /// Generate a flamegraph for a single test. Implies `--decode-internal`.
     ///
@@ -2102,13 +2102,19 @@ impl TestArgs {
                 let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
+                let mut other_outcomes = Vec::new();
                 for pass in override_passes {
                     let pass_outcome =
                         self.run_network_pass(pass, output, &mut filter, execution.clone()).await?;
-                    merge_outcomes(&mut outcome, pass_outcome);
+                    other_outcomes.push(pass_outcome);
                 }
                 if is_multi_pass {
-                    self.check_and_write_gas_snapshots(&config_for_mutation, &filter, &outcome)?;
+                    self.check_and_write_gas_snapshots(
+                        &config_for_mutation, &filter, &outcome, &other_outcomes,
+                    )?;
+                    for pass_outcome in other_outcomes {
+                        merge_outcomes(&mut outcome, pass_outcome);
+                    }
                     // Per-pass summaries are suppressed in `run_tests_inner`.
                     self.print_summary(&outcome, multi_pass_timer.elapsed())?;
                 }
@@ -2632,7 +2638,7 @@ impl TestArgs {
                 fuzz_seed,
             );
             if !is_multi_pass {
-                self.check_and_write_gas_snapshots(&config, filter, &outcome)?;
+                self.check_and_write_gas_snapshots(&config, filter, &outcome, &[])?;
             }
             return Ok(outcome);
         }
@@ -2913,7 +2919,7 @@ impl TestArgs {
         }
 
         if !is_multi_pass {
-            self.check_and_write_gas_snapshots(&config, filter, &outcome)?;
+            self.check_and_write_gas_snapshots(&config, filter, &outcome, &[])?;
         }
 
         let regressions =

@@ -121,6 +121,22 @@ pub mod trace_address {
     }
 }
 
+/// Deserializes `eth_getProof` storage keys, which must be hex strings.
+pub mod storage_keys {
+    use alloy_rpc_types::serde_helpers::JsonStorageKey;
+    use serde::{Deserialize, Deserializer, de::IntoDeserializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<JsonStorageKey>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .map(|key| JsonStorageKey::deserialize(key.into_deserializer()))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::lenient_block_number::{lenient_block_number, lenient_block_number_seq};

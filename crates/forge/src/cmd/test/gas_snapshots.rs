@@ -5,7 +5,7 @@ use eyre::{Context, Result, bail};
 use foundry_common::fs;
 use foundry_config::Config;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
@@ -25,27 +25,32 @@ impl TestArgs {
         config: &Config,
         filter: &ProjectPathsAwareFilter,
         outcome: &TestOutcome,
+        other_outcomes: &[TestOutcome],
     ) -> Result<()> {
-        let mut groups = BTreeMap::<String, Snapshots>::new();
-        for (_, result) in outcome.tests() {
-            for (group, snapshots) in &result.gas_snapshots {
+        let mut outcomes = std::iter::once(outcome).chain(other_outcomes);
+        let mut passes = Vec::new();
+        for outcome in outcomes.clone() {
+            let mut groups = BTreeMap::<String, Snapshots>::new();
+            for (group, snapshots) in outcome.tests().flat_map(|(_, test)| &test.gas_snapshots) {
                 groups
                     .entry(group.clone())
                     .or_default()
                     .extend(snapshots.iter().map(|(key, value)| (key.clone(), value.clone())));
             }
+            passes.push(groups);
         }
-        if groups.is_empty() {
+        if passes.iter().all(BTreeMap::is_empty) {
             return Ok(());
         }
         let check = self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check);
         let emit = self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit);
         if check {
-            let differences = snapshot_differences(&config.snapshots, &groups)?;
-            if !differences.is_empty() {
-                sh_eprintln!("{differences}")?;
-                bail!("Snapshots differ from previous run");
+            // With missing/../snapshots, lookup misses the baseline until the writer creates
+            // missing/. Make the prefix traversable before checking the file we would overwrite.
+            if emit && let Some(prefix) = config.snapshots.ancestors().find(|p| p.ends_with("..")) {
+                fs::create_dir_all(prefix)?;
             }
+            check_gas_snapshots(&config.snapshots, passes.iter().flatten())?;
         }
 
         if emit {
@@ -53,11 +58,40 @@ impl TestArgs {
                 || filter.rerun_failures().is_some()
                 || self.build.skip.is_some()
                 || filter.has_selection_override
-                || (self.fail_fast && outcome.failures().next().is_some());
-            for (group, snapshots) in groups {
+                // Failed tests may not reach their measurements, so keep existing baselines.
+                || outcomes.any(|outcome| outcome.failures().next().is_some());
+            let mut passes = passes.into_iter();
+            let mut groups = passes.next().unwrap_or_default();
+            let mut conflicts = BTreeMap::<_, BTreeSet<_>>::new();
+            for (group, snapshots) in passes.flatten() {
+                let entries = groups.entry(group.clone()).or_default();
+                for (name, value) in snapshots {
+                    if let Some(old) = entries.get(&name)
+                        && old != &value
+                    {
+                        let conflict = snapshot_conflict(&group, &name, old, &value);
+                        if check {
+                            bail!("{conflict}");
+                        }
+                        if conflicts.entry(group.clone()).or_default().insert(name.clone()) {
+                            sh_warn!("{conflict}. Skipping this key.")?;
+                        }
+                        continue;
+                    }
+                    entries.insert(name, value);
+                }
+            }
+            for (group, mut snapshots) in groups {
+                let skipped = conflicts.remove(&group).unwrap_or_default();
+                for key in &skipped {
+                    snapshots.remove(key);
+                }
+                if snapshots.is_empty() && !skipped.is_empty() {
+                    continue;
+                }
                 let path = config.snapshots.join(format!("{group}.json"));
                 fs::create_dir_all(path.parent().unwrap_or(&config.snapshots))?;
-                write_group(&path, snapshots, filtered)
+                write_group(&path, snapshots, filtered, &skipped)
                     .wrap_err_with(|| format!("failed to update snapshot {}", path.display()))?;
             }
         }
@@ -65,39 +99,72 @@ impl TestArgs {
     }
 }
 
-fn snapshot_differences(dir: &Path, groups: &BTreeMap<String, Snapshots>) -> Result<String> {
-    let mut output = String::new();
+fn check_gas_snapshots<'a>(
+    dir: &Path,
+    groups: impl Iterator<Item = (&'a String, &'a Snapshots)>,
+) -> Result<()> {
+    let mut passes_by_group = BTreeMap::<_, Vec<_>>::new();
     for (group, snapshots) in groups {
+        passes_by_group.entry(group).or_default().push(snapshots);
+    }
+
+    let mut differences = String::new();
+    let mut conflicts = Vec::new();
+    for (group, passes) in passes_by_group {
         let path = dir.join(format!("{group}.json"));
-        if path.try_exists()? {
-            let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
-                .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
-            let differences = snapshots.iter().filter_map(|(key, value)| {
-                let old = previous.get(key)?;
-                (old != value).then_some((key, old, value))
-            });
-            for (index, (key, old, value)) in differences.enumerate() {
-                if index == 0 {
+        if !path.try_exists()? {
+            continue;
+        }
+        let previous: Snapshots = serde_json::from_slice(&fs::locked_read(&path)?)
+            .wrap_err_with(|| format!("failed to parse snapshot {}", path.display()))?;
+        let mut show_title = true;
+        for (key, old) in previous {
+            let mut values = passes.iter().filter_map(|pass| pass.get(&key));
+            let Some(first) = values.next() else { continue };
+            if let Some(other) = values.find(|value| *value != first) {
+                conflicts.push(snapshot_conflict(group, &key, first, other));
+            } else if first != &old {
+                if show_title {
                     let title = format_args!("\n[{group}] Failed to match snapshots:");
-                    writeln!(output, "{}", title.red().bold())?;
+                    writeln!(differences, "{}", title.red().bold())?;
+                    show_title = false;
                 }
-                writeln!(output, "{}", format_args!("- [{key}] {old} → {value}").red())?;
+                writeln!(differences, "{}", format_args!("- [{key}] {old} → {first}").red())?;
             }
         }
     }
-    Ok(output)
+    if !differences.is_empty() {
+        sh_eprintln!("{differences}")?;
+    }
+    if !conflicts.is_empty() {
+        bail!("{}", conflicts.join("\n"));
+    }
+    if !differences.is_empty() {
+        bail!("Snapshots differ from previous run");
+    }
+    Ok(())
 }
 
-fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<()> {
+fn snapshot_conflict(group: &str, key: &str, first: &str, other: &str) -> String {
+    format!("conflicting gas snapshot [{group}][{key}] across networks: {first} and {other}")
+}
+
+fn write_group(
+    path: &Path,
+    mut snapshots: Snapshots,
+    filtered: bool,
+    skipped: &BTreeSet<String>,
+) -> Result<()> {
     let parent = path.parent().expect("snapshot file has a parent");
     let mut options = File::options();
-    options.read(filtered).write(true);
+    let read_previous = filtered || !skipped.is_empty();
+    options.read(read_previous).write(true);
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             // Follow a dangling file symlink just as opening its target for creation would.
             if let Ok(target) = path.read_link() {
-                return write_group(&parent.join(target), snapshots, filtered);
+                return write_group(&parent.join(target), snapshots, filtered, skipped);
             }
             // Publish the first complete baseline without exposing an empty file to other runs.
             let mut builder = tempfile::Builder::new();
@@ -127,10 +194,14 @@ fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<
     // Use the same handle for the entire update so aliases and concurrent Forge processes
     // synchronize on the snapshot itself.
     file.lock()?;
-    if filtered {
+    if read_previous {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let mut previous = serde_json::from_slice::<Snapshots>(&bytes)?;
+        let previous = serde_json::from_slice::<Snapshots>(&bytes);
+        let mut previous = if filtered { previous? } else { previous.unwrap_or_default() };
+        if !filtered {
+            previous.retain(|key, _| skipped.contains(key));
+        }
         previous.extend(snapshots);
         snapshots = previous;
         file.rewind()?;
@@ -139,4 +210,24 @@ fn write_group(path: &Path, mut snapshots: Snapshots, filtered: bool) -> Result<
     file.write_all(&bytes)?;
     file.set_len(bytes.len() as u64)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_networks_against_one_gas_snapshot_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Core.json");
+        let group = String::from("Core");
+        let eth = Snapshots::from([("eth".into(), "1".into())]);
+        let tempo = Snapshots::from([("tempo".into(), "2".into())]);
+        fs::write(&path, r#"{"eth":"1","tempo":"0"}"#).unwrap();
+        let groups = std::iter::once((&group, &eth)).chain(std::iter::once_with(|| {
+            fs::write(&path, r#"{"eth":"0","tempo":"2"}"#).unwrap();
+            (&group, &tempo)
+        }));
+        assert!(check_gas_snapshots(dir.path(), groups).is_err());
+    }
 }

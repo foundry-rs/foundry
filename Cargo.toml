@@ -357,22 +357,21 @@ svm = { package = "svm-rs", version = "0.5.30", default-features = false, featur
 ] }
 
 ## evm2
-# alloy-rs/evm2 main; see the patch sections below.
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f", default-features = false, features = [
+evm2 = { version = "1.0.0", default-features = false, features = [
     "account-ext",
     "std",
 ] }
-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f", features = [
+evm2-inspectors = { version = "1.0.0", features = [
     "serde",
 ] }
-evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
+evm2-macros = "1.0.0"
 # Tempo, using upstream reth and evm2.
-tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false, features = [
+tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8", default-features = false }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8", default-features = false, features = [
     "serde",
     "std",
 ] }
-tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
+tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8", default-features = false }
 # Must match tempoxyz/tempo's reth-evm rev.
 reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "f53574ac72c369c7d3f0a74c5e763722c6c6501c", features = [
     "account-ext",
@@ -384,28 +383,28 @@ base-evm2 = { git = "https://github.com/foundry-rs/evm2-networks", rev = "b90cf8
 monad-evm2 = { git = "https://github.com/category-labs/monad-alloy-evm2", rev = "95db06bd60922cfc01f712ec66be9327df3d7f33", default-features = false }
 
 ## alloy
-alloy-consensus = { version = "2.6.1", default-features = false }
-alloy-contract = { version = "2.6.1", default-features = false }
-alloy-eips = { version = "2.6.1", default-features = false }
-alloy-eip5792 = { version = "2.6.1", default-features = false }
-alloy-ens = { version = "2.6.1", default-features = false }
-alloy-genesis = { version = "2.6.1", default-features = false }
-alloy-json-rpc = { version = "2.6.1", default-features = false }
-alloy-network = { version = "2.6.1", default-features = false }
-alloy-provider = { version = "2.6.1", default-features = false, features = ["reqwest", "ws", "ipc", "pubsub", "trace-api", "txpool-api", "debug-api"] }
-alloy-pubsub = { version = "2.6.1", default-features = false }
-alloy-rpc-client = { version = "2.6.1", default-features = false }
-alloy-rpc-types = { version = "2.6.1", default-features = true }
-alloy-rpc-types-beacon = { version = "2.6.1", default-features = true }
-alloy-rpc-types-engine = { version = "2.6.1", default-features = false }
-alloy-rpc-types-eth = { version = "2.6.1", default-features = false }
-alloy-rpc-types-mev = { version = "2.6.1", default-features = false }
-alloy-serde = { version = "2.6.1", default-features = false }
-alloy-signer = { version = "2.6.1", default-features = false }
-alloy-signer-local = { version = "2.6.1", default-features = false }
-alloy-transport = { version = "2.6.1", default-features = false }
-alloy-transport-ipc = { version = "2.6.1", default-features = false }
-alloy-transport-ws = { version = "2.6.1", default-features = false }
+alloy-consensus = { version = "2.7.0", default-features = false }
+alloy-contract = { version = "2.7.0", default-features = false }
+alloy-eips = { version = "2.7.0", default-features = false }
+alloy-eip5792 = { version = "2.7.0", default-features = false }
+alloy-ens = { version = "2.7.0", default-features = false }
+alloy-genesis = { version = "2.7.0", default-features = false }
+alloy-json-rpc = { version = "2.7.0", default-features = false }
+alloy-network = { version = "2.7.0", default-features = false }
+alloy-provider = { version = "2.7.0", default-features = false, features = ["reqwest", "ws", "ipc", "pubsub", "trace-api", "txpool-api", "debug-api"] }
+alloy-pubsub = { version = "2.7.0", default-features = false }
+alloy-rpc-client = { version = "2.7.0", default-features = false }
+alloy-rpc-types = { version = "2.7.0", default-features = true }
+alloy-rpc-types-beacon = { version = "2.7.0", default-features = true }
+alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
+alloy-rpc-types-mev = { version = "2.7.0", default-features = false }
+alloy-serde = { version = "2.7.0", default-features = false }
+alloy-signer = { version = "2.7.0", default-features = false }
+alloy-signer-local = { version = "2.7.0", default-features = false }
+alloy-transport = { version = "2.7.0", default-features = false }
+alloy-transport-ipc = { version = "2.7.0", default-features = false }
+alloy-transport-ws = { version = "2.7.0", default-features = false }
 alloy-hardforks = { version = "0.4.8", default-features = false }
 alloy-op-hardforks = { version = "0.5.0", default-features = false }
 
@@ -508,11 +507,11 @@ serde_json = { version = "1.0", features = ["arbitrary_precision", "unbounded_de
 shlex = "2"
 similar-asserts = "2.0"
 smolgen = { version = "0.1.1", features = ["build", "gitcl"] }
-soldb-core = "0.4.6"
-soldb-debugger = "0.4.6"
-soldb-ethdebug = "0.4.6"
-soldb-repl = "0.4.6"
-soldb-tui = "0.4.6"
+soldb-core = "0.4.8"
+soldb-debugger = "0.4.8"
+soldb-ethdebug = "0.4.8"
+soldb-repl = "0.4.8"
+soldb-tui = "0.4.8"
 soldeer-commands = "=0.12.1"
 soldeer-core = { version = "=0.12.1", features = ["serde"] }
 stacker = "0.1"
@@ -548,12 +547,12 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852
     "reqwest-rustls-tls",
     "ws",
 ] }
-tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false, features = [
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8", default-features = false, features = [
     "serde",
 ] }
-tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8" }
-tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "e25605a694b76c40c8457c096c6aaf2703a87da8", default-features = false }
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8", default-features = false }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8" }
+tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "bca09c12ee8e12bbde175596eab51019736cf5c8", default-features = false }
 
 # Tempo consensus certificate primitives.
 commonware-codec = { version = "=2026.11.0", default-features = false }
@@ -594,10 +593,10 @@ solar-lsp = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 
 ## foundry-core
-foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
-foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
-foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
-foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "b281629b364f20661f5de104b9dd4a849bd6a6b8" }
+foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
+foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
+foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
+foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
 
 ## alloy-core
 alloy-dyn-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
@@ -659,11 +658,9 @@ reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev 
 [workspace.metadata.cargo-shear]
 ignored = ["idna_adapter", "cast", "chisel", "forge", "alloy-contract"]
 
-# The single evm2 revision for the whole graph: alloy-rs/evm2 main at `35aa328`. Tempo, reth,
-# reth-core and evm2-networks all pin `alloy-rs/evm2`, at different revisions. Cargo rejects a
-# patch from the same source, so this goes through `DaniPopes/evm2`, the pre-transfer URL of
-# alloy-rs/evm2, which GitHub redirects to it.
+# The tempo, reth, reth-core and evm2-networks git revisions this pins still depend on evm2 from git; use the
+# 1.0.0 release from crates.io so the graph has one evm2.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
-evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "35aa32800b147b00e616d4e1869a3835aa86701f" }
+evm2 = "1.0.0"
+evm2-inspectors = "1.0.0"
+evm2-macros = "1.0.0"

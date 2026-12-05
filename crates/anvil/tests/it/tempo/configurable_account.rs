@@ -4,7 +4,6 @@
 //! quorum with placeholder `0x05` approvals, as a Tempo node does for `eth_estimateGas`.
 
 use super::*;
-use alloy_provider::PendingTransactionBuilder;
 
 /// A configuration over `owners`, given as keys and their weights.
 fn weighted_config(
@@ -169,7 +168,7 @@ async fn test_tempo_t14_configurable_account_estimate_matches_owner_signed_gas()
             // The estimate is tight: the owner-signed transaction fails with one gas less and
             // uses all of it.
             let error = send_owner_signed(&provider, &account, nonce, gas - 1).await.unwrap_err();
-            assert!(error.contains("CallGasCostMoreThanGasLimit"), "unexpected error: {error}");
+            assert!(error.contains("intrinsic gas too low"), "unexpected error: {error}");
             assert_eq!(send_owner_signed(&provider, &account, nonce, gas).await.unwrap(), gas);
             used.push(gas);
         }

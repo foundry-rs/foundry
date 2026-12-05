@@ -9676,3 +9676,54 @@ fn verbosity_cheatcode_reflects_cli_flags(prj: _, cmd: _) {
     cmd.args(["test", "--match-test", "testDefault"]).assert_success();
     cmd.forge_fuse().args(["test", "-vvv", "--match-test", "testVerbose"]).assert_success();
 }
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_project_config(prj: _, cmd: _) {
+    prj.update_config(|config| config.verbosity = 2);
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testConfigured() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.arg("test").assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_environment_variable(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testConfigured() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.env("FOUNDRY_VERBOSITY", "2");
+    cmd.arg("test").assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_ignores_gas_report_bump(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testGasReportDefault() public view { require(vm.verbosity() == 0); }
+            function testGasReportVerbose() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.args(["test", "--gas-report", "--mt", "testGasReportDefault"]).assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--gas-report", "-vv", "--mt", "testGasReportVerbose"])
+        .assert_success();
+}

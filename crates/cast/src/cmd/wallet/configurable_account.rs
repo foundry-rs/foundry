@@ -347,7 +347,7 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
         "configuration updates must be signed by the account's owners"
     );
     let signer = signer.map(Arc::new);
-    tx.tempo.configurable_account.get_or_insert(account);
+    tx.tempo.configurable.account.get_or_insert(account);
     let (_, current, keys) = tx
         .tempo
         .configurable_account_owners(
@@ -534,7 +534,8 @@ pub struct AssembleArgs {
     #[arg(long, value_name = "ACCOUNT")]
     from: Address,
 
-    /// The current configuration (JSON or file). Supply it for an unregistered multisig.
+    /// The current configuration (JSON or file). Supply it for an unregistered configurable
+    /// account.
     #[arg(long = "tempo.config", value_name = "CONFIG", value_parser = parse_config)]
     config: Option<ConfigurableAccountConfig>,
 
@@ -592,7 +593,7 @@ pub(crate) async fn digest_context(
     account: Address,
     tx: &TransactionOpts,
 ) -> Result<(u64, Option<ConfigurableAccountSimulationSpec>)> {
-    let config = tx.tempo.configurable_account_config.as_deref().map(parse_config).transpose()?;
+    let config = tx.tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     let (_, provider) = tempo_provider(eth)?;
     match current_config_with_witness(&provider, account, &[], config).await? {
         Some(config) => Ok((config.version, Some(simulation_spec(account, &config, &[])))),

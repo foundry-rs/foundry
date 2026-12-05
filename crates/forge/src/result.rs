@@ -10,7 +10,9 @@ use alloy_primitives::{
 };
 use eyre::Report;
 use foundry_common::{ContractsByArtifact, get_contract_name, shell};
-use foundry_config::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+use foundry_config::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 use foundry_evm::{
     core::{Breakpoints, evm::FoundryEvmNetwork},
     coverage::HitMaps,
@@ -620,6 +622,7 @@ impl SymbolicResult {
                 name: config.solver.clone(),
                 command: config.solver_command.clone(),
                 portfolio: config.solver_portfolio.clone(),
+                integer_encoding: config.integer_encoding,
                 stats,
             },
             assumptions: SymbolicAssumption::default_assumptions(),
@@ -860,8 +863,15 @@ pub struct SymbolicSolverMetadata {
     pub command: Option<String>,
     /// Configured solver portfolio entries, when any.
     pub portfolio: Vec<String>,
+    /// Configured integer-encoding race, recorded when it is not the default `auto`.
+    #[serde(default, skip_serializing_if = "is_integer_encoding_auto")]
+    pub integer_encoding: SymbolicIntegerEncoding,
     /// Run counters.
     pub stats: SymbolicStats,
+}
+
+fn is_integer_encoding_auto(encoding: &SymbolicIntegerEncoding) -> bool {
+    *encoding == SymbolicIntegerEncoding::Auto
 }
 
 /// Explicit symbolic assumption attached to a result.
@@ -1172,6 +1182,9 @@ pub struct SymbolicCounterexampleCall {
     pub calldata: Bytes,
     /// Ether value sent with the call, when any.
     pub value: Option<U256>,
+    /// `tx.gasprice` the call reads, when fuzzed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u64>,
     /// Human-readable contract identifier, when known.
     pub contract_name: Option<String>,
     /// ABI function name, when known.
@@ -1202,6 +1215,7 @@ impl SymbolicCounterexampleCall {
             target: counterexample.addr.unwrap_or(default_target),
             calldata: counterexample.calldata.clone(),
             value: counterexample.value,
+            gas_price: counterexample.gas_price,
             contract_name: counterexample.contract_name.clone(),
             function_name: counterexample.func_name.clone(),
             signature: counterexample.signature.clone(),
@@ -1220,6 +1234,7 @@ impl SymbolicCounterexampleCall {
             addr: Some(self.target),
             calldata: self.calldata.clone(),
             value: self.value,
+            gas_price: self.gas_price,
             contract_name: self.contract_name.clone(),
             func_name: self.function_name.clone(),
             signature: self.signature.clone(),
@@ -1242,6 +1257,7 @@ impl SymbolicCounterexampleCall {
                 target: self.target,
                 calldata: self.calldata.clone(),
                 value: self.value,
+                gas_price: self.gas_price,
             },
         }
     }

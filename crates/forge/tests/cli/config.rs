@@ -11,7 +11,7 @@ use foundry_compilers::{
 use foundry_config::{
     CompilationRestrictions, Config, Eip1559FeeEstimatePreset, FsPermissions, FuzzConfig,
     FuzzCorpusConfig, InvariantConfig, SettingsOverrides, SolcReq, SymbolicConfig,
-    SymbolicExplorationOrder, SymbolicStorageLayout, TracingConfig,
+    SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout, TracingConfig,
     cache::{CachedChains, CachedEndpoints, StorageCachingConfig},
     filter::GlobMatcher,
     fs_permissions::{FsAccessPermission, PathPermission},
@@ -283,6 +283,7 @@ check_invariant_frontiers = false
 live = false
 frontier_limit = 256
 solver = "z3"
+integer_encoding = "auto"
 timeout = 30
 max_depth = 10000
 max_paths = 1024
@@ -414,6 +415,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
             solver: "custom-z3".to_string(),
             solver_command: None,
             solver_portfolio: Vec::new(),
+            integer_encoding: SymbolicIntegerEncoding::Off,
             timeout: Some(7),
             loop_bound: Some(64),
             depth: Some(222),
@@ -2484,7 +2486,8 @@ fn test_default_config(prj: _, cmd: _) {
     "max_time_delay": null,
     "max_block_delay": null,
     "check_interval": 1,
-    "call_gas_limit": null
+    "call_gas_limit": null,
+    "max_gas_price": null
   },
   "symbolic": {
     "enabled": false,
@@ -2496,6 +2499,7 @@ fn test_default_config(prj: _, cmd: _) {
     "live": false,
     "frontier_limit": 256,
     "solver": "z3",
+    "integer_encoding": "auto",
     "timeout": 30,
     "max_depth": 10000,
     "max_paths": 1024,
@@ -3282,34 +3286,81 @@ test = "test/integration"
 
 #[forgetest]
 fn test_gas_snapshot_across_networks(prj: _, cmd: _) {
+    prj.update_config(|config| config.snapshots = "missing/../snapshots".into());
     prj.insert_utils();
     prj.add_test(
         "Networks.t.sol",
         r#"
 import {Test} from "./utils/Test.sol";
 contract Networks is Test {
-    function testDefault() public { vm.snapshotValue("Core", "default", 1); }
+    function testDefault() public {
+        vm.snapshotValue("Core", "default", 1);
+        vm.snapshotValue("Core", "tempo", 1);
+        vm.snapshotValue("Other", "default", 3);
+    }
     /// forge-config: default.networks.network = "tempo"
-    function testTempo() public { vm.snapshotValue("Core", "tempo", 2); }
+    function testTempo() public {
+        vm.snapshotValue("Core", "tempo", 2);
+        vm.snapshotValue("Core", "withdraw", 4);
+    }
 }
 "#,
     );
-    let baseline = r#"{"default":"1","tempo":"1","removed":"1"}"#;
+    let baseline = r#"{"default":"1","tempo":"2","removed":"1"}"#;
     let path = prj.create_file("snapshots/Core.json", baseline);
-    cmd.args(["test", "--gas-snapshot-check=true"]).assert_failure().stderr_eq(str![[r#"
+    prj.create_file("snapshots/Other.json", r#"{"default":"0"}"#);
+    for emit in ["--gas-snapshot-emit=true", "--gas-snapshot-emit=false"] {
+        cmd.forge_fuse()
+            .args(["test", "--gas-snapshot-check=true", emit])
+            .assert_failure()
+            .stderr_eq(str![[r#"
 
-[Core] Failed to match snapshots:
-- [tempo] 1 → 2
+[Other] Failed to match snapshots:
+- [default] 0 → 3
 
-Error: Snapshots differ from previous run
+Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2
 
 "#]]);
-    assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
-    cmd.forge_fuse().arg("test").assert_success();
+        assert_eq!(fs::read_to_string(&path).unwrap(), baseline);
+    }
+    let warning = "Warning: conflicting gas snapshot [Core][tempo] across networks: 1 and 2. Skipping this key.\n";
+    let read_core = || foundry_common::fs::read_json_file::<Value>(&path).unwrap();
+    fs::write(&path, r#"{"default":"0","tempo":"9","removed":"1"}"#).unwrap();
+    let filtered =
+        cmd.forge_fuse().args(["test", "--match-test", "test(Default|Tempo)"]).assert_success();
+    assert_eq!(read_core(), json!({"default":"1","tempo":"9","withdraw":"4","removed":"1"}));
+    filtered.stderr_eq(warning);
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
+    assert_eq!(read_core(), json!({"default":"1","tempo":"9","withdraw":"4"}));
     assert_eq!(
-        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"default":"1","tempo":"2"})
+        foundry_common::fs::read_json_file::<Value>(&prj.root().join("snapshots/Other.json"))
+            .unwrap(),
+        json!({"default":"3"})
     );
+    fs::write(&path, baseline).unwrap();
+    cmd.forge_fuse()
+        .args(["test", "--match-test", "testTempo", "--gas-snapshot-check=true"])
+        .assert_success();
+    assert_eq!(read_core(), json!({"default":"1","tempo":"2","withdraw":"4","removed":"1"}));
+
+    fs::write(&path, "{").unwrap();
+    cmd.forge_fuse().args(["test", "--match-test", "test(Default|Tempo)"]).assert_failure();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
+    assert_eq!(read_core(), json!({"default":"1","withdraw":"4"}));
+
+    fs::remove_file(&path).unwrap();
+    cmd.forge_fuse().arg("test").assert_success().stderr_eq(warning);
+    assert_eq!(read_core(), json!({"default":"1","withdraw":"4"}));
+    fs::remove_file(&path).unwrap();
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true", "--gas-snapshot-emit=false"])
+        .assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--gas-snapshot-check=true"])
+        .assert_failure()
+        .stderr_eq("Error: conflicting gas snapshot [Core][tempo] across networks: 1 and 2\n");
+    assert!(!path.exists());
 }
 
 #[forgetest]
@@ -3321,7 +3372,10 @@ fn test_gas_snapshot_fail_fast(prj: _, cmd: _) {
 import {Test} from "./utils/Test.sol";
 contract EarlyExit is Test {
     function testA() public { vm.snapshotValue("Core", "first", 2); }
-    function testB() public { require(!vm.envOr("STOP_EARLY", false)); }
+    function testB() public {
+        require(!vm.envOr("STOP_EARLY", false));
+        vm.snapshotValue("Core", "middle", 4);
+    }
     function testC() public { vm.snapshotValue("Core", "last", 3); }
 }
 "#,
@@ -3337,12 +3391,21 @@ contract EarlyExit is Test {
             json!({"first":"2","last":"1","removed":"1"})
         );
     }
+    // A failing test may not reach its measurement, so a full run must keep baselines too.
+    prj.create_file("snapshots/Core.json", r#"{"middle":"1","removed":"1"}"#);
+    let cmd = cmd.forge_fuse().args(["test", "-j1"]);
+    cmd.env("STOP_EARLY", "true");
+    cmd.assert_failure();
+    assert_eq!(
+        foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
+        json!({"first":"2","middle":"1","last":"3","removed":"1"})
+    );
     let cmd = cmd.forge_fuse().args(["test", "-j1", "--fail-fast"]);
     cmd.env("STOP_EARLY", "false");
     cmd.assert_success();
     assert_eq!(
         foundry_common::fs::read_json_file::<Value>(&path).unwrap(),
-        json!({"first":"2","last":"3"})
+        json!({"first":"2","middle":"4","last":"3"})
     );
 }
 

@@ -289,6 +289,7 @@ where
                     hardfork,
                     false,
                     false,
+                    None,
                 )
                 .await?;
             }
@@ -703,7 +704,7 @@ where
     let keys = signers
         .iter()
         .cloned()
-        .chain(tempo.owner_signers().await?.into_iter().map(Arc::new))
+        .chain(tempo.configurable.owner_signers().await?.into_iter().map(Arc::new))
         .map(ConfigurableAccountOwnerKey::Wallet)
         .collect::<Vec<_>>();
     for deployment in sequence.sequences_mut() {

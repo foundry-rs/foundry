@@ -81,10 +81,10 @@ pub struct ExecutorView<'a> {
     pub(crate) blob_hashes: Vec<B256>,
     pub(crate) arbitrary_storage_targets: Vec<(Address, bool)>,
     pub(crate) arbitrary_storage_copies: Vec<(Address, Address)>,
-    /// Slots of arbitrary storage that hold a value Forge drew in `setUp`, which it keeps.
-    pub(crate) arbitrary_storage_cached_slots: Vec<(Address, U256)>,
-    /// Slots of arbitrary or copied storage that `vm.store` wrote in `setUp`.
+    /// Slots of arbitrary storage and copies that `setUp` wrote with `vm.store`.
     pub(crate) arbitrary_storage_explicit_slots: Vec<(Address, U256)>,
+    /// Slots of arbitrary storage that hold a value `setUp` drew.
+    pub(crate) arbitrary_storage_cached_slots: Vec<(Address, U256)>,
     pub(crate) storage_load_hooks: Vec<(Address, SymbolicStorageHook)>,
     pub(crate) storage_store_hooks: Vec<(Address, SymbolicStorageHook)>,
     pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), SymbolicStorageHook)>,
@@ -189,13 +189,13 @@ impl<'a> ExecutorView<'a> {
                 .into_iter()
                 .flat_map(|cheats| cheats.arbitrary_storage_copied_target_sources())
                 .collect(),
-            arbitrary_storage_cached_slots: cheats
-                .into_iter()
-                .flat_map(|cheats| cheats.arbitrary_storage_cached_slots())
-                .collect(),
             arbitrary_storage_explicit_slots: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.arbitrary_storage_explicit_slots())
+                .collect(),
+            arbitrary_storage_cached_slots: cheats
+                .into_iter()
+                .flat_map(|cheats| cheats.arbitrary_storage_cached_slots())
                 .collect(),
             storage_load_hooks: cheats
                 .into_iter()

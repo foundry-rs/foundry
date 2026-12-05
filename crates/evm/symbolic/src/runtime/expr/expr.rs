@@ -1220,9 +1220,16 @@ impl SymExpr {
                 Self::zero(cx)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                if right.as_const() == Some(mask) {
-                    // `(a & mask) & mask => a & mask`.
-                    Self::and_const(cx, left.clone(), mask)
+                let inner = right.as_const();
+                if inner.is_some_and(|inner| (inner & mask).is_zero()) {
+                    // `(a & c1) & c2 => 0` for disjoint masks, as when reading one half of a
+                    // packed slot after writing the other.
+                    Self::zero(cx)
+                } else if inner.is_some_and(|inner| inner & mask == inner) {
+                    // `(a & c1) & c2 => a & c1` when `c2` keeps every bit of `c1`. Any other `c2`
+                    // keeps the nested form: folding it to `a & (c1 & c2)` would hide the
+                    // `a & c1` operand that `low_masked_source_any` matches in `v >= v & low_mask`.
+                    expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
                     Self::and_const(cx, left.clone(), mask)
