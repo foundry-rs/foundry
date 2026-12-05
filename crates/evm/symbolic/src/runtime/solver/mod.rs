@@ -2,7 +2,7 @@
 
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     process::{Child, ChildStdin},
     sync::{
         OnceLock,
@@ -783,7 +783,7 @@ impl SmtLibSubprocessSolver {
             && command.args == ["-in", "-smt2"]
         {
             let output = self.query_z3(command, texts[0]).into_result();
-            SolverCommandRun { output, summaries: Vec::new() }
+            SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
         } else {
             run_solver_commands(
                 cx,
@@ -794,19 +794,10 @@ impl SmtLibSubprocessSolver {
                 raced,
             )
         };
-        // Count the queries that reached a solver: an integer query that wins before the staged
-        // bit-vector launch is the only one sent.
-        let sent = if result.summaries.is_empty() {
-            texts.first().map(|text| text.len()).into_iter().collect::<Vec<_>>()
-        } else {
-            result
-                .summaries
-                .iter()
-                .filter(|summary| summary.started_after.is_some())
-                .filter_map(|summary| summary.index.map(|index| texts[index].len()))
-                .collect()
-        };
-        for bytes in sent {
+        // Count only the queries that solvers received: an integer query that wins before the
+        // staged bit-vector launch is the only one sent, and a solver that fails to start gets
+        // none.
+        for &bytes in &result.delivered {
             let bytes = bytes.try_into().unwrap_or(u64::MAX);
             self.smt_input_bytes = self.smt_input_bytes.saturating_add(bytes);
             self.smt_max_query_bytes = self.smt_max_query_bytes.max(bytes);
@@ -877,7 +868,7 @@ impl SmtLibSubprocessSolver {
             }
             SolverProcessOutcome::Error(_) => {
                 drop(session);
-                run_solver_process(command, smt, self.timeout, &AtomicBool::new(false))
+                run_solver_process(command, smt, self.timeout, &AtomicBool::new(false)).0
             }
             other => other,
         }
@@ -1281,6 +1272,8 @@ struct SolverProcessResult {
     started_after: Duration,
     elapsed: Duration,
     outcome: SolverProcessOutcome,
+    /// Whether the solver received the whole query.
+    delivered: bool,
 }
 
 #[derive(Debug)]
@@ -1294,6 +1287,8 @@ struct ScheduledSolver {
 struct SolverCommandRun {
     output: Result<String, SymbolicError>,
     summaries: Vec<SolverRunSummary>,
+    /// Byte lengths of the queries that solvers received.
+    delivered: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -1366,12 +1361,18 @@ fn run_solver_commands(
         return SolverCommandRun {
             output: Err(SymbolicError::Solver("symbolic solver portfolio is empty".to_string())),
             summaries: Vec::new(),
+            delivered: Vec::new(),
         };
     }
     if commands.len() == 1 {
-        let output = run_solver_process(&commands[0], texts[0], timeout, &AtomicBool::new(false))
-            .into_result();
-        return SolverCommandRun { output, summaries: Vec::new() };
+        let (outcome, delivered) =
+            run_solver_process(&commands[0], texts[0], timeout, &AtomicBool::new(false));
+        let delivered = if delivered { vec![texts[0].len()] } else { Vec::new() };
+        return SolverCommandRun {
+            output: outcome.into_result(),
+            summaries: Vec::new(),
+            delivered,
+        };
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1387,6 +1388,7 @@ fn run_solver_commands(
         let mut errors = Vec::new();
         let mut decisive = None;
         let mut summaries = Vec::new();
+        let mut delivered = Vec::new();
 
         while running > 0 || !pending.is_empty() {
             if decisive.is_none() {
@@ -1405,7 +1407,8 @@ fn run_solver_commands(
                     launched = true;
                     scope.spawn(move || {
                         let start = Instant::now();
-                        let outcome = run_solver_process(&solver.command, smt, timeout, &cancel);
+                        let (outcome, delivered) =
+                            run_solver_process(&solver.command, smt, timeout, &cancel);
                         let _ = tx.send(SolverProcessResult {
                             index: solver.index,
                             display: solver.command.display,
@@ -1413,6 +1416,7 @@ fn run_solver_commands(
                             started_after,
                             elapsed: start.elapsed(),
                             outcome,
+                            delivered,
                         });
                     });
                 }
@@ -1439,7 +1443,11 @@ fn run_solver_commands(
                 started_after,
                 elapsed,
                 outcome,
+                delivered: received,
             } = result;
+            if received {
+                delivered.push(texts[index].len());
+            }
             if decisive.is_some() {
                 summaries.push(summary_for_cancelled_solver_result(
                     index,
@@ -1562,7 +1570,7 @@ fn run_solver_commands(
             Err(SymbolicError::Solver(errors.join("; ")))
         };
 
-        SolverCommandRun { output, summaries }
+        SolverCommandRun { output, summaries, delivered }
     })
 }
 
@@ -1799,35 +1807,42 @@ fn spawn_solver_process(command: &SolverCommand) -> Result<SolverChild, String> 
         .map_err(|err| format!("failed to spawn `{}`: {err}", command.display))
 }
 
-/// Runs one solver process to completion, timeout, or cooperative cancellation.
+/// Runs one solver process to completion, timeout, or cooperative cancellation, and returns its
+/// outcome and whether it received the whole query.
 fn run_solver_process(
     command: &SolverCommand,
     smt: &str,
     timeout: Option<u32>,
     cancel: &AtomicBool,
-) -> SolverProcessOutcome {
-    let mut child = match spawn_solver_process(command) {
-        Ok(child) => child,
-        Err(err) => return SolverProcessOutcome::Error(err),
+) -> (SolverProcessOutcome, bool) {
+    // The solver writes to unlinked temporary files instead of pipes, so a model larger than a
+    // pipe buffer cannot block it, and a timeout leaves no reader behind for descendants that
+    // keep the output open.
+    let (Ok(mut stdout), Ok(mut stderr)) = (tempfile::tempfile(), tempfile::tempfile()) else {
+        return (SolverProcessOutcome::Error("failed to create solver output files".into()), false);
     };
-    // Drain the output while the solver runs: a model larger than the pipe buffer would otherwise
-    // block it until the timeout. Killing the solver closes the pipes and ends the readers.
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
+    let (Ok(stdout_handle), Ok(stderr_handle)) = (stdout.try_clone(), stderr.try_clone()) else {
+        return (SolverProcessOutcome::Error("failed to create solver output files".into()), false);
     };
-    let stdout = drain(child.child_mut().stdout.take().map(|pipe| Box::new(pipe) as _));
-    let stderr = drain(child.child_mut().stderr.take().map(|pipe| Box::new(pipe) as _));
+    let mut child = match Command::new(&command.program)
+        .args(&command.args)
+        .stdin(Stdio::piped())
+        .stdout(stdout_handle)
+        .stderr(stderr_handle)
+        .spawn()
+    {
+        Ok(child) => SolverChild::new(child),
+        Err(err) => {
+            let err = format!("failed to spawn `{}`: {err}", command.display);
+            return (SolverProcessOutcome::Error(err), false);
+        }
+    };
 
     if let Some(mut stdin) = child.child_mut().stdin.take()
         && let Err(err) = stdin.write_all(smt.as_bytes())
     {
-        return SolverProcessOutcome::Error(format!("failed to write solver query: {err}"));
+        let err = format!("failed to write solver query: {err}");
+        return (SolverProcessOutcome::Error(err), false);
     }
 
     let started_at = Instant::now();
@@ -1835,33 +1850,42 @@ fn run_solver_process(
         timeout.filter(|seconds| *seconds > 0).map(|seconds| Duration::from_secs(seconds.into()));
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
-            return SolverProcessOutcome::Cancelled;
+            return (SolverProcessOutcome::Cancelled, true);
         }
 
         let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
-            return SolverProcessOutcome::Unknown;
+            return (SolverProcessOutcome::Unknown, true);
         };
 
         match child.child_mut().wait_timeout(wait) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                return SolverProcessOutcome::Error(format!(
-                    "failed to wait for solver process: {err}"
-                ));
+                let err = format!("failed to wait for solver process: {err}");
+                return (SolverProcessOutcome::Error(err), true);
             }
         }
     };
-    let (Ok(stdout), Ok(stderr)) = (stdout.join(), stderr.join()) else {
-        return SolverProcessOutcome::Error("failed to read solver output".to_string());
+    let read = |file: &mut std::fs::File| {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut bytes))
+            .map(|_| String::from_utf8_lossy(&bytes).into_owned())
     };
-    // A query that asks for a model after `check-sat` makes z3 report an error and exit nonzero
-    // when the answer is `unsat` or `unknown`; the answer still stands.
+    let (Ok(stdout), Ok(stderr)) = (read(&mut stdout), read(&mut stderr)) else {
+        return (SolverProcessOutcome::Error("failed to read solver output".to_string()), true);
+    };
+    // After `unsat` or `unknown`, z3 answers the query's `(get-model)` with an error and exits
+    // nonzero; the answer still stands. Any other failure stays an error.
     let answer = stdout.lines().next().unwrap_or_default().trim();
-    if !status.success() && !matches!(answer, "unsat" | "unknown") {
-        return SolverProcessOutcome::Error(solver_exit_error(command, status, &stdout, &stderr));
+    let no_model = smt.contains("(get-model)")
+        && matches!(answer, "unsat" | "unknown")
+        && stdout.contains("model is not available");
+    if !status.success() && !no_model {
+        let err = solver_exit_error(command, status, &stdout, &stderr);
+        return (SolverProcessOutcome::Error(err), true);
     }
-    SolverProcessOutcome::Output(stdout)
+    (SolverProcessOutcome::Output(stdout), true)
 }
 
 fn solver_wait_duration(elapsed: Duration, timeout: Option<Duration>) -> Option<Duration> {

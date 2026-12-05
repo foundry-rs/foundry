@@ -6789,6 +6789,7 @@ dependencies = [
  "serde_json",
  "shlex",
  "stacker",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "wait-timeout",

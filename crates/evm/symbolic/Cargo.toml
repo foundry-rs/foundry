@@ -37,6 +37,7 @@ serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 stacker.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wait-timeout.workspace = true
