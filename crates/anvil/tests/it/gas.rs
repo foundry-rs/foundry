@@ -3,11 +3,14 @@
 use crate::utils::http_provider_with_signer;
 use alloy_chains::NamedChain;
 use alloy_consensus::Transaction;
-use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP;
+use alloy_eips::{
+    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP,
+};
 use alloy_genesis::Genesis;
 use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U64, U256, bytes, uint};
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{
     AccessList, AccessListItem, BlockId, BlockNumberOrTag, FeeHistory, TransactionRequest,
     trace::parity::TraceType,
@@ -40,6 +43,30 @@ async fn test_gas_limit_disabled_from_config() {
 
     // see https://github.com/foundry-rs/foundry/pull/8933
     assert_eq!(api.gas_limit(), U256::from(U64::MAX));
+}
+
+// Calls without a gas limit run out of gas instead of forever when the block gas limit is
+// disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gas_limit_disabled_caps_calls_without_gas() {
+    let (api, handle) = spawn(NodeConfig::test().disable_block_gas_limit(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // JUMPDEST PUSH1 0 JUMP: loops until it runs out of gas.
+    let looping = Address::random();
+    api.anvil_set_code(looping, bytes!("5b600056")).await.unwrap();
+    // Calldata keeps the send off the plain transfer gas fallback.
+    let tx =
+        TransactionRequest::default().with_from(from).with_to(looping).with_input(bytes!("00"));
+
+    assert!(provider.call(tx.clone().into()).await.is_err());
+    assert!(provider.estimate_gas(tx.clone().into()).await.is_err());
+
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(!receipt.status());
+    assert_eq!(receipt.gas_used, 1 << 30);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1157,4 +1184,151 @@ async fn test_fee_history_fractional_reward_percentiles() {
     let history =
         api.fee_history(U256::ONE, BlockNumberOrTag::Latest, vec![50.0, 50.1]).await.unwrap();
     assert_eq!(history.reward, Some(vec![vec![1_000_000_000, 2_000_000_000]]));
+}
+
+// A transaction sent without a gas limit is estimated on the block it will be mined in.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_on_pending_block() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    let latest = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let timestamp = latest.header.timestamp + 100;
+    // Reverts if `TIMESTAMP` is below `timestamp`.
+    let mut code = vec![0x63];
+    code.extend_from_slice(&(timestamp as u32).to_be_bytes());
+    code.extend_from_slice(&[0x42, 0x10, 0x60, 0x0b, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd]);
+    api.anvil_set_code(contract, code.into()).await.unwrap();
+    api.evm_set_next_block_timestamp(timestamp).unwrap();
+
+    let tx = TransactionRequest::default().with_from(from).with_to(contract);
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
+}
+
+// A replacement sent without a gas limit is not estimated on top of the transaction it replaces.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_replacement_estimates_gas_without_replaced_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let tx = TransactionRequest::default()
+        .with_from(from)
+        .with_to(contract)
+        .with_nonce(0)
+        .with_gas_price(INITIAL_BASE_FEE as u128 * 2);
+
+    api.send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(100_000))).await.unwrap();
+    let hash = api
+        .send_transaction(WithOtherFields::new(tx.with_gas_price(INITIAL_BASE_FEE as u128 * 4)))
+        .await
+        .unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status());
+}
+
+// A transaction from another sender that the pool orders after this one is not executed before
+// estimating it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_without_later_ordered_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (low, high) = (accounts.next().unwrap(), accounts.next().unwrap());
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let tx = |from, gas_price| {
+        TransactionRequest::default().with_from(from).with_to(contract).with_gas_price(gas_price)
+    };
+
+    let low = api.send_transaction(WithOtherFields::new(tx(low, INITIAL_BASE_FEE as u128 * 2)));
+    let low = low.await.unwrap();
+    let high = api.send_transaction(WithOtherFields::new(tx(high, INITIAL_BASE_FEE as u128 * 4)));
+    let high = high.await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [high, low] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction is estimated before the post-block transitions of the block it is mined in, such
+// as the EIP-7002 withdrawal request queue drain.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_before_request_queue_drain() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+            .with_no_mining(true),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // A 48-byte validator public key followed by an 8-byte amount.
+    let request = TransactionRequest::default()
+        .with_from(from)
+        .with_to(WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS)
+        .with_input(Bytes::from(vec![1; 56]))
+        .with_value(U256::ONE);
+
+    let first = api.send_transaction(WithOtherFields::new(request.clone())).await.unwrap();
+    let second = api.send_transaction(WithOtherFields::new(request)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [first, second] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction is estimated after the sender's pending transactions with lower nonces, such as
+// the deployment of the contract it calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // Deploys code that sets slot 0 to 1.
+    let deploy = TransactionRequest::default()
+        .with_from(from)
+        .with_nonce(0)
+        .with_deploy_code(bytes!("6006600c60003960066000f3600160005500"));
+    let call = TransactionRequest::default().with_from(from).with_to(from.create(0));
+
+    let deploy = api.send_transaction(WithOtherFields::new(deploy)).await.unwrap();
+    let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [deploy, call] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction sent without fees is filled with a zero tip when the minimum tip is disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_without_fees_on_zero_fee_chain() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_base_fee(Some(0)).disable_min_priority_fee(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (from, to) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
 }

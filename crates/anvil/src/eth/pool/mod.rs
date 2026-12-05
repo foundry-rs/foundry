@@ -48,6 +48,9 @@ use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc};
 #[cfg(feature = "base")]
 use alloy_consensus::Typed2718;
 
+#[cfg(any(feature = "base", feature = "optimism"))]
+use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
+
 pub mod transactions;
 
 /// Transaction pool that performs validation.
@@ -362,6 +365,21 @@ impl<T: Transaction> Pool<T> {
         self.notify_ready(&added);
         Ok(added)
     }
+
+    /// Updates the sender's transactions after its account nonce was set to `nonce`.
+    ///
+    /// Ready transactions above the account nonce that do not depend on a pooled transaction are
+    /// linked to their pooled predecessor or queued, and queued transactions at or below the new
+    /// nonce become ready.
+    pub fn set_sender_nonce(&self, sender: Address, nonce: u64)
+    where
+        T: Clone,
+    {
+        let promoted = self.inner.write().set_sender_nonce(sender, nonce);
+        for tx in &promoted {
+            self.notify_ready(tx);
+        }
+    }
 }
 
 #[cfg(feature = "base")]
@@ -559,6 +577,98 @@ impl<T: Transaction> PoolInner<T> {
         }
 
         Ok(AddedTransaction::Ready(ready))
+    }
+
+    /// See [`Pool::set_sender_nonce`].
+    fn set_sender_nonce(&mut self, sender: Address, nonce: u64) -> Vec<AddedTransaction<T>>
+    where
+        T: Clone,
+    {
+        // A pooled deposit provides the nonce 0 marker and advances the account nonce by one, so
+        // it stands in for the predecessor of the transaction right above the account nonce. A
+        // stale transaction at nonce 0 provides the same marker but does not.
+        let deposit = to_marker(0, sender);
+        let deposit_pooled = self.has_pooled_deposit(sender);
+        // A ready transaction above the account nonce is only valid while it depends on the
+        // pooled transaction of the previous nonce, and a link to a deposit only holds for the
+        // account nonce it was made for.
+        let reopened = self
+            .ready_transactions
+            .get_transactions(0)
+            .filter(|tx| {
+                let tx_nonce = tx.pending_transaction.nonce();
+                *tx.pending_transaction.sender() == sender
+                    && tx.provides == [to_marker(tx_nonce, sender)]
+                    && (tx_nonce > nonce
+                        && self.ready_transactions.get(&tx.hash()).is_some_and(|ready| {
+                            ready.requires_offset == ready.transaction.transaction.requires.len()
+                        })
+                        || deposit_pooled && tx.requires == std::slice::from_ref(&deposit))
+            })
+            .collect::<Vec<_>>();
+        let mut queued = Vec::new();
+        for tx in reopened {
+            // Link it to its pooled predecessor in place, keeping its arrival order.
+            let tx_nonce = tx.pending_transaction.nonce();
+            let previous = to_marker(tx_nonce.saturating_sub(1), sender);
+            let predecessor = if tx_nonce <= nonce {
+                None
+            } else if self.ready_transactions.provided_markers().contains_key(&previous) {
+                Some(previous)
+            } else if deposit_pooled && tx_nonce == nonce + 1 {
+                Some(deposit.clone())
+            } else {
+                queued.push(tx.hash());
+                continue;
+            };
+            self.ready_transactions.relink(&tx.hash(), predecessor);
+        }
+        for tx in self.ready_transactions.remove_with_markers(queued, None) {
+            let requires = vec![to_marker(tx.pending_transaction.nonce() - 1, sender)];
+            if let Err(err) = self.add_transaction(PoolTransaction { requires, ..(*tx).clone() }) {
+                warn!(target: "txpool", ?err, "failed to re-add transaction [{:?}]", tx.hash());
+            }
+        }
+
+        // Release the queued transactions the new nonce no longer waits for: the next one, and
+        // stale ones below it, which are pruned once they fail to execute.
+        let mut markers = self
+            .pending_transactions
+            .transactions()
+            .filter(|tx| {
+                let tx_nonce = tx.pending_transaction.nonce();
+                *tx.pending_transaction.sender() == sender
+                    && tx.provides == [to_marker(tx_nonce, sender)]
+                    && tx_nonce <= nonce
+            })
+            .flat_map(|tx| tx.requires.clone())
+            .collect::<Vec<_>>();
+        markers.extend(nonce.checked_sub(1).map(|prev_nonce| to_marker(prev_nonce, sender)));
+        let unlocked = self.pending_transactions.mark_and_unlock(&markers);
+        unlocked
+            .into_iter()
+            .filter_map(|tx| {
+                let hash = tx.transaction.hash();
+                self.add_ready_transaction(tx)
+                    .inspect_err(
+                        |err| warn!(target: "txpool", ?err, "failed to promote tx [{hash:?}]"),
+                    )
+                    .ok()
+            })
+            .collect()
+    }
+
+    /// Returns true if the pool holds a deposit from `sender`.
+    #[cfg_attr(not(any(feature = "base", feature = "optimism")), allow(unused_variables))]
+    fn has_pooled_deposit(&self, sender: Address) -> bool {
+        #[cfg(any(feature = "base", feature = "optimism"))]
+        if let Some(hash) = self.ready_transactions.provided_markers().get(&to_marker(0, sender)) {
+            return self
+                .ready_transactions
+                .get(hash)
+                .is_some_and(|tx| tx.transaction.transaction.tx_type() == DEPOSIT_TX_TYPE_ID);
+        }
+        false
     }
 
     /// Prunes the transactions that provide the given markers

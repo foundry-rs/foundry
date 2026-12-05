@@ -25,7 +25,7 @@ use tempo_primitives::transaction::{
 };
 
 /// Sign a key authorization as a Tempo configurable account's owners (T14, TIP-1111).
-#[derive(Clone, Debug, Args)]
+#[derive(Clone, Debug, Default, Args)]
 #[command(next_help_heading = "Configurable account (T14)")]
 pub struct ConfigurableAccountArgs {
     /// Sign as this configurable account's owners.
@@ -107,13 +107,18 @@ impl ConfigurableAccountArgs {
         if let Some(owner) = owner {
             approvals.push(PrimitiveSignature::Secp256k1(owner.sign_hash(&digest).await?));
         }
-        let signature =
-            combine_approvals(account, &config, inner, approvals).wrap_err_with(|| {
+        let signature = combine_approvals(account, &config, inner, approvals);
+        // Only a command with these options takes approvals made elsewhere.
+        let signature = if self.configurable_account.is_some() {
+            signature.wrap_err_with(|| {
                 format!(
                     "other owners sign the owner digest with `cast wallet sign --no-hash \
                      {digest}`; pass their signatures with --tempo.owner-signature"
                 )
-            })?;
+            })?
+        } else {
+            signature?
+        };
         Ok(authorization.into_signed(signature))
     }
 }

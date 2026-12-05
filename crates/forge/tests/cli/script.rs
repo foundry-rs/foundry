@@ -9028,6 +9028,168 @@ async fn tempo_script_assigns_expiring_nonce_discriminators(prj: _, cmd: _) {
     assert_eq!(transactions[0], transactions[1]);
 }
 
+// A 2D nonce lane has its own counter: each run's transactions take the lane's next nonces in
+// order, not the protocol nonces they were planned with, and wait on the lane's counter between
+// sends.
+#[forgetest_init]
+async fn tempo_script_uses_nonce_lane_nonces(prj: _, cmd: _) {
+    let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    // The second run plans protocol nonces 0 and 1 while the lane is at 2.
+    for lane_nonces in [["0x0", "0x1"], ["0x2", "0x3"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--broadcast",
+            "--tempo.nonce-key",
+            "42",
+        ]);
+        cmd.assert_success();
+
+        let json: Value =
+            foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+        let mut sent = Vec::new();
+        for transaction in json["transactions"].as_array().unwrap() {
+            let hash = transaction["hash"].as_str().unwrap().to_string();
+            let tx = provider
+                .raw_request::<_, Value>("eth_getTransactionByHash".into(), (hash,))
+                .await
+                .unwrap();
+            sent.push((tx["nonceKey"].clone(), tx["nonce"].clone()));
+        }
+        assert_eq!(sent, lane_nonces.map(|nonce| (Value::from("0x2a"), Value::from(nonce))));
+    }
+    let lane_and_protocol_nonces = async || {
+        (
+            foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+            provider.get_transaction_count(sender).await.unwrap(),
+        )
+    };
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+
+    // A presigned transaction at the lane's next nonce, after a transfer that is assigned the same
+    // nonce, is rejected before either is sent.
+    let mut transfer = keccak256("transfer(address,uint256)")[..4].to_vec();
+    transfer.extend(
+        DynSolValue::Tuple(vec![
+            DynSolValue::Address(address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")),
+            DynSolValue::Uint(U256::from(1), 256),
+        ])
+        .abi_encode_params(),
+    );
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x4",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                "maxPriorityFeePerGas": "0x3b9aca00",
+                "calls": [{
+                    "to": "0x20C0000000000000000000000000000000000000",
+                    "value": "0x0",
+                    "input": Bytes::from(transfer),
+                }],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "LaneReuse.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract LaneReuse is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.forge_fuse().arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: transaction 1 reuses nonce 4 of Tempo nonce key 42 from 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266, which an earlier transaction of this script already uses
+
+"#]]);
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+}
+
+// A lane transaction signed but not sent before `--resume` keeps its lane nonce, so the
+// transactions after it take the lane's following nonces rather than the one it holds.
+#[forgetest_init]
+async fn tempo_script_resume_continues_after_signed_lane_nonce(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "LaneTransfers.s.sol",
+        &TEMPO_IDENTICAL_TRANSFERS_SCRIPT.replace(
+            "vm.stopBroadcast();",
+            "token.transfer(recipient, 1);\n        vm.stopBroadcast();",
+        ),
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Only the first transaction is sent; the second is signed and saved, then rejected.
+    let failing = rpc::spawn_rpc_proxy_internal_error_after(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        1,
+    )
+    .await;
+    let args = [
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ];
+
+    cmd.arg("script").arg(&script).args(args).args(["--rpc-url", &failing]);
+    cmd.assert_failure();
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
+
+    cmd.forge_fuse().arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--resume",
+    ]);
+    cmd.assert_success();
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        3
+    );
+}
+
 // Before T12 the nonce must be 0, so identical expiring nonce transactions are one transaction.
 #[forgetest_init]
 async fn tempo_script_rejects_identical_expiring_nonce_transactions_before_t12(prj: _, cmd: _) {
@@ -9092,12 +9254,90 @@ contract ExpiringCreate is Script {
         .unwrap();
     let nonce = provider.get_transaction_count(sender).await.unwrap();
     assert_eq!(nonce, 1);
-    cmd.args(["--resume", "--tempo.expires", "30"]);
-    cmd.assert_failure().stderr_eq(str![[r#"
+    // A 2D nonce lane's nonce is not the protocol nonce that the CREATE address derives from.
+    for nonce_args in [["--tempo.expires", "30"], ["--tempo.nonce-key", "42"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--resume",
+        ]);
+        cmd.args(nonce_args);
+        cmd.assert_failure().stderr_eq(str![[r#"
 Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
 
 "#]]);
-    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
+        assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
+    }
+}
+
+// A lane CREATE that Forge planned and signed keeps its address check on a `--resume` that does
+// not repeat `--tempo.nonce-key`.
+#[forgetest_init]
+async fn tempo_signed_lane_create_resume_rejects_changed_account_nonce(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "LaneCreate.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract LaneCreateTarget {}
+
+contract LaneCreate is Script {
+    function run() external {
+        vm.startBroadcast();
+        new LaneCreateTarget();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // The CREATE is signed and saved, then rejected.
+    let failing = rpc::spawn_rpc_proxy_internal_error_after(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        0,
+    )
+    .await;
+    let args = [
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ];
+    cmd.arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &failing,
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure();
+
+    provider
+        .send_transaction(TransactionRequest::default().with_from(sender).with_to(sender).into())
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    cmd.forge_fuse().arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--resume",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
+
+"#]]);
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        0
+    );
     assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
     assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
 }
@@ -9153,6 +9393,69 @@ contract PresignedExpiringCreate is Script {{
     cmd.assert_success();
     assert_eq!(provider.get_code_at(sender.create(0)).await.unwrap(), bytes!("00"));
     assert!(provider.get_code_at(sender.create(7)).await.unwrap().is_empty());
+}
+
+// Without `--tempo.nonce-key`, the CREATE address of a presigned lane transaction is not checked
+// against the provider nonce, which does not count the transfer sent before it until it is mined.
+#[forgetest_init]
+async fn tempo_presigned_lane_create_after_pending_transfer(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_blocktime(Some(Duration::from_secs(2)))).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x0",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                // No tip, so the node orders it after the transfer.
+                "maxPriorityFeePerGas": "0x0",
+                "calls": [{"to": null, "value": "0x0", "input": "0x6001600c60003960016000f300"}],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "PresignedLaneCreate.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract PresignedLaneCreate is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_code_at(sender.create(1)).await.unwrap(), bytes!("00"));
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
 }
 
 #[forgetest_init]

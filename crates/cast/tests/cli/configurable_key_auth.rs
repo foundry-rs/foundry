@@ -846,3 +846,161 @@ Error: Failed to estimate gas: [..]KeyNotFound
     cmd.assert_success();
     assert!(is_revoked(&mut cmd, linked_owner, key.parse().unwrap()));
 }
+
+/// `cast wallet session create` roots a session in the configurable account linked to the
+/// keystore: its owner approves the session key's authorization in a `0x05` signature, which the
+/// key's first transaction carries for the account. Another root still needs the wallet's key.
+// HOME does not override the default keystore directory on Windows.
+#[cfg(not(windows))]
+#[casttest]
+async fn tempo_t14_wallet_session_create_for_linked_configurable_account(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let fee_token = PATH_USD_ADDRESS.to_string();
+    let home = prj.root();
+    let tempo_home = home.join("tempo");
+    let password = home.join("password");
+    std::fs::write(&password, "secret").unwrap();
+    let keystore = ["--account", "linked", "--password-file", password.to_str().unwrap()];
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["wallet", "new", "linked", "--unsafe-password", "secret", "--rpc-url", &rpc]);
+    let stdout = cmd.assert_success().get_output().stdout_lossy();
+    let (account, owner) = stdout.trim().split_once('\t').unwrap();
+    let (account, owner) = (account.parse::<Address>().unwrap(), owner.parse::<Address>().unwrap());
+    api.anvil_deal_tip20(account, PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+
+    let create = |cmd: &mut TestCommand, root: Address, json: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.env("TEMPO_HOME", &tempo_home);
+        cmd.args(json)
+            .args(["wallet", "session", "create", "--root", &root.to_string()])
+            .args(["--chain-id", &CHAIN_ID.to_string(), "--expires", "10m"])
+            .args(["--scope", &fee_token, "--spend-limit", "PathUSD=1000000"])
+            .args(keystore)
+            .args(["--rpc-url", &rpc]);
+        cmd.assert()
+    };
+    let other = Address::repeat_byte(0x73);
+    create(&mut cmd, other, &[])
+        .failure()
+        .stderr_eq(format!("Error: resolved signer {owner} does not match --root {other}\n"));
+    let created = create(&mut cmd, account, &["--json"]).success().get_output().stdout_lossy();
+    let created = parse_json::<serde_json::Value>(created.trim()).unwrap();
+    assert_eq!(created["root_account"], account.to_string());
+    let session_id = created["session_id"].as_str().unwrap();
+    let key = created["key_address"].as_str().unwrap().parse::<Address>().unwrap();
+    assert!(!is_provisioned(&mut cmd, &rpc, account, key));
+
+    // `--for` revokes the session when the command exits, which only the root's own key can yet.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.env("TEMPO_HOME", &tempo_home);
+    cmd.args(["wallet", "session", "--root", &account.to_string(), "--expires", "10m"])
+        .args(["--scope", &fee_token, "--for", "true", "--rpc-url", &rpc])
+        .args(keystore)
+        .assert_failure()
+        .stderr_eq(format!("Error: resolved signer {owner} does not match --root {account}\n"));
+
+    // The session key's first transaction authorizes it for the account.
+    cmd.cast_fuse().env("TEMPO_HOME", &tempo_home);
+    let receipt = cmd
+        .args(["send", &fee_token, "transfer(address,uint256)", &other.to_string(), "5"])
+        .args(["--tempo.session", session_id, "--tempo.fee-token", &fee_token])
+        .args(["--rpc-url", &rpc, "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let receipt = parse_json::<AnyTransactionReceipt>(&receipt).unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.from(), account);
+    assert!(is_provisioned(&mut cmd, &rpc, account, key));
+    let token = ITIP20::new(PATH_USD_ADDRESS, handle.http_provider());
+    assert_eq!(token.balanceOf(other).call().await.unwrap(), U256::from(5));
+
+    // The keystore revokes the key for the account, then the session is cleared locally.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["keychain", "revoke", &key.to_string()])
+        .args(keystore)
+        .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+        .assert_success();
+    cmd.cast_fuse().env("HOME", home);
+    cmd.env("TEMPO_HOME", &tempo_home);
+    cmd.args(["wallet", "session", "revoke", session_id])
+        .args(keystore)
+        .args(["--rpc-url", &rpc])
+        .assert_success()
+        .stderr_eq(format!(
+            "Revoked Tempo session {session_id} locally; key was already revoked on-chain\n"
+        ));
+
+    // Once the account needs another owner, the linked owner cannot root a session alone.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["wallet", "owners", "add", &account.to_string(), &other.to_string()])
+        .args(["--threshold", "2", "--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+        .args(keystore)
+        .assert_success();
+    create(&mut cmd, account, &[]).failure().stderr_eq(format!(
+        "Error: the owner key linked to the keystore could not authorize a session for the \
+         configurable account {account} on its own\n\nContext:\n- the approvals reach weight 1, \
+         but {account} requires 2\n"
+    ));
+}
+
+/// A keystore linked to a configurable account still roots sessions in its own key: the session
+/// sends from the key, and `--eoa` revokes the session from it.
+// HOME does not override the default keystore directory on Windows.
+#[cfg(not(windows))]
+#[casttest]
+async fn tempo_t14_wallet_session_for_linked_keystore_owner(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let fee_token = PATH_USD_ADDRESS.to_string();
+    let home = prj.root();
+    let tempo_home = home.join("tempo");
+    let password = home.join("password");
+    std::fs::write(&password, "secret").unwrap();
+    let keystore = ["--account", "linked", "--password-file", password.to_str().unwrap()];
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["wallet", "new", "linked", "--unsafe-password", "secret", "--rpc-url", &rpc]);
+    let stdout = cmd.assert_success().get_output().stdout_lossy();
+    let owner = stdout.trim().split_once('\t').unwrap().1.parse::<Address>().unwrap();
+    api.anvil_deal_tip20(owner, PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64)).await.unwrap();
+
+    cmd.cast_fuse().env("HOME", home);
+    cmd.env("TEMPO_HOME", &tempo_home);
+    let created = cmd
+        .args(["--json", "wallet", "session", "create", "--root", &owner.to_string()])
+        .args(["--chain-id", &CHAIN_ID.to_string(), "--expires", "10m"])
+        .args(["--scope", &fee_token, "--spend-limit", "PathUSD=1000000"])
+        .args(keystore)
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let created = parse_json::<serde_json::Value>(created.trim()).unwrap();
+    let session_id = created["session_id"].as_str().unwrap();
+    let key = created["key_address"].as_str().unwrap().parse::<Address>().unwrap();
+
+    cmd.cast_fuse().env("TEMPO_HOME", &tempo_home);
+    let receipt = cmd
+        .args(["send", &fee_token, "transfer(address,uint256)", &owner.to_string(), "5"])
+        .args(["--tempo.session", session_id, "--tempo.fee-token", &fee_token])
+        .args(["--rpc-url", &rpc, "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let receipt = parse_json::<AnyTransactionReceipt>(&receipt).unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.from(), owner);
+    assert!(is_provisioned(&mut cmd, &rpc, owner, key));
+
+    cmd.cast_fuse().env("HOME", home);
+    cmd.env("TEMPO_HOME", &tempo_home);
+    cmd.args(["wallet", "session", "revoke", session_id, "--eoa"])
+        .args(keystore)
+        .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+        .assert_success();
+    assert!(!is_provisioned(&mut cmd, &rpc, owner, key));
+}

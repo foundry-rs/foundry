@@ -1,8 +1,9 @@
 use crate::skip_unless_z3;
 use alloy_primitives::{U256, hex, keccak256};
 use foundry_common::sh_eprintln;
+use foundry_config::SymbolicIntegerEncoding;
 use foundry_test_utils::{
-    forgetest_init,
+    TestProject, forgetest_init,
     snapbox::IntoData,
     str,
     util::{OutputExt, SOLC_VERSION},
@@ -14293,28 +14294,9 @@ contract SymbolicFeeOnRemainder {
     }
 }
 
-// Uniswap v4 `FullMath`, OpenZeppelin `Math` and solady `FixedPointMathLib` (MIT) compute the
-// 512-bit `mulDiv` with a Newton inverse that SMT cannot decide. The normalizer replaces it with
-// its exact quotient, and a false rounding claim must still reach a replayed counterexample. A
-// five-step inverse is wrong for large odd denominators, and without the high-word guard the
-// quotient wraps; neither may be rewritten into a false proof. Rounding up is monotone, bounds the
-// product from above, and exceeds the floor by at most one. Claims that it is at most the floor
-// of a larger product, at least the floor plus one, strictly above the product, or above it in
-// low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
-// `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
-// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
-// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
-// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
-// The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
-// product fits; Solmate's says nothing of another product sharing one factor.
-// Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
-// power of two, built as right shifts, but not right shifts of a product that wraps or by
-// different amounts.
-// Constant denominators, odd, even or a factor, prove too, and without the guard their quotient
-// still wraps.
-#[forgetest_init]
-fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_full_precision_mul_div");
+/// Adds Uniswap v4 `FullMath` with its five-step and unguarded variants, OpenZeppelin `Math` and
+/// solady `FixedPointMathLib` (MIT), which compute the 512-bit `mulDiv` with a Newton inverse.
+fn add_full_precision_mul_div_sources(prj: &TestProject) {
     let full_math = r#"
 library FullMath {
     function mulDiv(uint256 a, uint256 b, uint256 denominator) internal pure returns (uint256 result) {
@@ -14535,6 +14517,31 @@ library FixedPointMathLib {
 }
 "#,
     );
+}
+
+// Uniswap v4 `FullMath`, OpenZeppelin `Math` and solady `FixedPointMathLib` (MIT) compute the
+// 512-bit `mulDiv` with a Newton inverse that SMT cannot decide. The normalizer replaces it with
+// its exact quotient, and a false rounding claim must still reach a replayed counterexample. A
+// five-step inverse is wrong for large odd denominators, and without the high-word guard the
+// quotient wraps; neither may be rewritten into a false proof. Rounding up is monotone, bounds the
+// product from above, and exceeds the floor by at most one. Claims that it is at most the floor
+// of a larger product, at least the floor plus one, strictly above the product, or above it in
+// low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
+// `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
+// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
+// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
+// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
+// The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
+// product fits; Solmate's says nothing of another product sharing one factor.
+// Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
+// power of two, built as right shifts, but not right shifts of a product that wraps or by
+// different amounts.
+// Constant denominators, odd, even, a power of two or a factor, prove too, and without the guard
+// their quotient still wraps.
+#[forgetest_init]
+fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_full_precision_mul_div");
+    add_full_precision_mul_div_sources(&prj);
     prj.add_test(
         "FullPrecisionMulDiv.t.sol",
         r#"
@@ -14832,6 +14839,100 @@ contract FullPrecisionMulDivTest {
         );
     }
 
+    function proveSoladyUncheckedPow2Floor(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveSoladyUncheckedPow2Monotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2 || high(x2, y) >= 2 ** 96) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveSoladyUncheckedPow2UnguardedMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveOtherShiftedFactorHighWord(uint256 x, uint256 y) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(96, y)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveOtherShiftedPowerHighWord(uint256 x) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(95, x)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveUnevenWideShiftIsTheQuotient(uint256 x, uint256 y) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 uneven;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            uneven := or(shl(161, hi), shr(96, lo))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(uneven == quotient);
+    }
+
+    function proveOtherProductWideShiftIsTheQuotient(uint256 x, uint256 y, uint256 z) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 other;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            other := or(shl(160, hi), shr(96, mul(x, z)))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(other == quotient);
+    }
+
+    function proveFactorWideShiftByOtherInverseIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 1e18);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(or(shr(18, lo), shl(238, hi)), 3)
+        }
+        assert(z == x);
+    }
+
+    function proveFactorWideShiftByOtherTrailingZerosIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 28);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(
+                or(shr(3, lo), shl(253, hi)),
+                0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab
+            )
+        }
+        assert(z == x);
+    }
+
+    function proveSoladyUncheckedPow2Ceiling(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertCeiling(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveOzConstantIdentityAntitone(uint256 x1, uint256 x2) external pure {
+        if (x1 > x2) return;
+        assert(Math.mulDiv(x1, 1e18, 1e18) >= Math.mulDiv(x2, 1e18, 1e18));
+    }
+
     function proveSoladyMulDivPow2DenominatorMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
         if (x1 > x2) return;
         assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 96) <= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
@@ -14935,6 +15036,8 @@ contract FullPrecisionMulDivTest {
             ("proveOzConstantIdentityFloor", "uint256"),
             ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
             ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedPow2Floor", "uint256,uint256"),
+            ("proveSoladyUncheckedPow2Monotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
@@ -14972,9 +15075,255 @@ contract FullPrecisionMulDivTest {
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedPow2UnguardedMonotone", "uint256,uint256,uint256"),
+            ("proveOtherShiftedFactorHighWord", "uint256,uint256"),
+            ("proveOtherShiftedPowerHighWord", "uint256"),
+            ("proveUnevenWideShiftIsTheQuotient", "uint256,uint256"),
+            ("proveOtherProductWideShiftIsTheQuotient", "uint256,uint256,uint256"),
+            ("proveFactorWideShiftByOtherInverseIsTheFactor", "uint256"),
+            ("proveFactorWideShiftByOtherTrailingZerosIsTheFactor", "uint256"),
+            ("proveSoladyUncheckedPow2Ceiling", "uint256,uint256"),
+            ("proveOzConstantIdentityAntitone", "uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorAntitone", "uint256,uint256,uint256"),
             ("proveWrappingProductShiftMonotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivUnevenPow2DenominatorMonotone", "uint256,uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{name}, optimized={optimized}"
+            );
+            assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{name}");
+        }
+    }
+}
+
+// A full-precision `mulDiv` whose high-word guard `mul_high(x, y) < d` holds does not wrap, so it
+// is zero exactly when the 512-bit product is below `d`. A share conversion that branches on a zero
+// quotient proves, as do a collateral release that values the shares and the claims that a wide
+// product has a nonzero quotient and that a zero quotient needs a small product. False zero claims,
+// and claims on a quotient that wraps without the guard, must still reach replayed
+// counterexamples.
+#[forgetest_init]
+fn symbolic_decides_full_precision_mul_div_zero_checks(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_decides_full_precision_mul_div_zero_checks");
+    add_full_precision_mul_div_sources(&prj);
+    prj.add_test(
+        "FullPrecisionMulDivZeroCheck.t.sol",
+        r#"
+import {FullMath, UnguardedMath} from "../src/FullMath.sol";
+import {Math} from "../src/Math.sol";
+import {FixedPointMathLib} from "../src/FixedPointMathLib.sol";
+
+interface Vm {
+    function assume(bool condition) external pure;
+    function prank(address sender) external;
+    function setArbitraryStorage(address target) external;
+}
+
+contract Vault {
+    uint256 public totalAssets;
+    uint256 public totalSupply;
+
+    function convertToAssets(uint256 shares) public view returns (uint256) {
+        return Math.mulDiv(shares, totalAssets + 1, totalSupply + 1);
+    }
+}
+
+contract PriceOracle {
+    uint256 public price;
+}
+
+contract CollateralPool {
+    error BelowMinimum(uint256 minimum, uint256 value);
+
+    Vault public immutable vault;
+    PriceOracle public immutable oracle;
+    uint256 public minValue;
+    mapping(address => uint256) public locked;
+
+    constructor(Vault vault_, PriceOracle oracle_) {
+        vault = vault_;
+        oracle = oracle_;
+    }
+
+    function valueOf(uint256 shares) public view returns (uint256) {
+        return vault.convertToAssets(shares) * oracle.price() / 1e18;
+    }
+
+    function release(uint256 shares) external {
+        uint256 remaining = locked[msg.sender] - shares;
+        uint256 value = valueOf(remaining);
+        if (remaining != 0 && value < minValue) revert BelowMinimum(minValue, value);
+        locked[msg.sender] = remaining;
+    }
+}
+
+contract CollateralPoolTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault vault;
+    PriceOracle oracle;
+    CollateralPool pool;
+
+    function setUp() public {
+        vault = new Vault();
+        oracle = new PriceOracle();
+        pool = new CollateralPool(vault, oracle);
+        vm.setArbitraryStorage(address(vault));
+        vm.setArbitraryStorage(address(oracle));
+        vm.setArbitraryStorage(address(pool));
+    }
+
+    function proveReleaseAboveMinimum(address owner, uint256 shares) external {
+        uint256 lockedShares = pool.locked(owner);
+        vm.assume(shares < lockedShares);
+        uint256 assets = vault.convertToAssets(lockedShares - shares);
+        uint256 price = oracle.price();
+        vm.assume(price != 0);
+        (bool fits, uint256 product) = tryMul(assets, price);
+        vm.assume(fits && product / 1e18 >= pool.minValue());
+
+        vm.prank(owner);
+        pool.release(shares);
+        assert(pool.locked(owner) == lockedShares - shares);
+    }
+
+    function tryMul(uint256 a, uint256 b) internal pure returns (bool, uint256) {
+        unchecked {
+            if (a == 0) return (true, 0);
+            uint256 c = a * b;
+            if (c / a != b) return (false, 0);
+            return (true, c);
+        }
+    }
+}
+
+contract FullPrecisionMulDivZeroCheckTest {
+    function proveV4ZeroBranch(uint256 shares, uint256 assets, uint256 supply) external pure {
+        uint256 quotient = FullMath.mulDiv(shares, assets + 1, supply + 1);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveOzZeroBranch(uint256 shares, uint256 assets, uint256 supply) external pure {
+        uint256 quotient = Math.mulDiv(shares, assets + 1, supply + 1);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveConstantDenominatorZeroBranch(uint256 x, uint256 y) external pure {
+        uint256 quotient = FullMath.mulDiv(x, y, 1e18);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveV4WideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveOzWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(Math.mulDiv(x, y, d) != 0);
+    }
+
+    function proveSoladyWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FixedPointMathLib.fullMulDiv(x, y, d) != 0);
+    }
+
+    function proveZeroQuotientMeansSmallProduct(uint256 x, uint256 y, uint256 d) external pure {
+        if (FullMath.mulDiv(x, y, d) == 0) {
+            (uint256 hi, uint256 lo) = mul512(x, y);
+            assert(hi == 0 && lo < d);
+        }
+    }
+
+    function proveQuotientNeverZero(uint256 x, uint256 y, uint256 d) external pure {
+        assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveZeroQuotientMeansZeroFactor(uint256 x, uint256 y, uint256 d) external pure {
+        if (FullMath.mulDiv(x, y, d) == 0) assert(x == 0 || y == 0);
+    }
+
+    function proveWideProductIsAtLeastTwo(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FullMath.mulDiv(x, y, d) >= 2);
+    }
+
+    function proveSmallProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        if (hi == 0 && lo < d) assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveUnguardedWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(UnguardedMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveUnguardedZeroQuotientMeansSmallProduct(uint256 x, uint256 y, uint256 d)
+        external
+        pure
+    {
+        if (UnguardedMath.mulDiv(x, y, d) == 0) {
+            (uint256 hi, uint256 lo) = mul512(x, y);
+            assert(hi == 0 && lo < d);
+        }
+    }
+
+    function high(uint256 a, uint256 b) internal pure returns (uint256 hi) {
+        (hi,) = mul512(a, b);
+    }
+
+    function mul512(uint256 a, uint256 b) internal pure returns (uint256 hi, uint256 lo) {
+        assembly ("memory-safe") {
+            let mm := mulmod(a, b, not(0))
+            lo := mul(a, b)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--symbolic-timeout", "20"])
+            .args(["--match-path", "test/FullPrecisionMulDivZeroCheck.t.sol"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for (name, args) in [
+            ("proveReleaseAboveMinimum", "address,uint256"),
+            ("proveV4WideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveOzWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveSoladyWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveZeroQuotientMeansSmallProduct", "uint256,uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+        }
+        for (name, args) in [
+            ("proveV4ZeroBranch", "uint256,uint256,uint256"),
+            ("proveOzZeroBranch", "uint256,uint256,uint256"),
+            ("proveConstantDenominatorZeroBranch", "uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{name}, optimized={optimized}"
+            );
+        }
+        for (name, args) in [
+            ("proveQuotientNeverZero", "uint256,uint256,uint256"),
+            ("proveZeroQuotientMeansZeroFactor", "uint256,uint256,uint256"),
+            ("proveWideProductIsAtLeastTwo", "uint256,uint256,uint256"),
+            ("proveSmallProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveUnguardedWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveUnguardedZeroQuotientMeansSmallProduct", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
@@ -15280,6 +15629,211 @@ contract SymbolicQuotientMulTest {
         let result = json_test_result(&output, "checkDivideFirstFeeAboveFull(uint256,uint16)");
         assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
         assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
+#[forgetest_init]
+fn symbolic_proves_checked_mul_monotone(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_checked_mul_monotone");
+
+    prj.add_test(
+        "SymbolicCheckedMulMonotone.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicCheckedMulMonotoneTest is Test {
+    function mul(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+
+    function fits(uint256 a, uint256 b) internal view returns (bool ok) {
+        (ok,) = address(this).staticcall(abi.encodeCall(this.mul, (a, b)));
+    }
+
+    // Both checked products succeeded, so they are the integer products.
+    function checkCheckedProducts(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b = y * p;
+        assert(a <= b);
+    }
+
+    // `x * p <= y * p` over the integers, and the larger product fits.
+    function checkLargerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        uint256 a;
+        unchecked {
+            a = x * p;
+        }
+        assert(a <= b);
+    }
+
+    // Solmate's guard on the larger product.
+    function checkLargerGuarded(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkCheckedFactors(uint256 x, uint256 y, uint256 p, uint256 q) public pure {
+        vm.assume(x <= y && p <= q);
+        uint256 a = x * p;
+        uint256 b = y * q;
+        assert(a <= b);
+    }
+
+    function checkScaledValue(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        assert(x * p / 1e18 <= y * p / 1e18);
+    }
+
+    // The smaller product cannot overflow once the larger one fits.
+    function checkSmallerFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && p <= q);
+        vm.assume(fits(q, y));
+        assert(fits(x, p));
+    }
+
+    // With a positive `p` the overflow check drops its zero test.
+    function checkSmallerFitsPositive(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y && p > 0);
+        vm.assume(fits(y, p));
+        assert(fits(x, p));
+    }
+
+    function checkSmallerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b;
+        unchecked {
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    // The third alternative lets the guard hold while `y * p` wraps.
+    function checkGuardWithThirdAlternative(uint256 x, uint256 y, uint256 p, uint256 z)
+        public
+        pure
+    {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p || z == 1);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkLargerFits(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y);
+        vm.assume(fits(x, p));
+        assert(fits(y, p));
+    }
+
+    // Only one factor of the fitting product is the larger one.
+    function checkCrossedFactorFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && q <= p);
+        vm.assume(fits(y, q));
+        assert(fits(x, p));
+    }
+
+    // EVM division by zero yields zero, so the quotient differs from a nonzero `x`.
+    function checkUncheckedQuotient(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        uint256 q;
+        assembly {
+            q := div(mul(x, p), p)
+        }
+        assert(q == x);
+    }
+
+    // The zero check tests `x`, but the quotient divides by `p`.
+    function checkMismatchedZeroCheck(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        bool ok;
+        assembly {
+            ok := or(iszero(x), eq(div(mul(x, p), p), x))
+        }
+        assert(ok);
+    }
+
+    // Only the exact quotient check forces a wrap when denied; `y * p` may still fit here.
+    function checkDeniedDivisionGuard(uint256 y, uint256 p, uint256 n) public pure {
+        vm.assume(p != 0);
+        vm.assume(!(y <= n / p));
+        uint256 c = y * p;
+        c;
+        assert(false);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicCheckedMulMonotone",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        for test in [
+            "checkCheckedProducts(uint256,uint256,uint256)",
+            "checkLargerChecked(uint256,uint256,uint256)",
+            "checkLargerGuarded(uint256,uint256,uint256)",
+            "checkCheckedFactors(uint256,uint256,uint256,uint256)",
+            "checkScaledValue(uint256,uint256,uint256)",
+            "checkSmallerFits(uint256,uint256,uint256,uint256)",
+            "checkSmallerFitsPositive(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(result["symbolic"]["status"], "pass", "{test} optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{test} optimized={optimized}"
+            );
+        }
+
+        for test in [
+            "checkSmallerChecked(uint256,uint256,uint256)",
+            "checkGuardWithThirdAlternative(uint256,uint256,uint256,uint256)",
+            "checkLargerFits(uint256,uint256,uint256)",
+            "checkCrossedFactorFits(uint256,uint256,uint256,uint256)",
+            "checkUncheckedQuotient(uint256,uint256,uint256)",
+            "checkMismatchedZeroCheck(uint256,uint256,uint256)",
+            "checkDeniedDivisionGuard(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{test} optimized={optimized}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{test} optimized={optimized}"
+            );
+        }
     }
 }
 
@@ -17108,6 +17662,136 @@ contract SymbolicCappedMultiple {
                 result["symbolic"]["replay"]["status"], "confirmed",
                 "{signature} optimized={optimized}: {result}"
             );
+        }
+    }
+}
+
+// Products and quotients of symbolic words time out as bit-vector queries, which bit-blast them.
+// By default the integer encoding races them: the proofs pass, and the false property fails with
+// a counterexample from an integer model, confirmed by replay.
+#[forgetest_init]
+fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_integer_encoding_decides_products_and_quotients");
+    // Plain z3 times out on these products, so a race that never starts fails fast.
+    prj.update_config(|config| config.symbolic.timeout = Some(10));
+    prj.add_test(
+        "SymbolicIntegerEncoding.t.sol",
+        r#"
+contract SymbolicIntegerEncoding {
+    // Solmate's assembly `mulDivUp` rounds up by at most one.
+    function checkMulDivUp(uint128 x, uint128 y, uint128 d) public pure {
+        if (d == 0) return;
+        uint256 r;
+        uint256 q;
+        assembly {
+            r := add(div(mul(x, y), d), gt(mod(mul(x, y), d), 0))
+            q := div(mul(x, y), d)
+        }
+        unchecked {
+            assert(r >= q && r - q <= 1);
+        }
+    }
+
+    // A Uniswap V2 swap with its fee never decreases the product of the reserves.
+    function checkConstantProduct(uint112 r0, uint112 r1, uint112 amountIn) public pure {
+        require(r0 != 0 && r1 != 0 && amountIn != 0);
+        uint256 inFee = uint256(amountIn) * 997;
+        uint256 out = inFee * r1 / (uint256(r0) * 1000 + inFee);
+        assert((uint256(r0) + amountIn) * (uint256(r1) - out) >= uint256(r0) * r1);
+    }
+
+    function checkRoundedDownProduct(uint128 a, uint128 b, uint128 d) public pure {
+        require(d > 1e6 && a > 1e9 && b > 1e9);
+        uint256 p = uint256(a) * b;
+        assert(p / d * d + 12345 != p);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerEncoding"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkMulDivUp(uint128,uint128,uint128)",
+            "checkConstantProduct(uint112,uint112,uint112)",
+        ] {
+            let result = json_test_result(&output, signature);
+            let stats = &result["symbolic"]["solver"]["stats"];
+            assert!(
+                result["symbolic"]["status"] == "pass"
+                    && stats["int_encoding_races"].as_u64() > Some(0)
+                    && stats["int_encoding_unsat"].as_u64() > Some(0),
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        let result = json_test_result(&output, "checkRoundedDownProduct(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
+// The race skips queries the integer encoding cannot express, such as a product masked by a
+// symbolic word, a configured portfolio, which keeps its own policy, and `integer_encoding =
+// "off"`.
+#[forgetest_init]
+fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_integer_encoding_skips_unencodable_queries_and_portfolios");
+    prj.add_test(
+        "SymbolicIntegerSkips.t.sol",
+        r#"
+contract SymbolicIntegerSkips {
+    function checkMaskedProduct(uint64 x, uint64 y, uint256 m) public pure {
+        uint256 p = uint256(x) * y;
+        assert((p & m) <= p);
+    }
+
+    function checkScaledResidue(uint64 x, uint64 y) public pure {
+        require(x > 1e6 && y > 1e6);
+        assert(uint256(x) * y % 1000003 != 999999);
+    }
+}
+"#,
+    );
+    for (encoding, portfolio) in [
+        (SymbolicIntegerEncoding::Auto, vec![]),
+        (SymbolicIntegerEncoding::Auto, vec!["z3".to_string()]),
+        (SymbolicIntegerEncoding::Off, vec![]),
+    ] {
+        let raced = portfolio.is_empty() && encoding == SymbolicIntegerEncoding::Auto;
+        prj.update_config(|config| {
+            config.symbolic.integer_encoding = encoding;
+            config.symbolic.solver_portfolio = portfolio.clone();
+            // Plain z3 times out on the residue, so runs without the race end quickly.
+            config.symbolic.timeout = Some(5);
+        });
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerSkips"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let masked = json_test_result(&output, "checkMaskedProduct(uint64,uint64,uint256)");
+        let stats = &masked["symbolic"]["solver"]["stats"];
+        assert_eq!(masked["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {masked}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {masked}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
+        let stats = &residue["symbolic"]["solver"]["stats"];
+        assert_eq!(
+            stats["int_encoding_races"].as_u64() > Some(0),
+            raced,
+            "{encoding:?} {portfolio:?}: {residue}"
+        );
+        if raced {
+            assert_eq!(residue["symbolic"]["status"], "fail_counterexample", "{residue}");
+            assert_eq!(residue["symbolic"]["replay"]["status"], "confirmed", "{residue}");
         }
     }
 }

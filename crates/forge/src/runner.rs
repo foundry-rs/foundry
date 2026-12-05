@@ -2049,14 +2049,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     let _ = sh_warn!(
                         "Replayed handler-side assertion bug from {path:?}. \nRun `forge clean` or remove file to ignore."
                     );
-                    if let Some((target, selector, fingerprint)) = expected_site {
+                    if let Some((target, selector, _)) = expected_site {
                         let canonical_handler = target == outcome.handler_target;
                         let legacy_handler = target == outcome.reverter;
                         let different_handler =
                             (!canonical_handler && !legacy_handler) || selector != outcome.selector;
-                        let verified_fingerprint_mismatch = fingerprint_provenance.is_some()
-                            && fingerprint != outcome.anchor_fingerprint;
-                        if different_handler || verified_fingerprint_mismatch {
+                        // The same handler still asserts, so keep the failure even if its edge
+                        // fingerprint changed, as it does when the handler is recompiled with
+                        // other metadata. It is persisted again with the new fingerprint.
+                        if different_handler {
                             if !keep_stale {
                                 let _ = std::fs::remove_file(&path);
                             }
@@ -3642,6 +3643,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         target: candidate.step.address,
                         calldata: candidate.step.calldata,
                         value: None,
+                        gas_price: None,
                     },
                 };
                 let mut sequence = Vec::with_capacity(prefix.len() + 1);
@@ -4058,6 +4060,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     target: self.address,
                     calldata,
                     value: Some(U256::ZERO),
+                    gas_price: None,
                 },
             }],
         )
@@ -6170,6 +6173,7 @@ fn base_counterexample_to_tx(seq: &BaseCounterExample) -> BasicTxDetails {
             target: seq.addr.unwrap_or_default(),
             calldata: seq.calldata.clone(),
             value: seq.value,
+            gas_price: seq.gas_price,
         },
     }
 }
@@ -6190,6 +6194,7 @@ fn symbolic_invariant_counterexample_calls(
                     target: step.address,
                     calldata: step.calldata.clone(),
                     value: None,
+                    gas_price: None,
                 },
             };
             let counterexample = BaseCounterExample::from_invariant_call(
@@ -6589,6 +6594,9 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.has_delay() {
         return Some("symbolic invariant execution does not model warp/roll delays");
+    }
+    if invariant_config.max_gas_price.is_some_and(|max| max > 0) {
+        return Some("symbolic invariant execution does not model fuzzed gas prices");
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");

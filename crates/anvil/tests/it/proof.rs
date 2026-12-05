@@ -1,6 +1,6 @@
 //! tests for `eth_getProof`
 
-use alloy_consensus::{EMPTY_ROOT_HASH, constants::KECCAK_EMPTY};
+use alloy_consensus::{EMPTY_ROOT_HASH, TrieAccount, constants::KECCAK_EMPTY};
 use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, fixed_bytes, keccak256};
 use alloy_provider::Provider;
@@ -10,7 +10,11 @@ use alloy_rpc_types::{
 };
 use alloy_serde::WithOtherFields;
 use alloy_trie::{Nibbles, proof::verify_proof};
-use anvil::{NodeConfig, eth::EthApi, spawn};
+use anvil::{
+    NodeConfig,
+    eth::{EthApi, error::BlockchainError},
+    spawn,
+};
 use axum::{Json, Router, routing::post};
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_primitives::FoundryNetwork;
@@ -315,4 +319,53 @@ async fn can_get_proof_from_deduplicating_fork() {
         ]
     );
     proxy.abort();
+}
+
+// The fork block is proven by the fork, matching its header, also without a local snapshot. Later
+// blocks prove unchanged accounts at the fork block, and locally changed ones only if their storage
+// is fully known.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_proof_on_fork() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let address = Address::random();
+    origin_api.anvil_set_code(address, bytes!("0x00")).await.unwrap();
+    origin_api.anvil_set_balance(address, U256::from(42)).await.unwrap();
+    origin_api.anvil_set_storage_at(address, U256::ZERO, B256::with_last_byte(7)).await.unwrap();
+    let dev = origin_handle.dev_accounts().next().unwrap();
+    origin_api.anvil_set_balance(dev, U256::ONE).await.unwrap();
+    origin_api.evm_mine(None).await.unwrap();
+    let slot = vec![JsonStorageKey::Number(U256::ZERO)];
+    let expected = origin_api.get_proof(address, slot.clone(), None).await.unwrap();
+
+    let config = NodeConfig::test()
+        .with_eth_rpc_url(Some(origin_handle.http_endpoint()))
+        .set_pruned_history(Some(None));
+    let (api, _handle) = spawn(config).await;
+    let fork_number = api.block_number().unwrap().to::<u64>();
+    let state_root =
+        api.block_by_number(fork_number.into()).await.unwrap().unwrap().header.state_root;
+    api.evm_mine(None).await.unwrap();
+
+    // The fork funds its dev accounts locally, which the fork block's header does not include.
+    for (account, balance) in [(address, U256::from(42)), (dev, U256::ONE)] {
+        let proof = api.get_proof(account, Vec::new(), Some(fork_number.into())).await.unwrap();
+        assert_eq!(proof.balance, balance);
+        let trie_account =
+            TrieAccount::new(proof.nonce, proof.balance, proof.storage_hash, proof.code_hash);
+        let leaf = Some(alloy_rlp::encode(trie_account));
+        verify_proof(state_root, Nibbles::unpack(keccak256(account)), leaf, &proof.account_proof)
+            .unwrap();
+    }
+
+    let proof = api.get_proof(address, slot.clone(), None).await.unwrap();
+    assert_eq!(
+        (proof.balance, proof.nonce, proof.code_hash, proof.storage_hash),
+        (expected.balance, expected.nonce, expected.code_hash, expected.storage_hash)
+    );
+    assert_eq!(proof.storage_proof[0].value, U256::from(7));
+
+    // Only the balance is known locally, not the storage.
+    api.anvil_set_balance(address, U256::ONE).await.unwrap();
+    let err = api.get_proof(address, slot, None).await.unwrap_err();
+    assert!(matches!(err, BlockchainError::DataUnavailable), "{err:?}");
 }
