@@ -553,6 +553,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 target: address,
                 calldata: failure.calldata.clone(),
                 value: failure.value,
+                gas_price: None,
             },
         };
         self.resolve_stateless_tx_with_executor(&self.executor_f, &mut tx)?;
@@ -1043,6 +1044,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                             target: address,
                             calldata: failure.calldata.clone(),
                             value: failure.value,
+                            gas_price: None,
                         },
                     },
                     Some(FuzzRunMetadata::new(

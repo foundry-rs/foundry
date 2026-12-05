@@ -907,6 +907,117 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic invariant counterexample did not replay"), "{stdout}");
 }
 
+// A copy read in a later call still draws its slot and writes it into the source, over the value
+// the handler wrote there: Forge drops the values that invariant checks draw, and a copy slot an
+// earlier call wrote back to zero is cold and zero again.
+#[forgetest_init]
+fn symbolic_invariant_copy_reads_draw_again(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_invariant_copy_reads_draw_again");
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInvariantCopyDraws.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface ArbitraryStorageVm {
+    function setArbitraryStorage(address target) external;
+    function copyStorage(address from, address to) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+}
+
+contract Handler {
+    Words words;
+    Words copy;
+    bool zeroCopy;
+    uint256 public calls;
+
+    constructor(Words words_, Words copy_, bool zeroCopy_) {
+        words = words_;
+        copy = copy_;
+        zeroCopy = zeroCopy_;
+    }
+
+    function step() external {
+        ++calls;
+        if (calls == 1 && zeroCopy) {
+            copy.writeWord(5, 7);
+            copy.writeWord(5, 0);
+        }
+        if (calls == 2) {
+            words.writeWord(5, 9);
+            copy.readWord(5);
+        }
+    }
+}
+
+abstract contract CopyDrawsBase is Test {
+    Words words;
+    Handler handler;
+
+    function zeroCopy() internal pure virtual returns (bool);
+
+    function setUp() public {
+        words = new Words();
+        Words copy = new Words();
+        handler = new Handler(words, copy, zeroCopy());
+        ArbitraryStorageVm(address(vm)).setArbitraryStorage(address(words));
+        ArbitraryStorageVm(address(vm)).copyStorage(address(words), address(copy));
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_sourceKeepsWrite() public view {
+        uint256 value = words.readWord(5);
+        if (handler.calls() >= 2) require(value == 9, "overwritten");
+    }
+}
+
+contract SymbolicInvariantCopyDraws is CopyDrawsBase {
+    function zeroCopy() internal pure override returns (bool) {
+        return false;
+    }
+}
+
+contract SymbolicInvariantZeroedCopy is CopyDrawsBase {
+    function zeroCopy() internal pure override returns (bool) {
+        return true;
+    }
+}
+"#,
+    );
+
+    for name in ["SymbolicInvariantCopyDraws", "SymbolicInvariantZeroedCopy"] {
+        let stdout = assert_symbolic_engine_witness(cmd.forge_fuse().args([
+            "test",
+            "--symbolic",
+            "--match-contract",
+            name,
+        ]))
+        .failure()
+        .stdout_eq(format!(
+            "...\nRan 1 test for test/SymbolicInvariantCopyDraws.t.sol:{name}\n[FAIL: overwritten]\n...\n"
+        ))
+        .get_output()
+        .stdout_lossy();
+
+        assert!(!stdout.contains("did not replay"), "{stdout}");
+    }
+}
+
 #[forgetest_init]
 fn symbolic_invariant_replays_initial_state_failure(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_invariant_replays_initial_state_failure");
@@ -1227,7 +1338,7 @@ interface ArbitraryStorageVm {
 }
 
 contract TokenLike {
-    mapping(address => uint256) public balanceOf;
+    mapping(uint256 => uint256) public balanceOf;
 }
 
 contract MappingBackedTarget {
@@ -1238,12 +1349,14 @@ contract MappingBackedTarget {
         token = token_;
     }
 
-    function useIt(address who) external {
-        require(token.balanceOf(who) == 777);
+    function useIt(uint256 id) external {
+        require(id < 2 && token.balanceOf(id) == 777);
         hit = true;
     }
 }
 
+// The read at a symbolic `id` does not see the slots that setUp stores, which replay keeps, so the
+// modeled call does not replay.
 contract SymbolicInvariantReplayMismatch is Test {
     TokenLike token;
     MappingBackedTarget target;
@@ -1252,6 +1365,8 @@ contract SymbolicInvariantReplayMismatch is Test {
         token = new TokenLike();
         target = new MappingBackedTarget(token);
         ArbitraryStorageVm(address(vm)).setArbitraryStorage(address(token));
+        vm.store(address(token), keccak256(abi.encode(uint256(0), uint256(0))), bytes32(uint256(5)));
+        vm.store(address(token), keccak256(abi.encode(uint256(1), uint256(0))), bytes32(uint256(5)));
         targetContract(address(target));
     }
 

@@ -5,12 +5,13 @@ use alloy_eips::{
     BlockNumberOrTag,
     eip7691::BLOB_GASPRICE_UPDATE_FRACTION_PECTRA as BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE,
 };
-use alloy_network::{ReceiptResponse, TransactionBuilder};
+use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, U256, Uint, address, b256, bytes, utils::Unit};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
     BlockId, TransactionRequest,
     state::{AccountOverride, EvmOverrides, StateOverride},
+    trace::parity::Action,
 };
 use alloy_serde::WithOtherFields;
 use anvil::{
@@ -564,6 +565,21 @@ async fn can_load_existing_state() {
 
     let block_number = api.block_number().unwrap();
     assert_eq!(block_number, Uint::from(2));
+
+    // The dump has no historical states to replay its transactions, so the traces it saved answer
+    // trace requests. The saved trace has a gas limit of 1, which a replay does not report.
+    let hash = b256!("0xf8d5fb22350f52ae8c30cd7f6969eb73de849c8dc010f4215d4c5c24824fe2b3");
+    let traces = api.trace_transaction(hash).await.unwrap().unwrap();
+    let [trace] = &traces[..] else { panic!("expected one trace: {traces:?}") };
+    let Action::Call(call) = &trace.trace.action else { panic!("expected a call: {trace:?}") };
+    assert_eq!(call.gas, 1);
+    assert_eq!(api.trace_block(BlockNumberOrTag::Number(1)).await.unwrap(), traces);
+
+    // A new dump keeps the saved traces.
+    let state = api.anvil_dump_state(None).await.unwrap();
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    assert_eq!(api.trace_transaction(hash).await.unwrap().unwrap(), traces);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1573,6 +1589,28 @@ async fn test_backward_compatibility_state_dump_deserialization_v1_2() {
     // Verify contract code is preserved.
     let contract_code = provider.get_code_at(contract_addr).await.unwrap();
     assert!(!contract_code.is_empty());
+
+    // After a reload without historical states, the new block 2 cannot be traced. Otterscan
+    // searches skip it and still find the saved traces of block 1. The creator lookup cannot skip
+    // it, because block 2 may hold a newer deployment.
+    let tx =
+        TransactionRequest::default().from(deployer_addr).to(Address::random()).value(U256::ONE);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    let state = api.anvil_dump_state(None).await.unwrap();
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    let create_hash = b256!("0x9e4846328caa09cbe8086d11b7e115adf70390e79ff203d8e5f37785c2a890be");
+    let before = api.ots_search_transactions_before(deployer_addr, 0, 10).await.unwrap();
+    assert_eq!(before.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [create_hash]);
+    assert!(before.last_page);
+    let after = api.ots_search_transactions_after(deployer_addr, 0, 10).await.unwrap();
+    assert_eq!(after.txs, before.txs);
+    assert!(after.last_page);
+    let after = api.ots_search_transactions_after(deployer_addr, 1, 10).await.unwrap();
+    assert!(after.txs.is_empty());
+    assert!(!after.last_page);
+    let err = api.ots_get_contract_creator(contract_addr).await.unwrap_err();
+    assert_eq!(err.to_string(), "historical state needed to replay block 2 is not available");
 }
 
 // Ensures the BLOCKHASH opcode sees the real hashes of loaded blocks after
@@ -1676,11 +1714,12 @@ async fn assert_pruned_interval_history(seconds: u64, configured: bool) {
     let account = handle.dev_accounts().next().unwrap();
     let latest = provider.get_balance(account).await.unwrap();
     assert_eq!(provider.get_balance(account).block_id((best - 8).into()).await.unwrap(), latest);
+    let message = format!("historical state for block {} is not available", best - 9);
     let error = provider.get_balance(account).block_id((best - 9).into()).await.unwrap_err();
     let error = error.as_error_resp().unwrap();
-    assert_eq!(error.code, -32602);
-    assert_eq!(
-        error.message,
-        format!("BlockOutOfRangeError: block height is {best} but requested was {}", best - 9)
-    );
+    assert_eq!((error.code, error.message.as_ref()), (-32000, message.as_str()));
+    let tx = WithOtherFields::new(TransactionRequest::default().with_to(account));
+    let error = provider.call(tx).block((best - 9).into()).await.unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!((error.code, error.message.as_ref()), (-32000, message.as_str()));
 }

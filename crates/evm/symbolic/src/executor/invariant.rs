@@ -330,8 +330,7 @@ impl SymbolicExecutor {
             &call.code,
             &mut call.worklist,
             &mut call.deferred_worklist,
-            completed_paths,
-            CallPathKind::Sequence,
+            CallPathBudget::Sequence(completed_paths),
         )?;
         debug_assert!(outcomes.len() <= 1);
         Ok(outcomes.pop())
@@ -363,7 +362,7 @@ impl SymbolicExecutor {
                 })
             })
             .collect::<Result<Vec<_>, SymbolicError>>()?;
-        let storage = state.world.replay_storage_assignments(&model, false)?;
+        let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
         Ok((sequence, storage))
     }
 }

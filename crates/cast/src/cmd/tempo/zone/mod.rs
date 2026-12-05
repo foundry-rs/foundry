@@ -7,11 +7,15 @@ use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types::BlockId;
 use clap::Parser;
 use eyre::{Result, WrapErr, ensure};
-use foundry_cli::{json::print_scalar, opts::RpcOpts, utils::LoadConfig};
+use foundry_cli::{
+    json::print_scalar,
+    opts::{ConfigurableAccountOpts, RpcOpts},
+    utils::LoadConfig,
+};
 use foundry_common::{sh_status, shell};
 use foundry_config::Config;
 use foundry_wallets::{WalletOpts, WalletSigner};
-use signer::{ConfigurableAccountOpts, ZoneSigner};
+use signer::ZoneSigner;
 use std::{sync::Arc, time::Duration};
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
 use tempo_contracts::precompiles::{ITIP20, PATH_USD_ADDRESS};
@@ -69,7 +73,7 @@ struct TransferArgs {
     rpc: RpcOpts,
     #[command(flatten)]
     wallet: WalletOpts,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Configurable account (T14)")]
     configurable_account: ConfigurableAccountOpts,
 }
 
