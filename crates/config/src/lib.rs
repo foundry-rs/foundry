@@ -11358,6 +11358,45 @@ mod tests {
         });
     }
 
+    #[test]
+    fn warns_on_unknown_soldeer_keys() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                src = "src"
+
+                [soldeer]
+                remappings_generate = true
+                remappings_regenerate = false
+                remappings_version = true
+                remappings_prefix = "@"
+                remappings_location = "config"
+                recursive_deps = true
+                remapings_version = false
+                "#,
+            )?;
+
+            let cfg = Config::load().unwrap();
+            let soldeer_warnings = cfg
+                .warnings
+                .iter()
+                .filter_map(|w| match w {
+                    crate::Warning::UnknownSectionKey { key, section, .. }
+                        if section == "soldeer" =>
+                    {
+                        Some(key.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(soldeer_warnings, ["remapings_version"], "got: {:?}", cfg.warnings);
+
+            Ok(())
+        });
+    }
+
     // Test for issue #12844: known profile should work
     #[test]
     fn succeeds_on_known_profile() {
