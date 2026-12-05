@@ -194,6 +194,26 @@ fn cast_decode_tx_invalid(cmd: _) {
     cmd.args(["decode-tx", "0xinvalid"]).assert_failure();
 }
 
+// Test decode-tx and classify reject raw transactions with trailing bytes.
+#[casttest]
+fn cast_raw_tx_commands_reject_trailing_bytes(cmd: _) {
+    let tx = "0x02f8b1018223e48374667184147d0df48301388094dac17f958d2ee523a2206206994597c13d831ec780b844a9059cbb000000000000000000000000594bd0e0c83d619e375459f0f9b85a17cb8391b400000000000000000000000000000000000000000000000000000000295d9980c080a0704a930876b48fc99cbee17597dc6660c82cd4de5d6f4ace58fe0fcf3bbcb942a07c94560ed0850c9b8e9ab5f3c50902113decea95db3a6bac7c76edd11b7138aa";
+    let trailing = format!("{tx}ff");
+
+    cmd.args(["decode-tx", &trailing]).assert_failure().stderr_eq(str![[r#"
+Error: unexpected length
+
+"#]]);
+
+    cmd.cast_fuse().args(["classify", &trailing]).assert_failure().stderr_eq(str![[r#"
+Error: failed to decode raw transaction
+
+Context:
+- unexpected length
+
+"#]]);
+}
+
 // Test decode-tx auto-detects the Tempo network from the `0x76` type byte without `--network`,
 // producing the same output as passing `--network tempo` explicitly.
 #[casttest]

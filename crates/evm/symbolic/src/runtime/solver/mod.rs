@@ -3,8 +3,11 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Read},
-    process::{Child, ChildStdin, Output},
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    process::{Child, ChildStdin},
+    sync::{
+        OnceLock,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     thread::JoinHandle,
 };
 use wait_timeout::ChildExt;
@@ -23,7 +26,7 @@ use reasoning::{
     CheckedXorResult, checked_xor_result, product_monotonic_unsat_normalized,
     remove_implied_monotonic_constraints,
 };
-use smt::write_smt_assertions;
+use smt::{has_nonlinear_arithmetic, write_int_query, write_smt_assertions};
 
 pub(crate) use fallback::{
     fallback_bounded_model, fallback_single_var_model, hard_arith_fallback_model,
@@ -99,6 +102,9 @@ pub(crate) struct SolverCommand {
     args: Vec<String>,
     display: String,
     smt_timeout: bool,
+    /// Whether this command receives the integer (`QF_NIA`) encoding of queries with nonlinear
+    /// arithmetic instead of their bit-vector query.
+    int_encoding: bool,
 }
 
 impl SolverCommand {
@@ -113,7 +119,7 @@ impl SolverCommand {
             .chain(args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(Self { program, args, display, smt_timeout })
+        Ok(Self { program, args, display, smt_timeout, int_encoding: false })
     }
 }
 
@@ -129,6 +135,8 @@ pub(crate) struct SmtLibSubprocessSolver {
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
+    /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
+    hard_arith_fallback_misses: HashSet<Vec<SymBoolExpr>>,
     sat_queries: usize,
     model_queries: usize,
     sat_cache_hits: usize,
@@ -140,11 +148,21 @@ pub(crate) struct SmtLibSubprocessSolver {
     smt_build_time: Duration,
     smt_max_query_time: Duration,
     z3_session: Option<Z3Session>,
+    /// Whether queries with nonlinear arithmetic also race the integer encoding, from
+    /// `integer_encoding = "auto"` without a configured portfolio or command.
+    race_int_encoding: bool,
+    int_encoding_races: usize,
+    int_encoding_unsat: usize,
 }
 
 impl SmtLibSubprocessSolver {
     /// Constructs a subprocess solver from Foundry symbolic config.
     pub(crate) fn from_config(config: &SymbolicConfig) -> Self {
+        // A configured portfolio keeps its own policy of trusting `unsat` only once every solver
+        // finished, so the race only joins the single configured solver.
+        let race_int_encoding = config.integer_encoding == SymbolicIntegerEncoding::Auto
+            && config.solver_command.as_deref().is_none_or(str::is_empty)
+            && config.solver_portfolio.is_empty();
         Self {
             commands: solver_commands_for_config(config),
             timeout: config.timeout,
@@ -157,6 +175,7 @@ impl SmtLibSubprocessSolver {
             normalization_cache: NormalizationCache::default(),
             sat_cache: HashMap::default(),
             model_cache: HashMap::default(),
+            hard_arith_fallback_misses: HashSet::default(),
             sat_queries: 0,
             model_queries: 0,
             sat_cache_hits: 0,
@@ -168,6 +187,9 @@ impl SmtLibSubprocessSolver {
             smt_build_time: Duration::ZERO,
             smt_max_query_time: Duration::ZERO,
             z3_session: None,
+            race_int_encoding,
+            int_encoding_races: 0,
+            int_encoding_unsat: 0,
         }
     }
 
@@ -191,6 +213,8 @@ impl SmtLibSubprocessSolver {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
+            int_encoding_races: self.int_encoding_races,
+            int_encoding_unsat: self.int_encoding_unsat,
         }
     }
 
@@ -199,6 +223,7 @@ impl SmtLibSubprocessSolver {
         self.normalization_cache.clear();
         self.sat_cache.clear();
         self.model_cache.clear();
+        self.hard_arith_fallback_misses.clear();
     }
 
     /// Verifies that a configured solver can be invoked before exploration starts.
@@ -286,15 +311,54 @@ impl SmtLibSubprocessSolver {
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
     ) -> Result<SymbolicModel, SymbolicError> {
+        self.model_queries += 1;
         // Local witnesses may decide the feasibility of gas-dependent branches, but a model assigns
         // `gasleft()` a concrete value the engine cannot replay faithfully, so fail closed here.
         if constraints.iter().any(SymBoolExpr::contains_gasleft) {
             return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
         }
-        self.model_queries += 1;
-        let smt_constraints =
+        // A model of groups over disjoint variables is the union of their models. A group that
+        // zeros satisfy keeps them, as a model of the whole conjunction would. The union is
+        // checked against `constraints`, and a miss asks for a model of the whole conjunction.
+        let normalized =
             normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
-        let cache_key = smt_constraints.clone();
+        let groups = independent_constraint_groups(&normalized);
+        if groups.len() > 1 {
+            let mut model = SymbolicModel::default();
+            for group in &groups {
+                if eval_model_constraints(group, &SymbolicModel::default()) {
+                    // Name each variable, as a solver model does, so replay sets it.
+                    let mut vars = SymbolicVars::default();
+                    for constraint in group {
+                        constraint.collect_eval_vars(&mut vars);
+                    }
+                    model.extend(vars.into_iter().map(|var| (var, U256::ZERO)));
+                } else {
+                    match self.model_normalized(cx, group, group) {
+                        Ok(assignments) => model.extend(assignments),
+                        // A group can miss a concrete witness (e.g. for an opaque Keccak) that
+                        // the bounded search over the original constraints would find.
+                        Err(SymbolicError::Solver(_) | SymbolicError::SolverUnknown) => {
+                            return self.model_normalized(cx, constraints, &normalized);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if eval_model_constraints(constraints, &model) {
+                return Ok(model);
+            }
+        }
+        self.model_normalized(cx, constraints, &normalized)
+    }
+
+    fn model_normalized(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+    ) -> Result<SymbolicModel, SymbolicError> {
+        let cache_key = smt_constraints.to_vec();
 
         if self.sat_cache.get(&cache_key) == Some(&false) {
             self.model_cache.remove(&cache_key);
@@ -347,14 +411,14 @@ impl SmtLibSubprocessSolver {
                 }
             }
         }
-        if let Some(model) = fallback_single_var_model(&smt_constraints)
+        if let Some(model) = fallback_single_var_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key.clone(), true);
             self.cache_model_result(cache_key, model.clone());
             return Ok(model);
         }
-        if let Some(model) = fallback_bounded_model(&smt_constraints)
+        if let Some(model) = fallback_bounded_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key.clone(), true);
@@ -363,7 +427,7 @@ impl SmtLibSubprocessSolver {
         }
         if let Some(model) = checked_mul_guard_branch_model(
             cx,
-            &smt_constraints,
+            smt_constraints,
             constraints,
             &self.replayable_storage,
         ) {
@@ -371,9 +435,8 @@ impl SmtLibSubprocessSolver {
             self.cache_sat_result(cache_key.clone(), true);
             return Ok(model);
         }
-        if hard_arith_fallback_first_vars(cx, &smt_constraints).is_some()
-            && let Some(model) =
-                validated_hard_arith_fallback_model(cx, &smt_constraints, constraints)
+        if hard_arith_fallback_first_vars(cx, smt_constraints).is_some()
+            && let Some(model) = self.hard_arith_fallback_witness(cx, smt_constraints, constraints)
         {
             self.heuristic_witnesses += 1;
             trace!("model: validated hard arithmetic fallback model before solver");
@@ -381,7 +444,7 @@ impl SmtLibSubprocessSolver {
             self.cache_model_result(cache_key, model.clone());
             return Ok(model);
         }
-        let output = self.query_normalized(cx, &smt_constraints, true, constraints)?;
+        let output = self.query_normalized(cx, smt_constraints, true, constraints)?;
         let mut lines = output.lines();
         match lines.next().unwrap_or_default().trim() {
             "sat" => {
@@ -400,6 +463,15 @@ impl SmtLibSubprocessSolver {
         }
     }
 
+    /// Decides the normalized groups of `constraints` that share no variable one at a time.
+    ///
+    /// Normalization rewrites each conjunct with the facts of the others, so a branch condition
+    /// that names many words can reduce to a comparison over a few, and the groups are taken
+    /// after it. The normalized conjunction is equivalent to `constraints`, and the solver sees
+    /// hashes as free symbols, so the conjunction is satisfiable exactly when each group is.
+    /// Each group then meets the caches, the local witnesses, and the solver on its own: a
+    /// branch reuses the cached result of the groups it leaves unchanged, and a witness for one
+    /// group no longer has to satisfy another group's conjuncts.
     fn is_sat_inner(
         &mut self,
         cx: &mut SymCx,
@@ -407,9 +479,19 @@ impl SmtLibSubprocessSolver {
         defer_hard_arith_without_witness: bool,
     ) -> Result<BranchFeasibility, SymbolicError> {
         self.sat_queries += 1;
-        let smt_constraints =
-            normalize_sat_constraints(cx, constraints, &mut self.normalization_cache);
-        let cache_key = smt_constraints.clone();
+        let normalized = normalize_sat_constraints(cx, constraints, &mut self.normalization_cache);
+        self.is_sat_normalized(cx, constraints, &normalized, defer_hard_arith_without_witness, true)
+    }
+
+    fn is_sat_normalized(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        smt_constraints: &[SymBoolExpr],
+        defer_hard_arith_without_witness: bool,
+        try_groups: bool,
+    ) -> Result<BranchFeasibility, SymbolicError> {
+        let cache_key = smt_constraints.to_vec();
         if let Some(result) = self.sat_cache.get(&cache_key) {
             self.sat_cache_hits += 1;
             trace!(result, "is_sat: normalized cache hit");
@@ -443,6 +525,44 @@ impl SmtLibSubprocessSolver {
             return Ok(BranchFeasibility::Sat);
         }
 
+        let zero_witness = !constraints.is_empty()
+            && eval_model_constraints(constraints, &SymbolicModel::default())
+            && !constraints.iter().any(SymBoolExpr::contains_gasleft);
+        // Keep a single query for a whole path witnessed by zeros, including ABI width bounds.
+        if try_groups && !zero_witness && smt_constraints.len() > 1 {
+            let groups = independent_constraint_groups(smt_constraints);
+            if groups.len() > 1 {
+                let mut feasibility = Ok(BranchFeasibility::Sat);
+                for group in &groups {
+                    match self.is_sat_normalized(
+                        cx,
+                        group,
+                        group,
+                        defer_hard_arith_without_witness,
+                        false,
+                    ) {
+                        Ok(BranchFeasibility::Unsat) => {
+                            self.cache_sat_result(cache_key, false);
+                            return Ok(BranchFeasibility::Unsat);
+                        }
+                        Ok(BranchFeasibility::NeedsSolver) if feasibility.is_ok() => {
+                            feasibility = Ok(BranchFeasibility::NeedsSolver);
+                        }
+                        // A later group can still prove the conjunction unsatisfiable.
+                        Err(SymbolicError::SolverUnknown) => {
+                            feasibility = Err(SymbolicError::SolverUnknown)
+                        }
+                        Err(err) => return Err(err),
+                        Ok(_) => {}
+                    }
+                }
+                if matches!(feasibility, Ok(BranchFeasibility::Sat)) {
+                    self.cache_sat_result(cache_key, true);
+                }
+                return feasibility;
+            }
+        }
+
         self.reserve_query()?;
         self.queries += 1;
         let _span = trace_span!(
@@ -453,12 +573,12 @@ impl SmtLibSubprocessSolver {
         )
         .entered();
         trace!(query_id = self.queries, constraint_count = constraints.len(), "solver is_sat");
-        if constraints_are_directly_unsat(cx, &smt_constraints) {
+        if constraints_are_directly_unsat(cx, smt_constraints) {
             trace!("is_sat: direct contradiction");
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
         }
-        if product_monotonic_unsat_normalized(&smt_constraints) {
+        if product_monotonic_unsat_normalized(cx, smt_constraints) {
             trace!("is_sat: monotonic product contradiction");
             self.cache_sat_result(cache_key, false);
             return Ok(BranchFeasibility::Unsat);
@@ -472,20 +592,17 @@ impl SmtLibSubprocessSolver {
             }
             return Ok(if sat { BranchFeasibility::Sat } else { BranchFeasibility::Unsat });
         }
-        if !constraints.is_empty()
-            && eval_model_constraints(constraints, &SymbolicModel::default())
-            && !constraints.iter().any(SymBoolExpr::contains_gasleft)
-        {
+        if zero_witness {
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
-        if let Some(model) = fallback_single_var_model(&smt_constraints)
+        if let Some(model) = fallback_single_var_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
-        if let Some(model) = fallback_bounded_model(&smt_constraints)
+        if let Some(model) = fallback_bounded_model(smt_constraints)
             && eval_model_constraints(constraints, &model)
         {
             self.cache_sat_result(cache_key, true);
@@ -493,7 +610,7 @@ impl SmtLibSubprocessSolver {
         }
         if checked_mul_guard_branch_model(
             cx,
-            &smt_constraints,
+            smt_constraints,
             constraints,
             &self.replayable_storage,
         )
@@ -503,8 +620,8 @@ impl SmtLibSubprocessSolver {
             self.cache_sat_result(cache_key, true);
             return Ok(BranchFeasibility::Sat);
         }
-        if let Some(vars) = hard_arith_fallback_first_vars(cx, &smt_constraints) {
-            if validated_hard_arith_fallback_model(cx, &smt_constraints, constraints).is_some() {
+        if let Some(vars) = hard_arith_fallback_first_vars(cx, smt_constraints) {
+            if self.hard_arith_fallback_witness(cx, smt_constraints, constraints).is_some() {
                 self.heuristic_witnesses += 1;
                 trace!("is_sat: validated hard arithmetic fallback model before solver");
                 self.cache_sat_result(cache_key, true);
@@ -518,7 +635,7 @@ impl SmtLibSubprocessSolver {
                 return Ok(BranchFeasibility::NeedsSolver);
             }
         }
-        let output = self.query_normalized(cx, &smt_constraints, false, constraints)?;
+        let output = self.query_normalized(cx, smt_constraints, false, constraints)?;
         match output.lines().next().unwrap_or_default().trim() {
             "sat" => {
                 self.cache_sat_result(cache_key, true);
@@ -555,6 +672,31 @@ impl SmtLibSubprocessSolver {
         cache_result(&mut self.model_cache, key, model, SYMBOLIC_SOLVER_MODEL_CACHE_MAX_ENTRIES);
     }
 
+    /// Returns a validated hard-arithmetic witness, without repeating a search that already found
+    /// none for the same normalized constraints.
+    ///
+    /// A miss decides nothing: the caller still defers the branch or asks the solver.
+    fn hard_arith_fallback_witness(
+        &mut self,
+        cx: &SymCx,
+        smt_constraints: &[SymBoolExpr],
+        constraints: &[SymBoolExpr],
+    ) -> Option<SymbolicModel> {
+        if self.hard_arith_fallback_misses.contains(smt_constraints) {
+            trace!("skipping repeated hard arithmetic witness search miss");
+            return None;
+        }
+        if let Some(model) = hard_arith_fallback_model(cx, smt_constraints) {
+            // Different original constraints can normalize to the same search key. Only the
+            // search is reusable across them; validate each candidate against this caller.
+            return eval_model_constraints(constraints, &model).then_some(model);
+        }
+        if self.hard_arith_fallback_misses.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.hard_arith_fallback_misses.insert(smt_constraints.to_vec());
+        }
+        None
+    }
+
     /// Returns whether an already-proved unsat constraint set is a subset of `key`.
     fn has_cached_unsat_subset(&self, key: &[SymBoolExpr]) -> bool {
         self.sat_cache
@@ -579,7 +721,7 @@ impl SmtLibSubprocessSolver {
 
         let configured_commands = self.commands()?.to_vec();
         let ordered_commands = self.portfolio_scheduler.ordered_commands(&configured_commands);
-        let commands =
+        let mut commands =
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
         let mut smt = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
@@ -589,7 +731,7 @@ impl SmtLibSubprocessSolver {
         {
             let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
         }
-        for var in vars {
+        for &var in &vars {
             let name = cx.symbol_name(var);
             let _ = writeln!(smt, "(declare-fun {name} () (_ BitVec 256))");
         }
@@ -598,14 +740,41 @@ impl SmtLibSubprocessSolver {
         if model {
             smt.push_str("(get-model)\n");
         }
-        let smt_bytes = smt.len().try_into().unwrap_or(u64::MAX);
-        self.smt_input_bytes = self.smt_input_bytes.saturating_add(smt_bytes);
-        self.smt_max_query_bytes = self.smt_max_query_bytes.max(smt_bytes);
+        let int_smt = if self.race_int_encoding
+            && has_nonlinear_arithmetic(smt_constraints)
+            && let Some(racer) = int_racer()
+        {
+            self.int_query(cx, racer.smt_timeout, &vars, smt_constraints, model)
+                .map(|int_smt| (racer, int_smt))
+        } else {
+            None
+        };
+        // Race z3 on the integer query first and the configured solver on the bit-vector query
+        // next.
+        let raced = int_smt.is_some();
+        if let Some((racer, _)) = &int_smt {
+            commands.insert(0, (*racer).clone());
+            self.int_encoding_races += 1;
+        }
+        let int_smt = int_smt.map(|(_, int_smt)| int_smt);
         self.smt_build_time += build_started.elapsed();
         if self.dump_smt {
             let query = self.queries;
             let _ = writeln!(std::io::stderr(), "--- symbolic SMT query {query} ---\n{smt}");
+            if let Some(int_smt) = &int_smt {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "--- symbolic integer SMT query {query} ---\n{int_smt}"
+                );
+            }
         }
+        let texts = commands
+            .iter()
+            .map(|command| match &int_smt {
+                Some(int_smt) if command.int_encoding => int_smt.as_str(),
+                _ => smt.as_str(),
+            })
+            .collect::<Vec<_>>();
 
         let started = Instant::now();
         let result = if let [command] = commands.as_slice()
@@ -613,21 +782,40 @@ impl SmtLibSubprocessSolver {
             && command.program == "z3"
             && command.args == ["-in", "-smt2"]
         {
-            let output = self.query_z3(command, &smt).into_result();
-            SolverCommandRun { output, summaries: Vec::new() }
+            let output = self.query_z3(command, texts[0]).into_result();
+            SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
         } else {
             run_solver_commands(
                 cx,
                 &commands,
-                &smt,
+                &texts,
                 self.timeout,
                 model.then_some(model_constraints),
+                raced,
             )
         };
+        // Count only the queries that solvers received: an integer query that wins before the
+        // staged bit-vector launch is the only one sent, and a solver that fails to start gets
+        // none.
+        for &bytes in &result.delivered {
+            let bytes = bytes.try_into().unwrap_or(u64::MAX);
+            self.smt_input_bytes = self.smt_input_bytes.saturating_add(bytes);
+            self.smt_max_query_bytes = self.smt_max_query_bytes.max(bytes);
+        }
         let query_time = started.elapsed();
         self.solver_time += query_time;
         self.smt_max_query_time = self.smt_max_query_time.max(query_time);
-        self.portfolio_scheduler.record(&ordered_commands, &result.summaries);
+        if raced {
+            if result.summaries.iter().any(|summary| {
+                summary.winner
+                    && summary.index == Some(0)
+                    && summary.outcome == SolverOutcome::Unsat
+            }) {
+                self.int_encoding_unsat += 1;
+            }
+        } else {
+            self.portfolio_scheduler.record(&ordered_commands, &result.summaries);
+        }
         if self.dump_smt && !result.summaries.is_empty() {
             let _ = write!(
                 std::io::stderr(),
@@ -636,6 +824,32 @@ impl SmtLibSubprocessSolver {
             );
         }
         result.output
+    }
+
+    /// Returns the integer encoding of a query for the commands that take it, or `None` when an
+    /// operator cannot be encoded.
+    fn int_query(
+        &self,
+        cx: &SymCx,
+        smt_timeout: bool,
+        vars: &SymbolicVars,
+        smt_constraints: &[SymBoolExpr],
+        model: bool,
+    ) -> Option<String> {
+        let mut smt = String::with_capacity(512 + smt_constraints.len().saturating_mul(256));
+        smt.push_str("(set-logic QF_NIA)\n");
+        if smt_timeout && let Some(timeout) = self.timeout.filter(|timeout| *timeout > 0) {
+            let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
+        }
+        if let Err(reason) = write_int_query(cx, &mut smt, vars, smt_constraints) {
+            trace!(reason, "integer encoding unsupported");
+            return None;
+        }
+        smt.push_str("(check-sat)\n");
+        if model {
+            smt.push_str("(get-model)\n");
+        }
+        Some(smt)
     }
 
     fn query_z3(&mut self, command: &SolverCommand, smt: &str) -> SolverProcessOutcome {
@@ -654,7 +868,7 @@ impl SmtLibSubprocessSolver {
             }
             SolverProcessOutcome::Error(_) => {
                 drop(session);
-                run_solver_process(command, smt, self.timeout, &AtomicBool::new(false))
+                run_solver_process(command, smt, self.timeout, &AtomicBool::new(false)).0
             }
             other => other,
         }
@@ -675,6 +889,45 @@ where
         }
         alloy_primitives::map::Entry::Vacant(_) => {}
     }
+}
+
+/// Splits `constraints` into groups that share no variable, each in the given order. A group
+/// keeps each hash with its input variables.
+fn independent_constraint_groups(constraints: &[SymBoolExpr]) -> Vec<Vec<SymBoolExpr>> {
+    const fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+
+    let mut parent = (0..constraints.len()).collect::<Vec<_>>();
+    let mut first_with_var = HashMap::<Symbol, usize>::default();
+    for (index, constraint) in constraints.iter().enumerate() {
+        let mut vars = SymbolicVars::default();
+        constraint.collect_vars(&mut vars);
+        for var in vars {
+            let Some(&first) = first_with_var.get(&var) else {
+                first_with_var.insert(var, index);
+                continue;
+            };
+            let (left, right) = (root(&mut parent, first), root(&mut parent, index));
+            parent[left.max(right)] = left.min(right);
+        }
+    }
+
+    let mut groups = Vec::<Vec<SymBoolExpr>>::new();
+    let mut group_of_root = HashMap::<usize, usize>::default();
+    for (index, constraint) in constraints.iter().enumerate() {
+        let root = root(&mut parent, index);
+        let group = *group_of_root.entry(root).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(constraint.clone());
+    }
+    groups
 }
 
 /// Normalizes satisfiability constraints and removes soundly redundant constraints.
@@ -786,16 +1039,6 @@ fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> boo
     }
 
     visit_bool(constraint, vars)
-}
-
-/// Returns a hard-arithmetic fallback model only after validating it against original constraints.
-fn validated_hard_arith_fallback_model(
-    cx: &SymCx,
-    normalized_constraints: &[SymBoolExpr],
-    original_constraints: &[SymBoolExpr],
-) -> Option<SymbolicModel> {
-    let model = hard_arith_fallback_model(cx, normalized_constraints)?;
-    eval_model_constraints(original_constraints, &model).then_some(model)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -949,6 +1192,35 @@ pub(crate) fn named_solver_command(solver: &str) -> Result<SolverCommand, Solver
     SolverCommand::new(parts, smt_timeout)
 }
 
+/// Returns z3 on the integer encoding for `integer_encoding = "auto"`, or `None` when z3 is not
+/// installed.
+///
+/// The first query that needs it checks z3 once per process.
+fn int_racer() -> Option<&'static SolverCommand> {
+    static RACER: OnceLock<Option<SolverCommand>> = OnceLock::new();
+    RACER
+        .get_or_init(|| {
+            let mut command = named_solver_command("z3").expect("known solver name");
+            command.int_encoding = true;
+            command.display = "z3-int".to_string();
+            let mut child = SolverChild::new(
+                Command::new(&command.program)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?,
+            );
+            matches!(
+                child.child_mut().wait_timeout(Duration::from_secs(5)),
+                Ok(Some(status)) if status.success()
+            )
+            .then_some(command)
+        })
+        .as_ref()
+}
+
 /// Returns the command for one configured portfolio entry.
 pub(crate) fn solver_command_for_portfolio_entry(
     entry: &str,
@@ -1000,6 +1272,8 @@ struct SolverProcessResult {
     started_after: Duration,
     elapsed: Duration,
     outcome: SolverProcessOutcome,
+    /// Whether the solver received the whole query.
+    delivered: bool,
 }
 
 #[derive(Debug)]
@@ -1013,6 +1287,8 @@ struct ScheduledSolver {
 struct SolverCommandRun {
     output: Result<String, SymbolicError>,
     summaries: Vec<SolverRunSummary>,
+    /// Byte lengths of the queries that solvers received.
+    delivered: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -1067,24 +1343,36 @@ impl SolverRunSummary {
     }
 }
 
-/// Runs one or more solver commands and returns the first decisive SMT-LIB response.
+/// Runs one or more solver commands, each on its query in `texts`, and returns the first decisive
+/// SMT-LIB response.
+///
+/// A `sat` wins at once, after validating its model when `model_constraints` is set. An `unsat`
+/// wins at once with `first_unsat`, as in the integer encoding race, and otherwise only after
+/// every solver finished without a winning `sat`.
 fn run_solver_commands(
     cx: &SymCx,
     commands: &[SolverCommand],
-    smt: &str,
+    texts: &[&str],
     timeout: Option<u32>,
     model_constraints: Option<&[SymBoolExpr]>,
+    first_unsat: bool,
 ) -> SolverCommandRun {
     if commands.is_empty() {
         return SolverCommandRun {
             output: Err(SymbolicError::Solver("symbolic solver portfolio is empty".to_string())),
             summaries: Vec::new(),
+            delivered: Vec::new(),
         };
     }
     if commands.len() == 1 {
-        let output =
-            run_solver_process(&commands[0], smt, timeout, &AtomicBool::new(false)).into_result();
-        return SolverCommandRun { output, summaries: Vec::new() };
+        let (outcome, delivered) =
+            run_solver_process(&commands[0], texts[0], timeout, &AtomicBool::new(false));
+        let delivered = if delivered { vec![texts[0].len()] } else { Vec::new() };
+        return SolverCommandRun {
+            output: outcome.into_result(),
+            summaries: Vec::new(),
+            delivered,
+        };
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1100,6 +1388,7 @@ fn run_solver_commands(
         let mut errors = Vec::new();
         let mut decisive = None;
         let mut summaries = Vec::new();
+        let mut delivered = Vec::new();
 
         while running > 0 || !pending.is_empty() {
             if decisive.is_none() {
@@ -1110,6 +1399,7 @@ fn run_solver_commands(
                     .is_some_and(|solver| solver.launch_after <= now || (running == 0 && !launched))
                 {
                     let solver = pending.pop_front().expect("pending solver exists");
+                    let smt = texts[solver.index];
                     let tx = tx.clone();
                     let cancel = Arc::clone(&cancel);
                     let started_after = started_at.elapsed();
@@ -1117,7 +1407,8 @@ fn run_solver_commands(
                     launched = true;
                     scope.spawn(move || {
                         let start = Instant::now();
-                        let outcome = run_solver_process(&solver.command, smt, timeout, &cancel);
+                        let (outcome, delivered) =
+                            run_solver_process(&solver.command, smt, timeout, &cancel);
                         let _ = tx.send(SolverProcessResult {
                             index: solver.index,
                             display: solver.command.display,
@@ -1125,6 +1416,7 @@ fn run_solver_commands(
                             started_after,
                             elapsed: start.elapsed(),
                             outcome,
+                            delivered,
                         });
                     });
                 }
@@ -1151,7 +1443,11 @@ fn run_solver_commands(
                 started_after,
                 elapsed,
                 outcome,
+                delivered: received,
             } = result;
+            if received {
+                delivered.push(texts[index].len());
+            }
             if decisive.is_some() {
                 summaries.push(summary_for_cancelled_solver_result(
                     index,
@@ -1197,11 +1493,20 @@ fn run_solver_commands(
                 SolverProcessOutcome::Output(output)
                     if output.lines().next().unwrap_or_default().trim() == "unsat" =>
                 {
-                    summaries.push(
-                        SolverRunSummary::new(display, elapsed, SolverOutcome::Unsat)
-                            .with_schedule(index, scheduled_after, Some(started_after)),
-                    );
-                    saw_unsat = true;
+                    let summary = SolverRunSummary::new(display, elapsed, SolverOutcome::Unsat)
+                        .with_schedule(index, scheduled_after, Some(started_after));
+                    // After an invalid model the solvers disagree, and the query fails below.
+                    if first_unsat && !saw_invalid_sat_model {
+                        summaries.push(summary.winner());
+                        decisive = Some(output);
+                        cancel.store(true, Ordering::SeqCst);
+                        while let Some(solver) = pending.pop_front() {
+                            summaries.push(summary_for_unstarted_solver(solver));
+                        }
+                    } else {
+                        summaries.push(summary);
+                        saw_unsat = true;
+                    }
                 }
                 SolverProcessOutcome::Output(output)
                     if output.lines().next().unwrap_or_default().trim() == "unknown" =>
@@ -1265,7 +1570,7 @@ fn run_solver_commands(
             Err(SymbolicError::Solver(errors.join("; ")))
         };
 
-        SolverCommandRun { output, summaries }
+        SolverCommandRun { output, summaries, delivered }
     })
 }
 
@@ -1502,64 +1807,223 @@ fn spawn_solver_process(command: &SolverCommand) -> Result<SolverChild, String> 
         .map_err(|err| format!("failed to spawn `{}`: {err}", command.display))
 }
 
-/// Runs one solver process to completion, timeout, or cooperative cancellation.
+/// Runs one solver process to completion, timeout, or cooperative cancellation, and returns its
+/// outcome and whether it received the whole query.
 fn run_solver_process(
     command: &SolverCommand,
     smt: &str,
     timeout: Option<u32>,
     cancel: &AtomicBool,
-) -> SolverProcessOutcome {
+) -> (SolverProcessOutcome, bool) {
     let mut child = match spawn_solver_process(command) {
         Ok(child) => child,
-        Err(err) => return SolverProcessOutcome::Error(err),
+        Err(err) => return (SolverProcessOutcome::Error(err), false),
     };
+    let mut output = SolverOutput::new(child.child_mut());
 
     if let Some(mut stdin) = child.child_mut().stdin.take()
         && let Err(err) = stdin.write_all(smt.as_bytes())
     {
-        return SolverProcessOutcome::Error(format!("failed to write solver query: {err}"));
+        let err = format!("failed to write solver query: {err}");
+        return (SolverProcessOutcome::Error(err), false);
     }
 
     let started_at = Instant::now();
     let timeout =
         timeout.filter(|seconds| *seconds > 0).map(|seconds| Duration::from_secs(seconds.into()));
-    loop {
+    let status = loop {
         if cancel.load(Ordering::SeqCst) {
-            return SolverProcessOutcome::Cancelled;
+            return (SolverProcessOutcome::Cancelled, true);
+        }
+
+        // A solver that finished during the last wait counts even if the timeout just passed.
+        if output.closed() {
+            match child.child_mut().try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(err) => {
+                    let err = format!("failed to wait for solver process: {err}");
+                    return (SolverProcessOutcome::Error(err), true);
+                }
+            }
         }
 
         let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
-            return SolverProcessOutcome::Unknown;
+            return (SolverProcessOutcome::Unknown, true);
         };
 
-        match child.child_mut().wait_timeout(wait) {
-            Ok(Some(_)) => break,
+        // Read the output until every writer closes it, since a wrapper may hand it to a solver
+        // that outlives the wrapper, and then wait for the process itself.
+        let waited = if output.closed() {
+            child.child_mut().wait_timeout(wait)
+        } else {
+            output.read(wait).map(|()| None)
+        };
+        match waited {
+            Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                return SolverProcessOutcome::Error(format!(
-                    "failed to wait for solver process: {err}"
-                ));
+                let err = format!("failed to wait for solver process: {err}");
+                return (SolverProcessOutcome::Error(err), true);
             }
+        }
+    };
+    let (stdout, stderr) = match output.finish() {
+        Ok(output) => output,
+        Err(err) => {
+            let err = format!("failed to read solver output: {err}");
+            return (SolverProcessOutcome::Error(err), true);
+        }
+    };
+    if !status.success() && !is_z3_model_unavailable(command, smt, status, &stdout, &stderr) {
+        let err = solver_exit_error(command, status, &stdout, &stderr);
+        return (SolverProcessOutcome::Error(err), true);
+    }
+    (SolverProcessOutcome::Output(stdout), true)
+}
+
+/// Returns whether z3 itself answered `unsat` or `unknown` and then failed only the query's
+/// `(get-model)`, which it reports on standard output with exit status 1. The answer then stands;
+/// any other failure, including from a configured wrapper, stays an error.
+fn is_z3_model_unavailable(
+    command: &SolverCommand,
+    smt: &str,
+    status: std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
+    command.program == "z3"
+        && command.args == ["-in", "-smt2"]
+        && smt.contains("(get-model)")
+        && status.code() == Some(1)
+        && stderr.trim().is_empty()
+        && lines.next().is_some_and(|answer| matches!(answer, "unsat" | "unknown"))
+        && lines.next().is_some_and(|line| {
+            line.starts_with("(error ") && line.contains("model is not available")
+        })
+        && lines.next().is_none()
+}
+
+/// Standard output and error of a running solver process, read on the waiting thread while it
+/// runs, so output larger than a pipe buffer cannot block it, and dropped on a timeout without
+/// leaving a reader behind, even when a wrapper's descendants keep the pipes open.
+struct SolverOutput {
+    pipes: [Option<std::fs::File>; 2],
+    bytes: [Vec<u8>; 2],
+}
+
+impl SolverOutput {
+    fn new(child: &mut Child) -> Self {
+        #[cfg(unix)]
+        type Pipe = std::os::fd::OwnedFd;
+        #[cfg(windows)]
+        type Pipe = std::os::windows::io::OwnedHandle;
+        let pipe = |pipe: Option<Pipe>| pipe.map(std::fs::File::from);
+        Self {
+            pipes: [
+                pipe(child.stdout.take().map(Into::into)),
+                pipe(child.stderr.take().map(Into::into)),
+            ],
+            bytes: Default::default(),
         }
     }
 
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(err) => {
-            return SolverProcessOutcome::Error(format!("failed to read solver output: {err}"));
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return SolverProcessOutcome::Error(solver_exit_error(
-            command,
-            output.status,
-            &stdout,
-            &stderr,
-        ));
+    /// Whether every writer closed both pipes.
+    fn closed(&self) -> bool {
+        self.pipes.iter().all(Option::is_none)
     }
-    SolverProcessOutcome::Output(stdout)
+
+    /// Waits up to `wait` for output and reads what arrived.
+    #[cfg(unix)]
+    fn read(&mut self, wait: Duration) -> std::io::Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        let mut fds = self
+            .pipes
+            .iter()
+            .flatten()
+            .map(|pipe| PollFd::new(pipe, PollFlags::IN))
+            .collect::<Vec<_>>();
+        let timeout = Timespec::try_from(wait).ok();
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+        let ready = fds.iter().map(|fd| !fd.revents().is_empty()).collect::<Vec<_>>();
+        let mut ready = ready.into_iter();
+        for index in 0..self.pipes.len() {
+            if self.pipes[index].is_some() && ready.next().unwrap_or_default() {
+                self.read_pipe(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits up to `wait` for output and reads what arrived. Anonymous pipes cannot be polled on
+    /// Windows, so this peeks at each pipe and sleeps briefly between peeks.
+    #[cfg(windows)]
+    fn read(&mut self, wait: Duration) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_BROKEN_PIPE, GetLastError},
+            System::Pipes::PeekNamedPipe,
+        };
+
+        let deadline = Instant::now() + wait;
+        loop {
+            let mut progressed = false;
+            for index in 0..self.pipes.len() {
+                let Some(pipe) = &self.pipes[index] else { continue };
+                let mut available = 0u32;
+                // SAFETY: the handle is an open pipe owned by `pipe`, and the call reads no data.
+                let peeked = unsafe {
+                    PeekNamedPipe(
+                        pipe.as_raw_handle(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut available,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if peeked == 0 {
+                    // SAFETY: reads the calling thread's last error code.
+                    if unsafe { GetLastError() } != ERROR_BROKEN_PIPE {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    self.pipes[index] = None;
+                    progressed = true;
+                } else if available > 0 {
+                    self.read_pipe(index)?;
+                    progressed = true;
+                }
+            }
+            let now = Instant::now();
+            if progressed || self.closed() || now >= deadline {
+                return Ok(());
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
+    }
+
+    /// Reads from a pipe that has data or reached its end, so the read does not block.
+    fn read_pipe(&mut self, index: usize) -> std::io::Result<()> {
+        let Some(pipe) = &mut self.pipes[index] else { return Ok(()) };
+        let mut chunk = [0; 1 << 16];
+        match pipe.read(&mut chunk) {
+            Ok(0) => self.pipes[index] = None,
+            Ok(read) => self.bytes[index].extend_from_slice(&chunk[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<(String, String)> {
+        Ok(self.bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).into())
+    }
 }
 
 fn solver_wait_duration(elapsed: Duration, timeout: Option<Duration>) -> Option<Duration> {
@@ -1581,10 +2045,6 @@ impl SolverChild {
 
     const fn child_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("solver child exists")
-    }
-
-    fn wait_with_output(mut self) -> std::io::Result<Output> {
-        self.child.take().expect("solver child exists").wait_with_output()
     }
 
     fn terminate(&mut self) {
@@ -1729,11 +2189,17 @@ impl<'a> ModelSexp<'a> {
         insert_value: &mut impl FnMut(&str, U256),
     ) -> Result<(), SymbolicError> {
         let Self::List(items) = self else { return Ok(()) };
-        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), _sort, term] =
+        if let [Self::Atom("define-fun"), Self::Atom(name), Self::List(args), sort, term] =
             items.as_slice()
             && args.is_empty()
         {
-            if let Some(value) = term.value(&mut HashMap::default())? {
+            // The integer encoding bounds every word to `[0, 2^256)`, so word values are
+            // nonnegative decimals; other integers belong to helper definitions.
+            if let (Self::Atom("Int"), Self::Atom(value)) = (sort, term) {
+                if let Ok(value) = U256::from_str_radix(value, 10) {
+                    insert_value(name, value);
+                }
+            } else if let Some(value) = term.value(&mut HashMap::default())? {
                 insert_value(name, value);
             }
             return Ok(());

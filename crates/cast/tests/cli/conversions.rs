@@ -244,6 +244,14 @@ fn format_units(cmd: _) {
     cmd.cast_fuse().args(["format-units", "1000000000000", "12"]).assert_success().stdout_eq("1\n");
 }
 
+#[casttest]
+fn format_negative_at_max_unit(cmd: _) {
+    let expected = format!("-0.{}1\n", "0".repeat(76));
+    for command in ["format-units", "from-wei"] {
+        cmd.cast_fuse().args([command, "--", "-1", "77"]).assert_success().stdout_eq(&expected);
+    }
+}
+
 // <https://github.com/foundry-rs/foundry/issues> negative wei/unit values must round-trip
 // through from-wei/format-units instead of silently wrapping to U256::MAX-derived garbage.
 #[casttest]
@@ -414,7 +422,20 @@ fn from_fixed_point(cmd: _) {
 }
 
 #[casttest]
+fn to_hexdata(cmd: _) {
+    cmd.cast_fuse().args(["to-hexdata", "0xAB:cd:1"]).assert_success().stdout_eq("0xabcd1\n");
+    cmd.cast_fuse().args(["to-hexdata", "0x01:zz"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 01zz
+
+"#]]);
+}
+
+#[casttest]
 fn concat_hex(cmd: _) {
+    cmd.cast_fuse().args(["concat-hex", "0x01", "zz"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 01zz
+
+"#]]);
     cmd.cast_fuse().args(["concat-hex", "0x00", "0x01"]).assert_success().stdout_eq("0x0001\n");
     cmd.cast_fuse().args(["concat-hex", "1", "2"]).assert_success().stdout_eq("0x12\n");
 }
@@ -531,6 +552,46 @@ fn to_unit(cmd: _) {
         .stdout_eq("1000000000000000000\n");
     cmd.cast_fuse().args(["to-unit", "1 wei", "wei"]).assert_success().stdout_eq("1\n");
     cmd.cast_fuse().args(["to-unit", "1", "wei"]).assert_success().stdout_eq("1\n");
+}
+
+// tests that a unit without digits is rejected instead of meaning 0 decimals.
+#[casttest]
+fn rejects_empty_unit(cmd: _) {
+    cmd.cast_fuse().args(["to-wei", "1", ""]).assert_failure().stderr_eq(str![[r#"
+Error: could not parse units
+
+Context:
+- "" is not a valid unit
+
+"#]]);
+    cmd.cast_fuse().args(["from-fixed-point", "0x", "5"]).assert_failure().stderr_eq(str![[r#"
+Error: "0x" is not a valid unit
+
+"#]]);
+}
+
+// tests that integer arguments without digits are rejected instead of read as zero.
+#[casttest]
+fn rejects_empty_integer_args(cmd: _) {
+    let addr = "0x0000000000000000000000000000000000000001";
+    for args in [
+        &["mktx", addr, "--nonce", ""][..],
+        &["mktx", addr, "--gas-limit", "0x"],
+        &["mktx", addr, "--value", "0x"],
+        &["erc4626", "convert-to-shares", addr, "_"],
+        &["storage", addr, "0x"],
+        &["erc20", "approve", addr, addr, "", "--rpc-url", "http://127.0.0.1:1"],
+    ] {
+        cmd.cast_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+[..]cannot parse integer from empty string
+...
+"#]]);
+    }
+    cmd.cast_fuse().env("ETH_GAS_LIMIT", "");
+    cmd.args(["mktx", addr]).assert_failure().stderr_eq(str![[r#"
+[..]cannot parse integer from empty string
+...
+"#]]);
 }
 
 #[casttest]
@@ -731,4 +792,19 @@ Error: cannot parse integer from empty string
 
 "#]]);
     }
+}
+
+// tests that unit conversions reject input without digits instead of converting it to zero.
+#[casttest]
+fn rejects_empty_amount(cmd: _) {
+    for args in [&["to-wei", ""][..], &["parse-units", ".", "6"], &["from-fixed-point", "2", "-"]] {
+        cmd.cast_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+Error: cannot parse integer from empty string
+
+"#]]);
+    }
+    cmd.cast_fuse().args(["parse-units", "1.x", "0"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid digit: x
+
+"#]]);
 }

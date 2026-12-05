@@ -170,10 +170,7 @@ impl PrecompileProvider<BaseEvmTypes> for EthPrecompiles {
     ) -> Option<PrecompileResult> {
         let target = message.call_target;
         if target == CELO_TRANSFER_ADDRESS {
-            return self.celo.then(|| {
-                let input = Bytes::copy_from_slice(evm.message_input(message));
-                celo_transfer(evm, &input, gas)
-            });
+            return self.celo.then(|| celo_transfer(evm, message, gas));
         }
         if target == BSC_P256_ADDRESS
             && let Some(p256) = self.p256
@@ -195,12 +192,16 @@ impl PrecompileProvider<BaseEvmTypes> for EthPrecompiles {
 /// See <https://specs.celo.org/token_duality.html#the-transfer-precompile>
 pub fn celo_transfer<T: EvmTypes>(
     evm: &mut Evm<'_, T>,
-    input: &[u8],
+    message: &Message<T>,
     gas: &mut GasTracker,
 ) -> PrecompileResult {
     let halt =
         |reason: &'static str| Err(PrecompileError::Halt(PrecompileHalt::Other(reason.into())));
     gas.spend(CELO_TRANSFER_GAS_COST)?;
+    if message.is_static() {
+        return halt("state change during static call");
+    }
+    let input = evm.message_input(message);
     if input.len() != 96 {
         return halt("invalid input length for Celo transfer precompile");
     }
@@ -241,7 +242,7 @@ mod tests {
     use alloy_sol_types::SolValue;
     use evm2::{
         evm::{AccountInfo, InMemoryDB},
-        interpreter::{Host, InstrStop},
+        interpreter::{Host, InstrStop, MessageKind},
     };
 
     fn ids(factory: EthEvmFactory, spec: SpecId, chain_id: u64, timestamp: u64) -> Vec<Address> {
@@ -306,6 +307,40 @@ mod tests {
             for address in [from, to] {
                 assert!(!evm.state_mut().account(&address).unwrap().is_warm());
             }
+        }
+    }
+
+    #[test]
+    fn celo_transfer_rejects_static_context() {
+        let from = Address::with_last_byte(0xa1);
+        let recipient = Address::with_last_byte(0xb2);
+        let factory = EthEvmFactory::default().with_networks(NetworkConfigs::with_celo());
+        let spec = SpecId::OSAKA;
+        let env = EvmEnv::new(spec, factory.version(spec, 42220), Default::default());
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(&from, AccountInfo::default().with_balance(U256::from(10)));
+        let mut evm = factory.create_evm(db, env);
+
+        for (kind, caller_is_static) in
+            [(MessageKind::StaticCall, false), (MessageKind::Call, true)]
+        {
+            let mut message = Message::<BaseEvmTypes> {
+                kind,
+                caller_is_static,
+                destination: CELO_TRANSFER_ADDRESS,
+                call_target: CELO_TRANSFER_ADDRESS,
+                code_address: CELO_TRANSFER_ADDRESS,
+                gas_limit: 9000,
+                input: Bytes::from((from, recipient, U256::from(3)).abi_encode()).into(),
+                ..Default::default()
+            };
+
+            assert_eq!(
+                Host::execute_message(&mut evm, &mut message).unwrap().stop,
+                InstrStop::PrecompileError
+            );
+            assert_eq!(evm.state_mut().account(&from).unwrap().balance(), U256::from(10));
+            assert_eq!(evm.state_mut().account(&recipient).unwrap().balance(), U256::ZERO);
         }
     }
 }

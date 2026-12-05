@@ -646,7 +646,17 @@ impl<'ast> State<'_, 'ast> {
                             {
                                 self.s.offset(offset);
                             }
-                        } else if style.is_isolated() {
+                        } else if style.is_isolated()
+                            || (style.is_mixed()
+                                && (!self.has_comment_before_with(block_lo, |c| {
+                                    self.inline_config.is_disabled(c.span)
+                                }) || (self.cursor.enabled
+                                    && !self.same_source_line(span.lo(), self.cursor.pos))))
+                        {
+                            // Enabled mixed comments share their line with the disabled first
+                            // statement, so that line starts after the brace, as it does for an
+                            // isolated one. A disabled comment is copied verbatim where it is, so
+                            // it only needs that break when it starts a later line.
                             self.print_sep_unhandled(Separator::Hardbreak);
                             self.s.offset(offset);
                         }
@@ -667,12 +677,35 @@ impl<'ast> State<'_, 'ast> {
             _ => {
                 self.print_word("{");
                 self.s.cbox(self.ind);
-                if !self.handle_span(self.cursor.span(block_lo), false)
-                    && self
+                if !self.handle_span(self.cursor.span(block_lo), false) {
+                    // A mixed comment shares its line with the first statement. When the statement
+                    // is disabled and copied verbatim, start that line before the comment instead
+                    // of breaking between them.
+                    let mixed_before_disabled =
+                        self.inline_config.is_disabled(get_block_span(&block[0]))
+                            && self
+                                .comments
+                                .iter()
+                                .take_while(|c| c.pos() < block_lo)
+                                .filter(|c| !c.style.is_blank())
+                                .last()
+                                .is_some_and(|c| c.style.is_mixed());
+                    // A doc comment printed as `///` starts its own line, so that it is not
+                    // glued to the brace.
+                    if mixed_before_disabled
+                        || self.config.docs_style == config::DocCommentStyle::Line
+                            && self
+                                .peek_comment_before(block_lo)
+                                .is_some_and(|c| c.style.is_mixed() && c.is_doc)
+                    {
+                        self.hardbreak_if_nonempty();
+                    }
+                    if self
                         .print_comments(block_lo, CommentConfig::default())
-                        .is_none_or(|cmnt| cmnt.is_mixed())
-                {
-                    self.hardbreak_if_nonempty();
+                        .is_none_or(|cmnt| cmnt.is_mixed() && !mixed_before_disabled)
+                    {
+                        self.hardbreak_if_nonempty();
+                    }
                 }
             }
         }
@@ -701,6 +734,19 @@ impl<'ast> State<'_, 'ast> {
             {
                 self.hardbreak_if_not_bol();
                 continue;
+            }
+            // A disabled mixed comment is copied without the line break before it, so break here
+            // when it starts the next statement's line, unless an open disabled region already
+            // copied that break.
+            if !is_disabled
+                && self.cursor.enabled
+                && !is_last
+                && let Some(cmnt) = self.peek_comment()
+                && cmnt.style.is_mixed()
+                && cmnt.pos() < get_block_span(&block[i + 1]).lo()
+                && self.inline_config.is_disabled(cmnt.span)
+            {
+                self.hardbreak_if_not_bol();
             }
             // when this stmt is disabled and the next one is enabled, break if there is no
             // enabled preceding comment. Otherwise the breakpoint is handled by the comment.

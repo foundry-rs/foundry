@@ -42,6 +42,7 @@ fn fork_config(asserter: Asserter, block_hash: B256) -> ClientForkConfig {
         block_number: 1,
         evm_block_number: 1,
         block_hash,
+        state_by_number: false,
         transaction_hash: None,
         provider: Arc::new(
             ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter),
