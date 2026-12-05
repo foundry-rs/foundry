@@ -6322,6 +6322,7 @@ dependencies = [
  "foundry-config",
  "foundry-evm-hardforks",
  "foundry-wallets",
+ "h2",
  "itertools 0.15.0",
  "jiff 0.2.38",
  "k256 0.13.4",
