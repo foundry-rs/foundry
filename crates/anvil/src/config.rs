@@ -376,6 +376,10 @@ pub struct NodeConfig {
     pub tempo_consensus_seed: Option<B256>,
     /// Do not print log messages.
     pub silent: bool,
+    /// The verbosity level (number of `-v` flags), which controls the scope of the node logs.
+    ///
+    /// See [`RPC_LOG_MIN_VERBOSITY`](crate::logging::RPC_LOG_MIN_VERBOSITY).
+    pub verbosity: u8,
     /// The path where persisted states are cached (used with `max_persisted_states`).
     /// This does not affect the fork RPC cache location.
     pub cache_path: Option<PathBuf>,
@@ -734,6 +738,7 @@ impl Default for NodeConfig {
             tempo_epoch_length: None,
             tempo_consensus_seed: None,
             silent: false,
+            verbosity: 0,
             cache_path: None,
             funded_accounts: HashMap::default(),
         }
@@ -1502,6 +1507,13 @@ impl NodeConfig {
     #[must_use]
     pub const fn set_silent(mut self, silent: bool) -> Self {
         self.silent = silent;
+        self
+    }
+
+    /// Sets the verbosity level (number of `-v` flags), which controls the scope of the node logs
+    #[must_use]
+    pub const fn with_verbosity(mut self, verbosity: u8) -> Self {
+        self.verbosity = verbosity;
         self
     }
 
