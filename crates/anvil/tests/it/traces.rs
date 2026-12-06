@@ -1140,8 +1140,9 @@ async fn test_mined_precompile_traces_survive_chain_id_changes() {
             before
         );
 
-        // The execution marker must also survive serialization into a fresh node.
-        let state = api.anvil_dump_state(None).await.unwrap();
+        // The traces must also survive serialization into a fresh node. Mined transactions do
+        // not keep their traces, so the replay needs the historical states.
+        let state = api.anvil_dump_state(Some(true)).await.unwrap();
         let (restored_api, restored_handle) = spawn(config.with_chain_id(Some(replacement))).await;
         assert!(restored_api.anvil_load_state(state).await.unwrap());
         assert_eq!(restored_handle.http_provider().trace_transaction(hash).await.unwrap(), before);
@@ -1870,7 +1871,7 @@ async fn test_debug_trace_older_dump_after_chain_id_change() {
 // Replays revert malformed console calls like mining does.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_transaction_malformed_console_call() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
     let tx = TransactionRequest::default()
@@ -1894,8 +1895,20 @@ async fn test_debug_trace_transaction_malformed_console_call() {
     assert!(frame.failed);
     let block_number = receipt.block_number.unwrap().into();
     assert_eq!(
-        provider.debug_trace_block_by_number(block_number, opts).await.unwrap(),
-        [TraceResult::Success { result: trace, tx_hash: Some(receipt.transaction_hash) }]
+        provider.debug_trace_block_by_number(block_number, opts.clone()).await.unwrap(),
+        [TraceResult::Success { result: trace.clone(), tx_hash: Some(receipt.transaction_hash) }]
+    );
+    let traces = provider.trace_transaction(receipt.transaction_hash).await.unwrap();
+
+    // A node that loads the dump with console logs off replays with the console logs of mining.
+    let state = api.serialized_state(true).await.unwrap();
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_print_logs(false).with_init_state(Some(state))).await;
+    let provider = handle.http_provider();
+    assert_eq!(provider.trace_transaction(receipt.transaction_hash).await.unwrap(), traces);
+    assert_eq!(
+        provider.debug_trace_transaction(receipt.transaction_hash, opts).await.unwrap(),
+        trace
     );
 }
 
@@ -1933,6 +1946,15 @@ async fn test_debug_trace_replay_mismatch() {
         provider.send_transaction(WithOtherFields::new(tx)).await.unwrap()
     };
     let alone = send(call.clone()).await.get_receipt().await.unwrap();
+    // Returns `ecrecover(calldata)`, so it also succeeds with another override.
+    let echo = Address::random();
+    api.anvil_set_code(echo, bytes!("365f5f3760205f365f60015afa5060205ff3")).await.unwrap();
+    let echo = send(call.clone().to(echo)).await.get_receipt().await.unwrap();
+    let echo_traces = provider.trace_transaction(echo.transaction_hash).await.unwrap();
+    assert_eq!(
+        echo_traces[0].trace.result.as_ref().unwrap().output(),
+        &Bytes::from(expected.into_word())
+    );
     api.anvil_set_auto_mine(false).await.unwrap();
     let transfer = send(TransactionRequest::default().from(from).to(from).value(U256::ONE)).await;
     let second = send(call).await;
@@ -1950,16 +1972,45 @@ async fn test_debug_trace_replay_mismatch() {
     let opts = GethDebugTracingOptions::default();
     let transfer_trace =
         provider.debug_trace_transaction(transfer.transaction_hash, opts.clone()).await.unwrap();
+    let mut traces = Vec::new();
     for receipt in [&alone, &second, &dependent] {
         let trace =
             provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
-        let GethTrace::Default(frame) = trace else { unreachable!("expected default trace") };
+        let GethTrace::Default(frame) = &trace else { unreachable!("expected default trace") };
         assert!(!frame.failed);
+        traces.push(trace);
     }
 
-    // A different signature override makes the replays revert. The dependent call still succeeds,
-    // but on a state that was never mined, so its trace reports the call that diverged before it.
+    // Replays use the signature overrides that the transactions used, not a later override.
     api.anvil_impersonate_signature(signature, Address::repeat_byte(0xbb)).await.unwrap();
+    for (receipt, trace) in [&alone, &second, &dependent].into_iter().zip(&traces) {
+        let replayed =
+            provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await.unwrap();
+        assert_eq!(&replayed, trace);
+    }
+    assert_eq!(provider.trace_transaction(echo.transaction_hash).await.unwrap(), echo_traces);
+
+    // Dumps keep the overrides that the transactions used.
+    let dump = api.anvil_dump_state(Some(true)).await.unwrap();
+    let (restored, restored_handle) = spawn(NodeConfig::test()).await;
+    assert!(restored.anvil_load_state(dump).await.unwrap());
+    let replayed = restored_handle
+        .http_provider()
+        .debug_trace_transaction(second.transaction_hash, opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(replayed, traces[1]);
+
+    // Dumps from older versions do not record the overrides, so the replays revert without them.
+    // The dependent call still succeeds, but on a state that was never mined, so its trace reports
+    // the call that diverged before it.
+    let mut state = api.serialized_state(true).await.unwrap();
+    for tx in &mut state.transactions {
+        tx.info.recover_overrides.clear();
+    }
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    assert!(api.backend.load_state(state).await.unwrap());
+    let provider = handle.http_provider();
     let mismatch =
         |hash: B256| format!("replay of transaction {hash} does not match its mined result");
     for (traced, diverged) in [(&alone, &alone), (&second, &second), (&dependent, &second)] {

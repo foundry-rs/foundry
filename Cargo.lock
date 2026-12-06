@@ -203,9 +203,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-contract"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e28893883e49b7c9b22a47be81800795b5a3acee5aa5d888c5a9eaad609e4cb"
+checksum = "0c7e4d3ccaa49e8ddb6506284863dfc5451b8c4e4a973c7b0872bcf34a62a26e"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -285,9 +285,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eip5792"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "548243f0baf0ee6313241b3d5c546e70e7e7e0ace93b8c56f8ccc5dbe658e4dd"
+checksum = "d536fc222528f1f1a5cda31484ee59720a9a297e99dfd94db2aae53e0ebf7206"
 dependencies = [
  "alloy-primitives",
  "alloy-serde",
@@ -365,9 +365,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-ens"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d24c21d95f1bceab93e7bb6c9afa634082424461404df2b749c39b5476e1174"
+checksum = "ec386340a5dbe35e636568cee9a0dca3ef780ae4d359fa1602895d6d22545dc2"
 dependencies = [
  "alloy-contract",
  "alloy-primitives",
@@ -399,9 +399,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-genesis"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5023265bc91df0a722b5703689e1fa05db8d87d991de63e0d705c36918075ee8"
+checksum = "e51839fd7c1f82e6506a4122a769166143347f3b9ca225f2d7353f92f85ca382"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -697,9 +697,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-beacon"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c410ef9fb5bd1c1cafe8574896a63bcf2e51538c2088518169fbfc00c42a95f6"
+checksum = "57326be37f301382c2bc24c04c48a5e999449592350c5d39d18c924e0d6bfa5d"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -768,9 +768,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-mev"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ebd24755807b456ec43075e10b1ed6586d8891c2e7198ce6647d8e7f961b35c"
+checksum = "2828b422063dc9a2308636c1c712c81cb42ba138916d0c3a6f0d9ac8c2869941"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -880,6 +880,7 @@ checksum = "331a3608a481f62a8e4e803c49fec70fbab25dd27226c13f17cb37f67d078787"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eip7702",
  "alloy-network",
  "alloy-primitives",
  "alloy-signer",
@@ -1240,7 +1241,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1264,7 +1265,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3378,7 +3379,6 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
- "clap_complete",
  "comfy-table",
  "dirs",
  "ephyra",
@@ -3668,7 +3668,7 @@ dependencies = [
  "terminfo",
  "thiserror 2.0.21",
  "which",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3824,7 +3824,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5077,7 +5077,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5416,7 +5416,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5848,7 +5848,6 @@ dependencies = [
  "blst",
  "chrono",
  "clap",
- "clap_complete",
  "clearscreen",
  "comfy-table",
  "commonware-codec",
@@ -6122,7 +6121,7 @@ dependencies = [
 [[package]]
 name = "foundry-block-explorers"
 version = "0.26.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-chains",
  "alloy-json-abi",
@@ -6327,6 +6326,7 @@ dependencies = [
  "itertools 0.15.0",
  "jiff 0.2.38",
  "k256 0.13.4",
+ "memchr",
  "mpp",
  "num-format",
  "op-alloy-network",
@@ -6386,7 +6386,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6423,7 +6423,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "foundry-compilers-artifacts-solc",
  "foundry-compilers-artifacts-vyper",
@@ -6432,7 +6432,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-solc"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6452,7 +6452,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-vyper"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6465,7 +6465,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-core"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-primitives",
  "dunce",
@@ -6770,6 +6770,7 @@ dependencies = [
  "foundry-evm",
  "hashbrown 0.17.1",
  "inturn",
+ "rustix",
  "serde",
  "serde_json",
  "shlex",
@@ -6777,6 +6778,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wait-timeout",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6825,7 +6827,7 @@ dependencies = [
 [[package]]
 name = "foundry-fork-db"
 version = "0.27.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -6940,10 +6942,11 @@ dependencies = [
 [[package]]
 name = "foundry-wallets"
 version = "0.2.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=0987ae837af5c4469345186f9a9d8d2b0e0c3e6b#0987ae837af5c4469345186f9a9d8d2b0e0c3e6b"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=021443c44e1dd61aef9f924a4f1ae1de34f18e6d#021443c44e1dd61aef9f924a4f1ae1de34f18e6d"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eips",
  "alloy-network",
  "alloy-primitives",
  "alloy-signer",
@@ -8129,7 +8132,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9070,7 +9073,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9339,7 +9342,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b685c8311c9171d1bd2895222965d25616b2de2cb5819dd3504ed9250df9fecd"
 dependencies = [
  "ahash",
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
  "parking_lot 0.12.5",
  "stable_deref_trait",
 ]
@@ -10471,7 +10474,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12019,7 +12022,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12078,7 +12081,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12880,7 +12883,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13369,7 +13372,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13708,7 +13711,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -14045,7 +14048,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -15167,7 +15170,7 @@ dependencies = [
  "watchexec-events",
  "watchexec-signals",
  "watchexec-supervisor",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -15316,7 +15319,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

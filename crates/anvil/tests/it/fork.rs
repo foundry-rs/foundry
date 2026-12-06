@@ -823,6 +823,75 @@ async fn test_fork_transaction_hash_replay_resolves_source_hardfork() {
         [target_hash]
     );
     assert!(replayed.header.parent_beacon_block_root.is_none());
+
+    // Parity traces replay the prefix block with the hardfork that mined it.
+    let traces = fork_api.trace_transaction(target_hash).await.unwrap().unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(fork_api.trace_block(BlockNumberOrTag::Number(1)).await.unwrap(), traces);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_transaction_hash_replay_traces_with_source_hardfork() {
+    const MAINNET_CHAIN_ID: u64 = 1;
+
+    // `PUSH0 TLOAD` fails before Cancun and succeeds after it, so each trace must use the
+    // source hardfork, not the node hardfork.
+    for (source, timestamp, node, failed) in [
+        (EthereumHardfork::Shanghai, 1_690_000_000u64, EthereumHardfork::Prague, true),
+        (EthereumHardfork::Cancun, 1_720_000_000u64, EthereumHardfork::Shanghai, false),
+    ] {
+        let (origin_api, origin_handle) = spawn(
+            NodeConfig::test()
+                .with_chain_id(Some(MAINNET_CHAIN_ID))
+                .with_hardfork(Some(source.into()))
+                .with_genesis_timestamp(Some(timestamp - 100)),
+        )
+        .await;
+        origin_api.anvil_set_auto_mine(false).await.unwrap();
+        origin_api.evm_set_next_block_timestamp(timestamp).unwrap();
+        let origin_provider = origin_handle.http_provider();
+        let sender = origin_handle.dev_wallets().next().unwrap().address();
+
+        let prefix = origin_provider
+            .send_transaction(WithOtherFields::new(
+                TransactionRequest::default()
+                    .from(sender)
+                    .with_input(hex!("5f5c00").to_vec())
+                    .gas_limit(100_000)
+                    .nonce(0),
+            ))
+            .await
+            .unwrap();
+        let target = origin_provider
+            .send_transaction(WithOtherFields::new(
+                TransactionRequest::default().from(sender).to(Address::random()).nonce(1),
+            ))
+            .await
+            .unwrap();
+        origin_api.mine_one().await.unwrap();
+        let prefix_hash = *prefix.tx_hash();
+
+        let (_fork_api, fork_handle) = spawn(
+            NodeConfig::test()
+                .with_eth_rpc_url(Some(origin_handle.http_endpoint()))
+                .with_fork_transaction_hash(Some(*target.tx_hash()))
+                .with_hardfork(Some(node.into()))
+                .with_no_mining(true),
+        )
+        .await;
+        let fork_provider = fork_handle.http_provider();
+        let receipt = fork_provider.get_transaction_receipt(prefix_hash).await.unwrap().unwrap();
+        assert_eq!(receipt.status(), !failed);
+
+        let trace = fork_provider
+            .debug_trace_transaction(prefix_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        let GethTrace::Default(frame) = trace else {
+            panic!("expected a default trace: {trace:?}")
+        };
+        assert_eq!(frame.failed, failed);
+    }
 }
 
 #[cfg(feature = "optimism")]

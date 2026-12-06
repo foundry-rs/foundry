@@ -233,7 +233,6 @@ impl SymbolicExecutor {
                 }
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
                     parent.world.merge_replay_metadata_from(&outcome.state.world);
-                    parent.world.keep_copy_source_draws_from(&outcome.state.world);
                     let start = state.persistent_writes.len();
                     parent.replay_persistent_writes(&mut self.cx, executor, start)?;
                     parent.return_data = outcome.state.frame.return_data;

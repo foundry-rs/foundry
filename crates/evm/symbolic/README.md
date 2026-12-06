@@ -285,6 +285,9 @@ dynamic calldata length settings, and `symbolic.invariant_depth`.
 `Incomplete` can occur when exploration reaches a configured bound, the solver
 times out or returns `unknown`, a test uses unsupported EVM or cheatcode
 semantics, a backend error occurs, or a solver model does not replay concretely.
+Once the solver leaves a branch undecided, the test can only fail or end
+incomplete, so the rest of its search for counterexamples, including other
+queries of that branch check, is bounded by one more `symbolic.timeout`.
 When a solver candidate does not replay, it can still be shown as a diagnostic
 legacy top-level `counterexample`; treat it as confirmed only when
 `symbolic.status` is `fail_counterexample` and `symbolic.replay.status` is
@@ -375,7 +378,10 @@ terms are emitted to SMT as 512-bit bit-vector arithmetic. Local order rules
 prove that the quotient is monotone in its factors when the larger quotient fits
 a word, that `floor(a * b / d) * d <= a * b`, and that full products ordered
 this way order their high words, and their low words when the high words are
-equal or the products are equal. They also use the Euclidean relation
+equal or the products are equal. A quotient fits a word when the path states
+the library's check, or when `a * b` cannot wrap by the ranges of its factors
+or by a guard on the path such as solc's checked multiplication or
+`x <= n / y`. They also use the Euclidean relation
 `a * b == q * d + mulmod(a, b, d)` with `mulmod(a, b, d) < d`. When the path
 asserts a zero remainder, a quotient `q` that fits a word is also the ceiling;
 when it asserts a nonzero one, `q + 1` is at most the ceiling. A `q + 1` that
@@ -640,10 +646,30 @@ arbitrary-storage accounts, a value is used only where concrete arbitrary storag
 would draw a random one, so slots fixed in `setUp` by `vm.store` or a read keep
 their values. Slots keyed by symbolic calldata are replayed the same way, with or
 without `overwrite`, so a slot that `setUp` fixed keeps its value there too. A
-counterexample whose model needs a
-different value than concrete execution provides, such as different values for
-two keys that resolve to the same slot, replay-filters to `Incomplete` or
-`mismatch` instead of a confirmed counterexample.
+counterexample whose model needs a different value than concrete execution
+provides replay-filters to `Incomplete` or `mismatch` instead of a confirmed
+counterexample.
+
+Arbitrary storage draws one value per slot and keeps it across reverts, so
+symbolic reads that draw at keys resolving to the same slot read the same value.
+A read only takes that value where Forge would draw it. A slot that `vm.store`
+wrote stays explicit, as in Forge, even after a revert or `vm.revertToState`
+drops the write, so later reads return what the restored state holds there: the
+value a read that still stands saved, or else the value from before the run. A
+slot with `overwrite` whose draw a revert dropped reads its value from before
+the run again unless that value is zero, and a write does not keep a slot with
+`overwrite` from drawing where no value is cached for it. `vm.load` draws only
+for a cold zero slot, also with `overwrite`. A copy from `vm.copyStorage` draws
+unless its own slot is explicit, also where its source's slot is, and saves the
+draw in its source only where the source has no value cached for the slot.
+Concrete runs can find a slot of a copy that an earlier call wrote to zero cold
+again and draw for it, so a copy read that may find such a zero reports
+incomplete unless the slot is explicit. Slots that `vm.warmSlot` warmed, and
+storage that the SVM helpers make symbolic again after the run read it, read
+values the model leaves free, or report incomplete for copies and storage with
+`overwrite`, whose draws depend on them.
+`vm.cool`, `vm.coolSlot`, and `vm.accessList` report incomplete while any
+storage is arbitrary.
 
 ## Equivalence Checking
 
@@ -723,7 +749,8 @@ solver = "z3"
 # `solver_command` is set. Entries with spaces/quotes/backslashes are parsed as
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
-# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase.
+# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase and
+# the rest of a test after a query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 10000
@@ -786,10 +813,28 @@ FOUNDRY_SYMBOLIC_TIMEOUT=120 forge test --symbolic
 ```
 
 Known solver names are `z3`, `yices`, `cvc5`, `cvc5-int`, `bitwuzla`, and
-`bitwuzla-abs`. Unknown `symbolic.solver` values are treated as z3-compatible
-executables and are invoked with `-in -smt2` to preserve the old
-`symbolic.solver = "/path/to/z3"` behavior. Use `symbolic.solver_command` for
-non-z3-compatible command lines or wrapper tools.
+`bitwuzla-abs`. Unknown `symbolic.solver` values are
+treated as z3-compatible executables and are invoked with `-in -smt2` to
+preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
+`symbolic.solver_command` for non-z3-compatible command lines or wrapper tools.
+
+`symbolic.integer_encoding = "auto"`, the default, races z3 on an integer
+(`QF_NIA`) encoding of each query that multiplies, divides, or takes a remainder
+between symbolic words or uses `addmod` or `mulmod`. Each word becomes an integer in `[0, 2^256)`;
+wrapping operators reduce modulo `2^256`, division and remainder by zero keep
+the bit-vector results, and signed operators reinterpret words. The encoding is
+exact, so both queries have the same answer and models, but it covers bitwise
+operators only against a constant mask or a `0`/`1` word and shifts only by a
+constant; other queries stay bit-vector. Integer solvers decide many products
+and quotients that bit-blasting times out on, and lose on most other queries,
+so linear queries never take part. The integer query starts first and the
+configured solver's bit-vector query shortly after; the first `sat` or `unsat`
+wins and cancels the other, after validating any model it returns, and an
+`unsat` after an invalid integer model fails the query. The race uses `z3` from `PATH`, is skipped when `z3` is
+not installed, and is ignored with `symbolic.solver_command` or
+`symbolic.solver_portfolio`, which keep their own policy. The
+`int_encoding_races` and `int_encoding_unsat` solver stats count raced queries
+and `unsat` answers that came from the integer encoding.
 
 `symbolic.solver_portfolio` runs solvers in configured order with staged starts:
 the first entry starts immediately, the second starts shortly after if the query

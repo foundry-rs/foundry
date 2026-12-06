@@ -181,6 +181,7 @@ impl SymbolicExecutor {
                     .timeout
                     .filter(|seconds| *seconds > 0)
                     .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+                self.solver.set_deadline(self.deadline);
             }
             self.check_timeout()?;
             trace!("escalating deferred hard arithmetic branch to SMT solver");
@@ -335,7 +336,6 @@ impl SymbolicExecutor {
             // The path keeps the failed call's constraints, so keep its replay metadata too,
             // including the symbolic address aliases the replayed writes resolve through.
             parent.world.merge_replay_metadata_from(&outcome.state.world);
-            parent.world.keep_copy_source_draws_from(&outcome.state.world);
             parent.replay_persistent_writes(
                 &mut self.cx,
                 executor,

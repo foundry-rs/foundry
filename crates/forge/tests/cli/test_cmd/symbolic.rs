@@ -1,6 +1,7 @@
 use crate::skip_unless_z3;
 use alloy_primitives::{U256, hex, keccak256};
 use foundry_common::sh_eprintln;
+use foundry_config::SymbolicIntegerEncoding;
 use foundry_test_utils::{
     TestProject, forgetest_init,
     snapbox::IntoData,
@@ -9818,6 +9819,73 @@ contract SymbolicFallbackLargeMiss {
     }
 }
 
+// A query the solver leaves undecided makes the test incomplete, so the rest of its search for
+// counterexamples gets one more timeout. The solver answers `unknown` after a second to each of
+// the 24 branch checks, which without that bound would take 24 seconds.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_search_after_solver_unknown(prj: _, cmd: _) {
+    let solver = prj.root().join("slow-unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+sleep 1
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+        config.symbolic.timeout = Some(2);
+    });
+    prj.add_test(
+        "SymbolicUnknownBudget.t.sol",
+        r#"
+contract SymbolicUnknownBudget {
+    function checkHashBits(uint256 x) public pure {
+        uint256 h = uint256(keccak256(abi.encode(x)));
+        uint256 found;
+        for (uint256 i; i < 24; ++i) {
+            if ((h >> i) & 1 == 1) {
+                found += 1;
+            }
+        }
+        assert(found < 25);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicUnknownBudget"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "search after unknown exceeded its budget: {elapsed:?}"
+    );
+    let result = json_test_result(&output, "checkHashBits(uint256)");
+    assert_eq!(
+        result["reason"],
+        "incomplete symbolic execution (Timeout): symbolic execution timeout exceeded (2s)",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+}
+
 // The local witness search finds no factor pair for the nested product branch, which repeats on
 // every caller path. Remembering that miss only skips the search: the branch still reaches the
 // solver, which finds the pair, so the remembered miss never turns into a pass.
@@ -14537,6 +14605,9 @@ library FixedPointMathLib {
 // different amounts.
 // Constant denominators, odd, even, a power of two or a factor, prove too, and without the guard
 // their quotient still wraps.
+// A quotient of a product that does not wrap, by its factors' ranges, solc's checked
+// multiplication or `x <= MAX / y`, is its floor and orders as a quotient; a guard on another
+// product sharing one factor says nothing.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_full_precision_mul_div");
@@ -14838,6 +14909,47 @@ contract FullPrecisionMulDivTest {
         );
     }
 
+    function proveSoladyUncheckedNarrowProductQuotient(uint128 x, uint128 y, uint256 d) external pure {
+        if (d == 0) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == uint256(x) * y / d);
+    }
+
+    function proveSoladyUncheckedNarrowProductAntitone(uint128 x1, uint128 x2, uint128 y, uint256 d)
+        external
+        pure
+    {
+        if (x1 > x2 || d == 0) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x1, y, d) >= FixedPointMathLib.fullMulDivUnchecked(x2, y, d));
+    }
+
+    function proveSoladyUncheckedCheckedProductQuotient(uint256 x, uint256 y, uint256 d) external pure {
+        if (d == 0) return;
+        uint256 p = x * y;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == p / d);
+    }
+
+    function proveSoladyUncheckedDivisionGuardedProductQuotient(uint256 x, uint256 y, uint256 d) external pure {
+        if (d == 0 || y == 0) return;
+        if (x > type(uint256).max / y) return;
+        uint256 p;
+        unchecked {
+            p = x * y;
+        }
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == p / d);
+    }
+
+    function proveOtherGuardedProductMonotone(
+        uint256 x1,
+        uint256 x2,
+        uint256 y,
+        uint256 z,
+        uint256 d
+    ) external pure {
+        if (x1 > x2 || d == 0) return;
+        if (y != 0 && x2 > type(uint256).max / y) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x1, z, d) <= FixedPointMathLib.fullMulDivUnchecked(x2, z, d));
+    }
+
     function proveSoladyUncheckedPow2Floor(uint256 x, uint256 y) external pure {
         if (high(x, y) >= 2 ** 96) return;
         assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
@@ -15035,6 +15147,9 @@ contract FullPrecisionMulDivTest {
             ("proveOzConstantIdentityFloor", "uint256"),
             ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
             ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedNarrowProductQuotient", "uint128,uint128,uint256"),
+            ("proveSoladyUncheckedCheckedProductQuotient", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedDivisionGuardedProductQuotient", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedPow2Floor", "uint256,uint256"),
             ("proveSoladyUncheckedPow2Monotone", "uint256,uint256,uint256"),
             ("proveSoladyMulDivPow2DenominatorMonotone", "uint256,uint256,uint256"),
@@ -15074,6 +15189,8 @@ contract FullPrecisionMulDivTest {
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
             ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedNarrowProductAntitone", "uint128,uint128,uint128,uint256"),
+            ("proveOtherGuardedProductMonotone", "uint256,uint256,uint256,uint256,uint256"),
             ("proveSoladyUncheckedPow2UnguardedMonotone", "uint256,uint256,uint256"),
             ("proveOtherShiftedFactorHighWord", "uint256,uint256"),
             ("proveOtherShiftedPowerHighWord", "uint256"),
@@ -17661,6 +17778,138 @@ contract SymbolicCappedMultiple {
                 result["symbolic"]["replay"]["status"], "confirmed",
                 "{signature} optimized={optimized}: {result}"
             );
+        }
+    }
+}
+
+// Products and quotients of symbolic words time out as bit-vector queries, which bit-blast them.
+// By default the integer encoding races them: the proofs pass, and the false property fails with
+// a counterexample from an integer model, confirmed by replay.
+#[forgetest_init]
+fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_integer_encoding_decides_products_and_quotients");
+    // Plain z3 times out on these products, so a race that never starts fails fast.
+    prj.update_config(|config| config.symbolic.timeout = Some(10));
+    prj.add_test(
+        "SymbolicIntegerEncoding.t.sol",
+        r#"
+contract SymbolicIntegerEncoding {
+    // Solmate's assembly `mulDivUp` rounds up by at most one.
+    function checkMulDivUp(uint128 x, uint128 y, uint128 d) public pure {
+        if (d == 0) return;
+        uint256 r;
+        uint256 q;
+        assembly {
+            r := add(div(mul(x, y), d), gt(mod(mul(x, y), d), 0))
+            q := div(mul(x, y), d)
+        }
+        unchecked {
+            assert(r >= q && r - q <= 1);
+        }
+    }
+
+    // A Uniswap V2 swap with its fee never decreases the product of the reserves.
+    function checkConstantProduct(uint112 r0, uint112 r1, uint112 amountIn) public pure {
+        require(r0 != 0 && r1 != 0 && amountIn != 0);
+        uint256 inFee = uint256(amountIn) * 997;
+        uint256 out = inFee * r1 / (uint256(r0) * 1000 + inFee);
+        assert((uint256(r0) + amountIn) * (uint256(r1) - out) >= uint256(r0) * r1);
+    }
+
+    // Written as the remainder: z3 5.3.2 on aarch64 Linux returns unknown for the integer query of
+    // the equivalent `p / d * d + 12345 != p`, while it finds this model at once.
+    function checkRoundedDownProduct(uint128 a, uint128 b, uint128 d) public pure {
+        require(d > 1e6 && a > 1e9 && b > 1e9);
+        uint256 p = uint256(a) * b;
+        assert(p - p / d * d != 12345);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerEncoding"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkMulDivUp(uint128,uint128,uint128)",
+            "checkConstantProduct(uint112,uint112,uint112)",
+        ] {
+            let result = json_test_result(&output, signature);
+            let stats = &result["symbolic"]["solver"]["stats"];
+            assert!(
+                result["symbolic"]["status"] == "pass"
+                    && stats["int_encoding_races"].as_u64() > Some(0)
+                    && stats["int_encoding_unsat"].as_u64() > Some(0),
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        let result = json_test_result(&output, "checkRoundedDownProduct(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+    }
+}
+
+// The race skips queries the integer encoding cannot express, such as a product masked by a
+// symbolic word, a configured portfolio, which keeps its own policy, and `integer_encoding =
+// "off"`.
+#[forgetest_init]
+fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_integer_encoding_skips_unencodable_queries_and_portfolios");
+    prj.add_test(
+        "SymbolicIntegerSkips.t.sol",
+        r#"
+contract SymbolicIntegerSkips {
+    function checkMaskedProduct(uint64 x, uint64 y, uint256 m) public pure {
+        uint256 p = uint256(x) * y;
+        assert((p & m) <= p);
+    }
+
+    function checkScaledResidue(uint64 x, uint64 y) public pure {
+        require(x > 1e6 && y > 1e6);
+        assert(uint256(x) * y % 1000003 != 999999);
+    }
+}
+"#,
+    );
+    for (encoding, portfolio) in [
+        (SymbolicIntegerEncoding::Auto, vec![]),
+        (SymbolicIntegerEncoding::Auto, vec!["z3".to_string()]),
+        (SymbolicIntegerEncoding::Off, vec![]),
+    ] {
+        let raced = portfolio.is_empty() && encoding == SymbolicIntegerEncoding::Auto;
+        prj.update_config(|config| {
+            config.symbolic.integer_encoding = encoding;
+            config.symbolic.solver_portfolio = portfolio.clone();
+            // Plain z3 times out on the residue, so runs without the race end quickly.
+            config.symbolic.timeout = Some(5);
+        });
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerSkips"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let masked = json_test_result(&output, "checkMaskedProduct(uint64,uint64,uint256)");
+        let stats = &masked["symbolic"]["solver"]["stats"];
+        assert_eq!(masked["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {masked}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {masked}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
+        let stats = &residue["symbolic"]["solver"]["stats"];
+        assert_eq!(
+            stats["int_encoding_races"].as_u64() > Some(0),
+            raced,
+            "{encoding:?} {portfolio:?}: {residue}"
+        );
+        if raced {
+            assert_eq!(residue["symbolic"]["status"], "fail_counterexample", "{residue}");
+            assert_eq!(residue["symbolic"]["replay"]["status"], "confirmed", "{residue}");
         }
     }
 }

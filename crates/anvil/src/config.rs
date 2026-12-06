@@ -376,6 +376,10 @@ pub struct NodeConfig {
     pub tempo_consensus_seed: Option<B256>,
     /// Do not print log messages.
     pub silent: bool,
+    /// The verbosity level (number of `-v` flags), which controls the scope of the node logs.
+    ///
+    /// See [`RPC_LOG_MIN_VERBOSITY`](crate::logging::RPC_LOG_MIN_VERBOSITY).
+    pub verbosity: u8,
     /// The path where persisted states are cached (used with `max_persisted_states`).
     /// This does not affect the fork RPC cache location.
     pub cache_path: Option<PathBuf>,
@@ -529,7 +533,7 @@ Gas Limit
                         if self.fork_choice.is_some() {
                             "Forked".to_string()
                         } else {
-                            self.default_gas_limit().to_string()
+                            self.gas_limit().to_string()
                         }
                     })
                 }
@@ -734,6 +738,7 @@ impl Default for NodeConfig {
             tempo_epoch_length: None,
             tempo_consensus_seed: None,
             silent: false,
+            verbosity: 0,
             cache_path: None,
             funded_accounts: HashMap::default(),
         }
@@ -1502,6 +1507,13 @@ impl NodeConfig {
     #[must_use]
     pub const fn set_silent(mut self, silent: bool) -> Self {
         self.silent = silent;
+        self
+    }
+
+    /// Sets the verbosity level (number of `-v` flags), which controls the scope of the node logs
+    #[must_use]
+    pub const fn with_verbosity(mut self, verbosity: u8) -> Self {
+        self.verbosity = verbosity;
         self
     }
 
@@ -2561,13 +2573,16 @@ latest block number: {latest_block}"
 
     /// Returns the gas limit for a non forked anvil instance
     ///
-    /// Checks the config for the `disable_block_gas_limit` flag
+    /// Checks the config for the `disable_block_gas_limit` flag, then `--gas-limit`, then the
+    /// genesis gas limit.
     pub(crate) fn gas_limit(&self) -> u64 {
         if self.disable_block_gas_limit {
             return u64::MAX;
         }
 
-        self.gas_limit.unwrap_or_else(|| self.default_gas_limit())
+        self.gas_limit
+            .or_else(|| self.genesis.as_ref().map(|g| g.gas_limit).filter(|&l| l > 0))
+            .unwrap_or_else(|| self.default_gas_limit())
     }
 
     /// Returns the block gas limit of a non-forked node without `--gas-limit`.

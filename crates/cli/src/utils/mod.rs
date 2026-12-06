@@ -225,16 +225,6 @@ pub fn parse_ether_value(value: &str) -> Result<U256> {
     })
 }
 
-/// Returns whether `s` is a number without digits, such as `""`, `0x` or `_`, which `ruint`'s
-/// `FromStr` reads as zero (<https://github.com/alloy-rs/ruint/issues/348>).
-pub fn is_empty_number(s: &str) -> bool {
-    let digits = ["0x", "0X", "0o", "0O", "0b", "0B"]
-        .iter()
-        .find_map(|prefix| s.strip_prefix(prefix))
-        .unwrap_or(s);
-    digits.bytes().all(|b| b == b'_')
-}
-
 /// Parses a `ruint` integer such as [`U256`], rejecting input without digits instead of reading it
 /// as zero.
 pub fn parse_uint<T>(s: &str) -> Result<T>
@@ -1171,6 +1161,12 @@ ignore them in the `.gitignore` file."
     /// Returns the absolute path to the repository's Git directory.
     pub fn absolute_git_dir(self) -> Result<PathBuf> {
         self.cmd().args(["rev-parse", "--absolute-git-dir"]).get_stdout_lossy().map(PathBuf::from)
+    }
+
+    /// Returns the absolute path to a file or directory in Git's metadata.
+    pub fn git_path(self, path: &Path) -> Result<PathBuf> {
+        let git_path = self.cmd().args(["rev-parse", "--git-path"]).arg(path).get_stdout_lossy()?;
+        Ok(self.root.join(git_path))
     }
 
     /// Returns the fetch URL of the given remote, or `None` if it doesn't exist.

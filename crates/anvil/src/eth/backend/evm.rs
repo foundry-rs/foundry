@@ -40,7 +40,7 @@ use foundry_evm_networks::{
     celo::transfer::{CELO_TRANSFER_ADDRESS, CELO_TRANSFER_PRECOMPILE_NAME},
 };
 use foundry_primitives::FoundryTxEnvelope;
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 pub use evm2::evm::precompile::PrecompileOutput;
 pub use foundry_evm_core::evm::{
@@ -101,6 +101,12 @@ pub struct ResultExt {
     /// Gas charged for fees, receipts and block totals; see
     /// [`AnvilEvmNetwork::charged_gas`].
     pub charged_gas: u64,
+    /// The ecrecover cheat overrides that a transaction mined by
+    /// [`AnvilBlockExecutor`](super::executor::AnvilBlockExecutor) used.
+    pub recover_overrides: BTreeMap<Bytes, Address>,
+    /// Whether console logs were on when
+    /// [`AnvilBlockExecutor`](super::executor::AnvilBlockExecutor) mined the transaction.
+    pub console_log: bool,
 }
 
 /// Network-neutral transaction result.
@@ -721,6 +727,8 @@ pub fn exec_result<N: AnvilEvmNetwork>(result: TxResult<TypesFor<N>>) -> ExecRes
         failed_deposit: result.ext.is_failed_deposit(),
         eip8130_committed_phases: result.ext.eip8130_committed_phases(),
         charged_gas: N::charged_gas(&result),
+        recover_overrides: BTreeMap::new(),
+        console_log: false,
     };
     result.with_ext(ext)
 }

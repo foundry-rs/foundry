@@ -18,6 +18,7 @@ struct ReplayCallKey {
     target: Address,
     calldata: Bytes,
     value: Option<U256>,
+    gas_price: Option<u64>,
 }
 
 fn replay_call_key(call: &SymbolicCounterexampleCall) -> ReplayCallKey {
@@ -28,6 +29,7 @@ fn replay_call_key(call: &SymbolicCounterexampleCall) -> ReplayCallKey {
         target: call.target,
         calldata: call.calldata.clone(),
         value: call.value.filter(|value| !value.is_zero()),
+        gas_price: call.gas_price,
     }
 }
 
@@ -2046,6 +2048,27 @@ mod tests {
         assert_eq!(minimized.accepted, 0);
         assert_eq!(minimized.attempts, 2);
         assert_eq!(replays, minimized.attempts);
+    }
+
+    #[test]
+    fn sequence_candidates_differing_in_gas_price_are_distinct() {
+        let abi = JsonAbi::parse(["function noop() external"]).unwrap();
+        let function = abi.functions().next().unwrap();
+        let calls = [96, 73, 14].map(|price| SymbolicCounterexampleCall {
+            gas_price: Some(price),
+            ..call(function, Vec::new())
+        });
+
+        let minimized = minimize_sequence_counterexample(
+            &calls,
+            &[],
+            TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
+            |calls| calls.iter().any(|call| call.gas_price >= Some(90)),
+        )
+        .unwrap();
+
+        assert_eq!(minimized.minimized_calls, [calls[0].clone()]);
     }
 
     #[test]
