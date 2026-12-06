@@ -21,6 +21,7 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
+            loop_merge: LoopMerge::default(),
         }
     }
 
@@ -38,6 +39,7 @@ impl SymbolicExecutor {
         self.deferred_incomplete = None;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
+        self.loop_merge.reset();
         self.deadline = if use_wall_clock_deadline {
             self.config
                 .timeout
@@ -229,6 +231,9 @@ impl SymbolicExecutor {
         let first =
             match self.run_inner(&input, branch_candidates.as_deref_mut(), &mut completed_paths) {
                 Ok(result) => result,
+                Err(err) if err.is_path_limit() && branch_candidates.is_none() => {
+                    return self.retry_with_merged_loop_exits(&input, err, completed_paths);
+                }
                 Err(err) => {
                     return SymbolicRunResult::Incomplete {
                         kind: err.stop_reason(),
@@ -458,11 +463,7 @@ impl SymbolicExecutor {
                     completed_paths = *completed_paths,
                     path_limit, "symbolic path limit reached"
                 );
-                return Ok(SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::Stuck,
-                    reason: format!("symbolic path limit exceeded ({path_limit})"),
-                    stats: self.stats_with_paths(*completed_paths),
-                });
+                return Err(SymbolicError::PathLimit(path_limit));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 self.collect_branch_candidate(
@@ -873,11 +874,10 @@ impl SymbolicExecutor {
                                 }
 
                                 if completed_paths >= path_limit {
+                                    let err = SymbolicError::PathLimit(path_limit);
                                     return Ok(SymbolicInvariantRunResult::Incomplete {
-                                        kind: SymbolicStopReason::Stuck,
-                                        reason: format!(
-                                            "symbolic path limit exceeded ({path_limit})"
-                                        ),
+                                        kind: err.stop_reason(),
+                                        reason: err.to_string(),
                                         stats: self.stats_with_paths(completed_paths),
                                     });
                                 }
