@@ -11,8 +11,11 @@ mod constraints;
 mod create;
 mod equivalence;
 mod invariant;
+mod loop_merge;
 mod opcodes;
 mod run;
+
+pub(crate) use loop_merge::LoopMerge;
 
 #[derive(Debug)]
 struct CallOutcome {
@@ -80,7 +83,7 @@ impl CallPathBudget<'_> {
         path_limit: usize,
     ) -> Result<(), SymbolicError> {
         if self.used_paths(outcomes_len) >= path_limit {
-            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+            return Err(SymbolicError::CallPathLimit);
         }
         if let Self::Sequence(completed_paths) = self {
             **completed_paths += 1;
@@ -495,7 +498,7 @@ impl SymbolicExecutor {
             }
             let mut state = next.state;
             if budget.used_paths(outcomes.len()) >= path_limit {
-                return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                return Err(SymbolicError::CallPathLimit);
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;

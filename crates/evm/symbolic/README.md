@@ -395,6 +395,47 @@ remainder and a quotient that fits a word. A quotient whose path shows
 original bytecode terms and counterexamples are still replayed. Other
 properties of these terms go to the solver and can time out.
 
+### Loop-exit merging
+
+A loop whose condition depends on a symbolic value forks once per feasible
+iteration count, and a few such loops in a row, such as the digit loops of a
+decimal conversion, can exceed `symbolic.max_paths`. When a stateless test
+exceeds the path limit after reaching a symbolic `JUMPI` that controls a pure
+loop, the test runs once more with the exits of such loops merged. A loop is
+pure when every instruction that can reach its `JUMPI` again only computes on
+the stack (arithmetic, comparisons, bitwise and shift operations, `DUP`,
+`SWAP`, `POP`, and constant environment reads) or jumps to a pushed
+destination.
+
+The second pass explores a pure loop as one region. It runs each branch under
+its condition, gives the paths that leave the loop elsewhere, such as a revert
+inside the body, back to the worklist as ordinary paths charged to the path
+budget, and joins the paths that reach the loop exit into one path. Each stack
+word of the joined path selects the word of each joined path by its branch
+conditions, and the path is constrained to the disjunction of those conditions,
+so every model of the joined path is a model of exactly one of the forked paths
+with the same stack. Within a region, a word that a step adds a constant to,
+subtracts a constant from, or divides by a constant is folded into the constant
+of its operand, `(a - c1) - c2` into `a - (c1 + c2)` and `(a / c1) / c2` into
+`a / (c1 * c2)`, or into zero when the product does not fit a word, so the words
+of a joined path do not nest once per iteration. A region gives up when a step
+would add a constraint, create a symbol, fork, or touch memory, storage, or
+another account, when it exceeds its step or path count or the total size of
+the paths its branch checks take, or when only the solver could decide one of
+its branches; that loop then forks as usual. The last bound keeps a region to
+seconds, since each check takes the whole path, which grows with every
+iteration.
+
+The second pass is skipped when `symbolic.loop` is set, during equivalence
+checks, and for invariant runs. Like the search that remains after the solver
+leaves a branch undecided, it is bounded by one more `symbolic.timeout`, or by
+what is left of that timeout when the first pass already started it. Its result
+replaces the first one only when it proves the test or finds a counterexample;
+otherwise, including when it times out, the path-limit result is reported. Both
+passes share `symbolic.max_solver_queries`, and the metrics count the paths and
+solver work of both. Counterexamples are replayed as usual. Properties over the
+merged values themselves can still be hard for the solver.
+
 ## Writing Symbolic Tests
 
 Stateless symbolic tests use ordinary ABI parameters. The executor creates
