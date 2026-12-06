@@ -412,52 +412,64 @@ fn attributed_items(
     let mut items = BTreeMap::<AttributionItemKey, AttributionItem>::new();
     let Some(hit_maps) = result.line_coverage.as_ref() else { return Vec::new() };
 
-    for (code_hash, map) in &hit_maps.0 {
-        let Some(resolved) = resolved_hit_maps.get(code_hash) else { continue };
+    let resolved = hit_maps
+        .0
+        .iter()
+        .filter_map(|(code_hash, map)| Some((resolved_hit_maps.get(code_hash)?, map)))
+        .collect::<Vec<_>>();
+    let hit_items = resolved.iter().flat_map(|&(resolved, map)| {
+        let build_id = resolved.contract_id.build_id.as_str();
+        report
+            .hit_items_for_hit_map(&resolved.contract_id, map, resolved.is_deployed_code)
+            .into_iter()
+            .map(move |(item, hits)| (build_id, item, hits))
+    });
+    // Instrumented lines count the hits of all the test's code objects together.
+    let lines = report.instrumented_line_hits(
+        resolved
+            .iter()
+            .map(|&(resolved, map)| (&resolved.contract_id, map, resolved.is_deployed_code)),
+    );
+    let line_items = lines.iter().map(|(build_id, item)| (*build_id, item, item.hits));
 
-        for (item, hits) in
-            report.hit_items_for_hit_map(&resolved.contract_id, map, resolved.is_deployed_code)
-        {
-            let Some(source_path) =
-                report.get_source_path(&resolved.contract_id.build_id, item.loc.source_id)
-            else {
-                continue;
-            };
+    for (build_id, item, hits) in hit_items.chain(line_items) {
+        let Some(source_path) = report.get_source_path(build_id, item.loc.source_id) else {
+            continue;
+        };
 
-            let source = source_path.display().to_string();
-            let contract = item.loc.contract_name.to_string();
-            let (kind, function, branch_id, path_id) = coverage_item_kind_fields(&item.kind);
-            let line_start = item.loc.lines.start;
-            let line_end = item.loc.lines.end;
-            let byte_start = item.loc.bytes.start;
-            let byte_end = item.loc.bytes.end;
-            let key = (
-                source.clone(),
-                contract.clone(),
-                kind,
-                line_start,
-                line_end,
-                byte_start,
-                byte_end,
-                function.clone(),
-                branch_id,
-                path_id,
-            );
+        let source = source_path.display().to_string();
+        let contract = item.loc.contract_name.to_string();
+        let (kind, function, branch_id, path_id) = coverage_item_kind_fields(&item.kind);
+        let line_start = item.loc.lines.start;
+        let line_end = item.loc.lines.end;
+        let byte_start = item.loc.bytes.start;
+        let byte_end = item.loc.bytes.end;
+        let key = (
+            source.clone(),
+            contract.clone(),
+            kind,
+            line_start,
+            line_end,
+            byte_start,
+            byte_end,
+            function.clone(),
+            branch_id,
+            path_id,
+        );
 
-            items.entry(key).and_modify(|item| item.hits += hits).or_insert(AttributionItem {
-                source,
-                contract,
-                kind,
-                line_start,
-                line_end,
-                byte_start,
-                byte_end,
-                hits,
-                function,
-                branch_id,
-                path_id,
-            });
-        }
+        items.entry(key).and_modify(|item| item.hits += hits).or_insert(AttributionItem {
+            source,
+            contract,
+            kind,
+            line_start,
+            line_end,
+            byte_start,
+            byte_end,
+            hits,
+            function,
+            branch_id,
+            path_id,
+        });
     }
 
     items.into_values().collect()

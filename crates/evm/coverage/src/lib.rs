@@ -19,7 +19,7 @@ use analysis::SourceAnalysis;
 use eyre::Result;
 use foundry_common::sh_warn;
 use foundry_compilers::artifacts::{CoverageAlias, sourcemap::SourceMap};
-use instrumented::{InstrumentedBuild, ItemCount};
+use instrumented::{CounterHits, InstrumentedBuild, InstrumentedSource, ItemCount};
 use semver::Version;
 use std::{
     collections::BTreeMap,
@@ -168,21 +168,8 @@ impl CoverageReport {
                 if !files_with_lines.insert(source.filename()) {
                     continue;
                 }
-                let stats = mapping.coverage_for_file(&source.filename()).line_stats_from(1);
-                for stats in stats.into_iter().filter(|stats| stats.mapped) {
-                    let loc = SourceLocation {
-                        source_id,
-                        contract_name: Arc::from(""),
-                        bytes: source.line_bytes(stats.line),
-                        lines: stats.line..stats.line + 1,
-                    };
-                    let hits = u32::try_from(stats.execution_count).unwrap_or(u32::MAX);
-                    items.push(CoverageItem {
-                        kind: CoverageItemKind::Line,
-                        loc,
-                        anchor_loc: None,
-                        hits,
-                    });
+                for item in line_items(source, source_id, &mapping) {
+                    items.push(item);
                     counts.push(None);
                 }
             }
@@ -205,55 +192,63 @@ impl CoverageReport {
     /// counters add up and the executed MC/DC test vectors join. Records of one name with
     /// different hashes do not have the same layout, so only the first counts.
     pub fn llvm_inputs(&self) -> Vec<llvm::FunctionInput> {
-        let mut builds = self.instrumented.iter().collect::<Vec<_>>();
-        builds.sort_by_key(|(build_id, _)| *build_id);
-        let mut inputs = Vec::<llvm::FunctionInput>::new();
-        let mut by_name = FxHashMap::<String, usize>::default();
-        for input in builds.into_iter().flat_map(|(_, report)| report.build.function_inputs()) {
-            let Some(&index) = by_name.get(&input.name) else {
-                by_name.insert(input.name.clone(), inputs.len());
-                inputs.push(input);
+        let builds = self
+            .instrumented
+            .iter()
+            .map(|(build_id, report)| (build_id.as_str(), report.build.function_inputs()))
+            .collect();
+        merge_llvm_inputs(builds, true)
+    }
+
+    /// Returns the line items that the hit maps of one test hit, with the build of each. They
+    /// follow the line rules of [`finalize_instrumented`](Self::finalize_instrumented), which
+    /// [`hit_items_for_hit_map`](Self::hit_items_for_hit_map) cannot apply to one code object.
+    pub fn instrumented_line_hits<'a>(
+        &self,
+        hit_maps: impl IntoIterator<Item = (&'a ContractId, &'a HitMap, bool)>,
+    ) -> Vec<(&'a str, CoverageItem)> {
+        let mut hits = BTreeMap::<&str, CounterHits>::new();
+        for (contract_id, hit_map, is_deployed_code) in hit_maps {
+            if !self.instrumented.contains_key(&contract_id.build_id) {
                 continue;
-            };
-            let first = &mut inputs[index];
-            // The hits of a record without counters of its own, such as a modifier's, are those of
-            // the builds' expansions of it, so the builds differ in more than their hits.
-            if first.summed && input.summed {
-                if let Some(merged) = llvm::merge_summed(first, &input) {
-                    *first = merged;
-                } else if first.counts.is_empty() != input.counts.is_empty() {
-                    // A record with expansions has what one without has, and more.
-                    if first.counts.is_empty() {
-                        *first = input;
-                    }
-                } else {
-                    let _ = sh_warn!(
-                        "builds define `{}` with different expansions, so only the hits of one \
-                         build count",
-                        first.name
+            }
+            let aliases = self
+                .aliases
+                .get(&(contract_id.clone(), is_deployed_code))
+                .map_or(&[][..], Vec::as_slice);
+            hits.entry(contract_id.build_id.as_str()).or_default().add(
+                hit_map.counters(),
+                hit_map.mcdc_vectors(),
+                aliases,
+            );
+        }
+        let builds = hits
+            .iter()
+            .map(|(&build_id, hits)| {
+                (build_id, self.instrumented[build_id].build.function_inputs_for(hits, false))
+            })
+            .collect();
+        let mapping = llvm::CoverageMapping::new(merge_llvm_inputs(builds, false));
+        let mut files = FxHashSet::default();
+        let mut lines = Vec::new();
+        for &build_id in hits.keys() {
+            let build = &self.instrumented[build_id].build;
+            for items in self.analyses[build_id]
+                .all_items()
+                .chunk_by(|a, b| a.loc.source_id == b.loc.source_id)
+            {
+                let source_id = items[0].loc.source_id;
+                let Some(source) = build.sources.get(&(source_id as u32)) else { continue };
+                if files.insert(source.filename()) {
+                    lines.extend(
+                        line_items(source, source_id, &mapping)
+                            .filter(|item| item.hits > 0)
+                            .map(|item| (build_id, item)),
                     );
                 }
-                continue;
-            }
-            if first.hash != input.hash || first.counts.len() != input.counts.len() {
-                let _ = sh_warn!(
-                    "builds define `{}` differently, so only the hits of the first build count",
-                    input.name
-                );
-                continue;
-            }
-            for (count, other) in first.counts.iter_mut().zip(&input.counts) {
-                *count = count.saturating_add(*other);
-            }
-            if first.bitmap.len() < input.bitmap.len() {
-                first.bitmap.resize(input.bitmap.len(), 0);
-            }
-            for (byte, other) in first.bitmap.iter_mut().zip(&input.bitmap) {
-                *byte |= other;
             }
         }
-        inputs.sort_by(|a, b| (&a.filenames[0], &a.name).cmp(&(&b.filenames[0], &b.name)));
-        inputs
+        lines
     }
 
     /// The `llvm-cov` summary of each source file of the instrumented builds, by path.
@@ -410,6 +405,9 @@ impl CoverageReport {
     }
 
     /// Returns the coverage items hit by a [`HitMap`] without mutating this report.
+    ///
+    /// Instrumented builds leave out their lines, which
+    /// [`instrumented_line_hits`](Self::instrumented_line_hits) returns.
     pub fn hit_items_for_hit_map<'a>(
         &'a self,
         contract_id: &ContractId,
@@ -1225,6 +1223,84 @@ impl CoverageSummary {
             self.add_item(item);
         }
     }
+}
+
+/// Merges the function records of builds, as [`CoverageReport::llvm_inputs`] describes, in the
+/// order of the builds' IDs. `warn` reports the records that builds define differently.
+fn merge_llvm_inputs(
+    mut builds: Vec<(&str, Vec<llvm::FunctionInput>)>,
+    warn: bool,
+) -> Vec<llvm::FunctionInput> {
+    builds.sort_by_key(|&(build_id, _)| build_id);
+    let mut inputs = Vec::<llvm::FunctionInput>::new();
+    let mut by_name = FxHashMap::<String, usize>::default();
+    for input in builds.into_iter().flat_map(|(_, inputs)| inputs) {
+        let Some(&index) = by_name.get(&input.name) else {
+            by_name.insert(input.name.clone(), inputs.len());
+            inputs.push(input);
+            continue;
+        };
+        let first = &mut inputs[index];
+        // The hits of a record without counters of its own, such as a modifier's, are those of
+        // the builds' expansions of it, so the builds differ in more than their hits.
+        if first.summed && input.summed {
+            if let Some(merged) = llvm::merge_summed(first, &input) {
+                *first = merged;
+            } else if first.counts.is_empty() != input.counts.is_empty() {
+                // A record with expansions has what one without has, and more.
+                if first.counts.is_empty() {
+                    *first = input;
+                }
+            } else if warn {
+                let _ = sh_warn!(
+                    "builds define `{}` with different expansions, so only the hits of one \
+                     build count",
+                    first.name
+                );
+            }
+            continue;
+        }
+        if first.hash != input.hash || first.counts.len() != input.counts.len() {
+            if warn {
+                let _ = sh_warn!(
+                    "builds define `{}` differently, so only the hits of the first build count",
+                    input.name
+                );
+            }
+            continue;
+        }
+        for (count, other) in first.counts.iter_mut().zip(&input.counts) {
+            *count = count.saturating_add(*other);
+        }
+        if first.bitmap.len() < input.bitmap.len() {
+            first.bitmap.resize(input.bitmap.len(), 0);
+        }
+        for (byte, other) in first.bitmap.iter_mut().zip(&input.bitmap) {
+            *byte |= other;
+        }
+    }
+    inputs.sort_by(|a, b| (&a.filenames[0], &a.name).cmp(&(&b.filenames[0], &b.name)));
+    inputs
+}
+
+/// The line items of a source from an LLVM coverage mapping, which follow `llvm-cov`'s line rules.
+fn line_items<'a>(
+    source: &'a InstrumentedSource,
+    source_id: usize,
+    mapping: &llvm::CoverageMapping,
+) -> impl Iterator<Item = CoverageItem> + 'a {
+    let stats = mapping.coverage_for_file(&source.filename()).line_stats_from(1);
+    stats.into_iter().filter(|stats| stats.mapped).map(move |stats| CoverageItem {
+        kind: CoverageItemKind::Line,
+        loc: SourceLocation {
+            source_id,
+            contract_name: Arc::from(""),
+            bytes: source.line_bytes(stats.line),
+            lines: stats.line..stats.line + 1,
+        },
+        anchor_loc: None,
+        hits: u32::try_from(stats.execution_count).unwrap_or(u32::MAX),
+    })
 }
 
 #[cfg(test)]

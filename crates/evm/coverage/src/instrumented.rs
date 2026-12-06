@@ -108,10 +108,50 @@ impl InstrumentedSource {
 pub struct InstrumentedBuild {
     /// The sources by source ID.
     pub sources: BTreeMap<u32, InstrumentedSource>,
-    /// The hits of each counter, summed over all code objects.
-    hits: FxHashMap<u32, u64>,
+    /// The hits of all code objects.
+    hits: CounterHits,
+}
+
+/// The counter and MC/DC hits of executed code objects of a build.
+#[derive(Clone, Debug, Default)]
+pub struct CounterHits {
+    /// The hits of each counter, summed over the code objects.
+    counters: FxHashMap<u32, u64>,
     /// The executed test vector indices of each MC/DC decision, by decision ID.
     mcdc: FxHashMap<u32, FxHashSet<u32>>,
+}
+
+impl CounterHits {
+    /// Adds the hits of one code object, after the compiler's counter aliases of that object.
+    pub fn add(
+        &mut self,
+        counters: impl Iterator<Item = (u32, u32)>,
+        mcdc: impl Iterator<Item = (u32, u32)>,
+        aliases: &[CoverageAlias],
+    ) {
+        if aliases.is_empty() {
+            for (counter, hits) in counters {
+                *self.counters.entry(counter).or_default() += u64::from(hits);
+            }
+        } else {
+            // A dropped counter takes the hits of the counter that stands in for it.
+            let mut local = counters.collect::<FxHashMap<_, _>>();
+            for &[dropped, kept] in aliases {
+                let hits = local.get(&kept).copied().unwrap_or(0);
+                local.insert(dropped, hits);
+            }
+            for (counter, hits) in local {
+                *self.counters.entry(counter).or_default() += u64::from(hits);
+            }
+        }
+        for (decision, vector) in mcdc {
+            self.mcdc.entry(decision).or_default().insert(vector);
+        }
+    }
+
+    fn counter(&self, counter: u32) -> u64 {
+        self.counters.get(&counter).copied().unwrap_or(0)
+    }
 }
 
 /// An item's count: a tagged counter of a function record.
@@ -138,28 +178,11 @@ impl InstrumentedBuild {
         mcdc: impl Iterator<Item = (u32, u32)>,
         aliases: &[CoverageAlias],
     ) {
-        if aliases.is_empty() {
-            for (counter, hits) in counters {
-                *self.hits.entry(counter).or_default() += u64::from(hits);
-            }
-        } else {
-            // A dropped counter takes the hits of the counter that stands in for it.
-            let mut local = counters.collect::<FxHashMap<_, _>>();
-            for &[dropped, kept] in aliases {
-                let hits = local.get(&kept).copied().unwrap_or(0);
-                local.insert(dropped, hits);
-            }
-            for (counter, hits) in local {
-                *self.hits.entry(counter).or_default() += u64::from(hits);
-            }
-        }
-        for (decision, vector) in mcdc {
-            self.mcdc.entry(decision).or_default().insert(vector);
-        }
+        self.hits.add(counters, mcdc, aliases);
     }
 
     fn hits(&self, counter: u32) -> u64 {
-        self.hits.get(&counter).copied().unwrap_or(0)
+        self.hits.counter(counter)
     }
 
     /// The hits of a tagged counter of a record. A negative count is zero.
@@ -305,6 +328,12 @@ impl InstrumentedBuild {
     /// The records of test functions and of unreportable sources are left out, but not the
     /// modifiers they apply: a modifier record expands into the code regions of those expansions.
     pub fn function_inputs(&self) -> Vec<FunctionInput> {
+        self.function_inputs_for(&self.hits, true)
+    }
+
+    /// The function records of [`function_inputs`](Self::function_inputs) with other hits, such as
+    /// those of one test. `warn` reports the records whose MC/DC regions are dropped.
+    pub fn function_inputs_for(&self, hits: &CounterHits, warn: bool) -> Vec<FunctionInput> {
         let donors = self.expansion_donors();
         let mut inputs = Vec::new();
         for (&id, source) in self.sources.iter().filter(|(_, source)| source.reportable) {
@@ -314,8 +343,10 @@ impl InstrumentedBuild {
                     continue;
                 }
                 inputs.extend(match donors.get(&(id, index)) {
-                    Some(donors) => self.function_input(&with_expansions(function, donors)),
-                    None => self.function_input(function),
+                    Some(donors) => {
+                        self.function_input(&with_expansions(function, donors), hits, warn)
+                    }
+                    None => self.function_input(function, hits, warn),
                 });
             }
         }
@@ -376,7 +407,12 @@ impl InstrumentedBuild {
     }
 
     /// Builds a function record for the LLVM coverage mapping.
-    fn function_input(&self, function: &FunctionCoverage) -> Option<FunctionInput> {
+    fn function_input(
+        &self,
+        function: &FunctionCoverage,
+        hits: &CounterHits,
+        warn: bool,
+    ) -> Option<FunctionInput> {
         // Drop the files that the report excludes, and the regions in them.
         let sources = function
             .files
@@ -514,7 +550,7 @@ impl InstrumentedBuild {
         }
         let counts = (first..first.saturating_add(len))
             .chain(foreign)
-            .map(|counter| self.hits(counter))
+            .map(|counter| hits.counter(counter))
             .collect();
 
         mapped.sort_by(|(lhs, _), (rhs, _)| lhs.writer_order(rhs));
@@ -522,14 +558,16 @@ impl InstrumentedBuild {
         // A decision that cannot be laid out, or a bitmap that a text profile cannot hold, costs
         // the record its MC/DC regions but not its branch coverage.
         let bitmap = self
-            .assign_bitmap(function, &mut mapped)
+            .assign_bitmap(function, &mut mapped, hits, warn)
             .filter(|bitmap| bitmap.len() <= MAX_BITMAP_BYTES && !mcdc_broken);
         let bitmap = bitmap.unwrap_or_else(|| {
-            let _ = sh_warn!(
-                "dropping the MC/DC regions of `{}`: its decisions cannot be laid out in a \
-                 profile bitmap",
-                function.name
-            );
+            if warn {
+                let _ = sh_warn!(
+                    "dropping the MC/DC regions of `{}`: its decisions cannot be laid out in a \
+                     profile bitmap",
+                    function.name
+                );
+            }
             mapped.retain(|(region, _)| region.kind != RegionKind::McdcDecision);
             for (region, _) in &mut mapped {
                 if region.kind == RegionKind::McdcBranch {
@@ -559,6 +597,8 @@ impl InstrumentedBuild {
         &self,
         function: &FunctionCoverage,
         regions: &mut [(MappingRegion, Option<usize>)],
+        hits: &CounterHits,
+        warn: bool,
     ) -> Option<Vec<u8>> {
         let mut layout = Vec::new();
         // The decisions that wait for conditions: the region index, the `[false, true]` next
@@ -605,7 +645,7 @@ impl InstrumentedBuild {
                 .map(|vector| vectors.iter().position(|llvm| llvm == vector))
                 .collect::<Option<Vec<_>>>()
                 .filter(|positions| positions.len() == vectors.len());
-            if positions.is_none() {
+            if warn && positions.is_none() {
                 let _ = sh_warn!(
                     "the MC/DC test vectors of a decision of `{}` are not those of its condition \
                      graph, so its MC/DC coverage may be wrong",
@@ -615,7 +655,7 @@ impl InstrumentedBuild {
             // The vectors that any of the decision's runtime IDs executed.
             let vectors_run = decision
                 .runtime_ids()
-                .flat_map(|id| self.mcdc.get(&id).into_iter().flatten().copied());
+                .flat_map(|id| hits.mcdc.get(&id).into_iter().flatten().copied());
             for vector in vectors_run {
                 let position = match &positions {
                     Some(positions) => positions.get(vector as usize).copied(),

@@ -330,6 +330,31 @@ fn gap_and_skipped_regions_follow_llvm_cov() {
     assert_eq!(lines, [(4, 3), (5, 3), (6, 1), (7, 2), (8, 2), (9, 2), (12, 3), (14, 3)]);
 }
 
+#[test]
+fn a_test_counts_its_own_lines() {
+    let mut report = crate::CoverageReport::default();
+    report.add_instrumented_build("b".into(), gap_build());
+    report.finalize_instrumented();
+    let contract = crate::ContractId {
+        version: semver::Version::new(0, 8, 30),
+        build_id: "b".into(),
+        source_id: 0,
+        contract_name: "G".into(),
+    };
+    let lines = |counters: &[(u32, u32)]| {
+        let map = crate::HitMap::from_counters(Default::default(), counters.iter().copied(), []);
+        report
+            .instrumented_line_hits([(&contract, &map, true)])
+            .into_iter()
+            .map(|(_, item)| (item.loc.lines.start, item.hits))
+            .collect::<Vec<_>>()
+    };
+    // The lines of the branch that did not run have no hits, though all builds' hits give them
+    // some. `llvm-cov` agrees: line 7 closes the block that ran.
+    assert_eq!(lines(&[(1, 1), (2, 1)]), [(4, 1), (5, 1), (6, 1), (7, 1), (12, 1), (14, 1)]);
+    assert_eq!(lines(&[(1, 1)]), [(4, 1), (5, 1), (7, 1), (8, 1), (9, 1), (12, 1), (14, 1)]);
+}
+
 const MODIFIER_SOURCE: &str = "\
 contract M {
     uint x;
