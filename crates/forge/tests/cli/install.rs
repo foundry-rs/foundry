@@ -1529,8 +1529,9 @@ fn sync_on_forge_update(prj: _, cmd: _) {
     git.checkout(false, forge_std.name()).unwrap();
     assert_eq!(git.head().unwrap(), forge_std.rev(), "Forge std should be at the release tag");
 
-    // Make sure origin/master is up to date, then resolve its commit hash deterministically.
-    git.fetch(false, "origin", Some("master")).unwrap();
+    // Fetch every origin branch so `forge update` does not report branches pushed after the
+    // template was created, then resolve the origin/master commit hash deterministically.
+    git.fetch(false, "origin", None::<&str>).unwrap();
     let origin_master_head = git.get_rev("refs/remotes/origin/master", &forge_std_path).unwrap();
 
     // Run update and assert the output matches the dynamically resolved hash.
