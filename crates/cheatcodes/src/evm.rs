@@ -803,7 +803,7 @@ impl Cheatcode for nextCallGasPriceCall {
         ensure!(*newGasPrice <= U256::from(u64::MAX), "gas price must be less than 2^64");
         // The call sets the gas price that a configured `gas_price` sets, as invariant campaigns
         // do for their fuzzed gas prices, so `vm.txGasPrice` overrides still take precedence.
-        ccx.state.next_call_gas_price = Some((ccx.depth(), newGasPrice.saturating_to()));
+        ccx.state.set_next_call_gas_price(ccx.depth(), newGasPrice.saturating_to());
         Ok(Default::default())
     }
 }

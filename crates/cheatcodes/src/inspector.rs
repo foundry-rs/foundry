@@ -557,6 +557,17 @@ struct CreatedAccountsSnapshot {
     bindings: AddressHashMap<usize>,
 }
 
+/// The gas prices `vm.nextCallGasPrice` set, each scoped to the frame that set it.
+#[derive(Clone, Debug, Default)]
+pub struct NextCallGasPrices {
+    /// The depth and gas price of the next call or create each running frame set one for,
+    /// innermost last.
+    pending: Vec<(usize, u128)>,
+    /// The depths of the running calls and creates that a set gas price applied to, with the
+    /// [`Cheatcodes::gas_price`] each one restores when it returns, innermost last.
+    restores: Vec<(usize, Option<u128>)>,
+}
+
 /// An EVM inspector that handles calls to various cheatcodes, each with their own behavior.
 ///
 /// Cheatcodes can be called by contracts during execution to modify the VM environment, such as
@@ -604,13 +615,8 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// `vm.txGasPrice` overrides it.
     pub gas_price: Option<u128>,
 
-    /// The depth and gas price `vm.nextCallGasPrice` sets for the next call or create at that
-    /// depth.
-    pub(crate) next_call_gas_price: Option<(usize, u128)>,
-
-    /// The depths of the running calls and creates that `vm.nextCallGasPrice` applied to, with
-    /// the [`Self::gas_price`] each one restores when it returns.
-    next_call_gas_price_restores: Vec<(usize, Option<u128>)>,
+    /// The gas prices `vm.nextCallGasPrice` set for the next call or create of a frame.
+    pub next_call_gas_prices: NextCallGasPrices,
 
     /// The fee token of the executed transactions, recorded in broadcast requests.
     pub fee_token: Option<Address>,
@@ -896,8 +902,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             active_delegations: Default::default(),
             active_blob_sidecar: Default::default(),
             gas_price: Default::default(),
-            next_call_gas_price: Default::default(),
-            next_call_gas_price_restores: Default::default(),
+            next_call_gas_prices: Default::default(),
             fee_token: Default::default(),
             origin_override: Default::default(),
             pending_origin_override: Default::default(),
@@ -1227,26 +1232,35 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// Sets the gas price `vm.nextCallGasPrice` set at `depth` for the call or create starting
     /// there.
     pub(crate) fn apply_next_call_gas_price(&mut self, depth: usize) {
-        if let Some((_, gas_price)) = self.next_call_gas_price.take_if(|(at, _)| *at == depth) {
-            self.next_call_gas_price_restores.push((depth, self.gas_price.replace(gas_price)));
+        let prices = &mut self.next_call_gas_prices;
+        if let Some((_, gas_price)) = prices.pending.pop_if(|(at, _)| *at == depth) {
+            prices.restores.push((depth, self.gas_price.replace(gas_price)));
         }
+    }
+
+    /// Sets the gas price of the next call or create at `depth`, replacing one set there before.
+    ///
+    /// A price set for an enclosing frame's next call stays pending below it.
+    pub(crate) fn set_next_call_gas_price(&mut self, depth: usize, gas_price: u128) {
+        let pending = &mut self.next_call_gas_prices.pending;
+        pending.pop_if(|(at, _)| *at == depth);
+        pending.push((depth, gas_price));
     }
 
     /// Drops a gas price that `vm.nextCallGasPrice` set inside the call or create ending at
     /// `depth` without making a call, so a later call at its depth does not read it.
     ///
-    /// Runs when every frame ends, including storage hook callbacks and cheatcode calls, so
-    /// prices set by frames whose own end is not observed, such as the root of a
-    /// `vm.executeTransaction` replay, are dropped too.
+    /// Runs when every frame ends, including storage hook callbacks, which skip the rest of the
+    /// end hooks.
     fn drop_next_call_gas_price(&mut self, depth: usize) {
-        self.next_call_gas_price.take_if(|(at, _)| *at > depth);
+        self.next_call_gas_prices.pending.retain(|(at, _)| *at <= depth);
     }
 
     /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
     /// at `depth`.
     pub(crate) fn restore_next_call_gas_price(&mut self, depth: usize) {
         if let Some((_, gas_price)) =
-            self.next_call_gas_price_restores.pop_if(|(at, _)| *at == depth)
+            self.next_call_gas_prices.restores.pop_if(|(at, _)| *at == depth)
         {
             self.gas_price = gas_price;
         }

@@ -197,23 +197,54 @@ contract NextCallGasPriceTest is Test {
         assertEq(reader.nestedSeen(), before);
     }
 
+    uint256 stored;
+
+    // A gas price a storage hook callback sets does not replace the one the storing frame set.
+    function testKeptWhenStorageHookCallbackSetsAnother() public {
+        uint256 before = reader.read();
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        vm.nextCallGasPrice(before + 11);
+        stored = 1;
+        reader.record();
+        assertEq(reader.seen(), before + 11);
+        assertEq(reader.read(), before);
+    }
+
     // The root of a replayed transaction that sets a gas price without making a call does not pass
     // it to a later call at its depth.
     function testDroppedWhenReplayedTransactionReturnsWithoutCall() public {
         uint256 before = reader.read();
-        Armer armer = new Armer();
         Relay relayer = new Relay();
+        executeArm(new Armer(), before + 7);
+        relayer.relay(reader);
+        assertEq(reader.seen(), before);
+        assertEq(reader.nestedSeen(), before);
+    }
+
+    // A replayed transaction neither takes nor replaces the gas price set for the next call.
+    function testKeptAcrossReplayedTransaction() public {
+        uint256 before = reader.read();
+        Armer armer = new Armer();
+        vm.nextCallGasPrice(before + 11);
+        executeArm(armer, before + 7);
+        reader.record();
+        assertEq(reader.seen(), before + 11);
+        assertEq(reader.read(), before);
+    }
+
+    /// Executes a signed transaction that calls `Armer.arm(gasPrice)`.
+    function executeArm(Armer armer, uint256 gasPrice) internal {
         uint256 privateKey = 0xA11CE;
         vm.deal(vm.addr(privateKey), 1 ether);
         vm.chainId(1);
 
         bytes[] memory fields = new bytes[](9);
-        fields[0] = minimal(0);
+        fields[0] = minimal(vm.getNonce(vm.addr(privateKey)));
         fields[1] = minimal(100);
         fields[2] = minimal(200_000);
         fields[3] = abi.encodePacked(address(armer));
         fields[4] = minimal(0);
-        fields[5] = abi.encodeCall(Armer.arm, (before + 7));
+        fields[5] = abi.encodeCall(Armer.arm, (gasPrice));
         fields[6] = minimal(1);
         fields[7] = minimal(0);
         fields[8] = minimal(0);
@@ -222,10 +253,6 @@ contract NextCallGasPriceTest is Test {
         fields[7] = minimal(uint256(r));
         fields[8] = minimal(uint256(s));
         vm.executeTransaction(vm.toRlp(fields));
-
-        relayer.relay(reader);
-        assertEq(reader.seen(), before);
-        assertEq(reader.nestedSeen(), before);
     }
 
     /// Returns `value` as the minimal big-endian bytes RLP encodes.
