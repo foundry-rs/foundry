@@ -50,8 +50,15 @@ class CheckReleaseFeaturesTest(unittest.TestCase):
         makefile = MAKEFILE.format(windows="a", unix="jemalloc a")
         self.assertIn("extra ['jemalloc']", check("a", "a,jemalloc", makefile)[0])
 
-    def test_missing_list_is_reported(self):
-        self.assertIn("found 1", check("a", "a", "FEATURES ?= a\n")[0])
+    def test_trailing_comments_are_not_features(self):
+        makefile = MAKEFILE.format(
+            windows="a # Release defaults.", unix="jemalloc a # Release defaults."
+        )
+        self.assertEqual(check("a # Release defaults.", "a", makefile), [])
+
+    def test_inverted_platform_guard_is_caught(self):
+        makefile = MAKEFILE.format(windows="a", unix="jemalloc a").replace("ifeq", "ifneq")
+        self.assertIn("(Windows)", check("a", "a", makefile)[0])
 
     def test_repository_lists_match(self):
         self.assertEqual(MODULE.check(), [])

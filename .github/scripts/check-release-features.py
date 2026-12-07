@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Checks that every release build uses the same Cargo features.
 
-`release.yml` is the source of truth. `docker-publish.yml` and both default `FEATURES` lines in the
-root `Makefile` must match it. The `Makefile` lists the Windows default first, then the
-non-Windows default, which may add `jemalloc`.
+`release.yml` is the source of truth. `docker-publish.yml` and the default `FEATURES` that the root
+`Makefile` selects on Windows and on other hosts must match it; only non-Windows hosts may add
+`jemalloc`. Make itself evaluates the `Makefile`, so platform guards and comments are honored.
 
 Usage:
     ./.github/scripts/check-release-features.py
@@ -12,39 +12,49 @@ Usage:
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW_FEATURES = r"^\s*RUST_FEATURES:\s*(.+)$"
+PRINT_FEATURES = "print-release-features:\n\t@echo $(FEATURES)\n"
 
 
-def feature_sets(path: Path, pattern: str) -> list[set[str]]:
-    """Returns the feature set of every line in `path` that matches `pattern`."""
-    lines = re.findall(pattern, path.read_text(), re.MULTILINE)
-    return [set(re.split(r"[,\s]+", line.strip())) for line in lines]
+def split(value: str) -> set[str]:
+    return set(re.split(r"[,\s]+", value.strip())) - {""}
+
+
+def workflow_features(path: Path) -> list[set[str]]:
+    """Returns the feature set of every `RUST_FEATURES:` entry, without trailing comments."""
+    values = re.findall(r"^\s*RUST_FEATURES:\s*(.*?)\s*(?:\s#.*)?$", path.read_text(), re.M)
+    return [split(value.strip("\"'")) for value in values]
+
+
+def make_features(root: Path, os: str) -> set[str]:
+    """Returns the default `FEATURES` Make selects in `root` when `OS` is `os`."""
+    out = subprocess.run(
+        ["make", "-s", "-f", "Makefile", "-f", "-", f"OS={os}", "print-release-features"],
+        cwd=root, input=PRINT_FEATURES, capture_output=True, text=True, check=True,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    return split(out.stdout)
 
 
 def check(root: Path = ROOT) -> list[str]:
-    errors = []
-    release = feature_sets(root / ".github/workflows/release.yml", WORKFLOW_FEATURES)
-    docker = feature_sets(root / ".github/workflows/docker-publish.yml", WORKFLOW_FEATURES)
-    make = feature_sets(root / "Makefile", r"^\s*FEATURES \?= (.+)$")
-    for name, found, expected in (
-        ("release.yml", release, 1),
-        ("docker-publish.yml", docker, 1),
-        ("Makefile", make, 2),
-    ):
-        if len(found) != expected:
-            errors.append(f"{name}: expected {expected} feature lists, found {len(found)}")
+    release = workflow_features(root / ".github/workflows/release.yml")
+    docker = workflow_features(root / ".github/workflows/docker-publish.yml")
+    errors = [
+        f"{name}: expected 1 RUST_FEATURES entry, found {len(found)}"
+        for name, found in (("release.yml", release), ("docker-publish.yml", docker))
+        if len(found) != 1
+    ]
     if errors:
         return errors
 
-    windows, unix = make
     builds = [
         ("docker-publish.yml", docker[0]),
-        ("Makefile (Windows)", windows),
-        ("Makefile", unix - {"jemalloc"}),
+        ("Makefile (Windows)", make_features(root, "Windows_NT")),
+        ("Makefile", make_features(root, "Linux") - {"jemalloc"}),
     ]
     for name, features in builds:
         if features != release[0]:
