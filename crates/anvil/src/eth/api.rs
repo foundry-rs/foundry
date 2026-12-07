@@ -2133,19 +2133,19 @@ impl EthApi<FoundryNetwork> {
             highest_gas_limit = highest_gas_limit.min(cap.into());
         }
 
-        // Tempo AA transactions pay fees in ERC-20 tokens, not ETH. Only treat requests as
-        // Tempo AA in Tempo mode, otherwise `feeToken` should not bypass ETH funds checks.
-        let is_tempo_aa_tx = self.backend.is_tempo() && request.is_tempo();
-        // Like a Tempo node, a Tempo AA estimate charges no fee: charging the sender warms and
+        // Every Tempo transaction, Tempo AA or not, pays fees in TIP-20 fee tokens, not ETH.
+        // Outside Tempo mode, `feeToken` does not bypass ETH funds checks.
+        let pays_fee_token = self.backend.is_tempo();
+        // Like a Tempo node, a Tempo estimate charges no fee: charging the sender warms and
         // dirties its fee token balance, which a sponsored transaction leaves cold. The fee
         // payer's fee token balance caps the gas instead, below.
-        let disable_fee_charge = is_tempo_aa_tx || inner.from.is_none();
+        let disable_fee_charge = pays_fee_token || inner.from.is_none();
 
         // Requests without a sender historically estimate value transfers without requiring the
         // default caller to hold ETH. Fund only the simulation overlay so the execution probe
         // preserves that behavior, including transfers that need new-account state gas.
         let mut funded_state;
-        let state = if !is_tempo_aa_tx
+        let state = if !pays_fee_token
             && inner.from.is_none()
             && let Some(value) = inner.value
             && !value.is_zero()
@@ -2164,7 +2164,7 @@ impl EthApi<FoundryNetwork> {
         // request has a non-zero gas price. Only enforce this for explicit senders: calls without
         // `from` historically estimate against the default caller and must not be capped by the
         // zero address balance.
-        if !is_tempo_aa_tx && let Some(from) = inner.from {
+        if !pays_fee_token && let Some(from) = inner.from {
             let mut available_funds = self.backend.get_balance_with_state(state, from)?;
             if let Some(value) = inner.value {
                 if value > available_funds {
@@ -2193,7 +2193,7 @@ impl EthApi<FoundryNetwork> {
                 highest_gas_limit = std::cmp::min(highest_gas_limit, allowance.saturating_to());
             }
         }
-        if is_tempo_aa_tx
+        if pays_fee_token
             && inner.from.is_some()
             && let Some(allowance) = self.backend.tempo_fee_payer_gas_allowance(
                 state,

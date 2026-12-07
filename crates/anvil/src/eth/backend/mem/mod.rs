@@ -4115,7 +4115,7 @@ impl<N: Network> Backend<N> {
         )
     }
 
-    /// Returns the gas the fee payer of the Tempo AA `request` pays for at its max fee per gas
+    /// Returns the gas the fee payer of `request` in Tempo mode pays for at its max fee per gas
     /// with its balance of the fee token the protocol charges, or `None` when it is unpriced.
     ///
     /// A Tempo node caps a gas estimate by this allowance, since estimates charge no fee.
