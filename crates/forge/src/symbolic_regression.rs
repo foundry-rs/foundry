@@ -239,13 +239,12 @@ fn plan_symbolic_regression(
             "    function mockCalls(address callee, bytes calldata data, bytes[] calldata returnData) external;"
         )?;
     }
+    if artifact.calls.iter().any(|call| call.gas_price.is_some()) {
+        writeln!(contents, "    function nextCallGasPrice(uint256 newGasPrice) external;")?;
+    }
     writeln!(contents, "    function prank(address msgSender) external;")?;
     writeln!(contents, "    function roll(uint256 newHeight) external;")?;
     writeln!(contents, "    function warp(uint256 newTimestamp) external;")?;
-    let has_gas_price = artifact.calls.iter().any(|call| call.gas_price.is_some());
-    if has_gas_price {
-        writeln!(contents, "    function txGasPrice(uint256 newGasPrice) external;")?;
-    }
     if !artifact.storage.is_empty() {
         writeln!(
             contents,
@@ -331,17 +330,6 @@ fn plan_symbolic_regression(
     writeln!(contents, "        }}")?;
     writeln!(contents, "        return ok;")?;
     writeln!(contents, "    }}")?;
-    if has_gas_price {
-        // An external call reads `tx.gasprice` when it runs; the compiler may reuse a raw read
-        // across `vm.txGasPrice`.
-        writeln!(contents)?;
-        writeln!(
-            contents,
-            "    function __foundrySymbolicTxGasPrice() external view returns (uint256) {{"
-        )?;
-        writeln!(contents, "        return tx.gasprice;")?;
-        writeln!(contents, "    }}")?;
-    }
     writeln!(contents, "}}")?;
 
     Ok(PlannedSymbolicRegression {
@@ -394,14 +382,6 @@ fn write_call(
     bubble_failure: bool,
     sequence_call_index: Option<usize>,
 ) -> Result<()> {
-    if let Some(gas_price) = call.gas_price {
-        writeln!(out, "        {{")?;
-        writeln!(
-            out,
-            "        uint256 __foundrySymbolicGasPrice = this.__foundrySymbolicTxGasPrice();"
-        )?;
-        writeln!(out, "        __foundrySymbolicVm.txGasPrice({gas_price});")?;
-    }
     if let Some(warp) = call.warp {
         writeln!(
             out,
@@ -469,6 +449,11 @@ fn write_call(
         )?;
         writeln!(out, "        }}")?;
     }
+    // The call reads its fuzzed gas price where the campaign sets it, below `vm.txGasPrice`
+    // overrides, and the previous price is restored once it returns.
+    if let Some(gas_price) = call.gas_price {
+        writeln!(out, "        __foundrySymbolicVm.nextCallGasPrice({gas_price});")?;
+    }
     writeln!(out, "        __foundrySymbolicVm.prank({});", call.sender)?;
     let value = sequence_call_index
         .filter(|_| call.value.is_some_and(|value| !value.is_zero()))
@@ -511,13 +496,6 @@ fn write_call(
             value,
             if bubble_failure { "true" } else { "false" }
         )?;
-    }
-    if let Some(gas_price) = call.gas_price {
-        writeln!(
-            out,
-            "        if (this.__foundrySymbolicTxGasPrice() == {gas_price}) __foundrySymbolicVm.txGasPrice(__foundrySymbolicGasPrice);"
-        )?;
-        writeln!(out, "        }}")?;
     }
     Ok(())
 }
@@ -740,16 +718,13 @@ mod tests {
         };
         let contents = plan(SymbolicCounterexampleArtifactKind::Sequence, vec![priced]);
 
-        assert!(contents.contains("function txGasPrice(uint256 newGasPrice) external;"));
-        assert!(
-            contents.contains(
-                "uint256 __foundrySymbolicGasPrice = this.__foundrySymbolicTxGasPrice();"
-            )
-        );
-        assert!(contents.contains("__foundrySymbolicVm.txGasPrice(56);"));
-        assert!(contents.contains(
-            "if (this.__foundrySymbolicTxGasPrice() == 56) __foundrySymbolicVm.txGasPrice(__foundrySymbolicGasPrice);"
+        assert!(contents.contains("function nextCallGasPrice(uint256 newGasPrice) external;"));
+        assert!(contents.to_lowercase().contains(
+            "__foundrysymbolicvm.nextcallgasprice(56);
+        __foundrysymbolicvm.prank(0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0);
+        bool __foundrysymbolicok0 = __foundrysymbolicregressioncall(address(0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f), hex\"12345678\", 0, false);"
         ));
+        assert!(!contents.contains("tx.gasprice"));
     }
 
     #[test]

@@ -604,6 +604,14 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// `vm.txGasPrice` overrides it.
     pub gas_price: Option<u128>,
 
+    /// The depth and gas price `vm.nextCallGasPrice` sets for the next call or create at that
+    /// depth.
+    pub(crate) next_call_gas_price: Option<(usize, u128)>,
+
+    /// The depths of the running calls and creates that `vm.nextCallGasPrice` applied to, with
+    /// the [`Self::gas_price`] each one restores when it returns.
+    next_call_gas_price_restores: Vec<(usize, Option<u128>)>,
+
     /// The fee token of the executed transactions, recorded in broadcast requests.
     pub fee_token: Option<Address>,
 
@@ -883,6 +891,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             active_delegations: Default::default(),
             active_blob_sidecar: Default::default(),
             gas_price: Default::default(),
+            next_call_gas_price: Default::default(),
+            next_call_gas_price_restores: Default::default(),
             fee_token: Default::default(),
             origin_override: Default::default(),
             pending_origin_override: Default::default(),
@@ -1207,6 +1217,26 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.pranks.range(..=depth).last().map(|(_, prank)| prank)
     }
 
+    /// Sets the gas price `vm.nextCallGasPrice` set at `depth` for the call or create starting
+    /// there.
+    fn apply_next_call_gas_price(&mut self, depth: usize) {
+        if let Some((_, gas_price)) = self.next_call_gas_price.take_if(|(at, _)| *at == depth) {
+            self.next_call_gas_price_restores.push((depth, self.gas_price.replace(gas_price)));
+        }
+    }
+
+    /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
+    /// at `depth`, and drops a gas price the exiting frame set without making a call, so a later
+    /// call at its depth does not read it.
+    fn restore_next_call_gas_price(&mut self, depth: usize) {
+        self.next_call_gas_price.take_if(|(at, _)| *at > depth);
+        if let Some((_, gas_price)) =
+            self.next_call_gas_price_restores.pop_if(|(at, _)| *at == depth)
+        {
+            self.gas_price = gas_price;
+        }
+    }
+
     /// Adds a delegation to the active delegations list.
     pub fn add_delegation(&mut self, authorization: SignedAuthorization) {
         self.active_delegations.push(authorization);
@@ -1504,6 +1534,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 }
             }
         }
+
+        self.apply_next_call_gas_price(curr_depth);
 
         // Handle mocked calls
         if let Some(mocks) = self.core.mocked_calls.get_mut(&call.call_target)
@@ -2543,6 +2575,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 }
             }
 
+            self.restore_next_call_gas_price(curr_depth);
+
             // Clean up broadcast
             if let Some(broadcast) = self.broadcast.clone()
                 && curr_depth == broadcast.depth
@@ -2835,6 +2869,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        self.apply_next_call_gas_price(curr_depth);
+
         self.apply_access_list(interp);
 
         // Apply our broadcast
@@ -2993,6 +3029,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 self.pranks.remove(&curr_depth);
             }
         }
+
+        self.restore_next_call_gas_price(curr_depth);
 
         // Clean up broadcasts
         if let Some(broadcast) = self.broadcast.clone()
