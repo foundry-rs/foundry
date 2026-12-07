@@ -221,7 +221,7 @@ pub struct PropertiesArgs {
     /// Do not add the passing generated test files to the project.
     ///
     /// The report still lists them as `kept`, at the project paths where Forge would add them,
-    /// and sets `added` to false. The cache directory of the run, which holds the report, has a
+    /// and sets `no_keep` to true. The cache directory of the run, which holds the report, has a
     /// copy of every generated test of agent N under `agent-<N>/tests`; copy a file to its `kept`
     /// path to add it, since its imports are relative to that path.
     #[arg(long)]
@@ -467,28 +467,37 @@ impl PropertiesArgs {
             workspace::relative_to_root(&config.root, &config.test).join("generated");
         workspace::ensure_safe_relative_path(&generated_tests, "generated test", &config.test)?;
         // Each run writes to directories of its own, so a run never meets the files of another.
-        // Creating them reserves them against concurrent runs.
+        // Creating them reserves them against concurrent runs. A `--no-keep` run writes nothing to
+        // the project, so only its cache reserves it, and it skips the runs that the project has.
         let generated_dir = config.root.join(&generated_tests);
         ensure_inside(&config.root, &generated_dir, &generated_tests)?;
-        fs::create_dir_all(&generated_dir)
-            .wrap_err_with(|| format!("failed to create {}", generated_dir.display()))?;
+        if !self.no_keep {
+            fs::create_dir_all(&generated_dir)
+                .wrap_err_with(|| format!("failed to create {}", generated_dir.display()))?;
+        }
         let properties_cache = config.cache_path.join("properties");
         fs::create_dir_all(&properties_cache)?;
+        let run_dir = |run, id| generated_dir.join(format!("run-{run}-agent-{id}"));
         let mut run = 1;
         let (run_dirs, cache_root) = loop {
             let mut dirs = RunDirs(Vec::new());
-            for id in 1..=self.agents {
-                let dir = generated_dir.join(format!("run-{run}-agent-{id}"));
-                match fs::create_dir(&dir) {
-                    Ok(()) => dirs.0.push(dir),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => break,
-                    Err(error) => {
-                        return Err(error)
-                            .wrap_err_with(|| format!("failed to create {}", dir.display()));
+            let free = if self.no_keep {
+                (1..=self.agents).all(|id| !run_dir(run, id).exists())
+            } else {
+                for id in 1..=self.agents {
+                    let dir = run_dir(run, id);
+                    match fs::create_dir(&dir) {
+                        Ok(()) => dirs.0.push(dir),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => break,
+                        Err(error) => {
+                            return Err(error)
+                                .wrap_err_with(|| format!("failed to create {}", dir.display()));
+                        }
                     }
                 }
-            }
-            if dirs.0.len() == self.agents {
+                dirs.0.len() == self.agents
+            };
+            if free {
                 // Empty generated directories are removed on drop, but campaign caches remain.
                 // Reserve the cache too, so a later run never reads an earlier run's outputs.
                 let cache = properties_cache.join(format!("run-{run}"));
@@ -810,7 +819,7 @@ impl Campaign<'_> {
             "timed_out": timed_out,
             "tainted": tainted,
             "kept": kept.iter().map(|file| &file.path).collect::<Vec<_>>(),
-            "added": !self.args.no_keep,
+            "no_keep": self.args.no_keep,
             "duplicates": duplicates,
             "usage": usage,
         });
