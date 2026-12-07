@@ -1207,7 +1207,6 @@ fn ensure_mined_trace_block(block: BlockNumber) -> Result<(), BlockchainError> {
 }
 
 /// A block request, which includes the Pool Transactions if it's Pending
-#[derive(Clone)]
 pub enum BlockRequest<T> {
     Pending(Vec<Arc<PoolTransaction<T>>>),
     Number(u64),
@@ -1473,25 +1472,6 @@ impl<N: Network> Backend<N> {
     /// Whether we're forked off some remote client
     pub fn is_fork(&self) -> bool {
         self.fork.read().is_some()
-    }
-
-    /// Whether a call at `block_request` can block its thread on more than its own EVM work.
-    ///
-    /// Fork state reads wait for the remote node, trace printing waits for the trace decoder
-    /// through `block_in_place`, and calls at a past block wait for each other on the `states`
-    /// lock. A pending call builds the pending block from the database before
-    /// [`Self::call_from_runtime`] can check it for a fork.
-    pub(crate) fn call_may_block(
-        &self,
-        block_request: Option<&BlockRequest<FoundryTxEnvelope>>,
-    ) -> bool {
-        self.is_fork()
-            || self.print_traces
-            || match block_request {
-                Some(BlockRequest::Pending(_)) => true,
-                Some(BlockRequest::Number(number)) => *number < self.best_number(),
-                None => false,
-            }
     }
 
     /// Writes the CREATE2 deployer code directly to the database at the address provided.
@@ -7702,89 +7682,31 @@ where
         overrides: EvmOverrides,
     ) -> Result<CallOutcome, BlockchainError> {
         self.prefetch_impersonated_configurable_accounts([request.from]).await;
-        self.with_database_at_and_context(block_request, |state, block, monad_context| {
-            self.call_with_database(state, block, monad_context, request, fee_details, overrides)
+        self.with_database_at_and_context(block_request, |state, mut block, monad_context| {
+            let block_number = block.number;
+            let outcome = {
+                let mut cache_db = CacheDB::new(state);
+                if let Some(block_overrides) = overrides.block {
+                    apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
+                }
+                let precompile_overrides =
+                    self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
+                if let Some(state_overrides) = overrides.state {
+                    apply_state_overrides(state_overrides, &mut cache_db)?;
+                }
+                self.call_with_state_and_context(
+                    &cache_db,
+                    request,
+                    fee_details,
+                    block,
+                    monad_context,
+                    &precompile_overrides,
+                )
+            }?;
+            trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
+            Ok(outcome)
         })
         .await
-    }
-
-    /// Executes the [TransactionRequest] like [`Self::call`], for a caller on a runtime worker.
-    ///
-    /// A call that can only block on its own EVM work runs on this thread, which saves the
-    /// handoff to a blocking thread. Other calls, such as fork state reads
-    /// (<https://github.com/foundry-rs/foundry/issues/6036>), run on a blocking thread.
-    pub async fn call_from_runtime(
-        self: &Arc<Self>,
-        request: WithOtherFields<TransactionRequest>,
-        fee_details: FeeDetails,
-        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
-        overrides: EvmOverrides,
-    ) -> Result<CallOutcome, BlockchainError> {
-        let (request, fee_details, overrides) = if self.call_may_block(block_request.as_ref()) {
-            (request, fee_details, overrides)
-        } else {
-            let inline = self
-                .with_database_at_and_context(block_request.clone(), |state, block, context| {
-                    // `anvil_reset` installs a fork while it holds the database for writing, so
-                    // this check sees the database that the call reads. Without a fork, the
-                    // configurable account prefetch of `call` has nothing to do.
-                    if self.is_fork() {
-                        return Ok(Err((request, fee_details, overrides)));
-                    }
-                    self.call_with_database(state, block, context, request, fee_details, overrides)
-                        .map(Ok)
-                })
-                .await?;
-            match inline {
-                Ok(outcome) => return Ok(outcome),
-                Err(call) => call,
-            }
-        };
-        let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(this.call(
-                request,
-                fee_details,
-                block_request,
-                overrides,
-            ))
-        })
-        .await
-        .map_err(|_| BlockchainError::Internal("blocking task panicked".to_string()))?
-    }
-
-    /// Executes the [TransactionRequest] on `state` at `block` without writing to the DB.
-    fn call_with_database(
-        &self,
-        state: Box<dyn MaybeFullDatabase + '_>,
-        mut block: BlockEnv,
-        monad_context: Option<MonadReplayContext>,
-        request: WithOtherFields<TransactionRequest>,
-        fee_details: FeeDetails,
-        overrides: EvmOverrides,
-    ) -> Result<CallOutcome, BlockchainError> {
-        let block_number = block.number;
-        let outcome = {
-            let mut cache_db = CacheDB::new(state);
-            if let Some(block_overrides) = overrides.block {
-                apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
-            }
-            let precompile_overrides =
-                self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
-            if let Some(state_overrides) = overrides.state {
-                apply_state_overrides(state_overrides, &mut cache_db)?;
-            }
-            self.call_with_state_and_context(
-                &cache_db,
-                request,
-                fee_details,
-                block,
-                monad_context,
-                &precompile_overrides,
-            )
-        }?;
-        trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
-        Ok(outcome)
     }
 
     pub async fn call_with_tracing(
