@@ -1081,11 +1081,11 @@ impl ClientFork {
 
         let mut uncles = Vec::with_capacity(block.uncles.len());
         for (uncle_idx, _) in block.uncles.iter().enumerate() {
-            let uncle =
-                match self.provider().get_uncle(block_number.into(), uncle_idx as u64).await? {
-                    Some(u) => u,
-                    None => return Ok(None),
-                };
+            let Some(uncle) =
+                self.provider().get_uncle(block_number.into(), uncle_idx as u64).await?
+            else {
+                return Ok(None);
+            };
             uncles.push(uncle);
         }
         self.storage_write().uncles.insert(block_hash, uncles.clone());

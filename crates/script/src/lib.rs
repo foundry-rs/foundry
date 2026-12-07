@@ -2802,16 +2802,15 @@ mod tests {
             ..Default::default()
         };
 
-        let err = match args
+        let Err(err) = args
             .preprocess::<TempoEvmNetwork>(
                 Config::default(),
                 evm_opts,
                 ExecutorBuilder::<TempoEvmNetwork>::new(),
             )
             .await
-        {
-            Ok(_) => panic!("expected --tempo.session with --private-key to fail"),
-            Err(err) => err,
+        else {
+            panic!("expected --tempo.session with --private-key to fail")
         };
         assert!(err.to_string().contains("explicit wallet signer"), "{err}");
     }

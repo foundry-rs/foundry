@@ -1419,10 +1419,9 @@ impl WorkerCorpus {
 
             let exec = executor.clone();
 
-            let raw = match exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
-            {
-                Ok(raw) => raw,
-                Err(_) => continue,
+            let Ok(raw) = exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
+            else {
+                continue;
             };
             if raw.reverted {
                 continue;

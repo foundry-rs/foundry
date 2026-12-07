@@ -180,9 +180,8 @@ impl<B: Backend + Write> TerminalGuard<B> {
         if !panicking() {
             let _ = take_hook();
             let prev = self.hook.take().unwrap();
-            let prev = match Arc::try_unwrap(prev) {
-                Ok(prev) => prev,
-                Err(_) => unreachable!("`self.hook` is not the only reference to the panic hook"),
+            let Ok(prev) = Arc::try_unwrap(prev) else {
+                unreachable!("`self.hook` is not the only reference to the panic hook")
             };
             set_hook(prev);
         }
