@@ -9653,6 +9653,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
     /// Apply [SerializableState] data to the backend storage.
     pub async fn load_state(&self, mut state: SerializableState) -> Result<bool, BlockchainError> {
         let _mining_guard = self.mining.lock().await;
+        let gas_limit_override = self.node_config.read().await.gas_limit_override();
         let mut block_env = state.block.take();
         let replayed_blocks = std::mem::take(&mut state.fork_replayed_blocks);
         let mut fork_block_boundary = None;
@@ -9922,7 +9923,11 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         if let Some(timestamp) = canonical_timestamp {
             self.time.reset(timestamp);
         }
-        if let Some(block_env) = block_env {
+        if let Some(mut block_env) = block_env {
+            // The node's `--gas-limit` or `--disable-block-gas-limit` replaces the saved limit.
+            if let Some(gas_limit) = gas_limit_override {
+                block_env.gas_limit = gas_limit;
+            }
             self.evm_env.write().block_env = block_env;
         }
         if let Some((parent_fees, blob_excess_gas_and_price)) = next_fees {
