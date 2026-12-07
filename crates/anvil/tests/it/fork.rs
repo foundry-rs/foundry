@@ -4325,6 +4325,43 @@ async fn test_arbitrum_forks_accept_nitro_headers_without_blob_fields() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_arbitrum_fork_infers_osaka_from_arbos_version() {
+    // Arbitrum Sepolia's last pre-Dia block shares its timestamp with the first Dia block, so the
+    // ArbOS version in the header's `mixHash` decides whether the fork runs as Osaka.
+    let dia_timestamp = 1_763_658_890u64;
+    let (origin_api, origin) = spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(NamedChain::ArbitrumSepolia as u64))
+            .with_hardfork(Some(EthereumHardfork::Osaka.into()))
+            .with_genesis_timestamp(Some(dia_timestamp))
+            .with_allow_equal_timestamps(true),
+    )
+    .await;
+    // Nitro headers store the ArbOS version as a big-endian `u64` in `mixHash` bytes 16..24.
+    for arbos_version in [40u64, arbitrum::ARBOS_DIA_VERSION] {
+        let mut mix_hash = B256::ZERO;
+        mix_hash[16..24].copy_from_slice(&arbos_version.to_be_bytes());
+        origin_api.anvil_set_next_block_prevrandao(mix_hash).await.unwrap();
+        origin_api.evm_set_next_block_timestamp(dia_timestamp).unwrap();
+        origin_api.mine_one().await.unwrap();
+    }
+    let fork_url =
+        spawn_rpc_proxy_with_blob_header_fields(origin.http_endpoint(), None, None).await;
+    let fork_url = spawn_rpc_proxy_rejecting_method_after(fork_url, "anvil_nodeInfo", 0).await;
+
+    for (block, spec) in [(1u64, SpecId::PRAGUE), (2, SpecId::OSAKA)] {
+        let (api, _handle) = spawn(
+            NodeConfig::test()
+                .with_no_storage_caching(true)
+                .with_eth_rpc_url(Some(fork_url.clone()))
+                .with_fork_block_number(Some(block)),
+        )
+        .await;
+        assert_eq!(api.backend.spec_id(), spec, "block {block}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_scroll_forks_accept_l2geth_headers_without_blob_fields() {
     // Scroll's l2geth omits Ethereum's EIP-4844 header fields and has no known hardfork schedule,
     // so Anvil executes the fork with its default post-Cancun spec. Hide Anvil metadata so these

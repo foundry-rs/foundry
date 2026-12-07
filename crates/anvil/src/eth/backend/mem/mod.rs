@@ -6,7 +6,9 @@ use self::{
 };
 use crate::{
     ForkChoice, NodeConfig, PrecompileFactory,
-    config::{ForkTransactionReplay, PruneStateHistoryConfig, source_hardfork},
+    config::{
+        ForkTransactionReplay, PruneStateHistoryConfig, arbitrum_block_hardfork, source_hardfork,
+    },
     eth::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
@@ -6671,8 +6673,14 @@ where
         apply_chain_specific_tx_replay_env_changes_for_chain(&mut replay_env, source_chain_id);
         let inspector_tx_config = self.inspector_tx_config();
 
-        let scheduled_hardfork =
-            source_hardfork(self.networks.execution_network(), source_chain_id, timestamp);
+        let scheduled_hardfork = source_hardfork(
+            self.networks.execution_network(),
+            source_chain_id,
+            timestamp,
+        )
+        .map(|hardfork| {
+            arbitrum_block_hardfork(source_chain_id, hardfork, source_block.header().mix_hash())
+        });
         #[cfg(feature = "monad")]
         let mut monad_replay = self
             .prepare_monad_fork_replay(source_chain_id, execution_chain_id, timestamp, best_hash)
