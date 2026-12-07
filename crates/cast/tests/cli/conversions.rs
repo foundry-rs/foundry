@@ -401,6 +401,20 @@ fn to_utf8(cmd: _) {
 }
 
 #[casttest]
+fn to_utf8_trims_stdin_hex_but_preserves_decoded_whitespace(cmd: _) {
+    cmd.args(["to-utf8"])
+        .stdin("0x68656c6c6f\n")
+        .assert_success()
+        .stdout_eq("hello\n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin(" \t0x2068656c6c6f20\r\n")
+        .assert_success()
+        .stdout_eq(" hello \n");
+    cmd.cast_fuse().args(["to-utf8"]).stdin("0xzz\n").assert_failure();
+}
+
+#[casttest]
 fn to_ascii(cmd: _) {
     cmd.cast_fuse().args(["to-ascii", "0x796f"]).assert_success().stdout_eq("yo\n");
     cmd.cast_fuse()
