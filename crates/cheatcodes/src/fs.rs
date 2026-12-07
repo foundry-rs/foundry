@@ -628,7 +628,10 @@ fn deploy_code<FEN: FoundryEvmNetwork>(
         if charged_create_state_gas { create_state_gas } else { 0 },
     );
     let outer_output = ccx.state.deploy_code_output.take();
+    // Like the prank, the gas price set for the next call applies at the original depth.
+    ccx.state.apply_next_call_gas_price(depth);
     let outcome = exec_create(executor, message, ccx);
+    ccx.state.restore_next_call_gas_price(depth);
     ccx.state.deploy_code_depth = outer_deploy_code_depth;
     ccx.state.deploy_code_create_state_gas = outer_create_state_gas;
     // A create that runs isolated as the root of its own nested transaction returns no data from

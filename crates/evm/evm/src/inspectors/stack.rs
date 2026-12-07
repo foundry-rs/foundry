@@ -2885,6 +2885,8 @@ impl InspectorStackInner {
         // The replay reads its own transaction environment, not the surrounding execution's.
         let origin_override = cheats.origin_override.take();
         let gas_price = cheats.gas_price.take();
+        // Its frames neither take nor leave gas prices set for the surrounding execution's calls.
+        let next_call_gas_prices = mem::take(&mut cheats.next_call_gas_prices);
         // The replayed transaction has its own journal.
         let snapshot_restores = mem::take(&mut cheats.snapshot_restores);
         let fork_id = backend.backend().active_fork_id();
@@ -2909,6 +2911,7 @@ impl InspectorStackInner {
         );
         cheats.origin_override = origin_override;
         cheats.gas_price = gas_price;
+        cheats.next_call_gas_prices = next_call_gas_prices;
         self.exit_inner_context(previous);
         executed
     }

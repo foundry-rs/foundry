@@ -310,24 +310,20 @@ impl fmt::Display for BaseCounterExample {
             if let Some(roll) = &self.roll {
                 writeln!(f, "\t\tvm.roll(block.number + {roll});")?;
             }
-            // The call reads its gas price through `vm.txGasPrice` inside a block that restores
-            // the price the test read before, so the invariant checks and later calls keep it. A
-            // price the handler set itself with `vm.txGasPrice` persists, as in the campaign.
-            let indent = if self.gas_price.is_some() { "\t\t\t" } else { "\t\t" };
+            // The call reads its fuzzed gas price where the campaign sets it, below `vm.txGasPrice`
+            // overrides, and the previous price is restored once it returns.
             if let Some(gas_price) = &self.gas_price {
-                writeln!(f, "\t\t{{")?;
-                writeln!(f, "{indent}uint256 gasPrice = tx.gasprice;")?;
-                writeln!(f, "{indent}vm.txGasPrice({gas_price});")?;
+                writeln!(f, "\t\tvm.nextCallGasPrice({gas_price});")?;
             }
             // Solidity cannot limit the gas of a call that the handler makes, so the repro only
             // names the starved call.
             if let Some(GasStarvation { call, gas, .. }) = &self.gas_starvation {
-                writeln!(f, "{indent}// Gas starvation: call {call} runs with {gas} gas.")?;
+                writeln!(f, "\t\t// Gas starvation: call {call} runs with {gas} gas.")?;
             }
-            writeln!(f, "{indent}vm.prank({sender});")?;
+            writeln!(f, "\t\tvm.prank({sender});")?;
             let contract =
                 contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract);
-            write!(f, "{indent}{contract}({address}).{func_name}")?;
+            write!(f, "\t\t{contract}({address}).{func_name}")?;
             // Use value syntax for payable calls.
             if let Some(value) = &self.value
                 && !value.is_zero()
@@ -335,12 +331,6 @@ impl fmt::Display for BaseCounterExample {
                 write!(f, "{{value: {value}}}")?;
             }
             write!(f, "({args});")?;
-            if let Some(gas_price) = &self.gas_price {
-                write!(
-                    f,
-                    "\n{indent}if (tx.gasprice == {gas_price}) vm.txGasPrice(gasPrice);\n\t\t}}"
-                )?;
-            }
 
             return Ok(());
         }
