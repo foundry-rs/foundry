@@ -1343,7 +1343,7 @@ impl SymbolicExecutor {
                 {
                     return Ok(outcome);
                 }
-                return self.return_or_revert(state, op == opcode::REVERT);
+                return self.return_or_revert(executor, state, op == opcode::REVERT);
             }
             opcode::INVALID => return Ok(StepOutcome::ExceptionalHalt),
             opcode::CALL => {
@@ -1512,6 +1512,7 @@ impl SymbolicExecutor {
                     log_topics.push(topic);
                 }
                 return self.handle_log(
+                    executor,
                     state,
                     worklist,
                     SymbolicLog::new(log_topics, data_len, data, state.address),
@@ -1592,6 +1593,7 @@ impl SymbolicExecutor {
 
     pub(super) fn return_or_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         is_revert: bool,
     ) -> Result<StepOutcome, SymbolicError> {
@@ -1611,11 +1613,12 @@ impl SymbolicExecutor {
                     state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
             }
         }
-        if is_revert { self.classify_revert(state) } else { Ok(StepOutcome::Halt) }
+        if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }
     }
 
     pub(super) fn classify_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<StepOutcome, SymbolicError> {
         // Forge consumes this assumption in call_end, not create_end. A constructor must leave
@@ -1644,6 +1647,38 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
+        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` settles on the
+        // test frame's revert, before the revert data is read as an assumption or a skip. A
+        // failed assertion fails the test first.
+        if state.root_calldata.is_some()
+            && !assumed
+            && let Some(mut expected) = state.expected_revert.take()
+        {
+            if state.assertion_failed {
+                return Ok(StepOutcome::Failure);
+            }
+            // Outside internal `expectRevert` mode, Forge requires the revert to come from a
+            // deeper call: "call didn't revert at a lower depth than cheatcode call depth".
+            if !executor.internal_expect_revert
+                && !expected.deeper_frame_ran()
+                && !expected.matched_any()
+            {
+                return Ok(StepOutcome::Failure);
+            }
+            // A revert of the test frame itself has the test contract as its reverter.
+            let reverter = expected.reverted_by(
+                Some(state.address),
+                state.first_failed_callee.or(Some(state.address)),
+            );
+            let return_data = state.return_data.clone();
+            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                return Ok(StepOutcome::Failure);
+            }
+            if !expected.consume_one() {
+                state.expected_revert = Some(expected);
+            }
+            return Ok(StepOutcome::Halt);
+        }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
         // or a `vm.skip` that reaches the top frame discards the run. Invariant predicates still
         // treat it as a revert.
@@ -1658,22 +1693,6 @@ impl SymbolicExecutor {
         // was caught or only set the fail slot.
         if state.root_calldata.is_some() && state.assertion_failed {
             return Ok(StepOutcome::Failure);
-        }
-        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` that a frame
-        // deeper left pending passes the depth check and turns a matching revert into a return.
-        if state.root_calldata.is_some()
-            && !assumed
-            && let Some(mut expected) = state.expected_revert.take_if(|e| e.deeper_frame_ran())
-        {
-            let reverter = expected.reverted_by(Some(state.address), state.first_failed_callee);
-            let return_data = state.return_data.clone();
-            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
-                return Ok(StepOutcome::Failure);
-            }
-            if !expected.consume_one() {
-                state.expected_revert = Some(expected);
-            }
-            return Ok(StepOutcome::Halt);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
         // unmet `vm.expectRevert`, is a failure. Invariant handlers treat it as a revert.

@@ -10605,3 +10605,92 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
+// a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
+// matched, and fails otherwise.
+#[forgetest_init]
+fn symbolic_expect_revert_settles_on_test_frame_revert(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_expect_revert_settles_on_test_frame_revert");
+
+    prj.add_test(
+        "TestFrameExpectRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library MulDiv {
+    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y) / d;
+    }
+}
+
+contract TestFrameBoomer {
+    function boom() external pure {
+        revert("boom");
+    }
+}
+
+contract TestFrameExpectRevert is Test {
+    TestFrameBoomer boomer;
+
+    function setUp() public {
+        boomer = new TestFrameBoomer();
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevert(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkInternalRevertWithoutFlag(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertWrongReverter(uint256 x, uint256 y) public {
+        vm.expectRevert(address(0xBEEF));
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkCountedRevertEndsInTestFrame(uint256 x) public {
+        vm.expectRevert(uint64(2));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssumeRejection(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    function checkAssumeRejectionWithoutFlag(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "TestFrameExpectRevert",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[PASS] checkInternalAssumeRejection(uint256) ([METRICS])
+[PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
+[FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

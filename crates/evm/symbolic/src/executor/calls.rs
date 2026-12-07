@@ -828,6 +828,7 @@ impl SymbolicExecutor {
 
     pub(super) fn handle_log(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         log: SymbolicLog,
@@ -872,7 +873,11 @@ impl SymbolicExecutor {
             if expected.is_forbidden() {
                 // Like Forge, a log matching a `count = 0` expectation reverts the emitting frame.
                 state.expected_emit = Some(expected);
-                return self.revert_expect_emit(state, "log emitted but expected 0 times");
+                return self.revert_expect_emit(
+                    executor,
+                    state,
+                    "log emitted but expected 0 times",
+                );
             }
             if !expected.consume_one() {
                 state.expected_emit = Some(expected);
@@ -882,6 +887,7 @@ impl SymbolicExecutor {
             // expectation and reverts the emitting frame.
             if !expected.is_anonymous() && !log.has_topics() {
                 return self.revert_expect_emit(
+                    executor,
                     state,
                     "use vm.expectEmitAnonymous to match anonymous events",
                 );
@@ -908,11 +914,12 @@ impl SymbolicExecutor {
     /// frame.
     fn revert_expect_emit(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         reason: &str,
     ) -> Result<StepOutcome, SymbolicError> {
         state.return_data = error_string_return_data(&mut self.cx, reason);
-        self.classify_revert(state)
+        self.classify_revert(executor, state)
     }
 
     #[expect(clippy::too_many_arguments)]
