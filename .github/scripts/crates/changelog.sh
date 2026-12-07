@@ -41,6 +41,17 @@ fi
 # Full-regen mode: if no prior release exists in the file, generate the entire
 # CHANGELOG. Run manually to bootstrap or rebuild from scratch.
 if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANGELOG.md"; then
+    core_root=41b8ef9c84d2298a82134dad6b77f5efc4a9d697
+    tag_pattern=$(sed -n 's/^tag_pattern = "\(.*\)"$/\1/p' "$group_root/cliff.toml")
+    prev_tag=$(git -C "$root" tag -l --sort=-v:refname | grep -E "^${tag_pattern}" | head -1 || true)
+    # Without the previous release's tag, git-cliff would list every commit since the crate was
+    # created as unreleased. The tags of releases made from foundry-core are pushed here after the
+    # migration; fail instead of writing a wrong section when one is missing.
+    if [ -z "$prev_tag" ]; then
+        echo "error: no tag matching '$tag_pattern' for the release in $group_root/CHANGELOG.md; fetch tags (git fetch --tags) or push the missing release tag" >&2
+        exit 1
+    fi
+
     # Strip any stale `## [Unreleased]` section so it doesn't linger above the
     # new release entry that --prepend is about to insert.
     if grep -q '^## \[Unreleased\]' "$group_root/CHANGELOG.md"; then
@@ -56,16 +67,6 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
     # paths, and is reachable from HEAD without being in any release. Skip exactly those commits:
     # the ones that do not descend from foundry-core's root commit, "init workspace". Commits from
     # branches that forked before the previous release and merged after it still descend from it.
-    core_root=41b8ef9c84d2298a82134dad6b77f5efc4a9d697
-    tag_pattern=$(sed -n 's/^tag_pattern = "\(.*\)"$/\1/p' "$group_root/cliff.toml")
-    prev_tag=$(git -C "$root" tag -l --sort=-v:refname | grep -E "^${tag_pattern}" | head -1 || true)
-    # Without the previous release's tag, git-cliff would list every commit since the crate was
-    # created as unreleased. The tags of releases made from foundry-core are pushed here after the
-    # migration; fail instead of writing a wrong section when one is missing.
-    if [ -z "$prev_tag" ]; then
-        echo "error: no tag matching '$tag_pattern' for the release in $group_root/CHANGELOG.md; fetch tags (git fetch --tags) or push the missing release tag" >&2
-        exit 1
-    fi
     skip=()
     while read -r sha; do
         skip+=(--skip-commit "$sha")
