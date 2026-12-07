@@ -1,4 +1,5 @@
 use alloy_primitives::{Address, U256, address, keccak256};
+use foundry_config::fs_permissions::PathPermission;
 use foundry_test_utils::{
     TestCommand, forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt,
 };
@@ -4414,20 +4415,22 @@ fn invariant_gas_starvation(prj: _, cmd: _) {
         config.fuzz.seed = Some(U256::from(7u32));
         config.invariant.runs = 10;
         config.invariant.depth = 10;
+        config.fs_permissions.add(PathPermission::read_write("./journal.txt"));
     });
-    prj.add_test(
-        "GasStarvation.t.sol",
-        r#"
+    let source = r#"
+import {CommonBase} from "forge-std/Base.sol";
 import {Test} from "forge-std/Test.sol";
+
+uint256 constant LEDGER_SLOTS = 32;
 
 contract Ledger {
     mapping(uint256 => uint256) internal entries;
     uint256 public records;
 
-    // Writes 32 new storage slots, which costs about 700k gas.
+    // Writes new storage slots, which costs about 700k gas for 32 of them.
     function record() external {
-        for (uint256 i; i < 32; ++i) {
-            entries[records * 32 + i] = 1;
+        for (uint256 i; i < LEDGER_SLOTS; ++i) {
+            entries[records * LEDGER_SLOTS + i] = 1;
         }
         ++records;
     }
@@ -4540,8 +4543,73 @@ contract CheckedTest is VaultTest {
         assertFalse(handler.paymentFailed(), "payment failed");
     }
 }
-   "#,
-    );
+
+// Pays from its constructor.
+contract Payer {
+    constructor(Vault vault) {
+        vault.payWithTry();
+    }
+}
+
+contract CreateHandler {
+    Vault vault;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function pay() external {
+        new Payer(vault);
+    }
+}
+
+contract CreateTest is VaultTest {
+    function setUp() public {
+        targetContract(address(new CreateHandler(vault)));
+    }
+}
+
+contract FileHandler is CommonBase {
+    Vault vault;
+    uint256 public lines;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function log() external {
+        ++lines;
+        vm.writeLine("journal.txt", "entry");
+        vault.payWithTry();
+    }
+
+    // Writes a line only in a run where the ledger ran out of gas.
+    function logMissingRecord() external {
+        vault.payWithTry();
+        if (vault.paid() != vault.ledger().records()) {
+            ++lines;
+            vm.writeLine("journal.txt", "entry");
+        }
+    }
+}
+
+contract FileTest is Test {
+    Vault vault = new Vault();
+    FileHandler handler = new FileHandler(vault);
+
+    function setUp() public {
+        vm.writeFile("journal.txt", "");
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    function invariant_one_line_per_write() public view {
+        uint256 lines = bytes(vm.readFile("journal.txt")).length / 6;
+        assertEq(lines, handler.lines(), "line not written once");
+    }
+}
+   "#;
+    prj.add_test("GasStarvation.t.sol", source);
 
     // Calls run with all their gas by default.
     cmd.args(["test", "--mc", "TryTest"]).assert_success().stdout_eq(str![[r#"
@@ -4556,6 +4624,20 @@ contract CheckedTest is VaultTest {
 [PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
 ...
 [PASS] invariant_payment_never_fails() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // The calls of a contract that the handler creates are not the handler's, so none is starved.
+    cmd.forge_fuse().args(["test", "--mc", "CreateTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // A call that writes a file runs once, and a second run does not write.
+    cmd.forge_fuse().args(["test", "--mc", "FileTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_one_line_per_write() (runs: 1, calls: 10, reverts: 0)
 ...
 "#]]);
 
@@ -4619,6 +4701,21 @@ corpus entry [..] failed during replay: invariant `invariant_every_payment_is_re
 "#]]);
 
     std::fs::remove_dir_all(&corpus_dir).unwrap();
+    cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // A persisted gas limit replays as it is. The ledger then needs less gas than that limit, so
+    // the failure no longer reproduces.
+    prj.update_config(|config| {
+        config.invariant.gas_starvation_weight = 50;
+        config.invariant.corpus.corpus_dir = None;
+    });
+    cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_failure();
+    prj.update_config(|config| config.invariant.gas_starvation_weight = 0);
+    prj.add_test("GasStarvation.t.sol", &source.replace("LEDGER_SLOTS = 32", "LEDGER_SLOTS = 2"));
     cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_success().stdout_eq(str![[r#"
 ...
 [PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)

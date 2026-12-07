@@ -3,6 +3,7 @@ use alloy_primitives::{Address, Bytes, U256};
 use evm2::{
     EvmTypes, Inspector,
     interpreter::{Interpreter, Message, MessageKind, MessageResult},
+    version::GasId,
 };
 use foundry_evm_core::constants::CHEATCODE_ADDRESS;
 
@@ -27,15 +28,18 @@ pub struct OutgoingCall {
     pub gas_used: u64,
     /// Whether the call returned successfully.
     pub success: bool,
+    /// Gas the network added to the call because it transfers value. No gas limit removes it.
+    pub stipend: u64,
     /// Number of calls below it that ran out of gas.
     pub out_of_gas_calls: u32,
 }
 
 /// What the [`Fuzzer`] does with the calls the top-level callee makes to other contracts.
 ///
-/// These are its `CALL`s to an address other than its own and the cheatcode addresses. In an
-/// invariant campaign the top-level callee is the handler, so they are the calls that enter the
-/// contracts under test, while the cheatcodes and the handler's own code run in between.
+/// These are its `CALL`s to an address other than its own and the cheatcode addresses. The calls
+/// of a contract that it creates are not its own. In an invariant campaign the top-level callee
+/// is the handler, so they are the calls that enter the contracts under test, while the
+/// cheatcodes and the handler's own code run in between.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutgoingCallGas {
     /// Leaves the calls alone.
@@ -43,7 +47,8 @@ pub enum OutgoingCallGas {
     Ignore,
     /// Records each call as an [`OutgoingCall`].
     Record,
-    /// Records each call and limits the call at position `call` to `gas`.
+    /// Records each call and limits the call at position `call` to `gas`, or to its stipend when
+    /// that is more.
     Starve { call: usize, gas: u64 },
 }
 
@@ -65,9 +70,20 @@ pub struct Fuzzer {
     outgoing_call_gas: OutgoingCallGas,
     /// Outgoing calls that returned since the last drain.
     outgoing_calls: Vec<OutgoingCall>,
-    /// Gas withheld from the outgoing call that is running, if one is.
-    withheld_gas: Option<u64>,
-    /// Calls below the running outgoing call that ran out of gas.
+    /// The outgoing call that is running, if one is.
+    running_call: Option<RunningCall>,
+    /// Number of contract creations that are running.
+    create_depth: u32,
+}
+
+/// An outgoing call that has not returned.
+#[derive(Clone, Copy, Debug)]
+struct RunningCall {
+    /// Gas withheld from the call.
+    withheld_gas: u64,
+    /// See [`OutgoingCall::stipend`].
+    stipend: u64,
+    /// See [`OutgoingCall::out_of_gas_calls`].
     out_of_gas_calls: u32,
 }
 
@@ -93,15 +109,20 @@ impl<T: EvmTypes> Inspector<T> for Fuzzer {
             });
         }
         if self.is_outgoing_call(message.kind, message.caller, message.destination) {
-            let mut withheld = 0;
+            let stipend = if message.value.is_zero() {
+                0
+            } else {
+                interp.version().gas_params.get(GasId::CallStipend)
+            };
+            let mut withheld_gas = 0;
             if let OutgoingCallGas::Starve { call, gas } = self.outgoing_call_gas
                 && call == self.outgoing_calls.len()
             {
-                withheld = message.gas_limit.saturating_sub(gas);
-                message.gas_limit -= withheld;
+                // The limit of the call includes the stipend, which the caller cannot lower.
+                withheld_gas = message.gas_limit.saturating_sub(gas.max(stipend));
+                message.gas_limit -= withheld_gas;
             }
-            self.withheld_gas = Some(withheld);
-            self.out_of_gas_calls = 0;
+            self.running_call = Some(RunningCall { withheld_gas, stipend, out_of_gas_calls: 0 });
         }
 
         None
@@ -114,18 +135,21 @@ impl<T: EvmTypes> Inspector<T> for Fuzzer {
         result: &mut MessageResult<T>,
     ) {
         if self.call_depth == 2
-            && let Some(withheld) = self.withheld_gas.take()
+            && let Some(call) = self.running_call.take()
         {
             self.outgoing_calls.push(OutgoingCall {
                 gas_used: result.gas.spent(),
                 success: result.stop.is_success(),
-                out_of_gas_calls: self.out_of_gas_calls,
+                stipend: call.stipend,
+                out_of_gas_calls: call.out_of_gas_calls,
             });
             // The caller spent the gas that it forwarded. It gets the withheld part back here,
             // because a call that halts returns no gas, so only the call itself runs short.
-            interp.gas_mut().erase_cost(withheld);
-        } else if self.withheld_gas.is_some() && result.stop.is_out_of_gas() {
-            self.out_of_gas_calls += 1;
+            interp.gas_mut().erase_cost(call.withheld_gas);
+        } else if let Some(call) = &mut self.running_call
+            && result.stop.is_out_of_gas()
+        {
+            call.out_of_gas_calls += 1;
         }
 
         if let Some(ref mut call_generator) = self.call_generator {
@@ -136,6 +160,24 @@ impl<T: EvmTypes> Inspector<T> for Fuzzer {
         }
 
         self.call_depth = self.call_depth.saturating_sub(1);
+    }
+
+    fn create(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        _message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        self.create_depth = self.create_depth.saturating_add(1);
+        None
+    }
+
+    fn create_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        _message: &Message<T>,
+        _result: &mut MessageResult<T>,
+    ) {
+        self.create_depth = self.create_depth.saturating_sub(1);
     }
 }
 
@@ -179,8 +221,11 @@ impl Fuzzer {
 
     #[inline]
     fn is_outgoing_call(&self, kind: MessageKind, caller: Address, destination: Address) -> bool {
+        // `call_depth` does not count contract creations. With one running, the caller is a
+        // constructor and not the top-level callee.
         self.outgoing_call_gas != OutgoingCallGas::Ignore
             && self.call_depth == 2
+            && self.create_depth == 0
             && matches!(kind, MessageKind::Call)
             && destination != caller
             && !self.is_cheatcode_address(destination)
@@ -298,6 +343,7 @@ mod tests {
     const VICTIM: Address = Address::with_last_byte(0xA2);
     const REENTRANT: Address = Address::with_last_byte(0xA3);
     const RELAY: Address = Address::with_last_byte(0xA4);
+    const SPENDER: Address = Address::with_last_byte(0xA5);
 
     /// `call(gas(), VICTIM, 0, 0, 0, 0, 0); stop`.
     fn handler_code() -> Vec<u8> {
@@ -322,6 +368,9 @@ mod tests {
     /// `sstore(0, 1); stop`.
     const REENTRANT_CODE: &[u8] = &[0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
 
+    /// `mstore(0, 7); stop`, which the stipend of a value transfer pays for.
+    const SPENDER_CODE: &[u8] = &[0x60, 0x07, 0x60, 0x00, 0x52, 0x00];
+
     /// Calls `HANDLER`, running `handler`, from `CALLER` with `fuzzer` on `FEN`'s default spec.
     fn run<FEN: FoundryEvmNetwork>(
         fuzzer: Fuzzer,
@@ -340,6 +389,7 @@ mod tests {
             (VICTIM, VICTIM_CODE),
             (REENTRANT, REENTRANT_CODE),
             (RELAY, relay.as_slice()),
+            (SPENDER, SPENDER_CODE),
         ] {
             let code = Bytecode::new_legacy(Bytes::copy_from_slice(code));
             let account = AccountInfo::default().with_balance(U256::from(7)).with_code(code);
@@ -522,14 +572,16 @@ mod tests {
         // Only the call at the position runs short.
         let gas = unstarved[1].gas_used - 1;
         let (calls, victim, handler_slot) = run(OutgoingCallGas::Starve { call: 1, gas });
-        let starved = OutgoingCall { gas_used: gas, success: false, out_of_gas_calls: 0 };
+        let starved =
+            OutgoingCall { gas_used: gas, success: false, stipend: 0, out_of_gas_calls: 0 };
         assert_eq!(calls, [unstarved[0], starved]);
         assert_eq!((victim, handler_slot), (U256::from(2), U256::ONE));
 
         // The handler forwards all but 1/64 of its gas to a call. It gets the withheld gas back
         // when the call halts, so the second call and its own store still have enough.
         let (calls, victim, handler_slot) = run(OutgoingCallGas::Starve { call: 0, gas: 0 });
-        assert_eq!(calls[0], OutgoingCall { gas_used: 0, success: false, out_of_gas_calls: 0 });
+        let halted = OutgoingCall { gas_used: 0, success: false, stipend: 0, out_of_gas_calls: 0 };
+        assert_eq!(calls[0], halted);
         assert!(calls[1].success);
         assert_eq!((victim, handler_slot), (U256::from(2), U256::ONE));
     }
@@ -555,5 +607,46 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert!(calls[0].success);
         assert_eq!((calls[0].out_of_gas_calls, victim), (1, U256::ZERO));
+    }
+
+    #[test]
+    fn starved_outgoing_call_keeps_its_stipend() {
+        // `call(0, SPENDER, 1, 0, 0, 0, 0); stop`.
+        let mut handler = [0x60, 0x00].repeat(4);
+        handler.extend([0x60, 0x01, 0x73]);
+        handler.extend_from_slice(SPENDER.as_slice());
+        handler.extend([0x60, 0x00, 0xf1, 0x00]);
+        let run = |outgoing_call_gas| {
+            let mut fuzzer = Fuzzer::default();
+            fuzzer.set_outgoing_call_gas(outgoing_call_gas);
+            run::<EthEvmNetwork>(fuzzer, &handler).1.take_outgoing_calls()
+        };
+
+        let unstarved = run(OutgoingCallGas::Record);
+        assert_eq!(unstarved.len(), 1);
+        assert!(unstarved[0].success && unstarved[0].gas_used > 0);
+        assert_eq!(unstarved[0].stipend, 2300);
+
+        // The call forwards no gas of its own, so no limit can make it run short.
+        assert_eq!(run(OutgoingCallGas::Starve { call: 0, gas: 0 }), unstarved);
+    }
+
+    #[test]
+    fn outgoing_calls_exclude_calls_of_created_contracts() {
+        // The init code calls the victim. The handler copies it to memory and creates a contract
+        // from it: `codecopy(0, 15, size); create(0, 0, size); stop`.
+        let init_code = call_code(VICTIM);
+        let size = init_code.len() as u8;
+        let mut handler = vec![
+            0x60, size, 0x60, 15, 0x60, 0x00, 0x39, 0x60, size, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00,
+        ];
+        handler.extend(init_code);
+        let mapping_slot = keccak256([B256::with_last_byte(7), B256::with_last_byte(1)].concat());
+
+        let mut fuzzer = Fuzzer::default();
+        fuzzer.set_outgoing_call_gas(OutgoingCallGas::Starve { call: 0, gas: 0 });
+        let (mut evm, mut fuzzer) = run::<EthEvmNetwork>(fuzzer, &handler);
+        assert!(fuzzer.take_outgoing_calls().is_empty());
+        assert_eq!(slot(&mut evm, VICTIM, mapping_slot.into()), U256::from(2));
     }
 }

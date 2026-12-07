@@ -192,7 +192,8 @@ fn gas_starvation(weight: u32) -> BoxedStrategy<Option<GasStarvation>> {
     }
     prop_oneof![
         100 - weight => Just(None),
-        weight => any::<(u32, u64)>().prop_map(|(call, gas)| Some(GasStarvation { call, gas })),
+        weight => any::<(u32, u64)>()
+            .prop_map(|(call, gas)| Some(GasStarvation { call, gas, random: true })),
     ]
     .boxed()
 }

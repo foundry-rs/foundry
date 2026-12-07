@@ -284,14 +284,17 @@ pub struct InvariantConfig {
     /// lack of gas never fails the test.
     ///
     /// Only the direct calls of the handler are limited, not the handler itself, cheatcodes,
-    /// static calls or contract creations. A helper between the handler and the contracts under
-    /// test, such as an actor proxy that returns the result of a failed call, counts as a
-    /// contract that absorbed the failure. When the fuzzed contract is not a handler, the calls
-    /// that it makes itself are the ones limited.
+    /// static calls or contract creations, and not the calls of a contract that the handler
+    /// creates. A call that transfers value keeps the stipend that the network adds to it. A
+    /// helper between the handler and the contracts under test, such as an actor proxy that
+    /// returns the result of a failed call, counts as a contract that absorbed the failure. When
+    /// the fuzzed contract is not a handler, the calls that it makes itself are the ones limited.
     ///
     /// Counterexamples, persisted failures, and the corpus record the limited call and its gas
-    /// and replay them. Each such handler call executes twice, so higher values lower the
-    /// campaign throughput. `0` disables the feature, values above 100 are treated as 100, and
+    /// limit, and a replay applies that limit as it is. Each such handler call executes twice, so
+    /// higher values lower the campaign throughput. A handler call that uses a cheatcode with
+    /// effects outside the EVM, such as `vm.writeLine`, `vm.ffi` or `vm.setEnv`, runs once and
+    /// is not limited. `0` disables the feature, values above 100 are treated as 100, and
     /// campaigns with `call_override` ignore it.
     ///
     /// ```toml

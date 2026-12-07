@@ -1275,6 +1275,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         message: &MessageFor<FEN>,
         result: &mut MessageResultFor<FEN>,
     ) {
+        if let Some(fuzzer) = &mut self.inner.fuzzer {
+            Inspector::<TypesFor<FEN>>::create_end(&mut **fuzzer, interp, message, result);
+        }
+
         let stop = result.stop;
         let backend = Some(&mut *self.backend);
         let cheats = self.cheatcodes.as_deref_mut();
@@ -2498,6 +2502,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             return Some(result);
         }
 
+        // The fuzzer tells the calls of a created contract from those of its creator, also when
+        // the factory creates the contract.
+        if let Some(fuzzer) = &mut self.inner.fuzzer {
+            Inspector::<TypesFor<FEN>>::create(&mut **fuzzer, interp, message);
+        }
+
         // A CREATE redirected to the CREATE2 factory is observed as a call to the factory.
         if self.redirect_create2(interp, message) {
             // The call hook suspends the step again, and `create_end` ends it through `call_end`.
@@ -2603,6 +2613,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         // A redirected CREATE ends as the call to the factory, then becomes the CREATE result.
         if message.kind == MessageKind::Call {
             self.call_end(interp, message, result);
+            if let Some(fuzzer) = &mut self.inner.fuzzer {
+                Inspector::<TypesFor<FEN>>::create_end(&mut **fuzzer, interp, message, result);
+            }
             self.finish_create2_redirect(message, result);
             return;
         }

@@ -10,7 +10,7 @@ use foundry_evm_core::{
     constants::MAGIC_ASSUME,
     evm::{BlockEnvFor, EvmEnvFor, FoundryEvmNetwork, TransactionRequestFor},
 };
-use foundry_evm_fuzz::{BasicTxDetails, Fuzzer, GasStarvation, OutgoingCallGas};
+use foundry_evm_fuzz::{BasicTxDetails, Fuzzer, GasStarvation, OutgoingCall, OutgoingCallGas};
 
 /// The small set of execution policies which differ between fuzzing modes.
 #[derive(Clone, Copy, Debug)]
@@ -260,38 +260,32 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
         );
         if let Ok(unstarved) = &result
             && !unstarved.execution_cancelled
+            // Nothing rolls back the effects of a cheatcode outside the EVM, so a call that has
+            // them runs once.
+            && !had_host_effects(unstarved)
+            && let Some((call, starvation)) = starved_call(starvation, &unstarved.outgoing_calls)
         {
-            let starvable = || {
-                unstarved
-                    .outgoing_calls
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, call)| call.success && call.gas_used > 0)
-            };
-            if let Some(position) = (starvation.call as usize).checked_rem(starvable().count())
-                && let Some((call, outgoing)) = starvable().nth(position)
+            let out_of_gas_calls = unstarved.outgoing_calls[call].out_of_gas_calls;
+            let starved = call_with_outgoing_call_gas(
+                executor,
+                &mut evm_env,
+                &mut tx_request,
+                OutgoingCallGas::Starve { call, gas: starvation.gas },
+            );
+            // A starved call that fails is a transaction with too little gas, which is not a
+            // bug. One that succeeds with no further call out of gas below it had enough gas.
+            // The campaign then keeps the run with all the gas. It does the same when the starved
+            // run reached an effect outside the EVM, which that run skipped.
+            if let Ok(starved) = starved
+                && !starved.execution_cancelled
+                && !had_host_effects(&starved)
+                && starved.outgoing_calls.get(call).is_some_and(|starved| {
+                    starved.success && starved.out_of_gas_calls > out_of_gas_calls
+                })
             {
-                let gas = starvation.gas % outgoing.gas_used;
-                let starved = call_with_outgoing_call_gas(
-                    executor,
-                    &mut evm_env,
-                    &mut tx_request,
-                    OutgoingCallGas::Starve { call, gas },
-                );
-                // A starved call that fails is a transaction with too little gas, which is not a
-                // bug. One that succeeds with no further call out of gas below it had enough gas.
-                // The campaign then keeps the run with all the gas.
-                if let Ok(starved) = starved
-                    && !starved.execution_cancelled
-                    && starved.outgoing_calls.get(call).is_some_and(|starved| {
-                        starved.success && starved.out_of_gas_calls > outgoing.out_of_gas_calls
-                    })
-                {
-                    // Persist what was executed. Replay reduces these numbers to themselves.
-                    tx.call_details.gas_starvation =
-                        Some(GasStarvation { call: position as u32, gas });
-                    result = Ok(starved);
-                }
+                // Persist what was executed, which a replay applies as it is.
+                tx.call_details.gas_starvation = Some(starvation);
+                result = Ok(starved);
             }
         }
         result
@@ -312,6 +306,34 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
     result.map_err(|error| eyre!("Could not make raw evm call: {error}"))
 }
 
+/// Returns the index in `outgoing_calls` of the call that `starvation` limits, and the starvation
+/// to execute and record.
+///
+/// A call can run short when it succeeded and used more gas than its stipend. A random starvation
+/// picks one of these calls and a gas limit below the gas it used. A recorded one applies as it
+/// is, so it limits nothing when the calls changed and its limit is now enough.
+fn starved_call(
+    starvation: GasStarvation,
+    outgoing_calls: &[OutgoingCall],
+) -> Option<(usize, GasStarvation)> {
+    let mut starvable = outgoing_calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.success && call.gas_used > call.stipend);
+    let position = if starvation.random {
+        (starvation.call as usize).checked_rem(starvable.clone().count())?
+    } else {
+        starvation.call as usize
+    };
+    let (index, call) = starvable.nth(position)?;
+    let gas = if starvation.random {
+        call.stipend + starvation.gas % (call.gas_used - call.stipend)
+    } else {
+        starvation.gas
+    };
+    Some((index, GasStarvation { call: position as u32, gas, random: false }))
+}
+
 /// Calls with `outgoing_call_gas` applied to the calls the callee makes to other contracts.
 fn call_with_outgoing_call_gas<FEN: FoundryEvmNetwork>(
     executor: &mut Executor<FEN>,
@@ -329,14 +351,35 @@ fn call_with_outgoing_call_gas<FEN: FoundryEvmNetwork>(
     if let Some(fuzzer) = stack.fuzzer.as_mut() {
         fuzzer.set_outgoing_call_gas(outgoing_call_gas);
     }
-    let result = call_with_minimum_gas(executor, evm_env, tx_request);
+    // A starved run repeats a call that already ran, so it must not repeat the effects of that
+    // call outside the EVM.
+    if let Some(cheats) = stack.cheatcodes.as_mut() {
+        cheats.had_host_effects = false;
+        cheats.skip_host_effects = matches!(outgoing_call_gas, OutgoingCallGas::Starve { .. });
+    }
+    let mut result = call_with_minimum_gas(executor, evm_env, tx_request);
     let stack = executor.inspector_mut();
+    if let Some(cheats) = stack.cheatcodes.as_mut() {
+        cheats.skip_host_effects = false;
+    }
+    // A committed call persists the cheatcode state it ran with.
+    if let Ok(result) = &mut result
+        && let Some(cheats) = result.cheatcodes.as_mut()
+    {
+        cheats.skip_host_effects = false;
+    }
     if installed {
         stack.fuzzer = None;
     } else if let Some(fuzzer) = stack.fuzzer.as_mut() {
         fuzzer.set_outgoing_call_gas(OutgoingCallGas::Ignore);
     }
     result
+}
+
+/// Returns whether the call applied or skipped a cheatcode with effects outside the EVM. Only a
+/// call through [`call_with_outgoing_call_gas`] tells.
+fn had_host_effects<FEN: FoundryEvmNetwork>(result: &RawCallResult<FEN>) -> bool {
+    result.cheatcodes.as_ref().is_some_and(|cheats| cheats.had_host_effects)
 }
 
 /// Calls with the gas limit of `tx_request`, raised to the minimum the network requires.
@@ -399,5 +442,46 @@ pub(super) fn apply_block_delay<FEN: FoundryEvmNetwork>(
         } else {
             cheatcodes.block = Some(block_env.unwrap());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_gas_starvation_applies_as_it_is() {
+        let call = |gas_used, success, stipend| OutgoingCall {
+            gas_used,
+            success,
+            stipend,
+            out_of_gas_calls: 0,
+        };
+        // Only the calls at index 1 and 3 can run short.
+        let calls = [
+            call(50_000, false, 0),
+            call(40_000, true, 0),
+            call(2_000, true, 2_300),
+            call(30_000, true, 2_300),
+        ];
+        let starvation = |call, gas, random| GasStarvation { call, gas, random };
+
+        // Random numbers reduce to a position and a limit below the gas used, above the stipend.
+        assert_eq!(
+            starved_call(starvation(5, 100_001, true), &calls),
+            Some((3, starvation(1, 2_300 + 100_001 % 27_700, false)))
+        );
+        assert_eq!(
+            starved_call(starvation(4, 100_001, true), &calls),
+            Some((1, starvation(0, 100_001 % 40_000, false)))
+        );
+        assert_eq!(starved_call(starvation(0, 0, true), &calls[..1]), None);
+
+        // A recorded starvation keeps its numbers, also when the limit is now enough.
+        assert_eq!(
+            starved_call(starvation(0, 373_004, false), &calls),
+            Some((1, starvation(0, 373_004, false)))
+        );
+        assert_eq!(starved_call(starvation(2, 1, false), &calls), None);
     }
 }

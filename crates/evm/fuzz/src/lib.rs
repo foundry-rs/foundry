@@ -93,17 +93,20 @@ pub struct CallDetails {
 
 /// Limits the gas of one call that a fuzzed call makes to another contract.
 ///
-/// Only the calls that succeed when the fuzzed call runs with all its gas are counted. The
-/// starved one receives less gas than it used then, and the starvation is kept only when it still
-/// succeeds although a call below it ran out of gas. A generated starvation holds random numbers,
-/// which the execution reduces to a position among these calls and a gas limit below the gas the
-/// call at that position used.
+/// Only the calls that succeed when the fuzzed call runs with all its gas, and that can run
+/// short, are counted. The starvation is kept only when the starved call still succeeds although
+/// a call below it ran out of gas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GasStarvation {
-    /// Position of the starved call among the calls that succeed with all their gas.
+    /// Position of the starved call among the counted calls.
     pub call: u32,
-    /// Gas limit of the starved call.
+    /// Gas limit of the starved call. A call that transfers value keeps at least its stipend.
     pub gas: u64,
+    /// Whether `call` and `gas` are random numbers from the generator. The execution reduces
+    /// them once to a position among the counted calls and a gas limit below the gas that call
+    /// used. It applies a recorded starvation as it is.
+    #[serde(skip)]
+    pub random: bool,
 }
 
 impl BasicTxDetails {
@@ -318,7 +321,7 @@ impl fmt::Display for BaseCounterExample {
             }
             // Solidity cannot limit the gas of a call that the handler makes, so the repro only
             // names the starved call.
-            if let Some(GasStarvation { call, gas }) = &self.gas_starvation {
+            if let Some(GasStarvation { call, gas, .. }) = &self.gas_starvation {
                 writeln!(f, "{indent}// Gas starvation: call {call} runs with {gas} gas.")?;
             }
             writeln!(f, "{indent}vm.prank({sender});")?;
@@ -370,7 +373,7 @@ impl fmt::Display for BaseCounterExample {
         if let Some(gas_price) = &self.gas_price {
             write!(f, "gasprice={gas_price} ")?;
         }
-        if let Some(GasStarvation { call, gas }) = &self.gas_starvation {
+        if let Some(GasStarvation { call, gas, .. }) = &self.gas_starvation {
             write!(f, "starved_call={call} starved_gas={gas} ")?;
         }
 
