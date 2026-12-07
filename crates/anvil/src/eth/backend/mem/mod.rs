@@ -9564,9 +9564,8 @@ where
         }
 
         if let Some(fork) = self.get_fork() {
-            let number = match self.ensure_block_number(Some(number)).await {
-                Err(_) => return Ok(None),
-                Ok(n) => n,
+            let Ok(number) = self.ensure_block_number(Some(number)).await else {
+                return Ok(None);
             };
 
             if fork.predates_fork_inclusive(number) {

@@ -2236,9 +2236,7 @@ impl NodeConfig {
             self.chain_id_network_base = None;
         }
 
-        let block = if let Some(block) = block {
-            block
-        } else {
+        let Some(block) = block else {
             if let Ok(latest_block) = provider.get_block_number().await {
                 let mut message = format!(
                     "Failed to get block for block number: {fork_block_number}\n\

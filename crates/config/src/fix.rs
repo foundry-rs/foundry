@@ -88,9 +88,7 @@ impl TomlFile {
             self.get_mut(Config::PROFILE_SECTION).expect("exists per above")
         };
         // ensure the profile section is a table
-        let profile_map = if let Some(table) = profile_map.as_table_like_mut() {
-            table
-        } else {
+        let Some(profile_map) = profile_map.as_table_like_mut() else {
             return Err(InsertProfileError {
                 message: format!("Expected [{}] to be a Table", Config::PROFILE_SECTION),
                 value,

@@ -470,8 +470,7 @@ impl<T> Iterator for TransactionsIterator<T> {
             let (_, best) = self.independent.pop_last()?;
             let hash = best.transaction.hash();
 
-            let ready =
-                if let Some(ready) = self.all.get(&hash).cloned() { ready } else { continue };
+            let Some(ready) = self.all.get(&hash).cloned() else { continue };
 
             // Insert transactions that just got unlocked.
             for hash in &ready.unlocks {

@@ -819,10 +819,7 @@ mod tests {
         let res = FoundryTxEnvelope::decode(&mut raw_tx.as_slice()).unwrap();
         assert!(res.is_type(3));
 
-        let tx = match res {
-            FoundryTxEnvelope::Eip4844(tx) => tx,
-            _ => unreachable!(),
-        };
+        let FoundryTxEnvelope::Eip4844(tx) = res else { unreachable!() };
 
         assert_eq!(tx.tx().tx().to, address!("0x11E9CA82A3a762b4B5bd264d4173a242e7a77064"));
 
