@@ -218,6 +218,10 @@ pub struct PropertiesArgs {
     #[arg(long)]
     allow_network: bool,
 
+    /// Keep generated candidates in campaign artifacts without importing tests into the project.
+    #[arg(long)]
+    report_only: bool,
+
     #[command(flatten)]
     build: BuildOpts,
 }
@@ -800,6 +804,12 @@ impl Campaign<'_> {
             "timed_out": timed_out,
             "tainted": tainted,
             "kept": kept.iter().map(|file| &file.path).collect::<Vec<_>>(),
+            "report_only": self.args.report_only,
+            "seeds": self.args.seed.iter().map(|seed| format!("{seed:#x}")).collect::<Vec<_>>(),
+            "candidate_hashes": kept.iter().map(|file| serde_json::json!({
+                "path": &file.path,
+                "keccak256": format!("{:#x}", keccak256(file.content.as_bytes())),
+            })).collect::<Vec<_>>(),
             "duplicates": duplicates,
             "usage": usage,
         });
@@ -820,6 +830,10 @@ impl Campaign<'_> {
             tainted.len(),
             report_display.display()
         );
+        if self.args.report_only {
+            sh_println!("report-only: no generated test files imported; inspect {}", report_display.display())?;
+            return Ok(());
+        }
         if kept.is_empty() {
             sh_println!("no generated test file was kept")?;
             return Ok(());
