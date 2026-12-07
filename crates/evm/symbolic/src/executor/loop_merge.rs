@@ -32,9 +32,10 @@ pub(crate) struct LoopMerge {
     candidate_seen: bool,
     /// The pure loop of each JUMPI and taken destination in a code, if any.
     loops: HashMap<(SymBytes, usize, usize), Option<Arc<PureLoop>>>,
-    /// The JUMPIs in a code whose region was given up. A site stays here for the rest of the run
-    /// even when its region failed only in one context, such as a nearly used path budget, so
-    /// its loop then forks as without merging.
+    /// The JUMPIs in a code whose region was given up, so the later iterations of such a loop do
+    /// not each explore a region. A site stays here for the rest of the run even when its region
+    /// failed only in one context, such as a nearly used path budget, so its loop then forks as
+    /// without merging.
     failed: HashSet<(SymBytes, usize)>,
 }
 
@@ -123,8 +124,12 @@ impl SymbolicExecutor {
         self.loop_merge.enabled = false;
         self.deadline = deadline;
         self.solver.set_deadline(deadline);
+        let decided = matches!(
+            merged,
+            Ok(SymbolicRunResult::Safe { .. } | SymbolicRunResult::Counterexample { .. })
+        );
         let mut result = match merged {
-            Ok(result) if !matches!(result, SymbolicRunResult::Incomplete { .. }) => result,
+            Ok(result) if decided => result,
             _ => {
                 debug!(merged_paths, "merged loop exits left the run undecided");
                 first
@@ -133,14 +138,18 @@ impl SymbolicExecutor {
         let (SymbolicRunResult::Safe { stats, .. }
         | SymbolicRunResult::Counterexample { stats, .. }
         | SymbolicRunResult::Incomplete { stats, .. }) = &mut result;
+        // A decided second pass reports its own paths, which include the path a counterexample
+        // stopped on.
+        let merged_paths = if decided { stats.paths } else { merged_paths };
         *stats = self.stats_with_paths(completed_paths + merged_paths);
         result
     }
 
     /// Merges the paths that leave a pure loop through its exit, when the symbolic JUMPI before
     /// `state.pc`, whose operands `state` popped and whose taken arm starts at `dest`, controls
-    /// one. Returns whether `state` now stands at the exit for all of them, with the paths that
-    /// left the loop elsewhere pushed to `worklist`.
+    /// one. Returns whether the region stands for the fork: `state` is then at the exit for all of
+    /// them, or continues a path that left the loop elsewhere when none reaches the exit, with
+    /// the other paths that left the loop elsewhere pushed to `worklist`.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn try_merge_loop_exit(
         &mut self,
@@ -179,27 +188,34 @@ impl SymbolicExecutor {
             checked_constraints: 0,
             escapes: Vec::new(),
         };
-        let joined = match self.explore_region_fork(
+        let Some(joined) = self.explore_region_fork(
             executor,
             code,
             state.clone(),
             taken.clone(),
             dest,
             &mut region,
-        ) {
-            Some(Some(joined)) if joined.leaves >= 2 => joined,
-            // A region that joins fewer than two paths saves nothing, so its loop keeps forking.
-            _ => {
-                trace!(
-                    pc = branch_pc,
-                    steps = region.steps,
-                    leaves = region.leaves,
-                    checked_constraints = region.checked_constraints,
-                    "gave up loop region"
-                );
-                self.loop_merge.failed.insert(site);
-                return false;
-            }
+        ) else {
+            trace!(
+                pc = branch_pc,
+                steps = region.steps,
+                leaves = region.leaves,
+                checked_constraints = region.checked_constraints,
+                "gave up loop region"
+            );
+            self.loop_merge.failed.insert(site);
+            return false;
+        };
+        // A region that ran to its end stands for the fork also when fewer than two paths reach
+        // the exit, as under arguments that allow one iteration count only. Its paths are those
+        // the fork would explore, and the loop stays eligible for the states that reach it later.
+        let Some(joined) = joined else {
+            // Every feasible path left the loop elsewhere. Without one, the fork prunes `state`.
+            let Some(escape) = region.escapes.pop() else { return false };
+            debug!(pc = branch_pc, escapes = region.escapes.len() + 1, "loop region has no exit");
+            *state = escape;
+            worklist.extend(region.escapes);
+            return true;
         };
         debug!(
             pc = branch_pc,
@@ -271,8 +287,11 @@ impl SymbolicExecutor {
             if states.len() > MAX_LOOP_SCAN {
                 return None;
             }
-            let Ok(GuardedOpcode::Concrete(op)) = code.guarded_opcode(&mut self.cx, pc) else {
-                return None;
+            let op = match code.guarded_opcode(&mut self.cx, pc) {
+                Ok(GuardedOpcode::Concrete(op)) => op,
+                // Running off the end of the code halts like STOP, so the state has no successor.
+                Ok(GuardedOpcode::End) => continue,
+                _ => return None,
             };
             let mut nexts = Vec::new();
             match op {

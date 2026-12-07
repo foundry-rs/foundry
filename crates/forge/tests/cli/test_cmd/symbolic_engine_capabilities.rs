@@ -1066,3 +1066,119 @@ Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// A loop stays eligible for merging after a state that leaves it on one path only, here a call
+// whose argument allows no iteration, so the two calls after it still merge. A loop whose last
+// JUMPI falls off the end of the code is a pure loop like one that a STOP follows.
+#[forgetest_init]
+fn loop_exit_merge_contexts(prj: _, cmd: _) {
+    skip_unless_z3!("loop_exit_merge_contexts");
+
+    prj.add_test(
+        "SymbolicLoopContexts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library Digits {
+    function count(uint256 x) internal pure returns (uint256 n) {
+        while (x != 0) {
+            x /= 10;
+            ++n;
+        }
+    }
+}
+
+contract SymbolicLoopContexts is Test {
+    address internal constant TARGET = address(0xC0DE);
+
+    // Divides each of its two calldata words by ten until it is zero, in two loops whose JUMPIs
+    // jump back while the quotient is not zero. The second JUMPI is the last byte of the code.
+    function setUp() public {
+        vm.etch(TARGET, hex"6020355f355b600a900480600557505b600a900480600f57");
+    }
+
+    function checkDigitsAfterSingleExit(uint8 zero, uint8 a, uint8 b) external pure {
+        if (zero != 0) return;
+        uint256 none = Digits.count(zero);
+        uint256 first = Digits.count(a);
+        uint256 second = Digits.count(b);
+        assert(none == 0 && first <= 3 && second <= 3);
+    }
+
+    function checkLoopsBeforeCodeEnd(uint8 a, uint8 b) external {
+        (bool ok,) = TARGET.call(abi.encode(a, b));
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "5",
+        "--match-contract",
+        "SymbolicLoopContexts",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLoopContexts.t.sol:SymbolicLoopContexts
+[PASS] checkDigitsAfterSingleExit(uint8,uint8,uint8) ([METRICS])
+[PASS] checkLoopsBeforeCodeEnd(uint8,uint8) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The first pass exceeds the path budget inside the callee before it completes a path, and the
+// second pass fails on its first path, which the reported path count includes.
+#[forgetest_init]
+fn loop_exit_merge_counterexample_paths(prj: _, cmd: _) {
+    skip_unless_z3!("loop_exit_merge_counterexample_paths");
+
+    prj.add_test(
+        "SymbolicLoopPaths.t.sol",
+        r#"
+contract DigitCounter {
+    function digits(uint8 a, uint8 b) external pure returns (uint256) {
+        return count(a) + count(b);
+    }
+
+    function count(uint256 x) internal pure returns (uint256 n) {
+        while (x != 0) {
+            x /= 10;
+            ++n;
+        }
+    }
+}
+
+contract SymbolicLoopPaths {
+    DigitCounter internal counter = new DigitCounter();
+
+    function checkFailsAfterMergedCallee(uint8 a, uint8 b) external view {
+        counter.digits(a, b);
+        assert(false);
+    }
+}
+"#,
+    );
+
+    // Unlike `[METRICS]`, the redaction of the solver metrics keeps the path count.
+    cmd.args(["test", "--symbolic", "--symbolic-width", "3", "--match-contract", "SymbolicLoopPaths"])
+        .assert_with(&[
+            ("[SOLVER_METRICS]", r"queries: \d+(?:, smt: \d+, sat: \d+ \(\d+ cached\), models: \d+ \(\d+ cached\), hard-arith: \d+, solver: \d+ms)?"),
+            ("[SENDER]", r"(?:sender=|addr=(?:\[[^\]]+\])?)0x[0-9a-fA-F]{40}"),
+            ("[CALLDATA]", r"calldata=0x[0-9a-fA-F]+"),
+            ("[ARGS]", r"args=\[(?:[^\[\]]|\[[^\]]*\])*\]"),
+        ])
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicLoopPaths.t.sol:SymbolicLoopPaths
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailsAfterMergedCallee(uint8,uint8) (paths: 1, [SOLVER_METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
