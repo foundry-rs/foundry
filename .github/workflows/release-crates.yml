@@ -89,7 +89,7 @@ jobs:
           group="${TAG%-v*}"
           prev="$(git tag -l "${group}-v*" --sort=-v:refname | grep -vx "$TAG" | head -1 || true)"
           if [[ -n "$prev" ]]; then
-            gh release create "$TAG" --verify-tag --generate-notes --notes-start-tag "$prev"
+            gh release create "$TAG" --verify-tag --latest=false --generate-notes --notes-start-tag "$prev"
           else
-            gh release create "$TAG" --verify-tag --generate-notes
+            gh release create "$TAG" --verify-tag --latest=false --generate-notes
           fi
