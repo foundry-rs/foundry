@@ -1108,10 +1108,7 @@ mod tests {
                 .find(|&f| hir.function(f).name.as_ref().map(|n| n.as_str()) == Some("run"))?;
             let body = hir.function(run_fid).body?;
             let last = body.last()?;
-            let expr = match last.kind {
-                StmtKind::Expr(e) => e,
-                _ => return None,
-            };
+            let StmtKind::Expr(expr) = last.kind else { return None };
             expr_to_dyn(gcx, expr)
         })
     }

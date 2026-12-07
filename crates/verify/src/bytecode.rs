@@ -633,9 +633,7 @@ impl VerifyBytecodeArgs {
             .or_else(|e| {
                 eyre::bail!("Couldn't fetch transaction receipt from RPC: {:?}", e);
             })?;
-        let receipt = if let Some(receipt) = receipt {
-            receipt
-        } else {
+        let Some(receipt) = receipt else {
             eyre::bail!(
                 "Receipt not found for transaction hash {}",
                 creation_data.transaction_hash
