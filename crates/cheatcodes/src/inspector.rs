@@ -753,7 +753,7 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Records where each call failed while set, so a replay can check it failed the same way.
     pub failure_provenance: Option<FailureProvenance>,
     /// Skips the cheatcodes with effects outside the EVM while set, for a run that repeats a call
-    /// that already ran. See [`has_host_effects`].
+    /// that already ran. These are the cheatcodes that `has_host_effects` lists.
     pub skip_host_effects: bool,
     /// Whether a cheatcode with effects outside the EVM was applied or skipped.
     pub had_host_effects: bool,
