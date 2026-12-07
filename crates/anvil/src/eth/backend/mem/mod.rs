@@ -6135,6 +6135,7 @@ impl<N: Network> Backend<N> {
         if let Some(replayed_block) = replayed_block {
             self.fork_replayed_blocks.lock().insert(hash, replayed_block);
         }
+        let gas_limit_override = self.node_config.read().await.gas_limit_override();
         let removed_logs = self.removed_logs_since(num);
         let mut db = self.db.write().await;
         let tempo_anchor = {
@@ -6199,8 +6200,12 @@ impl<N: Network> Backend<N> {
                 // ensures prevrandao is set
                 prevrandao: Some(block.header.mix_hash().unwrap_or_default()),
                 // Keep previous `beneficiary` and `basefee` value
-                gas_limit: replayed_block
-                    .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit),
+                // The node's `--gas-limit` or `--disable-block-gas-limit` wins over the header's,
+                // which a loaded state or a fork block may have set.
+                gas_limit: gas_limit_override.unwrap_or_else(|| {
+                    replayed_block
+                        .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit)
+                }),
                 beneficiary: env.block_env.beneficiary,
                 basefee: env.block_env.basefee,
                 ..Default::default()

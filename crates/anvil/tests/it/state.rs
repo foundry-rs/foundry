@@ -1729,7 +1729,8 @@ async fn assert_pruned_interval_history(seconds: u64, configured: bool) {
 }
 
 // The node's `--gas-limit` and `--disable-block-gas-limit` replace the gas limit saved in a state,
-// on startup and at runtime; without them, on a fork too, the saved limit is kept.
+// on startup, at runtime and after reverting to the loaded head; without them, on a fork too, the
+// saved limit is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn load_state_keeps_configured_gas_limit_fork() {
     async fn pending_gas_limit(api: &EthApi<FoundryNetwork>) -> u64 {
@@ -1748,6 +1749,11 @@ async fn load_state_keeps_configured_gas_limit_fork() {
 
     let config = NodeConfig::test().with_gas_limit(Some(100_000_000));
     let (api, _handle) = spawn(config.clone().with_init_state(Some(state.clone()))).await;
+    assert_eq!(pending_gas_limit(&api).await, 100_000_000);
+    // Reverting to the loaded head rebuilds the block env from its saved header.
+    let snapshot = api.evm_snapshot().await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(api.evm_revert(snapshot).await.unwrap());
     assert_eq!(pending_gas_limit(&api).await, 100_000_000);
     let (api, _handle) = spawn(config).await;
     api.anvil_load_state(dump).await.unwrap();
