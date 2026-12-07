@@ -1198,3 +1198,45 @@ Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
 ...
 "#]]);
 }
+
+// A ternary forks when the path constraints already decide what a fork would see. Arms that
+// earlier checks fixed to constants stay concrete for an opcode that needs a concrete operand,
+// and an arm that a fixed condition rules out does not count against the depth limit, which here
+// leaves room for the arm that runs but not for the longer one.
+#[forgetest_init]
+fn constrained_ternary_forks(prj: _, cmd: _) {
+    skip_unless_z3!("constrained_ternary_forks");
+
+    prj.add_test(
+        "ConstrainedTernary.t.sol",
+        r#"
+contract ConstrainedTernary {
+    function checkConstrainedTernaryIndex(bool c, uint256 a, uint256 b) public view {
+        if (a != 0) return;
+        if (b != 1) return;
+        assert(blobhash(c ? a : b) == bytes32(0));
+    }
+
+    /// forge-config: default.symbolic.max_depth = 194
+    function checkUnreachableArmDepth(uint256 x, uint256 a) public pure {
+        if (x != 0) return;
+        uint256 y;
+        unchecked {
+            y = x == 0 ? a : (((a + 700) * 55 + 99) ^ 800) + 99;
+        }
+        assert(y == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstrainedTernary"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
+[PASS] checkConstrainedTernaryIndex(bool,uint256,uint256) ([METRICS])
+[PASS] checkUnreachableArmDepth(uint256,uint256) ([METRICS])
+...
+"#]]);
+}

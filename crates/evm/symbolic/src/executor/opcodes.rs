@@ -1199,7 +1199,7 @@ impl SymbolicExecutor {
                     }
                     Some(false) => {}
                     None => {
-                        let true_cond = cond.nonzero_bool(&mut self.cx);
+                        let true_cond = cond.clone().nonzero_bool(&mut self.cx);
                         let dest = match self.resolve_jump_destination(
                             state,
                             code,
@@ -1227,8 +1227,11 @@ impl SymbolicExecutor {
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
                         // A forward branch whose arms only compute stack words continues as one
                         // path. A pending branch target may constrain the comparisons they run.
+                        // A condition the constraints already fix forks, so the arm that cannot
+                        // run is dropped instead of counted against the depth limit.
                         if dest > op_pc
                             && state.satisfies_branch_target()
+                            && state.constrained_word(&mut self.cx, &cond).is_none()
                             && self.try_merge_jumpi_diamond(
                                 executor, code, state, used_paths, &true_cond, dest,
                             )

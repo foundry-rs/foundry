@@ -72,7 +72,7 @@ impl SymbolicExecutor {
         let Some((taken_arm, index)) = join.filter(|_| pure) else { return false };
         let fallthrough_arm = &fallthrough_jumpdests[index];
         let Some((merged, merged_words)) =
-            self.merge_arm_stacks(taken, &taken_arm.stack, &fallthrough_arm.stack)
+            self.merge_arm_stacks(state, taken, &taken_arm.stack, &fallthrough_arm.stack)
         else {
             return false;
         };
@@ -144,6 +144,7 @@ impl SymbolicExecutor {
     /// forking is likely to be cheaper for the rest of the path.
     fn merge_arm_stacks(
         &mut self,
+        state: &PathState,
         taken: &SymBoolExpr,
         taken_stack: &SymStack,
         fallthrough_stack: &SymStack,
@@ -161,11 +162,13 @@ impl SymbolicExecutor {
             merged_words += 1;
             // A word that is concrete on an arm, such as a return address, a memory offset, an
             // allocation size, or a storage key that reads the backend, may be needed concrete
-            // later on that arm, also when it is `0` or `1`.
+            // later on that arm, also when it is `0` or `1`. So may a word that the path
+            // constraints fix, such as an input an earlier check compared with a constant.
             if merged_words > MAX_MERGED_WORDS
-                || [taken_word, fallthrough_word]
-                    .into_iter()
-                    .any(|word| word.as_const().is_some() || word.visit_bool(is_decided_by_forking))
+                || [taken_word, fallthrough_word].into_iter().any(|word| {
+                    word.visit_bool(is_decided_by_forking)
+                        || state.constrained_word(&mut self.cx, word).is_some()
+                })
             {
                 return None;
             }
