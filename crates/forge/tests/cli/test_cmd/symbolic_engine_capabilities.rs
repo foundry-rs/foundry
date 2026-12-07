@@ -211,8 +211,9 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // A model that only holds symbolically, here an opaque `ecrecover` result, can replay into a
 // `require` that the concrete inputs fail before the assertion. Symbolic execution prunes that
 // revert, so the replay does not confirm a counterexample, whether the test frame then fails by an
-// assertion, an invalid opcode, or the fail slot. A `vm.expectRevert` or `vm.expectEmit`
-// failure inside a call still confirms one when the test then reverts on the caught failure.
+// assertion, an invalid opcode, a forbidden emit, or the fail slot. A `vm.expectRevert` or
+// `vm.expectEmit` failure inside a call still confirms one when the test then reverts on the caught
+// failure.
 #[forgetest_init]
 fn ecrecover_replay_revert_is_not_counterexample(prj: _, cmd: _) {
     skip_unless_z3!("ecrecover_replay_revert_is_not_counterexample");
@@ -242,6 +243,8 @@ contract Picky {
 }
 
 contract EcrecoverReplayRevert is Test {
+    event E(uint256 value);
+
     Verifier verifier;
     Picky picky;
     Store store;
@@ -278,6 +281,15 @@ contract EcrecoverReplayRevert is Test {
         vm.assertTrue(false);
     }
 
+    function checkForbiddenEmitAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
+        public
+    {
+        verifier.verify(h, v, r, s, who);
+        vm.expectEmit(uint64(0));
+        emit E(1);
+        emit E(1);
+    }
+
     function checkCaughtExpectRevertMismatch(uint256 x) public {
         vm.expectRevert(bytes("expected"));
         (bool ok,) = address(picky).call(abi.encodeCall(Picky.f, (x)));
@@ -301,6 +313,7 @@ contract EcrecoverReplayRevert is Test {
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
 [FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0xac0d95b00000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkCaughtExpectEmitMismatch(uint256) ([METRICS])
 [FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x9454522d0000000000000000000000000000000000000000000000000000000000000005 args=[5]] checkCaughtExpectRevertMismatch(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkForbiddenEmitAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkInvalidAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkSoftAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
 ...

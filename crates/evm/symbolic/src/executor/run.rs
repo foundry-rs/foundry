@@ -609,9 +609,8 @@ impl SymbolicExecutor {
                             svm_returns,
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
-                            // A failure in a call, create, or log the test made can be caught,
-                            // and a failed `vm.expectEmit` fails the path whatever the test
-                            // reverts with.
+                            // A failure in a call or create the test made can be caught, and a
+                            // failed `vm.expectEmit` fails the path whatever the test reverts with.
                             test_frame_failure: !matches!(
                                 op,
                                 Some(
@@ -621,8 +620,6 @@ impl SymbolicExecutor {
                                         | opcode::STATICCALL
                                         | opcode::CREATE
                                         | opcode::CREATE2
-                                        | opcode::LOG0
-                                        ..=opcode::LOG4
                                 )
                             ) && !state
                                 .expected_emit
