@@ -2743,7 +2743,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 svm_returns,
                 memory_halt_pc,
                 storage,
-                reverted,
+                test_frame_failure,
                 stats,
             } => self.replay_symbolic_counterexample(
                 func,
@@ -2752,7 +2752,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 svm_returns,
                 memory_halt_pc,
                 storage,
-                reverted,
+                test_frame_failure,
                 stats,
                 &symbolic_config,
             ),
@@ -2776,7 +2776,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         svm_returns: Vec<Bytes>,
         memory_halt_pc: Option<usize>,
         mut storage: Vec<SymbolicStorageAssignment>,
-        reverted: bool,
+        test_frame_failure: bool,
         stats: SymbolicStats,
         symbolic_config: &SymbolicConfig,
     ) -> (TestStatus, Option<String>, Option<CounterExample>, SymbolicResult) {
@@ -2867,10 +2867,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             && memory_halt_pc.is_none_or(|pc| {
                 !self.replays_memory_halt(&base_counterexample.calldata, &svm_returns, &storage, pc)
             });
-        // A path the engine failed on its own revert must replay into a failure revert. A failure
-        // the engine reports inside a call, which Forge returns to the test as a catchable
-        // revert, can replay into any later revert.
-        let pruned_revert = reverted && replay_reverted_without_symbolic_failure(&raw);
+        // A path the test frame itself failed must not replay into a revert the engine prunes. A
+        // failure the engine reports inside a call, which Forge returns to the test as a
+        // catchable revert, can replay into any later revert.
+        let pruned_revert = test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
         if rejected_by_assume
             || svm_exhausted
             || out_of_gas

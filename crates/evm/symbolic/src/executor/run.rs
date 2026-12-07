@@ -609,10 +609,25 @@ impl SymbolicExecutor {
                             svm_returns,
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
-                            // A failed `vm.expectEmit` fails the path whatever the test reverts
-                            // with.
-                            reverted: op == Some(opcode::REVERT)
-                                && !state.expected_emit.as_ref().is_some_and(ExpectedEmit::failed),
+                            // A failure in a call, create, or log the test made can be caught,
+                            // and a failed `vm.expectEmit` fails the path whatever the test
+                            // reverts with.
+                            test_frame_failure: !matches!(
+                                op,
+                                Some(
+                                    opcode::CALL
+                                        | opcode::CALLCODE
+                                        | opcode::DELEGATECALL
+                                        | opcode::STATICCALL
+                                        | opcode::CREATE
+                                        | opcode::CREATE2
+                                        | opcode::LOG0
+                                        ..=opcode::LOG4
+                                )
+                            ) && !state
+                                .expected_emit
+                                .as_ref()
+                                .is_some_and(ExpectedEmit::failed),
                             stats: self.stats_with_paths(*completed_paths + 1),
                         });
                     }

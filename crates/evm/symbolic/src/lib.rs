@@ -230,10 +230,10 @@ pub enum SymbolicRunResult {
         memory_halt_pc: Option<usize>,
         /// Concrete setup-storage values needed for replay.
         storage: Vec<SymbolicStorageAssignment>,
-        /// Whether the step that failed the path was the test frame's own `REVERT` with no failed
-        /// `vm.expectEmit` pending, so a replay that reverts must revert with data that
-        /// [`is_symbolic_failure_revert`] recognizes.
-        reverted: bool,
+        /// Whether a step of the test frame itself, not a call, create, or log it made, failed the
+        /// path with no failed `vm.expectEmit` pending, so a replay that reverts must revert with
+        /// data that [`is_symbolic_failure_revert`] recognizes.
+        test_frame_failure: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
     },
