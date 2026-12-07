@@ -1239,6 +1239,9 @@ struct StateSnapshot {
     next_block: NextBlockOverrides,
     /// The snapshot block, when it is a transaction-hash fork replay block.
     replayed_block: Option<ForkReplayedBlock>,
+    /// The pending block gas limit, which runtime changes and a loaded state may have set apart
+    /// from the snapshot block's header.
+    gas_limit: u64,
 }
 
 /// Where [`Backend::with_account_at`] found an account.
@@ -2229,6 +2232,7 @@ impl<N: Network> Backend<N> {
                 time: self.time.snapshot(),
                 next_block: self.cheats.next_block_overrides(),
                 replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
+                gas_limit: self.evm_env.read().block_env.gas_limit,
             },
         );
         id
@@ -6117,7 +6121,7 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let Some((num, hash, fees, time, next_block, replayed_block)) =
+        let Some((num, hash, fees, time, next_block, replayed_block, gas_limit)) =
             self.active_state_snapshots.lock().get(&id).map(|snapshot| {
                 (
                     snapshot.block_number,
@@ -6126,6 +6130,7 @@ impl<N: Network> Backend<N> {
                     snapshot.time,
                     snapshot.next_block,
                     snapshot.replayed_block,
+                    snapshot.gas_limit,
                 )
             })
         else {
@@ -6135,7 +6140,6 @@ impl<N: Network> Backend<N> {
         if let Some(replayed_block) = replayed_block {
             self.fork_replayed_blocks.lock().insert(hash, replayed_block);
         }
-        let gas_limit_override = self.node_config.read().await.gas_limit_override();
         let removed_logs = self.removed_logs_since(num);
         let mut db = self.db.write().await;
         let tempo_anchor = {
@@ -6199,13 +6203,8 @@ impl<N: Network> Backend<N> {
                 difficulty: block.header.difficulty(),
                 // ensures prevrandao is set
                 prevrandao: Some(block.header.mix_hash().unwrap_or_default()),
+                gas_limit,
                 // Keep previous `beneficiary` and `basefee` value
-                // The node's `--gas-limit` or `--disable-block-gas-limit` wins over the header's,
-                // which a loaded state or a fork block may have set.
-                gas_limit: gas_limit_override.unwrap_or_else(|| {
-                    replayed_block
-                        .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit)
-                }),
                 beneficiary: env.block_env.beneficiary,
                 basefee: env.block_env.basefee,
                 ..Default::default()
