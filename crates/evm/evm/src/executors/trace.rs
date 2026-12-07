@@ -12,7 +12,7 @@ use foundry_evm_core::{
 };
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{
-    NetworkConfigs, arbitrum,
+    NetworkConfigs,
     celo::transfer::{CELO_TRANSFER_ADDRESS, CELO_TRANSFER_LABEL},
     resolved_precompile_labels,
 };
@@ -51,15 +51,6 @@ impl<FEN: FoundryEvmNetwork> TracingFork<FEN> {
             &mut self.evm_env,
             evm_version,
         );
-        self.context = self.context.with_hardfork(hardfork);
-    }
-
-    /// Pins the exact hardfork of the block with `timestamp` and `mix_hash`, for executing in a
-    /// block other than the fork block.
-    pub fn pin_block_hardfork(&mut self, timestamp: u64, mix_hash: Option<B256>) {
-        let endpoint_hardfork = self.fork.fork().and_then(|fork| fork.context().hardfork);
-        let hardfork = endpoint_hardfork
-            .or_else(|| arbitrum::block_hardfork(self.context.chain().id(), timestamp, mix_hash));
         self.context = self.context.with_hardfork(hardfork);
     }
 
@@ -194,11 +185,16 @@ impl<FEN: FoundryEvmNetwork> TracingExecutor<FEN> {
             evm_opts.local_evm_env::<FEN>(),
         )?;
         let (evm_env, tx) = fork.env(&evm_opts).await?;
-        let remote = fork.fork().context("fork context is missing for tracing executor")?;
+        let fork_context =
+            fork.fork().context("fork context is missing for tracing executor")?.context();
 
-        let chain = remote.context().source_chain_id.into();
-        let context = TraceContext::new(chain, networks, remote.exact_hardfork());
-        Ok(TracingFork { evm_env, tx, fork, context })
+        let chain = fork_context.source_chain_id.into();
+        Ok(TracingFork {
+            evm_env,
+            tx,
+            fork,
+            context: TraceContext::new(chain, networks, fork_context.hardfork),
+        })
     }
 
     /// Returns the tracing fork as its legacy tuple representation.

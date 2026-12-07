@@ -609,17 +609,8 @@ impl CallArgs {
             let chain = alloy_chains::Chain::from_id(endpoint_identity.source_chain_id);
             let block_timestamp = block_time_override
                 .or_else(|| fetched_block.as_ref().map(|block| block.header().timestamp()));
-            // An overridden timestamp no longer belongs to the fetched block's header.
-            let mix_hash = fetched_block
-                .as_ref()
-                .filter(|_| block_time_override.is_none())
-                .and_then(|block| block.header().mix_hash());
-            let resolved_hardfork = resolve_remote_trace_hardfork(
-                config.hardfork,
-                &endpoint_identity,
-                block_timestamp,
-                mix_hash,
-            );
+            let resolved_hardfork =
+                resolve_remote_trace_hardfork(config.hardfork, &endpoint_identity, block_timestamp);
             if let Some(resolved_block) = resolved_canonical_block {
                 let canonical_block =
                     provider.get_block_by_number(resolved_block.number.into()).await?;

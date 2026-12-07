@@ -1,4 +1,4 @@
-use alloy_primitives::{B256, Bytes, map::AddressHashMap};
+use alloy_primitives::{Bytes, map::AddressHashMap};
 use foundry_cli::utils::{TraceResult, print_traces};
 use foundry_common::{
     ContractsByArtifactBuilder, compile::ProjectCompiler, namespaced_storage, shell,
@@ -15,7 +15,7 @@ use foundry_evm::{
         identifier::{SignaturesIdentifier, TraceIdentifiers},
     },
 };
-use foundry_evm_networks::{NetworkVariant, arbitrum};
+use foundry_evm_networks::NetworkVariant;
 use itertools::Itertools;
 
 pub(crate) fn select_remote_trace_hardfork(
@@ -31,19 +31,15 @@ pub(crate) fn select_remote_trace_hardfork(
 
 /// Resolves the hardfork used to decode a trace executed by the remote node. A configured
 /// hardfork is an explicit override; otherwise an Anvil endpoint's exact execution hardfork is
-/// honored before consulting the source chain's schedule at `block_timestamp`, which the block's
-/// `mix_hash` refines where the timestamp alone is ambiguous.
+/// honored before consulting the source chain's schedule at `block_timestamp`.
 pub(crate) fn resolve_remote_trace_hardfork(
     configured: Option<FoundryHardfork>,
     endpoint: &ForkEndpointIdentity,
     block_timestamp: Option<u64>,
-    mix_hash: Option<B256>,
 ) -> Option<FoundryHardfork> {
     select_remote_trace_hardfork(configured, endpoint.hardfork, endpoint.network).or_else(|| {
         block_timestamp.and_then(|timestamp| {
-            arbitrum::block_hardfork(endpoint.source_chain_id, timestamp, mix_hash).or_else(|| {
-                FoundryHardfork::from_chain_and_timestamp(endpoint.source_chain_id, timestamp)
-            })
+            FoundryHardfork::from_chain_and_timestamp(endpoint.source_chain_id, timestamp)
         })
     })
 }
