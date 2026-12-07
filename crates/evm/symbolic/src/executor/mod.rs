@@ -376,6 +376,11 @@ impl SymbolicExecutor {
                 outcome.state.frame.return_data =
                     SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
             }
+            // The call still ran deeper, which passes Forge's depth check for a revert the
+            // pending expectation catches later.
+            if let Some(expected) = &mut parent.expected_revert {
+                expected.mark_deeper_frame_ran();
+            }
             return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
         }
         // Like Forge, the first failure inside the call precedes the call's own failure, which
