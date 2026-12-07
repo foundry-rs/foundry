@@ -218,6 +218,13 @@ pub struct PropertiesArgs {
     #[arg(long)]
     allow_network: bool,
 
+    /// Do not add the passing generated test files to the project.
+    ///
+    /// The report still lists them as `kept`. The cache directory of the run, which holds the
+    /// report, has a copy of every generated test under `agent-<N>/tests`.
+    #[arg(long)]
+    no_keep: bool,
+
     #[command(flatten)]
     build: BuildOpts,
 }
@@ -607,7 +614,8 @@ impl Campaign<'_> {
     }
 
     /// Prints the possible bugs that reach the quorum and writes one copy of each kept file to the
-    /// project. A verifier runs first, and the project files must match `fingerprint` after it.
+    /// project, unless `--no-keep` is set. A verifier runs first, and the project files must match
+    /// `fingerprint` after it.
     fn report(
         &self,
         sessions: &[Session],
@@ -822,6 +830,14 @@ impl Campaign<'_> {
         );
         if kept.is_empty() {
             sh_println!("no generated test file was kept")?;
+            return Ok(());
+        }
+        if self.args.no_keep {
+            sh_println!(
+                "did not add {} passing generated test file(s) to the project: see {}",
+                kept.len(),
+                report_display.display()
+            )?;
             return Ok(());
         }
         for file in &kept {
