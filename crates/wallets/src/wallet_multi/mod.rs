@@ -101,7 +101,9 @@ macro_rules! create_hw_wallets {
 /// 5. Private Keys (cleartext in CLI)
 /// 6. Private Keys (interactively via secure prompt)
 /// 7. AWS KMS
-/// 8. Turnkey
+/// 8. Google Cloud KMS
+/// 9. Turnkey
+/// 10. Azure Key Vault
 #[derive(Builder, Clone, Debug, Default, Serialize, Parser)]
 #[command(next_help_heading = "Wallet options", about = None, long_about = None)]
 pub struct MultiWalletOpts {
@@ -246,6 +248,17 @@ pub struct MultiWalletOpts {
     #[arg(long, help_heading = "Wallet options - remote", hide = !cfg!(feature = "turnkey"))]
     pub turnkey: bool,
 
+    /// Use Azure Key Vault.
+    ///
+    /// Ensure either one of AZURE_KEY_VAULT_KEY_IDS (comma-separated) or AZURE_KEY_VAULT_KEY_ID
+    /// environment variables are set to key identifiers, e.g.
+    /// `https://<vault>.vault.azure.net/keys/<name>/<version>`. Without a version, the latest
+    /// version is used, so the address changes when the key is rotated.
+    ///
+    /// See: <https://learn.microsoft.com/azure/key-vault/keys/about-keys>
+    #[arg(long, help_heading = "Wallet options - remote", hide = !cfg!(feature = "azure-key-vault"))]
+    pub azure: bool,
+
     /// Browser wallet options
     #[cfg(feature = "browser")]
     #[command(flatten)]
@@ -272,6 +285,9 @@ impl MultiWalletOpts {
         }
         if let Some(turnkey_signers) = self.turnkey_signers()? {
             signers.extend(turnkey_signers);
+        }
+        if let Some(azure_signers) = self.azure_signers().await? {
+            signers.extend(azure_signers);
         }
         if let Some((pending_keystores, unlocked)) = self.keystores()? {
             pending.extend(pending_keystores);
@@ -514,6 +530,34 @@ impl MultiWalletOpts {
         Ok(None)
     }
 
+    /// Returns a list of Azure Key Vault signers if the Azure flag is set.
+    ///
+    /// The key identifiers are read from `AZURE_KEY_VAULT_KEY_IDS` (comma-separated) or
+    /// `AZURE_KEY_VAULT_KEY_ID`, e.g. `https://<vault>.vault.azure.net/keys/<name>/<version>`.
+    pub async fn azure_signers(&self) -> Result<Option<Vec<WalletSigner>>> {
+        #[cfg(feature = "azure-key-vault")]
+        if self.azure {
+            let mut wallets = vec![];
+            let azure_keys = std::env::var("AZURE_KEY_VAULT_KEY_IDS")
+                .or(std::env::var("AZURE_KEY_VAULT_KEY_ID"))?
+                .split(',')
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>();
+
+            // One credential for all keys, so the CLI tool is selected once.
+            let credential = crate::azure::credential()?;
+            for key_id in azure_keys {
+                let azure_signer =
+                    WalletSigner::from_azure_with_credential(&key_id, credential.clone()).await?;
+                wallets.push(azure_signer);
+            }
+
+            return Ok(Some(wallets));
+        }
+
+        Ok(None)
+    }
+
     /// Returns the Turnkey address if `--turnkey` flag is set and `TURNKEY_ADDRESS` is available.
     pub fn turnkey_address(&self) -> Option<alloy_primitives::Address> {
         #[cfg(feature = "turnkey")]
@@ -623,6 +667,7 @@ mod tests {
             ("trezor", "--mnemonic-indexes", 2),
             ("aws", "--mnemonic-indexes", 10),
             ("turnkey", "--mnemonic-indexes", 11),
+            ("azure", "--mnemonic-indexes", 12),
         ];
 
         for test_case in wallet_options {
@@ -638,6 +683,7 @@ mod tests {
                 "trezor" => assert!(args.trezor),
                 "aws" => assert!(args.aws),
                 "turnkey" => assert!(args.turnkey),
+                "azure" => assert!(args.azure),
                 _ => panic!("Should have matched one of the previous wallet options"),
             }
 

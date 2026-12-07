@@ -193,6 +193,7 @@ alloy-primitives = { version = "1.6.0", features = [
 ] }
 alloy-signer = "2.7.0"
 alloy-signer-aws = "2.7.0"
+alloy-signer-azure = "2.7.0"
 alloy-signer-gcp = "2.7.0"
 alloy-signer-ledger = "2.7.0"
 alloy-signer-local = "2.7.0"

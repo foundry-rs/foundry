@@ -33,6 +33,9 @@ use alloy_signer_gcp::{
 #[cfg(feature = "turnkey")]
 use alloy_signer_turnkey::TurnkeySigner;
 
+#[cfg(feature = "azure-key-vault")]
+use alloy_signer_azure::{AzureSigner, azure_core::credentials::TokenCredential};
+
 pub type Result<T> = std::result::Result<T, WalletSignerError>;
 
 const BIP32_HARDEN: u32 = 0x8000_0000;
@@ -55,6 +58,9 @@ pub enum WalletSigner {
     /// Wrapper around Turnkey signer.
     #[cfg(feature = "turnkey")]
     Turnkey(TurnkeySigner),
+    /// Wrapper around Azure Key Vault signer.
+    #[cfg(feature = "azure-key-vault")]
+    Azure(AzureSigner),
 }
 
 /// Probes HID availability without triggering `coins-ledger`'s panicking
@@ -204,6 +210,36 @@ impl WalletSigner {
         }
     }
 
+    /// Creates an Azure Key Vault signer from a key identifier, e.g.
+    /// `https://<vault>.vault.azure.net/keys/<name>/<version>`.
+    ///
+    /// The credential is resolved from the environment: a service principal secret
+    /// (`AZURE_CLIENT_SECRET`), workload identity (`AZURE_FEDERATED_TOKEN_FILE`), or else the
+    /// Azure CLI or Azure Developer CLI.
+    pub async fn from_azure(key_id: String) -> Result<Self> {
+        #[cfg(feature = "azure-key-vault")]
+        {
+            Self::from_azure_with_credential(&key_id, crate::azure::credential()?).await
+        }
+
+        #[cfg(not(feature = "azure-key-vault"))]
+        {
+            let _ = key_id;
+            Err(WalletSignerError::azure_unsupported())
+        }
+    }
+
+    /// Creates an Azure Key Vault signer using a credential shared by the wallet options.
+    #[cfg(feature = "azure-key-vault")]
+    pub(crate) async fn from_azure_with_credential(
+        key_id: &str,
+        credential: Arc<dyn TokenCredential>,
+    ) -> Result<Self> {
+        let signer =
+            AzureSigner::from_key_id(key_id, credential, None, None).await.map_err(Box::new)?;
+        Ok(Self::Azure(signer))
+    }
+
     pub fn from_private_key(private_key: &B256) -> Result<Self> {
         Ok(Self::Local(PrivateKeySigner::from_bytes(private_key)?))
     }
@@ -231,7 +267,8 @@ impl WalletSigner {
     /// - for Ledger and Trezor signers the number of addresses to retrieve is specified as argument
     /// - the result for Ledger signers includes addresses available for both LedgerLive and Legacy
     ///   derivation paths
-    /// - for Local and AWS signers the result contains a single address
+    /// - for Local and remote (AWS, GCP, Turnkey, Azure) signers the result contains a single
+    ///   address
     /// - errors when retrieving addresses are logged but do not prevent returning available
     ///   addresses
     pub async fn available_senders(&self, max: usize) -> Result<Vec<Address>> {
@@ -289,6 +326,10 @@ impl WalletSigner {
             Self::Turnkey(turnkey) => {
                 senders.insert(alloy_signer::Signer::address(turnkey));
             }
+            #[cfg(feature = "azure-key-vault")]
+            Self::Azure(azure) => {
+                senders.insert(alloy_signer::Signer::address(azure));
+            }
         }
         Ok(senders.into_iter().collect())
     }
@@ -331,6 +372,8 @@ macro_rules! delegate {
             Self::Gcp($inner) => $e,
             #[cfg(feature = "turnkey")]
             Self::Turnkey($inner) => $e,
+            #[cfg(feature = "azure-key-vault")]
+            Self::Azure($inner) => $e,
         }
     };
 }
