@@ -1,0 +1,57 @@
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+
+
+SCRIPT = pathlib.Path(__file__).parents[1] / "check-release-features.py"
+SPEC = importlib.util.spec_from_file_location("check_release_features", SCRIPT)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+
+def check(release, docker, makefile):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".github/workflows/release.yml").write_text(f"env:\n  RUST_FEATURES: {release}\n")
+        (root / ".github/workflows/docker-publish.yml").write_text(
+            f"env:\n  RUST_FEATURES: {docker}\n"
+        )
+        (root / "Makefile").write_text(makefile)
+        return MODULE.check(root)
+
+
+MAKEFILE = """\
+ifeq ($(OS),Windows_NT)
+    FEATURES ?= {windows}
+else
+    FEATURES ?= {unix}
+endif
+"""
+
+
+class CheckReleaseFeaturesTest(unittest.TestCase):
+    def test_matching_lists_pass_in_any_order(self):
+        makefile = MAKEFILE.format(windows="b a", unix="jemalloc a b")
+        self.assertEqual(check("a,b", "b,a", makefile), [])
+
+    def test_every_makefile_line_is_checked(self):
+        makefile = MAKEFILE.format(windows="a b", unix="jemalloc a")
+        errors = check("a,b", "a,b", makefile)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("missing ['b']", errors[0])
+
+    def test_jemalloc_is_only_allowed_in_the_makefile(self):
+        makefile = MAKEFILE.format(windows="a", unix="jemalloc a")
+        self.assertIn("extra ['jemalloc']", check("a", "a,jemalloc", makefile)[0])
+
+    def test_missing_list_is_reported(self):
+        self.assertIn("found 1", check("a", "a", "FEATURES ?= a\n")[0])
+
+    def test_repository_lists_match(self):
+        self.assertEqual(MODULE.check(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
