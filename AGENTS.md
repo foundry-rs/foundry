@@ -50,8 +50,7 @@ Rust formatting uses nightly.
 its own version, `CHANGELOG.md`, and release tag (`<group>-vX.Y.Z`). They declare
 their dependencies in their own manifests instead of inheriting Foundry's
 workspace dependencies, so their published requirements do not change with
-Foundry's; they must not depend on unpublished Foundry crates. Release them with
-`make release-crates`; the tag starts `.github/workflows/release-crates.yml`.
+Foundry's; they must not depend on unpublished Foundry crates.
 Compiler fixtures live in `crates/compilers/test-data/`.
 
 Foundry's EVM execution tooling is built around `evm2`; see

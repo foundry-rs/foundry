@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-# Called by cargo-release as a pre-release-hook.
-# Environment variables set by cargo-release:
-#   $DRY_RUN        - "true" if this is a dry run
+# Writes a crate group's CHANGELOG.md section.
+# Environment variables:
+#   $DRY_RUN        - "true" to only print what would run
 #   $WORKSPACE_ROOT  - the workspace root directory
-#   $CRATE_ROOT      - the crate being released
+#   $CRATE_ROOT      - the crate group being released
 
 run_unless_dry_run() {
     if [ "$DRY_RUN" = "true" ]; then
@@ -52,9 +52,11 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
             && run_unless_dry_run mv "$group_root/CHANGELOG.md.tmp" "$group_root/CHANGELOG.md"
     fi
 
-    # Only commits descending from the previous release belong in the new section. Foundry's
-    # history also touches these paths from before the crates moved to foundry-core and back, and
-    # those commits are reachable from HEAD without descending from any release tag.
+    # Foundry's history from before these crates moved to foundry-core and back also touches their
+    # paths, and is reachable from HEAD without being in any release. Skip exactly those commits:
+    # the ones that do not descend from foundry-core's root commit, "init workspace". Commits from
+    # branches that forked before the previous release and merged after it still descend from it.
+    core_root=41b8ef9c84d2298a82134dad6b77f5efc4a9d697
     tag_pattern=$(sed -n 's/^tag_pattern = "\(.*\)"$/\1/p' "$group_root/cliff.toml")
     prev_tag=$(git -C "$root" tag -l --sort=-v:refname | grep -E "^${tag_pattern}" | head -1 || true)
     skip=()
@@ -63,7 +65,7 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
             skip+=(--skip-commit "$sha")
         done < <(comm -23 \
             <(git -C "$root" rev-list "$prev_tag..HEAD" -- "${crate#"$root/"}" | sort) \
-            <(git -C "$root" rev-list --ancestry-path "$prev_tag..HEAD" | sort))
+            <({ echo "$core_root"; git -C "$root" rev-list --ancestry-path "$core_root..HEAD"; } | sort))
     fi
 
     run_unless_dry_run git cliff \

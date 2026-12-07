@@ -118,13 +118,6 @@ doc: ## Build the documentation.
 	--no-deps \
 	--locked
 
-##@ Crates
-
-.PHONY: release-crates
-release-crates: ## Release a crate group. Usage: make release-crates group=<block-explorers|compilers|fork-db|wallets> version=X.Y.Z [execute=1]
-	@test -n "$(group)" -a -n "$(version)" || (echo "usage: make release-crates group=<block-explorers|compilers|fork-db|wallets> version=X.Y.Z [execute=1]" && exit 1)
-	.github/scripts/crates/release.sh "$(group)" "$(version)" $(if $(execute),--execute)
-
 ##@ Other
 
 .PHONY: lock
