@@ -132,10 +132,7 @@ assert_address "owner of the owner key" "$(cast wallet address --private-key "$C
 printf "account: %s\nowner: %s\n" "$CA" "$CA_OWNER"
 
 echo -e "\n=== CA: UNREGISTERED BEFORE ITS FIRST TRANSACTION ==="
-if cast wallet owners "$CA" --rpc-url "$ETH_RPC_URL" 2>&1; then
-  echo "ERROR: a new account should not be registered before its first transaction"
-  exit 1
-fi
+expect_failure "is not a registered configurable account" cast wallet owners "$CA" --rpc-url "$ETH_RPC_URL"
 echo "OK: account is not registered yet"
 
 fund_and_wait "$CA"
@@ -201,7 +198,8 @@ AK_JSON="$(new_eoa)"
 AK_ADDR="$(jq -r '.address' <<<"$AK_JSON")"
 AK_PK="$(jq -r '.private_key' <<<"$AK_JSON")"
 cast keychain auth "$AK_ADDR" secp256k1 1893456000 "${CA_ARGS[@]}"
-cast keychain info "$CA" "$AK_ADDR" --rpc-url "$ETH_RPC_URL" | grep -q secp256k1
+AK_INFO=$(cast keychain info "$CA" "$AK_ADDR" --rpc-url "$ETH_RPC_URL")
+grep -q secp256k1 <<<"$AK_INFO" || { echo "ERROR: access key not authorized: $AK_INFO"; exit 1; }
 echo "OK: the configurable account authorized an access key"
 
 echo -e "\n=== CA: SEND WITH ACCESS KEY ==="
