@@ -1905,7 +1905,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_TIMEOUT"
       ],
-      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. Once the solver leaves a branch of a stateless test\nundecided, which makes the test incomplete, it also bounds the rest of that test, starting\nfrom the first undecided query. A timeout makes the result incomplete. `0` removes these\nlimits, except for `live`, where it disables assistance."
+      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. Once the solver leaves a branch of a stateless test\nundecided, which makes the test incomplete, it also bounds the rest of that test, starting\nfrom the first undecided query. When a stateless test reaches `max_paths` and is rerun with\nmerged loop exits, the rerun takes one more timeout, or what is left of the running one. A\ntimeout makes the result incomplete. `0` removes these limits, except for `live`, where it\ndisables assistance."
     },
     {
       "key": "symbolic.loop",
@@ -1916,7 +1916,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_LOOP"
       ],
-      "description": "Halmos-compatible bound on loop iterations per path.\n\nEach backward jump, counted per loop and calling context, is taken at most this many times\non a path; paths that would iterate further are dropped. A `PASS` then covers only the\nexplored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`."
+      "description": "Halmos-compatible bound on loop iterations per path.\n\nEach backward jump, counted per loop and calling context, is taken at most this many times\non a path; paths that would iterate further are dropped. A `PASS` then covers only the\nexplored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit\nrerun described under `max_paths`."
     },
     {
       "key": "symbolic.depth",
@@ -1960,7 +1960,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_PATHS"
       ],
-      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete. `width` overrides it when set."
+      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete, except that a stateless test that reached a symbolic branch of a\nstack-only loop is rerun once with the paths that leave such loops through their exit\nmerged into one path per loop entry; the rerun's result is reported only when it passes or\nfinds a counterexample. `width` overrides it when set."
     },
     {
       "key": "symbolic.invariant_depth",
