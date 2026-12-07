@@ -10687,6 +10687,14 @@ contract TestFrameExpectRevert is Test {
         boomer.boom();
     }
 
+    function checkAssumeNoRevertOnMockedRevert(uint256) public {
+        vm.mockCallRevert(address(0xdead), bytes(""), bytes("mocked"));
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        (bool ok,) = address(0xdead).call("");
+        require(ok);
+    }
+
     function checkLeftoverCountEndsWithTest(uint256 x) public {
         vm.expectRevert(uint64(3));
         try boomer.boom() {} catch {}
@@ -10712,7 +10720,8 @@ contract TestFrameExpectRevert is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 10 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
 [PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
 [PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
@@ -10723,7 +10732,7 @@ Ran 10 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
 [FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
 [PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
 [PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
-Suite result: FAILED. 7 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

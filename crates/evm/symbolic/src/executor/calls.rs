@@ -688,6 +688,10 @@ impl SymbolicExecutor {
         {
             return_data = SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
         }
+        // The call ran a frame deeper, so a revert of the caller can meet its expectation.
+        if assumed_revert && let Some(expected) = &mut state.expected_revert {
+            expected.mark_deeper_frame_ran();
+        }
         // Like Forge, internal `expectRevert` mode keeps waiting after a successful call.
         if !assumed_revert
             && let Some(mut expected) = state.expected_revert.clone()
