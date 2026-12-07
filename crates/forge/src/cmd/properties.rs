@@ -220,8 +220,10 @@ pub struct PropertiesArgs {
 
     /// Do not add the passing generated test files to the project.
     ///
-    /// The report still lists them as `kept`. The cache directory of the run, which holds the
-    /// report, has a copy of every generated test under `agent-<N>/tests`.
+    /// The report still lists them as `kept`, at the project paths where Forge would add them,
+    /// and sets `added` to false. The cache directory of the run, which holds the report, has a
+    /// copy of every generated test of agent N under `agent-<N>/tests`; copy a file to its `kept`
+    /// path to add it, since its imports are relative to that path.
     #[arg(long)]
     no_keep: bool,
 
@@ -808,6 +810,7 @@ impl Campaign<'_> {
             "timed_out": timed_out,
             "tainted": tainted,
             "kept": kept.iter().map(|file| &file.path).collect::<Vec<_>>(),
+            "added": !self.args.no_keep,
             "duplicates": duplicates,
             "usage": usage,
         });
@@ -836,7 +839,7 @@ impl Campaign<'_> {
             sh_println!(
                 "did not add {} passing generated test file(s) to the project: see {}",
                 kept.len(),
-                report_display.display()
+                report_display.parent().expect("report has a parent").display()
             )?;
             return Ok(());
         }
