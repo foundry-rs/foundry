@@ -1984,6 +1984,7 @@ fn sequence_from_observed(
                     calldata: call.calldata.clone(),
                     value: call.value,
                     gas_price: None,
+                    gas_starvation: None,
                 },
             };
             (targets.can_replay(&tx) && senders.allows(tx.sender)).then(|| {
@@ -2056,6 +2057,7 @@ fn sequence_from_test_trace(
                 calldata: call.calldata.clone(),
                 value: call.value,
                 gas_price: None,
+                gas_starvation: None,
             },
         };
         if targets.can_replay(&tx) && senders.allows(tx.sender) {
@@ -2156,6 +2158,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -2180,6 +2183,7 @@ mod tests {
                 calldata: Bytes::from(function.abi_encode_input(args).unwrap()),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -3182,6 +3186,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         };
         let mut manager = empty_worker_corpus(0, temp_corpus_dir());

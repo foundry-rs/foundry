@@ -8,9 +8,9 @@ use eyre::{Result, eyre};
 use foundry_evm_core::{
     backend::TransactionValidationError,
     constants::MAGIC_ASSUME,
-    evm::{BlockEnvFor, FoundryEvmNetwork},
+    evm::{BlockEnvFor, EvmEnvFor, FoundryEvmNetwork, TransactionRequestFor},
 };
-use foundry_evm_fuzz::BasicTxDetails;
+use foundry_evm_fuzz::{BasicTxDetails, Fuzzer, GasStarvation, OutgoingCallGas};
 
 /// The small set of execution policies which differ between fuzzing modes.
 #[derive(Clone, Copy, Debug)]
@@ -243,12 +243,114 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
     if restored_gas_price.is_none() {
         tx.call_details.gas_price = None;
     }
+    // Call override draws its reentrant calls from a shared stream, so a second run of the call
+    // would not repeat the first.
+    let starvation = tx.call_details.gas_starvation.take().filter(|_| {
+        executor.inspector().fuzzer.as_ref().is_none_or(|fuzzer| fuzzer.call_generator.is_none())
+    });
+    let mut result = if let Some(starvation) = starvation {
+        // The call first runs with all its gas, which shows the calls it makes to other contracts
+        // and the gas each one uses. Only one of those that succeeds can show that a contract
+        // below it absorbed a failure for lack of gas.
+        let mut result = call_with_outgoing_call_gas(
+            executor,
+            &mut evm_env,
+            &mut tx_request,
+            OutgoingCallGas::Record,
+        );
+        if let Ok(unstarved) = &result
+            && !unstarved.execution_cancelled
+        {
+            let starvable = || {
+                unstarved
+                    .outgoing_calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, call)| call.success && call.gas_used > 0)
+            };
+            if let Some(position) = (starvation.call as usize).checked_rem(starvable().count())
+                && let Some((call, outgoing)) = starvable().nth(position)
+            {
+                let gas = starvation.gas % outgoing.gas_used;
+                let starved = call_with_outgoing_call_gas(
+                    executor,
+                    &mut evm_env,
+                    &mut tx_request,
+                    OutgoingCallGas::Starve { call, gas },
+                );
+                // A starved call that fails is a transaction with too little gas, which is not a
+                // bug. One that succeeds with no further call out of gas below it had enough gas.
+                // The campaign then keeps the run with all the gas.
+                if let Ok(starved) = starved
+                    && !starved.execution_cancelled
+                    && starved.outgoing_calls.get(call).is_some_and(|starved| {
+                        starved.success && starved.out_of_gas_calls > outgoing.out_of_gas_calls
+                    })
+                {
+                    // Persist what was executed. Replay reduces these numbers to themselves.
+                    tx.call_details.gas_starvation =
+                        Some(GasStarvation { call: position as u32, gas });
+                    result = Ok(starved);
+                }
+            }
+        }
+        result
+    } else {
+        call_with_minimum_gas(executor, &mut evm_env, &mut tx_request)
+    };
+    if let Some(gas_price) = restored_gas_price {
+        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut() {
+            cheats.gas_price = gas_price;
+        }
+        // A committed call persists the cheatcode state it ran with.
+        if let Ok(result) = &mut result
+            && let Some(cheats) = result.cheatcodes.as_mut()
+        {
+            cheats.gas_price = gas_price;
+        }
+    }
+    result.map_err(|error| eyre!("Could not make raw evm call: {error}"))
+}
+
+/// Calls with `outgoing_call_gas` applied to the calls the callee makes to other contracts.
+fn call_with_outgoing_call_gas<FEN: FoundryEvmNetwork>(
+    executor: &mut Executor<FEN>,
+    evm_env: &mut EvmEnvFor<FEN>,
+    tx_request: &mut TransactionRequestFor<FEN>,
+    outgoing_call_gas: OutgoingCallGas,
+) -> eyre::Result<RawCallResult<FEN>> {
+    // A replay can run without the fuzzer inspector of the campaign.
+    let stack = executor.inspector_mut();
+    let installed = stack.fuzzer.is_none();
+    if installed {
+        let addresses = stack.extra_cheatcode_addresses();
+        stack.set_fuzzer(Fuzzer::default().with_extra_cheatcode_addresses(addresses));
+    }
+    if let Some(fuzzer) = stack.fuzzer.as_mut() {
+        fuzzer.set_outgoing_call_gas(outgoing_call_gas);
+    }
+    let result = call_with_minimum_gas(executor, evm_env, tx_request);
+    let stack = executor.inspector_mut();
+    if installed {
+        stack.fuzzer = None;
+    } else if let Some(fuzzer) = stack.fuzzer.as_mut() {
+        fuzzer.set_outgoing_call_gas(OutgoingCallGas::Ignore);
+    }
+    result
+}
+
+/// Calls with the gas limit of `tx_request`, raised to the minimum the network requires.
+fn call_with_minimum_gas<FEN: FoundryEvmNetwork>(
+    executor: &Executor<FEN>,
+    evm_env: &mut EvmEnvFor<FEN>,
+    tx_request: &mut TransactionRequestFor<FEN>,
+) -> eyre::Result<RawCallResult<FEN>> {
     // The network rejects a transaction whose gas limit is below its intrinsic gas or, from
     // Prague, the EIP-7623 calldata floor. Large fuzzed arrays or network-specific charges reach
     // them under a low `call_gas_limit` or project `gas_limit`, and the error would abort the
     // campaign, so the call runs again with the gas the network requires. Intrinsic gas is checked
     // before the floor, so at most two retries are needed.
-    let mut result = executor.call_with_env(evm_env, tx_request.clone());
+    let mut result = executor.call_with_env(*evm_env, tx_request.clone());
     for _ in 0..2 {
         let Err(error) = &result else { break };
         let Some(
@@ -264,20 +366,9 @@ pub(super) fn execute_invariant_tx<FEN: FoundryEvmNetwork>(
         };
         tx_request.set_gas_limit(required);
         evm_env.block.gas_limit = evm_env.block.gas_limit.max(U256::from(required));
-        result = executor.call_with_env(evm_env, tx_request.clone());
+        result = executor.call_with_env(*evm_env, tx_request.clone());
     }
-    if let Some(gas_price) = restored_gas_price {
-        if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut() {
-            cheats.gas_price = gas_price;
-        }
-        // A committed call persists the cheatcode state it ran with.
-        if let Ok(result) = &mut result
-            && let Some(cheats) = result.cheatcodes.as_mut()
-        {
-            cheats.gas_price = gas_price;
-        }
-    }
-    result.map_err(|error| eyre!("Could not make raw evm call: {error}"))
+    result
 }
 
 /// Advances the execution block environment and the cheatcode block override by an invariant

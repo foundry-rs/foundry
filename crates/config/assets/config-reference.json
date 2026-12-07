@@ -1720,6 +1720,17 @@
       "description": "Maximum `tx.gasprice`, in wei, of generated handler calls.\n\nWhen set above 0, each generated call reads a random gas price, up to this value, through\nthe `GASPRICE` opcode, like Echidna's `maxGasprice`. Calls still run without fees, so\nsenders need no balance for gas. The price applies only to that call: invariant checks\nand later calls read the configured `gas_price`. A price set with `vm.txGasPrice` takes\nprecedence. Counterexamples, persisted failures, and the corpus record each call's price\nand replay it, even after this setting is removed.\n\n```toml\n[invariant]\nmax_gas_price = 1_000_000_000_000\n```"
     },
     {
+      "key": "invariant.gas_starvation_weight",
+      "section": "invariant",
+      "type": "integer",
+      "table": false,
+      "default": "0",
+      "env": [
+        "FOUNDRY_INVARIANT_GAS_STARVATION_WEIGHT"
+      ],
+      "description": "Percentage of generated handler calls that run with one of their calls short of gas.\n\nIt finds bugs where a contract ignores that a call it made ran out of gas, such as a\n`try`/`catch` around the call or an unchecked low-level call, and then continues with\ninconsistent state. The campaign first runs such a handler call normally. It then picks one\nof the calls the handler made to another contract and runs the handler call again with\nthat call limited to less gas than it used. The second run counts only when the limited\ncall still succeeds although a call below it ran out of gas, which means a contract\nabsorbed the failure. Otherwise the normal run counts, so a call that only reverts for\nlack of gas never fails the test.\n\nOnly the direct calls of the handler are limited, not the handler itself, cheatcodes,\nstatic calls or contract creations. A helper between the handler and the contracts under\ntest, such as an actor proxy that returns the result of a failed call, counts as a\ncontract that absorbed the failure. When the fuzzed contract is not a handler, the calls\nthat it makes itself are the ones limited.\n\nCounterexamples, persisted failures, and the corpus record the limited call and its gas\nand replay them. Each such handler call executes twice, so higher values lower the\ncampaign throughput. `0` disables the feature, values above 100 are treated as 100, and\ncampaigns with `call_override` ignore it.\n\n```toml\n[invariant]\ngas_starvation_weight = 10\n```"
+    },
+    {
       "key": "symbolic",
       "section": "symbolic",
       "type": "table",
