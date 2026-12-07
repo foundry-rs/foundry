@@ -245,10 +245,7 @@ impl SymbolicExecutor {
             && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
             && matches!(
                 &first,
-                SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::RevertAll | SymbolicStopReason::Timeout,
-                    ..
-                }
+                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
             );
         if !retry_nested_deferred {
             return first;
@@ -278,10 +275,7 @@ impl SymbolicExecutor {
             && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
             && matches!(
                 &prioritized,
-                SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::RevertAll | SymbolicStopReason::Timeout,
-                    ..
-                }
+                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
             );
         if !drain_nested_deferred {
             return prioritized;
@@ -615,19 +609,19 @@ impl SymbolicExecutor {
             }
         }
 
+        if let Some((kind, reason)) = self.deferred_incomplete() {
+            return Ok(SymbolicRunResult::Incomplete {
+                kind,
+                reason,
+                stats: self.stats_with_paths(*completed_paths),
+            });
+        }
+
         if normal_paths == 0 && reverted_paths > 0 {
             debug!(completed_paths = *completed_paths, "all symbolic paths reverted");
             return Ok(SymbolicRunResult::Incomplete {
                 kind: SymbolicStopReason::RevertAll,
                 reason: "all symbolic paths reverted".to_string(),
-                stats: self.stats_with_paths(*completed_paths),
-            });
-        }
-
-        if let Some((kind, reason)) = self.deferred_incomplete() {
-            return Ok(SymbolicRunResult::Incomplete {
-                kind,
-                reason,
                 stats: self.stats_with_paths(*completed_paths),
             });
         }

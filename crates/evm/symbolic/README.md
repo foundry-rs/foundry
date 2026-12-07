@@ -1184,7 +1184,8 @@ At the crate boundary, symbolic execution returns:
 Incomplete runs carry a stop reason:
 
 - `Stuck`: unsupported symbolic construct or configured width/depth/query limit.
-- `RevertAll`: every explored path ended in an ordinary revert.
+- `RevertAll`: every explored path ended in an ordinary revert, and no path was left
+  undecided or unsupported.
 - `Timeout`: solver timeout or solver `unknown`.
 - `Error`: backend, ABI, bytecode, or solver process failure.
 
