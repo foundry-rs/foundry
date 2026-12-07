@@ -1461,3 +1461,40 @@ async fn can_get_execution_witness() {
         .unwrap();
     assert_eq!(historical, witness);
 }
+
+// A long `eth_call` must not hold up requests on other connections while it runs.
+#[test]
+fn long_call_does_not_block_other_requests() {
+    // With a single worker, a call that runs on it stalls the node's I/O until it returns.
+    let node_rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test()));
+
+    let (chain_id, call_finished) = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        // Counts its first calldata word down to zero, so zero loops until it runs out of gas.
+        let deploy = TransactionRequest::default()
+            .with_from(from)
+            .with_deploy_code(bytes!("600d600c600039600d6000f36000355b600190038060035700"));
+        let receipt =
+            provider.send_transaction(deploy.into()).await.unwrap().get_receipt().await.unwrap();
+        let call = TransactionRequest::default()
+            .with_to(receipt.contract_address.unwrap())
+            .with_input(B256::ZERO)
+            .with_gas_limit(1 << 33);
+        let call =
+            tokio::spawn(async move { provider.call(call.into()).block(BlockId::latest()).await });
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let chain_id =
+            tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
+                .await;
+        (chain_id, call.is_finished())
+    });
+
+    // The call is still running, which dropping the runtime would wait for.
+    node_rt.shutdown_background();
+    chain_id.expect("eth_chainId waited for the eth_call").unwrap();
+    assert!(!call_finished);
+}

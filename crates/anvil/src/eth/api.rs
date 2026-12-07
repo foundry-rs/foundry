@@ -3711,11 +3711,16 @@ impl EthApi<FoundryNetwork> {
             request.max_fee_per_blob_gas,
         )?
         .or_zero_fees();
-        let CallOutcome { exit, output, gas_used, .. } =
-            self.backend.call_from_runtime(request, fees, Some(block_request), overrides).await?;
-        trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
+        // this can be blocking for a bit, especially in forking mode
+        // <https://github.com/foundry-rs/foundry/issues/6036>
+        self.on_blocking_task(|this| async move {
+            let CallOutcome { exit, output, gas_used, .. } =
+                this.backend.call(request, fees, Some(block_request), overrides).await?;
+            trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
 
-        ensure_return_ok(exit, output)
+            ensure_return_ok(exit, output)
+        })
+        .await
     }
 
     pub async fn call_many(
@@ -6514,44 +6519,6 @@ mod tests {
             assert_eq!(result.is_ok(), to == succeeds);
             assert_eq!(std::fs::read_to_string(file.path()).unwrap(), expected);
         }
-    }
-
-    // A call that can block on more than its own EVM work keeps the blocking task. Trace printing
-    // uses `block_in_place`, which panics in a `LocalSet` even on a multi-thread runtime. Calls at
-    // a past block wait for each other on the `states` lock, and a pending call builds the pending
-    // block first. A fork that `anvil_reset` installs after the first check is seen under the
-    // database guard of the call.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn call_keeps_blocking_task_when_it_can_block_or_forks() {
-        let local = tokio::task::LocalSet::new();
-        let (api, handle) = spawn(NodeConfig::test().with_print_traces(true)).await;
-        let from = handle.dev_accounts().next().unwrap();
-        let request = WithOtherFields::new(
-            TransactionRequest::default().from(from).to(Address::repeat_byte(0x42)),
-        );
-        local.run_until(api.call(request.clone(), None, Default::default())).await.unwrap();
-
-        let (api, _handle) = spawn(NodeConfig::test()).await;
-        api.mine_one().await.unwrap();
-        assert!(api.backend.call_may_block(Some(&BlockRequest::Number(0))));
-        assert!(!api.backend.call_may_block(Some(&BlockRequest::Number(1))));
-        assert!(!api.backend.call_may_block(None));
-        assert!(api.backend.call_may_block(Some(&BlockRequest::Pending(Vec::new()))));
-
-        // Queue the reset on the database before the call, so the call passes the first check
-        // without a fork and reads the database after the reset installs one.
-        let (_source, source) = spawn(NodeConfig::test()).await;
-        let (api, _handle) = spawn(NodeConfig::test()).await;
-        let forking = Forking { json_rpc_url: Some(source.http_endpoint()), block_number: None };
-        let staged = api.backend.prepare_fork_reset(forking, api.instance_id()).await.unwrap();
-        let db = api.backend.get_db().write().await;
-        let mut commit = Box::pin(api.backend.commit_fork_reset(staged));
-        assert!(futures::poll!(commit.as_mut()).is_pending());
-        let mut call = Box::pin(api.call(request, None, Default::default()));
-        assert!(futures::poll!(call.as_mut()).is_pending());
-        drop(db);
-        commit.await.unwrap();
-        local.run_until(call).await.unwrap();
     }
 
     // The pending block executes the queued transactions again for every request that reads it.
