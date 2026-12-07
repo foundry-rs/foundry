@@ -1,10 +1,11 @@
-//! Tempo T5 payment-lane classification shared by anvil and cast.
+//! Tempo payment-lane classification shared by anvil and cast.
 
 use alloy_eips::eip2718::Decodable2718;
 use serde::{Deserialize, Serialize};
+use tempo_alloy::chainspec::hardfork::TempoHardfork;
 use tempo_primitives::TempoTxEnvelope;
 
-/// Structured T5 payment-lane classification for Foundry-facing APIs.
+/// Structured Tempo payment-lane classification for Foundry-facing APIs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentLaneClassification {
@@ -43,25 +44,33 @@ pub enum PaymentLane {
 pub enum PaymentLaneReason {
     /// The active network is not Tempo.
     NotTempo,
-    /// Tempo is active but the T5 classifier is not active.
+    /// Tempo is active but the payment lane is not: it starts at T5.
     T5NotActive,
     /// The transaction type cannot be classified by Tempo's payment-lane classifier.
     UnsupportedTransactionType,
-    /// Tempo's T5 classifier classified the transaction as general.
+    /// Tempo's payment-lane classifier classified the transaction as general.
     NotPaymentLane,
 }
 
-/// Classifies a raw EIP-2718 encoded transaction with Tempo's T5 payment-lane classifier.
+/// Classifies a raw EIP-2718 encoded transaction with Tempo's payment-lane rules at `hardfork`.
+///
+/// Before T5 there is no payment lane, so every transaction classifies as
+/// [`PaymentLaneReason::T5NotActive`]. From T15 a static-only payment call may carry up to 32
+/// trailing bytes, and a channel voucher may carry a configurable account signature (TIP-1166).
 ///
 /// Bytes that do not decode as a Tempo envelope (e.g. EIP-4844 or Optimism deposit
 /// transactions) classify as [`PaymentLaneReason::UnsupportedTransactionType`]; callers that
 /// need to reject invalid transactions should validate the bytes beforehand.
-pub fn classify_payment_lane(raw: &[u8]) -> PaymentLaneClassification {
+pub fn classify_payment_lane(raw: &[u8], hardfork: TempoHardfork) -> PaymentLaneClassification {
+    if !hardfork.is_t5() {
+        return PaymentLaneClassification::general(PaymentLaneReason::T5NotActive);
+    }
     let Ok(tx) = TempoTxEnvelope::decode_2718_exact(raw) else {
         return PaymentLaneClassification::general(PaymentLaneReason::UnsupportedTransactionType);
     };
 
-    if tx.is_payment_v2() {
+    let payment = if hardfork.is_t15() { tx.is_payment_v3() } else { tx.is_payment_v2() };
+    if payment {
         PaymentLaneClassification::payment()
     } else {
         PaymentLaneClassification::general(PaymentLaneReason::NotPaymentLane)
@@ -75,7 +84,7 @@ mod tests {
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{Address, Signature, TxKind, U256, address};
     use alloy_sol_types::SolCall;
-    use tempo_alloy::contracts::precompiles::ITIP20;
+    use tempo_alloy::contracts::precompiles::{ITIP20, tip20::MAX_PAYMENT_TRAILING_BYTES};
 
     const PAYMENT_TOKEN: Address = address!("20c0000000000000000000000000000000000001");
 
@@ -90,7 +99,10 @@ mod tests {
         let input = ITIP20::transferCall { to: Address::ZERO, amount: U256::ONE }.abi_encode();
         let raw = encode_eip1559(PAYMENT_TOKEN, input);
 
-        assert_eq!(classify_payment_lane(&raw), PaymentLaneClassification::payment());
+        assert_eq!(
+            classify_payment_lane(&raw, TempoHardfork::T5),
+            PaymentLaneClassification::payment()
+        );
     }
 
     #[test]
@@ -98,7 +110,7 @@ mod tests {
         let raw = encode_eip1559(address!("1234567890123456789012345678901234567890"), vec![]);
 
         assert_eq!(
-            classify_payment_lane(&raw),
+            classify_payment_lane(&raw, TempoHardfork::T5),
             PaymentLaneClassification::general(PaymentLaneReason::NotPaymentLane)
         );
     }
@@ -110,7 +122,7 @@ mod tests {
             let raw = [type_byte, 0xc0];
 
             assert_eq!(
-                classify_payment_lane(&raw),
+                classify_payment_lane(&raw, TempoHardfork::T5),
                 PaymentLaneClassification::general(PaymentLaneReason::UnsupportedTransactionType)
             );
         }
@@ -123,8 +135,40 @@ mod tests {
         raw.push(0xff);
 
         assert_eq!(
-            classify_payment_lane(&raw),
+            classify_payment_lane(&raw, TempoHardfork::T5),
             PaymentLaneClassification::general(PaymentLaneReason::UnsupportedTransactionType)
+        );
+    }
+
+    #[test]
+    fn applies_payment_rules_of_hardfork() {
+        let transfer = ITIP20::transferCall { to: Address::ZERO, amount: U256::ONE }.abi_encode();
+        let with_trailing = |len| {
+            let mut input = transfer.clone();
+            input.resize(transfer.len() + len, 0xab);
+            encode_eip1559(PAYMENT_TOKEN, input)
+        };
+        let general = PaymentLaneClassification::general(PaymentLaneReason::NotPaymentLane);
+
+        // There is no payment lane before T5.
+        assert_eq!(
+            classify_payment_lane(&with_trailing(0), TempoHardfork::T4),
+            PaymentLaneClassification::general(PaymentLaneReason::T5NotActive)
+        );
+
+        // From T15 a payment call may carry trailing bytes, such as an attribution tag.
+        let tagged = with_trailing(MAX_PAYMENT_TRAILING_BYTES);
+        assert_eq!(classify_payment_lane(&tagged, TempoHardfork::T14), general);
+        assert_eq!(
+            classify_payment_lane(&tagged, TempoHardfork::T15),
+            PaymentLaneClassification::payment()
+        );
+        assert_eq!(
+            classify_payment_lane(
+                &with_trailing(MAX_PAYMENT_TRAILING_BYTES + 1),
+                TempoHardfork::T15
+            ),
+            general
         );
     }
 

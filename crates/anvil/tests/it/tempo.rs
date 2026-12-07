@@ -59,7 +59,7 @@ use commonware_cryptography::bls12381::primitives::{
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::{RetryProvider, redact_url},
-    tempo::configurable_account::abi_owners,
+    tempo::{PaymentLaneClassification, PaymentLaneReason, configurable_account::abi_owners},
 };
 use foundry_evm_core::tempo::{
     ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, ITIP20ChannelReserve, PATH_USD_ADDRESS,
@@ -85,7 +85,10 @@ use std::{
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderResponse};
 use tempo_contracts::{
     CREATEX_ADDRESS,
-    precompiles::{IConfigurableAccount, configurable_account::IConfigurableAccountShim},
+    precompiles::{
+        IConfigurableAccount, configurable_account::IConfigurableAccountShim,
+        tip20::MAX_PAYMENT_TRAILING_BYTES,
+    },
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_hardfork::{
@@ -10250,5 +10253,25 @@ async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
 
     for hash in [high, low] {
         assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
+    }
+}
+
+// `anvil_classifyTransaction` applies the payment-lane rules of the node's hardfork: from T15 a
+// TIP-20 transfer may carry up to 32 bytes after its arguments, such as an attribution tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_classify_transaction_follows_hardfork() {
+    let mut input = IERC20::transferCall { to: Address::random(), amount: U256::ONE }.abi_encode();
+    input.extend([0xab; MAX_PAYMENT_TRAILING_BYTES]);
+    let tx = TxEip1559 { to: TxKind::Call(PATH_USD), input: input.into(), ..Default::default() };
+    let signature = PrivateKeySigner::random().sign_hash(&tx.signature_hash()).await.unwrap();
+    let raw = Bytes::from(FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718());
+
+    for (hardfork, expected) in [
+        (TempoHardfork::T14, PaymentLaneClassification::general(PaymentLaneReason::NotPaymentLane)),
+        (TempoHardfork::T15, PaymentLaneClassification::payment()),
+    ] {
+        let (api, _handle) =
+            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+        assert_eq!(api.anvil_classify_transaction(raw.clone()).unwrap(), expected, "{hardfork}");
     }
 }

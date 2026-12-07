@@ -3506,7 +3506,7 @@ impl EthApi<FoundryNetwork> {
         };
 
         if self.backend.is_tempo() && TempoHardfork::from(self.backend.hardfork()).is_t5() {
-            let classification = classify_payment_lane(raw.as_ref());
+            let classification = classify_payment_lane(raw.as_ref(), self.backend.tempo_hardfork());
             trace!(target: "node", tx = ?transaction.hash(), ?classification, "classified transaction lane");
         }
 
@@ -3535,7 +3535,7 @@ impl EthApi<FoundryNetwork> {
         self.send_raw_transaction(tx).await
     }
 
-    /// Classifies a raw transaction with the active Anvil Tempo/T5 payment-lane classifier.
+    /// Classifies a raw transaction with the Tempo payment-lane rules of the active hardfork.
     pub fn anvil_classify_transaction(&self, tx: Bytes) -> Result<PaymentLaneClassification> {
         rpc_info!("anvil_classifyTransaction");
         if tx.is_empty() {
@@ -3553,11 +3553,7 @@ impl EthApi<FoundryNetwork> {
             return PaymentLaneClassification::general(PaymentLaneReason::NotTempo);
         }
 
-        if !TempoHardfork::from(self.backend.hardfork()).is_t5() {
-            return PaymentLaneClassification::general(PaymentLaneReason::T5NotActive);
-        }
-
-        classify_payment_lane(raw)
+        classify_payment_lane(raw, self.backend.tempo_hardfork())
     }
 
     /// Sends signed transaction, returning its receipt.
