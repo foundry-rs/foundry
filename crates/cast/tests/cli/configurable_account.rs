@@ -430,6 +430,17 @@ For more information, try '--help'.
 "#]],
         ),
         (
+            vec!["--no-hash", "--p256", hash.as_str(), "--azure"],
+            str![[r#"
+error: the argument '--p256' cannot be used with '--azure'
+
+Usage: cast[..] wallet sign --no-hash --p256 [..]<MESSAGE>
+
+For more information, try '--help'.
+
+"#]],
+        ),
+        (
             vec!["--no-hash", "--p256", hash.as_str()],
             str![[r#"
 Error: --p256 signs with a raw P-256 private key; pass it with --private-key or --interactive

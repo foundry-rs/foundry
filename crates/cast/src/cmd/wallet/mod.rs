@@ -252,7 +252,7 @@ pub enum WalletSubcommands {
             long,
             requires = "no_hash",
             conflicts_with_all = [
-                "browser", "ledger", "trezor", "mnemonic", "aws", "gcp", "turnkey",
+                "browser", "ledger", "trezor", "mnemonic", "aws", "gcp", "turnkey", "azure",
             ]
         )]
         p256: bool,
