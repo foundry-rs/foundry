@@ -37,12 +37,16 @@ class CheckReleaseFeaturesTest(unittest.TestCase):
         self.assertEqual(check("a,b", "b,a", makefile), [])
 
     def test_every_makefile_line_is_checked(self):
-        makefile = MAKEFILE.format(windows="a b", unix="jemalloc a")
-        errors = check("a,b", "a,b", makefile)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("missing ['b']", errors[0])
+        cases = (("a b", "jemalloc a", "Makefile:"), ("a", "jemalloc a b", "(Windows)"))
+        for windows, unix, name in cases:
+            errors = check("a,b", "a,b", MAKEFILE.format(windows=windows, unix=unix))
+            self.assertEqual(len(errors), 1)
+            self.assertIn(name, errors[0])
+            self.assertIn("missing ['b']", errors[0])
 
-    def test_jemalloc_is_only_allowed_in_the_makefile(self):
+    def test_jemalloc_is_only_allowed_on_the_unix_makefile_line(self):
+        windows_jemalloc = MAKEFILE.format(windows="jemalloc a", unix="jemalloc a")
+        self.assertIn("(Windows)", check("a", "a", windows_jemalloc)[0])
         makefile = MAKEFILE.format(windows="a", unix="jemalloc a")
         self.assertIn("extra ['jemalloc']", check("a", "a,jemalloc", makefile)[0])
 

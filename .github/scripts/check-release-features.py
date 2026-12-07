@@ -2,7 +2,8 @@
 """Checks that every release build uses the same Cargo features.
 
 `release.yml` is the source of truth. `docker-publish.yml` and both default `FEATURES` lines in the
-root `Makefile` must match it; the non-Windows `Makefile` line may add `jemalloc`.
+root `Makefile` must match it. The `Makefile` lists the Windows default first, then the
+non-Windows default, which may add `jemalloc`.
 
 Usage:
     ./.github/scripts/check-release-features.py
@@ -39,7 +40,12 @@ def check(root: Path = ROOT) -> list[str]:
     if errors:
         return errors
 
-    builds = [("docker-publish.yml", docker[0])] + [("Makefile", f - {"jemalloc"}) for f in make]
+    windows, unix = make
+    builds = [
+        ("docker-publish.yml", docker[0]),
+        ("Makefile (Windows)", windows),
+        ("Makefile", unix - {"jemalloc"}),
+    ]
     for name, features in builds:
         if features != release[0]:
             errors.append(
