@@ -172,6 +172,14 @@ pub fn symbolic_vm_selectors() -> impl Iterator<Item = [u8; 4]> {
         .filter(|selector| SymbolicVmCheatcode::from_selector(*selector).is_some())
 }
 
+/// Returns whether concrete revert data from a `check*` or `prove*` test call is a failure that
+/// symbolic execution reports instead of pruning: an assertion failure or a `CheatcodeError`, such
+/// as an unmet `vm.expectRevert`.
+pub fn is_symbolic_failure_revert(data: &[u8]) -> bool {
+    runtime::is_assertion_revert(data)
+        || data.starts_with(&<Vm::CheatcodeError as alloy_sol_types::SolError>::SELECTOR)
+}
+
 /// How a `createCalldata` call names its contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CreateCalldataTarget {
@@ -222,6 +230,10 @@ pub enum SymbolicRunResult {
         memory_halt_pc: Option<usize>,
         /// Concrete setup-storage values needed for replay.
         storage: Vec<SymbolicStorageAssignment>,
+        /// Whether the step that failed the path was the test frame's own `REVERT` with no failed
+        /// `vm.expectEmit` pending, so a replay that reverts must revert with data that
+        /// [`is_symbolic_failure_revert`] recognizes.
+        reverted: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
     },

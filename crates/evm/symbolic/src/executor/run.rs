@@ -498,7 +498,8 @@ impl SymbolicExecutor {
                 }
                 state.depth += 1;
 
-                let outcome = match code.opcode(&mut self.cx, state.pc)? {
+                let op = code.opcode(&mut self.cx, state.pc)?;
+                let outcome = match op {
                     Some(op) => {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
                         self.step(
@@ -608,6 +609,10 @@ impl SymbolicExecutor {
                             svm_returns,
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
+                            // A failed `vm.expectEmit` fails the path whatever the test reverts
+                            // with.
+                            reverted: op == Some(opcode::REVERT)
+                                && !state.expected_emit.as_ref().is_some_and(ExpectedEmit::failed),
                             stats: self.stats_with_paths(*completed_paths + 1),
                         });
                     }

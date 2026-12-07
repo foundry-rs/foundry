@@ -208,6 +208,84 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 "#]]);
 }
 
+// A model that only holds symbolically, here an opaque `ecrecover` result, can replay into a
+// `require` that the concrete inputs fail before the assertion. Symbolic execution prunes that
+// revert, so the replay does not confirm a counterexample. A `vm.expectRevert` or `vm.expectEmit`
+// failure inside a call still confirms one when the test then reverts on the caught failure.
+#[forgetest_init]
+fn ecrecover_replay_revert_is_not_counterexample(prj: _, cmd: _) {
+    skip_unless_z3!("ecrecover_replay_revert_is_not_counterexample");
+
+    prj.add_test(
+        "EcrecoverReplayRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Verifier {
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who) external pure {
+        require(who != address(0) && ecrecover(h, v, r, s) == who, "bad signature");
+    }
+}
+
+contract Store {
+    event Set(uint256 value);
+
+    function noop() external {}
+}
+
+contract Picky {
+    function f(uint256 x) external pure {
+        if (x == 5) revert("other");
+        revert("expected");
+    }
+}
+
+contract EcrecoverReplayRevert is Test {
+    Verifier verifier;
+    Picky picky;
+    Store store;
+
+    function setUp() public {
+        verifier = new Verifier();
+        picky = new Picky();
+        store = new Store();
+    }
+
+    function checkAssertAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
+        public
+        view
+    {
+        verifier.verify(h, v, r, s, who);
+        assert(false);
+    }
+
+    function checkCaughtExpectRevertMismatch(uint256 x) public {
+        vm.expectRevert(bytes("expected"));
+        (bool ok,) = address(picky).call(abi.encodeCall(Picky.f, (x)));
+        require(ok);
+    }
+
+    function checkCaughtExpectEmitMismatch(uint256 v) public {
+        vm.expectEmit();
+        emit Store.Set(v);
+        (bool ok,) = address(store).call(abi.encodeCall(Store.noop, ()));
+        require(ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "EcrecoverReplayRevert"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
+[FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0xac0d95b00000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkCaughtExpectEmitMismatch(uint256) ([METRICS])
+[FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x9454522d0000000000000000000000000000000000000000000000000000000000000005 args=[5]] checkCaughtExpectRevertMismatch(uint256) ([METRICS])
+...
+"#]]);
+}
+
 // ---------------------------------------------------------------------------
 // Solady-style `min`/`max` identities — linear small-library proof.
 // ---------------------------------------------------------------------------
