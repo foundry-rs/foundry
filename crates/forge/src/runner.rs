@@ -3655,6 +3655,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         calldata: candidate.step.calldata,
                         value: None,
                         gas_price: None,
+                        gas_starvation: None,
                     },
                 };
                 let mut sequence = Vec::with_capacity(prefix.len() + 1);
@@ -4072,6 +4073,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     calldata,
                     value: Some(U256::ZERO),
                     gas_price: None,
+                    gas_starvation: None,
                 },
             }],
         )
@@ -6185,6 +6187,7 @@ fn base_counterexample_to_tx(seq: &BaseCounterExample) -> BasicTxDetails {
             calldata: seq.calldata.clone(),
             value: seq.value,
             gas_price: seq.gas_price,
+            gas_starvation: seq.gas_starvation,
         },
     }
 }
@@ -6206,6 +6209,7 @@ fn symbolic_invariant_counterexample_calls(
                     calldata: step.calldata.clone(),
                     value: None,
                     gas_price: None,
+                    gas_starvation: None,
                 },
             };
             let counterexample = BaseCounterExample::from_invariant_call(
@@ -6619,6 +6623,9 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.max_gas_price.is_some_and(|max| max > 0) {
         return Some("symbolic invariant execution does not model fuzzed gas prices");
+    }
+    if invariant_config.gas_starvation_weight > 0 {
+        return Some("symbolic invariant execution does not model gas starvation");
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");

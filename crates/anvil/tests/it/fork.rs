@@ -3555,6 +3555,50 @@ async fn test_set_erc20_allowance() {
     assert_eq!(allowance, value);
 }
 
+// Setting a value a holder already has must write the slot that holds it, not a slot that only
+// leaves the result unchanged, such as USDC's proxy admin. Dealing 0 to an empty stETH holder
+// must not wipe a share accounting slot that makes its balance 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_erc20_slot_probe_ignores_slots_that_keep_the_value() {
+    let config = fork_config();
+    let owner = config.genesis_accounts[0].address();
+    let spender = config.genesis_accounts[1].address();
+    let (api, handle) = spawn(config).await;
+    let provider = handle.http_provider();
+
+    alloy_sol_types::sol! {
+       #[sol(rpc)]
+       contract ERC20 {
+            function balanceOf(address owner) external view returns (uint256);
+            function allowance(address owner, address spender) external view returns (uint256);
+            function totalSupply() external view returns (uint256);
+       }
+    }
+
+    let usdc = ERC20::new(address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), &provider);
+    // `keccak256("org.zeppelinos.proxy.admin")`.
+    let admin_slot =
+        b256!("0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b").into();
+    let admin = api.storage_at(*usdc.address(), admin_slot, None).await.unwrap();
+    let value = U256::from(1_000_000_000);
+    for _ in 0..2 {
+        api.anvil_deal_erc20(owner, *usdc.address(), value).await.unwrap();
+        api.anvil_set_erc20_allowance(owner, spender, *usdc.address(), value).await.unwrap();
+    }
+    assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), value);
+    assert_eq!(usdc.allowance(owner, spender).call().await.unwrap(), value);
+    assert_eq!(api.storage_at(*usdc.address(), admin_slot, None).await.unwrap(), admin);
+
+    let steth = ERC20::new(address!("0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"), &provider);
+    let total_supply = steth.totalSupply().call().await.unwrap();
+    // The shares slot of this holder, `keccak256(abi.encode(holder, 0))` = `0xfec8…`, sorts after
+    // every accounting slot `balanceOf` reads, so those are probed first.
+    let holder = Address::with_last_byte(0x4c);
+    api.anvil_deal_erc20(holder, *steth.address(), U256::ZERO).await.unwrap();
+    assert_eq!(steth.balanceOf(holder).call().await.unwrap(), U256::ZERO);
+    assert_eq!(steth.totalSupply().call().await.unwrap(), total_supply);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_add_balance() {
     let config: NodeConfig = fork_config();

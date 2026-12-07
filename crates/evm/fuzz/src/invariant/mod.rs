@@ -744,6 +744,7 @@ mod tests {
                 calldata: calldata.into(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }

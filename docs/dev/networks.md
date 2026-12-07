@@ -254,8 +254,8 @@ Use a layered test plan:
 7. Add the focused library and integration suites to normal pull-request CI. Do not rely only on a
    downstream repository or a nightly flaky-test job for release-critical behavior.
 
-Keep feature propagation synchronized across workspace manifests, the root `Makefile`, and the
-release and Docker workflows. Tests that use forks must contain `fork` in their names.
+Keep feature propagation synchronized across workspace manifests. CI checks that release feature
+lists match.
 
 ### Tempo certificate and storage proofs
 
