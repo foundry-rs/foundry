@@ -220,3 +220,5 @@ PR before relying on their stdout format.
 - Spinner / progress: [`crates/common/src/term.rs`](../../crates/common/src/term.rs)
 - Compilation reporter: [`crates/common/src/compile.rs`](../../crates/common/src/compile.rs)
 - Lint configuration: [`clippy.toml`](../../clippy.toml)
+
+[`foundry_common::io`]: ../../crates/common/src/io/mod.rs
