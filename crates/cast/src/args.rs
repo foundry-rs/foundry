@@ -173,7 +173,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(String::from_utf8(bytes).unwrap())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToUtf8 { hexdata }) => {
-            let bytes = hex::decode(stdin::unwrap(hexdata, false)?)?;
+            let bytes = hex::decode(stdin::unwrap(hexdata, false)?.trim())?;
             print_scalar(String::from_utf8_lossy(&bytes).into_owned())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
