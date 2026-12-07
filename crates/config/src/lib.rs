@@ -2269,6 +2269,7 @@ impl Config {
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
         allowed.invariant.max_gas_price = self.invariant.max_gas_price;
+        allowed.invariant.gas_starvation_weight = self.invariant.gas_starvation_weight;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;
