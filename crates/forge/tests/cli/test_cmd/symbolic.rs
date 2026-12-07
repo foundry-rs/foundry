@@ -9886,6 +9886,67 @@ contract SymbolicUnknownBudget {
     assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
 }
 
+// A path the solver leaves undecided makes the run incomplete for that reason, even when every
+// path it did decide reverts. The solver answers `unknown`, and the product of two 120-bit primes
+// leaves the local witness search nothing to find, so only the control reports revert-all.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_reports_undecided_path_before_revert_all(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicUnknownNotRevertAll.t.sol",
+        r#"
+contract SymbolicUnknownNotRevertAll {
+    function checkUnknownFactor(uint256 a, uint256 b) public pure {
+        require(
+            a > 1 && b > 1
+                && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+        );
+        assert(false);
+    }
+
+    function checkRevertAllControl(uint256 x) public pure {
+        require(x > 1);
+        revert();
+    }
+}
+"#,
+    );
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicUnknownNotRevertAll"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkUnknownFactor(uint256,uint256)");
+    assert_eq!(
+        result["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    let control = json_test_result(&output, "checkRevertAllControl(uint256)");
+    assert_eq!(
+        control["reason"], "incomplete symbolic execution (RevertAll): all symbolic paths reverted",
+        "{control}"
+    );
+}
+
 // The local witness search finds no factor pair for the nested product branch, which repeats on
 // every caller path. Remembering that miss only skips the search: the branch still reaches the
 // solver, which finds the pair, so the remembered miss never turns into a pass.
