@@ -32,9 +32,18 @@ use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
 use alloy_trie::root::storage_root_unhashed;
-use anvil::{CHAIN_ID, EthereumHardfork, NodeConfig, eth::api::CLIENT_VERSION, spawn};
+use anvil::{
+    CHAIN_ID, EthereumHardfork, NodeConfig, PrecompileFactory,
+    eth::api::CLIENT_VERSION,
+    evm::{DynPrecompile, GasTracker, PrecompileId, PrecompileInput, PrecompileOutput},
+    spawn,
+};
 use futures::join;
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+use tokio::sync::Notify;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_block_number() {
@@ -1462,39 +1471,60 @@ async fn can_get_execution_witness() {
     assert_eq!(historical, witness);
 }
 
+const GATE_PRECOMPILE: Address = Address::repeat_byte(0x42);
+
+/// Precompile that signals when an EVM enters it and blocks until the test releases it.
+#[derive(Debug)]
+struct GatePrecompile {
+    entered: Arc<Notify>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl PrecompileFactory for GatePrecompile {
+    fn precompiles(&self) -> Vec<(Address, PrecompileId, DynPrecompile)> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        let precompile = Arc::new(move |_input: PrecompileInput<'_>, _gas: &mut GasTracker| {
+            entered.notify_one();
+            let _ = release.lock().unwrap().recv();
+            Ok(PrecompileOutput::new(Bytes::new()))
+        });
+        vec![(GATE_PRECOMPILE, PrecompileId::custom("gate"), precompile)]
+    }
+}
+
 // A long `eth_call` must not hold up requests on other connections while it runs.
 #[test]
 fn long_call_does_not_block_other_requests() {
+    let entered = Arc::new(Notify::new());
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate =
+        GatePrecompile { entered: Arc::clone(&entered), release: Arc::new(Mutex::new(release_rx)) };
     // With a single worker, a call that runs on it stalls the node's I/O until it returns.
     let node_rt =
         tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test()));
+    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
 
-    let (chain_id, call_finished) = tokio::runtime::Runtime::new().unwrap().block_on(async {
+    let (chain_id, call) = tokio::runtime::Runtime::new().unwrap().block_on(async {
         let provider = handle.http_provider();
-        let from = handle.dev_accounts().next().unwrap();
-        // Counts its first calldata word down to zero, so zero loops until it runs out of gas.
-        let deploy = TransactionRequest::default()
-            .with_from(from)
-            .with_deploy_code(bytes!("600d600c600039600d6000f36000355b600190038060035700"));
-        let receipt =
-            provider.send_transaction(deploy.into()).await.unwrap().get_receipt().await.unwrap();
-        let call = TransactionRequest::default()
-            .with_to(receipt.contract_address.unwrap())
-            .with_input(B256::ZERO)
-            .with_gas_limit(1 << 33);
+        let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
         let call =
             tokio::spawn(async move { provider.call(call.into()).block(BlockId::latest()).await });
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("eth_call did not reach the EVM");
         let chain_id =
             tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
                 .await;
-        (chain_id, call.is_finished())
+        // Dropping the sender releases this and any later entry, also when the test panics.
+        drop(release);
+        (chain_id, tokio::time::timeout(Duration::from_secs(10), call).await)
     });
 
-    // The call is still running, which dropping the runtime would wait for.
-    node_rt.shutdown_background();
     chain_id.expect("eth_chainId waited for the eth_call").unwrap();
-    assert!(!call_finished);
+    assert_eq!(
+        call.expect("eth_call did not return after release").unwrap().unwrap(),
+        Bytes::new()
+    );
 }
