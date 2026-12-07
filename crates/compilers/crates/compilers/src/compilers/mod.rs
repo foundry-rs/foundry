@@ -109,6 +109,12 @@ pub trait CompilerSettings:
 
     /// Returns whether current settings satisfy given restrictions.
     fn satisfies_restrictions(&self, restrictions: &Self::Restrictions) -> bool;
+
+    /// Returns whether the compiler instruments the sources for coverage, which gives files
+    /// without artifacts an output too: their coverage maps.
+    fn instruments_coverage(&self) -> bool {
+        false
+    }
 }
 
 /// Input of a compiler, including sources and settings used for their compilation.

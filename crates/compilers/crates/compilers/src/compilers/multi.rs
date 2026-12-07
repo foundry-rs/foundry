@@ -253,6 +253,10 @@ impl CompilerSettings for MultiCompilerSettings {
         self.solc.satisfies_restrictions(&restrictions.solc)
             && self.vyper.satisfies_restrictions(&restrictions.vyper)
     }
+
+    fn instruments_coverage(&self) -> bool {
+        self.solc.instruments_coverage()
+    }
 }
 
 impl From<MultiCompilerSettings> for SolcSettings {

@@ -899,6 +899,7 @@ mod tests {
             object: object.clone(),
             source_map: None,
             link_references: Default::default(),
+            coverage_aliases: Default::default(),
         };
         let table = function_debug_data.then(BTreeMap::new);
         ArtifactFile {
