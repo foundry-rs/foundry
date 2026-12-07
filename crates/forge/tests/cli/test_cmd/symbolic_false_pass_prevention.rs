@@ -431,7 +431,8 @@ contract MergedTernaryKeys is Test {
 // A read of an unwritten slot at a key chosen by a merged ternary must agree with a later read at
 // an equal key, both in the test contract and under `setArbitraryStorage`, so these properties
 // hold. Reads at different keys may still differ, which the negative control reports with a
-// counterexample that replays.
+// counterexample that replays. A key that is constant on one arm, or that the path pins once a
+// merged condition is known, must still read zero from an unwritten slot of the test contract.
 #[forgetest_init]
 fn merged_ternary_storage_key_reads_agree(prj: _, cmd: _) {
     skip_unless_z3!("merged_ternary_storage_key_reads_agree");
@@ -447,6 +448,7 @@ contract ReadStore {
 
 contract MergedKeyReads is Test {
     mapping(address => uint256) values;
+    mapping(bool => uint256) flags;
     ReadStore store;
 
     function setUp() public {
@@ -471,6 +473,21 @@ contract MergedKeyReads is Test {
         uint256 y = store.values(a);
         assert(c || x == y);
     }
+
+    function checkConstantTernaryKeyReadsZero(uint256 x, address a) public view {
+        address key = x > 5 ? a : address(0x1234);
+        if (x <= 5) assert(values[key] == 0);
+    }
+
+    function checkConstantBoolKeyReadsZero(uint256 x, uint256 y) public view {
+        bool key = x > 5 ? true : y > 3;
+        if (x > 5) assert(flags[key] == 0);
+    }
+
+    function checkShortCircuitKeyReadsZero(uint256 s, uint256 t) public view {
+        bool key = s != 0 && s <= t;
+        if (s == 0) assert(flags[key] == 0);
+    }
 }
 "#,
     );
@@ -479,9 +496,12 @@ contract MergedKeyReads is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/MergedKeyReads.t.sol:MergedKeyReads
+Ran 6 tests for test/MergedKeyReads.t.sol:MergedKeyReads
 [PASS] checkArbitraryTernaryKeyReadThenRead(bool,address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArbitraryTernaryKeyReadsDiffer(bool,address,address) ([METRICS])
+[PASS] checkConstantBoolKeyReadsZero(uint256,uint256) ([METRICS])
+[PASS] checkConstantTernaryKeyReadsZero(uint256,address) ([METRICS])
+[PASS] checkShortCircuitKeyReadsZero(uint256,uint256) ([METRICS])
 [PASS] checkTernaryKeyReadThenRead(bool,address,address) ([METRICS])
 ...
 "#]]);

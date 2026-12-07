@@ -439,16 +439,37 @@ impl PathState {
 
         let mut vars = SymbolicVars::default();
         expr.collect_eval_vars(&mut vars);
+        let var_count = vars.len();
         let mut model = SymbolicModel::default();
         for var in vars {
             let var_expr = SymExpr::get_var(cx, var);
-            let value = self.constraints.iter().find_map(|constraint| {
+            if let Some(value) = self.constraints.iter().find_map(|constraint| {
                 constraint.forces_expr_const_with_context(&var_expr, &self.constraints)
-            })?;
-            model.insert(var, value);
+            }) {
+                model.insert(var, value);
+            }
+        }
+        if model.len() == var_count {
+            return expr.eval_model_recording_keccak_preimages(cx, &model).ok();
+        }
+        if model.is_empty() {
+            return None;
         }
 
-        expr.eval_model_recording_keccak_preimages(cx, &model).ok()
+        // A free input can still drop out once the forced ones are substituted, such as `t` in a
+        // merged `s != 0 && s <= t` on a path where `s == 0`.
+        let expr = expr.fold(cx, &mut |cx, node| match node.kind() {
+            SymExprKind::Var(symbol) => {
+                model.get(symbol).map_or(node, |value| SymExpr::constant(cx, *value))
+            }
+            _ => node,
+        });
+        let mut vars = SymbolicVars::default();
+        expr.collect_eval_vars(&mut vars);
+        if !vars.is_empty() {
+            return None;
+        }
+        expr.eval_model_recording_keccak_preimages(cx, &SymbolicModel::default()).ok()
     }
 
     pub(crate) fn split_corpus_seed_models(

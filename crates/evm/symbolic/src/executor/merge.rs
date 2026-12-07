@@ -159,18 +159,18 @@ impl SymbolicExecutor {
                 continue;
             }
             merged_words += 1;
-            // A word that is concrete on both arms, such as a return address, a memory offset, or
-            // an allocation size, may be needed concrete later, also when it is `0` or `1`.
+            // A word that is concrete on an arm, such as a return address, a memory offset, an
+            // allocation size, or a storage key that reads the backend, may be needed concrete
+            // later on that arm, also when it is `0` or `1`.
             if merged_words > MAX_MERGED_WORDS
-                || (taken_word.as_const().is_some() && fallthrough_word.as_const().is_some())
                 || [taken_word, fallthrough_word]
                     .into_iter()
-                    .any(|word| word.visit_bool(is_decided_by_forking))
+                    .any(|word| word.as_const().is_some() || word.visit_bool(is_decided_by_forking))
             {
                 return None;
             }
-            let word = if let Some(taken_value) = self.word_as_bool(taken_word)
-                && let Some(fallthrough_value) = self.word_as_bool(fallthrough_word)
+            let word = if let Some(taken_value) = taken_word.bool_word_condition()
+                && let Some(fallthrough_value) = fallthrough_word.bool_word_condition()
             {
                 if [&taken_value, &fallthrough_value]
                     .into_iter()
@@ -196,17 +196,6 @@ impl SymbolicExecutor {
             merged.push(word).ok()?;
         }
         Some((merged, merged_words))
-    }
-
-    /// Returns the condition a `0`/`1` word stands for, or `None` when it may be another value.
-    fn word_as_bool(&mut self, word: &SymExpr) -> Option<SymBoolExpr> {
-        match word.as_const() {
-            Some(value) if value <= U256::ONE => {
-                Some(SymBoolExpr::constant(&mut self.cx, value == U256::ONE))
-            }
-            Some(_) => None,
-            None => word.bool_word_condition(),
-        }
     }
 
     /// Returns the condition that is `taken_value` when `taken` holds and `fallthrough_value`

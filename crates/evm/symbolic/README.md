@@ -577,9 +577,10 @@ such as role lookups, stays within `max_paths`.
 The arms may follow jumps to constant destinations and branches on constant
 conditions, but not backward jumps while `symbolic.loop` is set. Arms that
 touch memory, storage, calldata, or gas, divide, call, or branch on a symbolic
-condition still fork. So does a branch whose arms leave different constants,
-also `0` and `1`, in a stack word, such as return addresses or allocation
-sizes, which would become symbolic; one whose condition or differing words
+condition still fork. So does a branch whose arms leave different words in a
+stack slot where either word is a constant, also `0` or `1`, such as a return
+address, an allocation size, or a storage key that reads the backend only while
+it is constant, which would become symbolic; one whose condition or differing words
 multiply two symbolic words, divide, read the remaining gas, or pin a symbolic
 input to a nonzero constant, which the solver passes decide best on separate
 paths; and one whose merged word would grow beyond the size a branchless rewrite
