@@ -1,0 +1,133 @@
+# Publishes the independently released crates (crates/block-explorers, crates/compilers,
+# crates/fork-db, crates/wallets) to crates.io after each stable Foundry release.
+#
+# Version bumps land in the Foundry release prep PR (`make bump-crates`). Once `finalize release`
+# publishes a stable release and marks it Latest, this workflow publishes every crate whose version
+# at that release's commit is not on crates.io yet, then tags each released group as
+# `<group>-vX.Y.Z`. Run it manually to retry; it always releases from the Latest release.
+name: Release crates
+
+permissions: {}
+
+on:
+  workflow_run:
+    workflows: [finalize release]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: release-crates
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'foundry-rs/foundry' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # secure-runner only: crates.io trusts only the crates-release environment.
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      packages: ${{ steps.plan.outputs.packages }}
+      tags: ${{ steps.plan.outputs.tags }}
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      # The Latest release is always the highest stable version on master: finalize-release never
+      # marks release candidates or patch releases of older versions as Latest. Other finalize runs
+      # leave it unchanged, so this job finds nothing new to publish.
+      - name: Resolve the Latest Foundry release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Latest release $tag is not a stable vX.Y.Z release."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the release commit is on master
+        id: sha
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse "$TAG^{commit}")"
+          git merge-base --is-ancestor "$sha" origin/master
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Releasing crates from Foundry $TAG ($sha)." >> "$GITHUB_STEP_SUMMARY"
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          toolchain: 1.100.0
+      - name: Plan
+        id: plan
+        run: .github/scripts/crates/release-plan.sh
+      - if: steps.plan.outputs.packages != ''
+        uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          packages: ${{ steps.plan.outputs.packages }}
+          dry-run: true
+
+  # The environment's required reviewer approves the plan above, shown in the run summary.
+  publish:
+    needs: plan
+    if: needs.plan.outputs.packages != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: crates-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          toolchain: 1.100.0
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          packages: ${{ needs.plan.outputs.packages }}
+          verify: false
+
+  # Crate releases get tags but no GitHub releases, so the Releases page and its Latest release
+  # stay Foundry's. Their notes are the groups' CHANGELOG.md files.
+  tag:
+    needs: [plan, publish]
+    if: >-
+      always() && needs.plan.result == 'success' && needs.plan.outputs.tags != '' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          TAGS: ${{ needs.plan.outputs.tags }}
+        run: |
+          set -euo pipefail
+          for tag in $TAGS; do
+            gh api --method POST "repos/$REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$SHA" > /dev/null
+            echo "Tagged $tag at $SHA." >> "$GITHUB_STEP_SUMMARY"
+          done

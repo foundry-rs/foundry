@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-# Writes a crate group's CHANGELOG.md section.
+# Writes a crate group's CHANGELOG.md section; called by bump.sh.
 # Environment variables:
 #   $DRY_RUN        - "true" to only print what would run
 #   $WORKSPACE_ROOT  - the workspace root directory
