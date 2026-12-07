@@ -46,6 +46,14 @@ contract GasPriceReader {
     }
 }
 
+contract GasPriceConstructor {
+    uint256 public seen;
+
+    constructor() {
+        seen = tx.gasprice;
+    }
+}
+
 contract NextCallGasPriceTest is Test {
     GasPriceReader reader;
 
@@ -138,6 +146,15 @@ contract NextCallGasPriceTest is Test {
         reader.record();
         assertEq(reader.seen(), before);
         assertEq(reader.nestedSeen(), before);
+    }
+
+    // `vm.deployCode` creates the contract as a create made by the caller.
+    function testAppliesToDeployCode() public {
+        uint256 before = reader.read();
+        vm.nextCallGasPrice(before + 7);
+        address created = vm.deployCode("cheats/NextCallGasPrice.t.sol:GasPriceConstructor");
+        assertEq(GasPriceConstructor(created).seen(), before + 7);
+        assertEq(reader.read(), before);
     }
 
     function testRevertsAboveU64() public {

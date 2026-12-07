@@ -1226,7 +1226,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
     /// Sets the gas price `vm.nextCallGasPrice` set at `depth` for the call or create starting
     /// there.
-    fn apply_next_call_gas_price(&mut self, depth: usize) {
+    pub(crate) fn apply_next_call_gas_price(&mut self, depth: usize) {
         if let Some((_, gas_price)) = self.next_call_gas_price.take_if(|(at, _)| *at == depth) {
             self.next_call_gas_price_restores.push((depth, self.gas_price.replace(gas_price)));
         }
@@ -1235,7 +1235,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
     /// at `depth`, and drops a gas price the exiting frame set without making a call, so a later
     /// call at its depth does not read it.
-    fn restore_next_call_gas_price(&mut self, depth: usize) {
+    pub(crate) fn restore_next_call_gas_price(&mut self, depth: usize) {
         self.next_call_gas_price.take_if(|(at, _)| *at > depth);
         if let Some((_, gas_price)) =
             self.next_call_gas_price_restores.pop_if(|(at, _)| *at == depth)
