@@ -23,6 +23,20 @@ fi
 
 lower() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
 
+# Runs a command that must fail with output containing the expected error.
+expect_failure() {
+  local want="$1" out
+  shift
+  if out=$("$@" 2>&1); then
+    echo "ERROR: expected failure with '$want', but the command succeeded: $out"
+    exit 1
+  fi
+  if ! grep -qF -- "$want" <<<"$out"; then
+    echo "ERROR: expected failure with '$want', got: $out"
+    exit 1
+  fi
+}
+
 # Fails unless the two addresses are equal, ignoring case.
 assert_address() {
   local what="$1" got="$2" want="$3"
@@ -203,10 +217,7 @@ cast wallet owners "$CA" --rpc-url "$ETH_RPC_URL" --json | jq -e '(.data // .) |
   || { echo "ERROR: expected a 2-of-2 configuration"; exit 1; }
 
 echo -e "\n=== CA: ONE OWNER IS BELOW THE THRESHOLD ==="
-if cast send "$COUNTER" 'increment()' "${CA_ARGS[@]}" 2>&1; then
-  echo "ERROR: one owner of a 2-of-2 account should not be able to send"
-  exit 1
-fi
+expect_failure "needs owner weight 2, but the local owner keys" cast send "$COUNTER" 'increment()' "${CA_ARGS[@]}"
 echo "OK: a single owner was rejected"
 
 echo -e "\n=== CA: TWO OWNERS SEND ==="
@@ -245,10 +256,8 @@ cast wallet owners "$EOA" --rpc-url "$ETH_RPC_URL" --json | jq -e --arg owner "$
   || { echo "ERROR: the upgraded account has an unexpected configuration"; exit 1; }
 send_from "$EOA" cast send "$COUNTER" 'increment()' --tempo.configurable-account "$EOA" --private-key "$UP_OWNER_PK" \
   --rpc-url "$ETH_RPC_URL" ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"}
-if cast send "$COUNTER" 'increment()' --private-key "$EOA_PK" --rpc-url "$ETH_RPC_URL" ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"} 2>&1; then
-  echo "ERROR: the upgraded account's old key should no longer sign for it"
-  exit 1
-fi
+expect_failure "no local key is an owner" cast send "$COUNTER" 'increment()' --private-key "$EOA_PK" \
+  --rpc-url "$ETH_RPC_URL" ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"}
 echo "OK: the upgraded account's old key was rejected"
 
 echo -e "\n=== CONFIGURABLE ACCOUNT TESTS COMPLETE ==="
