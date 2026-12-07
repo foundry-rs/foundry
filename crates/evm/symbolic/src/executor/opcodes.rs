@@ -1649,12 +1649,13 @@ impl SymbolicExecutor {
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
         // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` settles on the
         // test frame's revert, before the revert data is read as an assumption or a skip. A
-        // failed assertion fails the test first.
+        // failed assertion that only set the fail slot fails the test first; one that reverted
+        // is the revert the expectation catches.
         if state.root_calldata.is_some()
             && !assumed
-            && let Some(mut expected) = state.expected_revert.take()
+            && let Some(expected) = state.expected_revert.take()
         {
-            if state.assertion_failed {
+            if state.assertion_failed && !executor.assertions_revert {
                 return Ok(StepOutcome::Failure);
             }
             // Outside internal `expectRevert` mode, Forge requires the revert to come from a
@@ -1674,9 +1675,11 @@ impl SymbolicExecutor {
             if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                 return Ok(StepOutcome::Failure);
             }
-            if !expected.consume_one() {
-                state.expected_revert = Some(expected);
-            }
+            // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
+            // ends here without checking a count left unmet or other pending expectations.
+            state.expected_emit = None;
+            state.expected_calls.clear();
+            state.expected_creates.clear();
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
