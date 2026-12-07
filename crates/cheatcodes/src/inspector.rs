@@ -760,6 +760,11 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub failure_trace: Option<FailureTrace>,
     /// Records where each call failed while set, so a replay can check it failed the same way.
     pub failure_provenance: Option<FailureProvenance>,
+    /// Skips the cheatcodes with effects outside the EVM while set, for a run that repeats a call
+    /// that already ran. These are the cheatcodes that `has_host_effects` lists.
+    pub skip_host_effects: bool,
+    /// Whether a cheatcode with effects outside the EVM was applied or skipped.
+    pub had_host_effects: bool,
 
     /// Gas metering state.
     pub gas_metering: GasMetering,
@@ -931,6 +936,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             failed_assertion: None,
             failure_trace: Default::default(),
             failure_provenance: Default::default(),
+            skip_host_effects: false,
+            had_host_effects: false,
             gas_metering: Default::default(),
             gas_snapshots: Default::default(),
             pc: Default::default(),
@@ -4186,6 +4193,15 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     } else if ccx.state.failure_trace.is_some() && matches!(calls, Vm::VmCalls::sleep(_)) {
         // A replay does not wait, which only `unixTime` could observe.
         Ok(Default::default())
+    } else if has_host_effects(calls) {
+        ccx.state.had_host_effects = true;
+        if ccx.state.skip_host_effects {
+            // The run repeats a call that already ran, so it must not repeat these effects. Its
+            // caller reads the flag and discards the run.
+            Ok(Default::default())
+        } else {
+            vm_calls!(dispatch)
+        }
     } else {
         vm_calls!(dispatch)
     }

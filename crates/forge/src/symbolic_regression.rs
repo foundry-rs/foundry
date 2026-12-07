@@ -51,6 +51,14 @@ pub(crate) fn emit_symbolic_regressions(
         if contract.ends_with("_SymbolicRegression") {
             continue;
         }
+        // A Solidity test cannot limit the gas of a call that a handler makes.
+        if artifact.calls.iter().any(|call| call.gas_starvation.is_some()) {
+            sh_warn!(
+                "Skipping regression test for {}: a Solidity test cannot reproduce its gas starvation",
+                artifact.test.test
+            )?;
+            continue;
+        }
         let key = (
             artifact.test.contract.clone(),
             artifact.test.test.clone(),
@@ -631,6 +639,7 @@ mod tests {
             calldata: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
             value: Some(U256::from(10)),
             gas_price: None,
+            gas_starvation: None,
             contract_name: None,
             function_name: None,
             signature: None,
