@@ -13,7 +13,9 @@ slow-timeout = { period = "30s", terminate-after = 3 }
 # Exclude flaky tests from regular CI runs - they run in nightly test-flaky workflow.
 # Exclude the on-chain deploy+verify tests too - they spend testnet funds and depend on external
 # verifier services, so they run in the nightly test-deploy-verify workflow.
-default-filter = "not test(/flaky_/) and not test(/deploy_verify_/)"
+# Exclude the released crates' `external_` tests, which call live APIs and run in the nightly
+# test-nightly-crates workflow.
+default-filter = "not test(/flaky_/) and not test(/deploy_verify_/) and not (package(/^foundry-(block-explorers|compilers.*|fork-db|wallets)$/) and test(/external_/))"
 
 [[profile.default.overrides]]
 filter = "test(/ext_integration/)"
@@ -59,6 +61,11 @@ slow-timeout = { period = "5m", terminate-after = 2, grace-period = "0s" }
 # Do not re-run so that `cargo cheats` is ran locally.
 [[profile.default.overrides]]
 filter = "package(foundry-cheatcodes-spec)"
+retries = 0
+
+# Retry regressions must pass on their first attempt, not be hidden by test-runner retries.
+[[profile.default.overrides]]
+filter = "test(compilers::solc::compiler::spawn_tests::) | test(compilers::solc::command::tests::)"
 retries = 0
 
 # The CI profile inherits the default filters, retries, timeouts, and groups.

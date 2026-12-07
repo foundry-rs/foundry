@@ -6,12 +6,16 @@ members = [
     "crates/anvil/rpc/",
     "crates/anvil/server/",
     "crates/anvil/tests/fixtures/tempo-consensus-compat/",
+    "crates/block-explorers/",
     "crates/cast/",
     "crates/cheatcodes/",
     "crates/cheatcodes/spec/",
     "crates/chisel/",
     "crates/cli/",
     "crates/common/",
+    "crates/compilers/crates/artifacts/*",
+    "crates/compilers/crates/compilers/",
+    "crates/compilers/crates/core/",
     "crates/config/",
     "crates/debugger/",
     "crates/doc/",
@@ -24,6 +28,7 @@ members = [
     "crates/evm/hardforks/",
     "crates/evm/traces/",
     "crates/fmt/",
+    "crates/fork-db/",
     "crates/forge/",
     "crates/lint/",
     "crates/macros/",
@@ -34,6 +39,7 @@ members = [
     "crates/test-utils/macros/",
     "crates/cli-markdown/",
     "crates/tui/",
+    "crates/wallets/",
 ]
 resolver = "2"
 
@@ -336,18 +342,18 @@ foundry-evm-traces = { path = "crates/evm/traces", default-features = false }
 foundry-macros = { path = "crates/macros" }
 foundry-test-utils = { path = "crates/test-utils", default-features = false }
 foundry-test-macros = { path = "crates/test-utils/macros" }
-foundry-wallets = { version = "0.2.0", default-features = false }
+foundry-wallets = { path = "crates/wallets", default-features = false }
 foundry-linking = { path = "crates/linking" }
 foundry-primitives = { path = "crates/primitives", default-features = false }
 foundry-tui = { path = "crates/tui", default-features = false }
 
 # solc & compilation utilities
-foundry-block-explorers = { version = "0.26.0", default-features = false }
-foundry-compilers = { version = "0.21.0", default-features = false, features = [
+foundry-block-explorers = { path = "crates/block-explorers", default-features = false }
+foundry-compilers = { path = "crates/compilers/crates/compilers", default-features = false, features = [
     "rustls",
     "svm-solc",
 ] }
-foundry-fork-db = { version = "0.27.0", features = ["zstd"] }
+foundry-fork-db = { path = "crates/fork-db", features = ["zstd"] }
 imbl = "7"
 solar = { package = "solar-compiler", version = "=0.3.1", default-features = false }
 solar-cli = { version = "=0.3.1", default-features = false }
@@ -592,12 +598,6 @@ solar-compiler = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" 
 solar-cli = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lsp = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
-
-## foundry-core
-foundry-wallets = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
-foundry-compilers = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
-foundry-block-explorers = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
-foundry-fork-db = { git = "https://github.com/foundry-rs/foundry-core", rev = "fd27ba5ac3803547f1eb81d63353ccff1e722fe4" }
 
 ## alloy-core
 alloy-dyn-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }

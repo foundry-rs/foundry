@@ -1,0 +1,116 @@
+[package]
+name = "foundry-compilers"
+description = "Compiler abstraction and Foundry project implementation"
+
+version = "0.21.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+foundry-compilers-artifacts = { version = "0.21.0", path = "../artifacts/artifacts", features = [
+    "checksum",
+    "walkdir",
+    "rayon",
+] }
+foundry-compilers-core = { version = "0.21.0", path = "../core", features = ["hasher", "regex"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+semver = { version = "1.0.28", features = ["serde"] }
+alloy-primitives = { version = "1.6.0", features = ["getrandom", "rand", "map-fxhash", "map-foldhash"] }
+serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
+simdutf8 = "0.1.5"
+tracing = "0.1.44"
+tempfile = "3.20.0"
+alloy-json-abi = { version = "1.3.1", features = ["serde_json"] }
+rayon = "1.11.0"
+thiserror = "2.0.18"
+path-slash = "0.2.1"
+yansi = "1.0.1"
+solar = { package = "solar-compiler", version = "=0.3.1", default-features = false }
+futures-util = { version = "0.3.32", optional = true }
+futures-timer = { version = "3.0.4", optional = true }
+tokio = { version = "1.47.1", features = ["rt-multi-thread"], optional = true }
+
+auto_impl = "1.3.0"
+winnow = "1.0.2"
+dyn-clone = "1.0.20"
+derive_more = { version = "2.1.1", features = ["debug"] }
+itertools = ">=0.13, <=0.15"
+
+# project-util
+fs_extra = { version = "1.3.0", optional = true }
+rand = { version = "0.10.1", optional = true }
+
+# svm
+svm = { package = "svm-rs", version = "0.5.25", default-features = false, optional = true }
+svm-builds = { package = "svm-rs-builds", version = "0.5.25", optional = true }
+sha2 = { version = "0.11.0", default-features = false, optional = true }
+reqwest = { version = "0.13", default-features = false, optional = true }
+dirs = { version = "7.0.0", optional = true }
+flate2 = { version = "1.1", optional = true }
+tar = { version = "0.4.45", default-features = false, optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
+fd-lock = "4.0.4"
+tokio = { version = "1.47.1", features = ["rt-multi-thread", "macros", "time"] }
+reqwest = { version = "0.13.3", default-features = false, features = ["rustls"] }
+tempfile = "3.20.0"
+snapbox = "1.2.1"
+foundry-compilers-core = { version = "0.21.0", path = "../core", features = ["test-utils"] }
+
+[features]
+default = ["rustls"]
+test-utils = []
+
+full = ["async", "svm-solc"]
+
+# Adds extra `async` methods using `tokio` to some types.
+async = [
+    "dep:futures-util",
+    "dep:futures-timer",
+    "dep:tokio",
+    "tokio/fs",
+    "tokio/process",
+    "tokio/io-util",
+    "foundry-compilers-artifacts/async",
+]
+# Enables `svm` to auto-detect and manage `solc` builds.
+svm-solc = [
+    "dep:svm",
+    "dep:svm-builds",
+    "dep:sha2",
+    "dep:reqwest",
+    "dep:dirs",
+    "dep:flate2",
+    "dep:tar",
+    "dep:zip",
+    "foundry-compilers-core/svm-solc",
+]
+# Utilities for creating and testing project workspaces.
+project-util = [
+    "dep:fs_extra",
+    "dep:rand",
+    "svm-solc",
+    "foundry-compilers-core/project-util",
+]
+
+rustls = ["svm?/rustls", "reqwest?/rustls"]
+openssl = ["svm?/openssl", "reqwest?/native-tls"]
+
+[[test]]
+name = "project"
+path = "tests/project.rs"
+required-features = ["full", "project-util", "test-utils"]
+
+[[test]]
+name = "mocked"
+path = "tests/mocked.rs"
+required-features = ["full", "project-util"]

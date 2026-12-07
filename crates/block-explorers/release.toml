@@ -1,0 +1,7 @@
+tag-prefix = "block-explorers-"
+pre-release-commit-message = "chore: release block-explorers {{version}}"
+allow-branch = ["master"]
+sign-commit = true
+sign-tag = true
+rate-limit.existing-packages = 10
+pre-release-hook = ["bash", "-c", "$WORKSPACE_ROOT/.github/scripts/crates/changelog.sh --tag {{tag_name}}"]
