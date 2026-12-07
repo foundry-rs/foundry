@@ -420,6 +420,32 @@ enum AgentExit {
     TimedOut,
 }
 
+/// Derive the exact seed passed to an agent session.
+fn agent_seed(first_seed: U256, id: usize) -> U256 {
+    keccak256([first_seed.to_be_bytes::<32>(), U256::from(id).to_be_bytes()].concat()).into()
+}
+
+impl Session {
+    /// Machine-readable outcome for every agent, even when usage or tests are absent.
+    fn report_summary(&self, first_seed: U256) -> serde_json::Value {
+        let exit = match &self.exit {
+            AgentExit::Succeeded => "succeeded",
+            AgentExit::Failed(_) => "failed",
+            AgentExit::TimedOut => "timed_out",
+        };
+        serde_json::json!({
+            "agent": self.id,
+            "seed": format!("{:#x}", agent_seed(first_seed, self.id)),
+            "exit": exit,
+            "candidate_files": self.files.len(),
+            "passing_candidate_files": self.kept.len(),
+            "possible_bug_tests": self.possible_bugs.len(),
+            "rejected_groups": self.rejected.len(),
+            "usage": self.usage,
+        })
+    }
+}
+
 /// The output directories that a run reserved. The ones it left empty are removed on drop.
 struct RunDirs(Vec<PathBuf>);
 
@@ -791,6 +817,7 @@ impl Campaign<'_> {
 
         fs::create_dir_all(&self.cache_root)?;
         let report = serde_json::json!({
+            "agent_runs": sessions.iter().map(|session| session.report_summary(self.args.seed[0])).collect::<Vec<_>>(),
             "agents": self.args.agents,
             "quorum": self.quorum,
             "possible_bugs": possible_bugs,
@@ -876,9 +903,7 @@ impl Campaign<'_> {
         let log_path = cache.join("agent.log");
         let log = fs::File::create(&log_path)?;
         // Agents differ by seed.
-        let seed: U256 =
-            keccak256([args.seed[0].to_be_bytes::<32>(), U256::from(id).to_be_bytes()].concat())
-                .into();
+        let seed = agent_seed(args.seed[0], id);
         let lines = |paths: &[PathBuf]| {
             paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")
         };
@@ -1666,6 +1691,37 @@ fn read_usage(path: &Path, session: &str) -> Result<Option<Usage>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn agent_report_preserves_seed_and_distinguishes_missing_usage() {
+        let mut session = Session {
+            id: 2,
+            exit: AgentExit::Failed("private command details".to_owned()),
+            usage: None,
+            possible_bugs: vec![],
+            rejected: vec![],
+            kept: vec![],
+            files: vec![],
+            imports: BTreeMap::new(),
+        };
+        let seed = U256::from(7);
+        let expected: U256 = keccak256(
+            [seed.to_be_bytes::<32>(), U256::from(2).to_be_bytes()].concat(),
+        ).into();
+        let report = session.report_summary(seed);
+        assert_eq!(report["seed"], format!("{expected:#x}"));
+        assert_eq!(report["exit"], "failed");
+        assert!(report["usage"].is_null());
+        assert!(!report.to_string().contains("private command details"));
+        assert_ne!(agent_seed(seed, 1), agent_seed(seed, 2));
+
+        session.exit = AgentExit::TimedOut;
+        session.usage = Some(Usage::default());
+        let report = session.report_summary(seed);
+        assert_eq!(report["exit"], "timed_out");
+        assert_eq!(report["usage"]["input_tokens"], 0);
+    }
+
     use super::*;
 
     fn failure(agent: usize, test: &str, claim: &str) -> AgentFailure {
