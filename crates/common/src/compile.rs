@@ -817,14 +817,12 @@ fn collect_libraries(sources: &BTreeSet<PathBuf>) -> HashMap<PathBuf, HashSet<St
     let _ = sess.enter(|| -> solar::interface::Result<()> {
         for path in sources {
             let arena = Arena::new();
-            let mut parser = match Parser::from_lazy_source_code(
-                &sess,
-                &arena,
-                FileName::from(path.clone()),
-                || std::fs::read_to_string(path),
-            ) {
-                Ok(parser) => parser,
-                Err(_) => continue,
+            let Ok(mut parser) =
+                Parser::from_lazy_source_code(&sess, &arena, FileName::from(path.clone()), || {
+                    std::fs::read_to_string(path)
+                })
+            else {
+                continue;
             };
             let Ok(ast) = parser.parse_file() else { continue };
             let libs = ast

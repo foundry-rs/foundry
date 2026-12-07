@@ -879,10 +879,7 @@ where
         let mut sponsored = tx.clone();
         sponsored.set_fee_payer_signature(FEE_PAYER_SIGNATURE_MARKER);
         let relay = tempo::sponsor_relay_connector(provider, sponsor_url, guard.clone())?;
-        let err = match send(relay, sponsored).await {
-            Ok(_) => return Ok(()),
-            Err(err) => err,
-        };
+        let Err(err) = send(relay, sponsored).await else { return Ok(()) };
         let Some((estimated, relay_fee_token)) =
             guard.as_ref().and_then(|guard| Some((guard.estimated(), guard.refused_fee_token()?)))
         else {
