@@ -3591,7 +3591,9 @@ async fn test_fork_erc20_slot_probe_ignores_slots_that_keep_the_value() {
 
     let steth = ERC20::new(address!("0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"), &provider);
     let total_supply = steth.totalSupply().call().await.unwrap();
-    let holder = Address::random();
+    // The shares slot of this holder, `keccak256(abi.encode(holder, 0))` = `0xfec8…`, sorts after
+    // every accounting slot `balanceOf` reads, so those are probed first.
+    let holder = Address::with_last_byte(0x4c);
     api.anvil_deal_erc20(holder, *steth.address(), U256::ZERO).await.unwrap();
     assert_eq!(steth.balanceOf(holder).call().await.unwrap(), U256::ZERO);
     assert_eq!(steth.totalSupply().call().await.unwrap(), total_supply);
