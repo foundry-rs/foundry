@@ -472,6 +472,7 @@ impl RunArgs {
             config.hardfork,
             &endpoint_identity,
             Some(transaction_block.header().timestamp()),
+            transaction_block.header().mix_hash(),
         );
         let final_endpoint_identity = evm_opts.fork_endpoint_identity().await?;
         ensure_remote_trace_context_unchanged(&endpoint_identity, &final_endpoint_identity)?;
@@ -569,6 +570,7 @@ impl RunArgs {
         let mut parent_beacon_block_root = None;
         if let Some(block) = &block {
             fork.evm_env.block = block_env_from_header::<TypesFor<FEN>>(block.header());
+            fork.pin_block_hardfork(block.header().timestamp(), block.header().mix_hash());
             parent_beacon_block_root = block.header().parent_beacon_block_root();
 
             // Unless explicitly configured, resolve the correct spec for the block using the same

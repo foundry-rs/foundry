@@ -49,7 +49,7 @@ use foundry_evm_core::{
     backend::account_fetch_policy_for_source, constants::DEFAULT_CREATE2_DEPLOYER,
     utils::get_blob_params_by_hardfork,
 };
-use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
 use foundry_evm_traces::{CallTraceDecoderBuilder, identifier::SignaturesIdentifier};
 use foundry_fork_db::ForkBlock;
@@ -118,26 +118,6 @@ pub(crate) fn source_hardfork(
         return None;
     }
     FoundryHardfork::from_chain_and_timestamp(chain_id, timestamp)
-}
-
-/// Corrects a hardfork inferred from an Arbitrum block's timestamp with the block's ArbOS version.
-///
-/// Dia's first block can share its timestamp with the last pre-Dia block, so Osaka is downgraded
-/// to Prague when the header's `mixHash` reports an ArbOS version before Dia.
-pub(crate) fn arbitrum_block_hardfork(
-    chain_id: u64,
-    hardfork: FoundryHardfork,
-    mix_hash: Option<B256>,
-) -> FoundryHardfork {
-    if arbitrum::is_arbitrum_chain(chain_id)
-        && hardfork == EthereumHardfork::Osaka.into()
-        && mix_hash
-            .is_some_and(|mix_hash| arbitrum::arbos_version(mix_hash) < arbitrum::ARBOS_DIA_VERSION)
-    {
-        EthereumHardfork::Prague.into()
-    } else {
-        hardfork
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -788,21 +768,18 @@ impl NodeConfig {
     /// The EIP-7825 cap is lifted unless `enable_tx_gas_limit` is set, except under EIP-8037, where
     /// the cap divides a transaction's gas into regular gas and the state gas reservoir instead of
     /// limiting it. Tempo always applies its own cap, 30M from T1A, which decides whether a
-    /// deployment fits. Arbitrum chains enforce Arbitrum's 32M cap instead of Ethereum's.
+    /// deployment fits. Arbitrum chains keep the cap lifted, because Arbitrum caps L2 execution
+    /// gas, which excludes the L1 gas that a transaction's gas limit includes.
     pub(crate) fn set_cfg_spec(&self, cfg: &mut CfgEnv, hardfork: FoundryHardfork) {
         let spec = SpecId::from(hardfork);
         cfg.spec = spec;
         let is_amsterdam = spec >= SpecId::AMSTERDAM;
         cfg.tx_gas_limit_cap = if self.networks.is_tempo() {
             TempoHardfork::from(hardfork).tx_gas_limit_cap()
-        } else if self.enable_tx_gas_limit
-            && !is_amsterdam
-            && spec >= SpecId::OSAKA
-            && arbitrum::is_arbitrum_chain(self.protocol_chain_id())
-        {
-            Some(arbitrum::ARBITRUM_TX_GAS_LIMIT_CAP)
         } else {
-            (!self.enable_tx_gas_limit && !is_amsterdam).then_some(u64::MAX)
+            let lifted =
+                !self.enable_tx_gas_limit || arbitrum::is_arbitrum_chain(self.protocol_chain_id());
+            (lifted && !is_amsterdam).then_some(u64::MAX)
         };
     }
 
@@ -2339,11 +2316,11 @@ latest block number: {latest_block}"
             .hardfork
             .filter(|hardfork| hardfork.namespace() == effective_network.hardfork_namespace());
         let inferred_hardfork = endpoint_hardfork.or_else(|| {
-            effective_network.historical_hardfork(source_chain_id, block.header.timestamp()).map(
-                |hardfork| {
-                    arbitrum_block_hardfork(source_chain_id, hardfork, block.header.mix_hash())
-                },
-            )
+            let timestamp = block.header.timestamp();
+            effective_network.historical_hardfork(source_chain_id, timestamp).map(|hardfork| {
+                arbitrum::block_hardfork(source_chain_id, timestamp, block.header.mix_hash())
+                    .unwrap_or(hardfork)
+            })
         });
         let source_protocol_hardfork = fork_identity.hardfork.or_else(|| {
             source_hardfork(effective_network, source_chain_id, block.header.timestamp())
@@ -2919,7 +2896,7 @@ async fn find_latest_fork_block<P: Provider<AnyNetwork>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foundry_evm_hardforks::latest_active_tempo_hardfork;
+    use foundry_evm_hardforks::{EthereumHardfork, latest_active_tempo_hardfork};
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

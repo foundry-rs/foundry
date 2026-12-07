@@ -1334,7 +1334,7 @@ async fn test_send_transaction_without_fees_on_zero_fee_chain() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_arbitrum_osaka_applies_arbitrum_tx_gas_limit_cap() {
+async fn test_arbitrum_osaka_lifts_tx_gas_limit_cap() {
     let (api, handle) = spawn(
         NodeConfig::test()
             .with_chain_id(Some(NamedChain::Arbitrum as u64))
@@ -1345,15 +1345,18 @@ async fn test_arbitrum_osaka_applies_arbitrum_tx_gas_limit_cap() {
     .await;
     let provider = handle.http_provider();
     let accounts = provider.get_accounts().await.unwrap();
-    let tx = TransactionRequest::default().with_from(accounts[0]).with_to(accounts[1]);
-
-    // Above Ethereum's EIP-7825 cap, within Arbitrum's, both at startup and after a reset.
+    // Arbitrum caps L2 execution gas, while the gas limit also covers L1 gas, so a limit above
+    // both Ethereum's and Arbitrum's caps is accepted, at startup and after a reset.
+    let tx = TransactionRequest::default()
+        .with_from(accounts[0])
+        .with_to(accounts[1])
+        .with_gas_limit(33_000_000);
     for reset in [false, true] {
         if reset {
             api.anvil_reset(None).await.unwrap();
         }
         let receipt = provider
-            .send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(TX_GAS_LIMIT_CAP + 1)))
+            .send_transaction(WithOtherFields::new(tx.clone()))
             .await
             .unwrap()
             .get_receipt()
@@ -1361,15 +1364,4 @@ async fn test_arbitrum_osaka_applies_arbitrum_tx_gas_limit_cap() {
             .unwrap();
         assert!(receipt.status());
     }
-
-    let err = provider
-        .send_transaction(WithOtherFields::new(
-            tx.with_gas_limit(arbitrum::ARBITRUM_TX_GAS_LIMIT_CAP + 1),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "server returned an error response: error code -32000: intrinsic gas too high -- tx.gas_limit > resolved tx gas limit cap"
-    );
 }

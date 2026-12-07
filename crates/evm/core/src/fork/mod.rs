@@ -6,6 +6,8 @@ use alloy_primitives::{B256, BlockNumber, keccak256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
 use foundry_common::provider::BlockNotFound;
+use foundry_evm_hardforks::FoundryHardfork;
+use foundry_evm_networks::arbitrum;
 use foundry_fork_db::StateBlockId;
 use std::{
     fmt,
@@ -106,6 +108,19 @@ impl Fork {
     /// Returns the endpoint and execution context observed when the fork was prepared.
     pub const fn context(&self) -> ForkContext {
         self.context
+    }
+
+    /// Returns the exact hardfork of the fork block: the one the endpoint reports, or the one the
+    /// block's header pins when its timestamp alone is ambiguous.
+    pub fn exact_hardfork(&self) -> Option<FoundryHardfork> {
+        self.context.hardfork.or_else(|| {
+            let header = &self.block.header;
+            arbitrum::block_hardfork(
+                self.context.source_chain_id,
+                header.timestamp(),
+                header.mix_hash(),
+            )
+        })
     }
 
     /// Returns an exact state selector that remains valid for a retained noncanonical block.

@@ -6,9 +6,7 @@ use self::{
 };
 use crate::{
     ForkChoice, NodeConfig, PrecompileFactory,
-    config::{
-        ForkTransactionReplay, PruneStateHistoryConfig, arbitrum_block_hardfork, source_hardfork,
-    },
+    config::{ForkTransactionReplay, PruneStateHistoryConfig, source_hardfork},
     eth::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
@@ -6679,7 +6677,8 @@ where
             timestamp,
         )
         .map(|hardfork| {
-            arbitrum_block_hardfork(source_chain_id, hardfork, source_block.header().mix_hash())
+            arbitrum::block_hardfork(source_chain_id, timestamp, source_block.header().mix_hash())
+                .unwrap_or(hardfork)
         });
         #[cfg(feature = "monad")]
         let mut monad_replay = self
