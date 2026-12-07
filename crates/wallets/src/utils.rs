@@ -191,6 +191,12 @@ pub fn create_keystore_signer(
     }
 }
 
+/// Splits a comma-separated list of key identifiers and trims whitespace around each entry.
+#[cfg(any(feature = "aws-kms", feature = "azure-key-vault", test))]
+pub(crate) fn parse_key_ids(list: &str) -> Vec<String> {
+    list.split(',').map(|id| id.trim().to_owned()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +273,13 @@ mod tests {
 
         let unlocked = PrivateKeySigner::decrypt_keystore(&path, KEYSTORE_PASSWORD).unwrap();
         assert_eq!(unlocked.address(), KEYSTORE_ADDRESS);
+    }
+
+    #[test]
+    fn key_ids_are_trimmed_without_dropping_entries() {
+        assert_eq!(parse_key_ids("a"), ["a"]);
+        assert_eq!(parse_key_ids(" a , b\n"), ["a", "b"]);
+        assert_eq!(parse_key_ids("a,,b,"), ["a", "", "b", ""]);
+        assert_eq!(parse_key_ids(" , "), ["", ""]);
     }
 }
