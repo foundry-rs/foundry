@@ -1232,11 +1232,19 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
-    /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
-    /// at `depth`, and drops a gas price the exiting frame set without making a call, so a later
-    /// call at its depth does not read it.
-    pub(crate) fn restore_next_call_gas_price(&mut self, depth: usize) {
+    /// Drops a gas price that `vm.nextCallGasPrice` set inside the call or create ending at
+    /// `depth` without making a call, so a later call at its depth does not read it.
+    ///
+    /// Runs when every frame ends, including storage hook callbacks and cheatcode calls, so
+    /// prices set by frames whose own end is not observed, such as the root of a
+    /// `vm.executeTransaction` replay, are dropped too.
+    fn drop_next_call_gas_price(&mut self, depth: usize) {
         self.next_call_gas_price.take_if(|(at, _)| *at > depth);
+    }
+
+    /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
+    /// at `depth`.
+    pub(crate) fn restore_next_call_gas_price(&mut self, depth: usize) {
         if let Some((_, gas_price)) =
             self.next_call_gas_price_restores.pop_if(|(at, _)| *at == depth)
         {
@@ -2537,6 +2545,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
         let curr_depth = usize::from(call.depth);
+        self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self
             .halted_frame_gas
             .take()
@@ -3008,6 +3017,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         _backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
         let curr_depth = usize::from(call.depth);
+        self.drop_next_call_gas_price(curr_depth);
         let frame_ran = self.unrun_create_depth.take() != Some(curr_depth);
         // An expected halting create keeps consuming its gas, as on revm; drop its record so a
         // later call at this depth does not take it.

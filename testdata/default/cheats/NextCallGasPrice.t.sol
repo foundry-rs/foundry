@@ -54,6 +54,31 @@ contract GasPriceConstructor {
     }
 }
 
+contract Armer {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function arm(uint256 gasPrice) external {
+        vm.nextCallGasPrice(gasPrice);
+    }
+}
+
+// Calls `reader.record()` one level down, so its nested read runs at the depth of the calls of a
+// contract this test calls.
+contract Relay {
+    function relay(GasPriceReader reader) external {
+        reader.record();
+    }
+}
+
+contract Stored {
+    uint256 value;
+
+    function storeThenRecord(GasPriceReader reader) external {
+        value = 1;
+        reader.record();
+    }
+}
+
 contract NextCallGasPriceTest is Test {
     GasPriceReader reader;
 
@@ -155,6 +180,59 @@ contract NextCallGasPriceTest is Test {
         address created = vm.deployCode("cheats/NextCallGasPrice.t.sol:GasPriceConstructor");
         assertEq(GasPriceConstructor(created).seen(), before + 7);
         assertEq(reader.read(), before);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32) external {
+        vm.nextCallGasPrice(7);
+    }
+
+    // A storage hook callback that sets a gas price without making a call does not pass it to the
+    // next call of the frame that stored.
+    function testDroppedWhenStorageHookCallbackReturnsWithoutCall() public {
+        uint256 before = reader.read();
+        Stored stored = new Stored();
+        vm.registerSstoreHook(address(stored), this.onStore.selector);
+        stored.storeThenRecord(reader);
+        assertEq(reader.seen(), before);
+        assertEq(reader.nestedSeen(), before);
+    }
+
+    // The root of a replayed transaction that sets a gas price without making a call does not pass
+    // it to a later call at its depth.
+    function testDroppedWhenReplayedTransactionReturnsWithoutCall() public {
+        uint256 before = reader.read();
+        Armer armer = new Armer();
+        Relay relayer = new Relay();
+        uint256 privateKey = 0xA11CE;
+        vm.deal(vm.addr(privateKey), 1 ether);
+        vm.chainId(1);
+
+        bytes[] memory fields = new bytes[](9);
+        fields[0] = minimal(0);
+        fields[1] = minimal(100);
+        fields[2] = minimal(200_000);
+        fields[3] = abi.encodePacked(address(armer));
+        fields[4] = minimal(0);
+        fields[5] = abi.encodeCall(Armer.arm, (before + 7));
+        fields[6] = minimal(1);
+        fields[7] = minimal(0);
+        fields[8] = minimal(0);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, keccak256(vm.toRlp(fields)));
+        fields[6] = minimal(uint256(v) - 27 + 37);
+        fields[7] = minimal(uint256(r));
+        fields[8] = minimal(uint256(s));
+        vm.executeTransaction(vm.toRlp(fields));
+
+        relayer.relay(reader);
+        assertEq(reader.seen(), before);
+        assertEq(reader.nestedSeen(), before);
+    }
+
+    /// Returns `value` as the minimal big-endian bytes RLP encodes.
+    function minimal(uint256 value) internal pure returns (bytes memory b) {
+        for (; value != 0; value >>= 8) {
+            b = abi.encodePacked(uint8(value), b);
+        }
     }
 
     function testRevertsAboveU64() public {
