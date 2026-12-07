@@ -355,6 +355,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 str_bytes.len() <= 32,
                 "bytes32 strings must not exceed 32 bytes in length"
             );
+            eyre::ensure!(!str_bytes.contains(&0), "bytes32 strings must not contain NUL bytes");
 
             let mut bytes32: [u8; 32] = [0u8; 32];
             bytes32[..str_bytes.len()].copy_from_slice(str_bytes);
