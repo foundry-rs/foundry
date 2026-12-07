@@ -1239,6 +1239,9 @@ struct StateSnapshot {
     next_block: NextBlockOverrides,
     /// The snapshot block, when it is a transaction-hash fork replay block.
     replayed_block: Option<ForkReplayedBlock>,
+    /// The pending block gas limit, which runtime changes and a loaded state may have set apart
+    /// from the snapshot block's header.
+    gas_limit: u64,
 }
 
 /// Where [`Backend::with_account_at`] found an account.
@@ -2229,6 +2232,7 @@ impl<N: Network> Backend<N> {
                 time: self.time.snapshot(),
                 next_block: self.cheats.next_block_overrides(),
                 replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
+                gas_limit: self.evm_env.read().block_env.gas_limit,
             },
         );
         id
@@ -6117,7 +6121,7 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let Some((num, hash, fees, time, next_block, replayed_block)) =
+        let Some((num, hash, fees, time, next_block, replayed_block, gas_limit)) =
             self.active_state_snapshots.lock().get(&id).map(|snapshot| {
                 (
                     snapshot.block_number,
@@ -6126,6 +6130,7 @@ impl<N: Network> Backend<N> {
                     snapshot.time,
                     snapshot.next_block,
                     snapshot.replayed_block,
+                    snapshot.gas_limit,
                 )
             })
         else {
@@ -6198,9 +6203,8 @@ impl<N: Network> Backend<N> {
                 difficulty: block.header.difficulty(),
                 // ensures prevrandao is set
                 prevrandao: Some(block.header.mix_hash().unwrap_or_default()),
+                gas_limit,
                 // Keep previous `beneficiary` and `basefee` value
-                gas_limit: replayed_block
-                    .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit),
                 beneficiary: env.block_env.beneficiary,
                 basefee: env.block_env.basefee,
                 ..Default::default()
@@ -9652,6 +9656,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
     /// Apply [SerializableState] data to the backend storage.
     pub async fn load_state(&self, mut state: SerializableState) -> Result<bool, BlockchainError> {
         let _mining_guard = self.mining.lock().await;
+        let gas_limit_override = self.node_config.read().await.gas_limit_override();
         let mut block_env = state.block.take();
         let replayed_blocks = std::mem::take(&mut state.fork_replayed_blocks);
         let mut fork_block_boundary = None;
@@ -9921,7 +9926,11 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         if let Some(timestamp) = canonical_timestamp {
             self.time.reset(timestamp);
         }
-        if let Some(block_env) = block_env {
+        if let Some(mut block_env) = block_env {
+            // The node's `--gas-limit` or `--disable-block-gas-limit` replaces the saved limit.
+            if let Some(gas_limit) = gas_limit_override {
+                block_env.gas_limit = gas_limit;
+            }
             self.evm_env.write().block_env = block_env;
         }
         if let Some((parent_fees, blob_excess_gas_and_price)) = next_fees {

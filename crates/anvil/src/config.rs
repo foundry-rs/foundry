@@ -2569,6 +2569,17 @@ latest block number: {latest_block}"
         }
     }
 
+    /// Returns the block gas limit set by `--gas-limit` or `--disable-block-gas-limit`, if any.
+    ///
+    /// A fork replaces `gas_limit` with the fork block's limit, so the user's value is read from
+    /// the fork overrides once a fork was set up.
+    pub(crate) fn gas_limit_override(&self) -> Option<u64> {
+        if self.disable_block_gas_limit {
+            return Some(u64::MAX);
+        }
+        self.fork_overrides.map_or(self.gas_limit, |overrides| overrides.gas_limit)
+    }
+
     /// Returns the gas limit for a non forked anvil instance
     ///
     /// Checks the config for the `disable_block_gas_limit` flag, then `--gas-limit`, then the
