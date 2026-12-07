@@ -879,18 +879,22 @@ function check_legacy(bytes memory a, bytes memory b) external {
 Supported compatibility flags are:
 
 - `--array-lengths`
+- `--default-array-lengths`
+- `--default-bytes-lengths`
 - `--loop`
 - `--width`
 - `--depth`
 - `--invariant-depth`
-- `--solver-timeout`
-- `--solver-timeout-branching`
-- `--solver-timeout-assertion`
+- `--solver-timeout`, a Foundry alias for `timeout` in seconds
+- `--solver-timeout-assertion`, read as Halmos reads it: milliseconds unless it ends in `ms`,
+  `s`, `m`, or `h`, rounded up to whole seconds. Like Halmos, `0` means no timeout.
 - `--solver`
 - `--solver-command`
 
-Native `forge-config:` values win when both native and compatibility annotations
-set the same symbolic option.
+Other flags, such as `--solver-timeout-branching`, are ignored. As in Halmos, the last of
+repeated compatibility flags wins, also across flags that set the same option. Native
+`forge-config:` values win when both native and compatibility annotations set the same symbolic
+option.
 
 ## SVM Compatibility Helpers
 
