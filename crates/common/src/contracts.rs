@@ -957,6 +957,7 @@ mod tests {
                         object: BytecodeObject::Bytecode(code),
                         source_map: None,
                         link_references: Default::default(),
+                        coverage_aliases: Default::default(),
                     }),
                     immutable_references,
                 }),
@@ -970,7 +971,12 @@ mod tests {
         link_references: BTreeMap<String, BTreeMap<String, Vec<Offsets>>>,
     ) -> (ArtifactId, CompactContractBytecode) {
         let (id, mut artifact) = deployed_artifact(name, Bytes::new());
-        artifact.bytecode = Some(CompactBytecode { object, source_map: None, link_references });
+        artifact.bytecode = Some(CompactBytecode {
+            object,
+            source_map: None,
+            link_references,
+            coverage_aliases: Default::default(),
+        });
         (id, artifact)
     }
 
@@ -985,6 +991,7 @@ mod tests {
             object: BytecodeObject::Bytecode(creation),
             source_map: None,
             link_references: Default::default(),
+            coverage_aliases: Default::default(),
         });
         (id, artifact)
     }
@@ -1501,6 +1508,7 @@ mod tests {
                     "src/A.sol".to_string(),
                     BTreeMap::from([("Lib".to_string(), vec![Offsets { start: 3, length: 20 }])]),
                 )]),
+                coverage_aliases: Default::default(),
             }),
             immutable_references: Default::default(),
         });

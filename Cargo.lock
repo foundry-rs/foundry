@@ -880,6 +880,7 @@ checksum = "331a3608a481f62a8e4e803c49fec70fbab25dd27226c13f17cb37f67d078787"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eip7702",
  "alloy-network",
  "alloy-primitives",
  "alloy-signer",
@@ -6120,7 +6121,7 @@ dependencies = [
 [[package]]
 name = "foundry-block-explorers"
 version = "0.26.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-chains",
  "alloy-json-abi",
@@ -6386,7 +6387,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6423,7 +6424,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "foundry-compilers-artifacts-solc",
  "foundry-compilers-artifacts-vyper",
@@ -6432,7 +6433,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-solc"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6452,7 +6453,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-vyper"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6465,7 +6466,7 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-core"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-primitives",
  "dunce",
@@ -6678,7 +6679,9 @@ dependencies = [
  "foundry-evm-core",
  "rayon",
  "semver 1.0.28",
+ "serde_json",
  "solar-compiler",
+ "tempfile",
  "tracing",
 ]
 
@@ -6825,7 +6828,7 @@ dependencies = [
 [[package]]
 name = "foundry-fork-db"
 version = "0.27.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -6940,10 +6943,11 @@ dependencies = [
 [[package]]
 name = "foundry-wallets"
 version = "0.2.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
+source = "git+https://github.com/foundry-rs/foundry-core?rev=699685ee0c7686981c3e8875440d2e08e123f631#699685ee0c7686981c3e8875440d2e08e123f631"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eips",
  "alloy-network",
  "alloy-primitives",
  "alloy-signer",
