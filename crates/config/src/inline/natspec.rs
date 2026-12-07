@@ -184,6 +184,7 @@ enum HalmosArgParser {
     Lengths,
     U32,
     String,
+    Timeout,
 }
 
 const HALMOS_ARGS: &[HalmosArg] = &[
@@ -212,13 +213,8 @@ const HALMOS_ARGS: &[HalmosArg] = &[
     HalmosArg { flag: "--depth", parser: HalmosArgParser::U32, foundry_field: "depth" },
     HalmosArg { flag: "--solver-timeout", parser: HalmosArgParser::U32, foundry_field: "timeout" },
     HalmosArg {
-        flag: "--solver-timeout-branching",
-        parser: HalmosArgParser::U32,
-        foundry_field: "timeout",
-    },
-    HalmosArg {
         flag: "--solver-timeout-assertion",
-        parser: HalmosArgParser::U32,
+        parser: HalmosArgParser::Timeout,
         foundry_field: "timeout",
     },
     HalmosArg { flag: "--solver", parser: HalmosArgParser::String, foundry_field: "solver" },
@@ -243,14 +239,44 @@ fn emit_halmos_arg(values: &mut Vec<String>, arg: HalmosArg, value: &str) -> Res
             let value = value
                 .parse::<u32>()
                 .map_err(|_| format!("invalid value `{value}` for {}", arg.flag))?;
-            values.push(format!("default.symbolic.{} = {value}", arg.foundry_field));
+            push_last_halmos_value(values, arg.foundry_field, Some(value));
             Ok(())
         }
         HalmosArgParser::String => {
             values.push(format!("default.symbolic.{} = {}", arg.foundry_field, toml_string(value)));
             Ok(())
         }
+        HalmosArgParser::Timeout => {
+            let seconds = parse_halmos_timeout(value)
+                .ok_or_else(|| format!("invalid value `{value}` for {}", arg.flag))?;
+            // `0` means no timeout in Halmos, which leaves the configured timeout in place.
+            push_last_halmos_value(values, arg.foundry_field, (seconds > 0).then_some(seconds));
+            Ok(())
+        }
     }
+}
+
+/// Sets a numeric symbolic field like Halmos, where the last of repeated flags wins, also across
+/// flags that map to the same field. `None` drops earlier values.
+fn push_last_halmos_value(values: &mut Vec<String>, field: &str, value: Option<u32>) {
+    let key = format!("default.symbolic.{field} =");
+    values.retain(|entry| !entry.starts_with(&key));
+    if let Some(value) = value {
+        values.push(format!("{key} {value}"));
+    }
+}
+
+/// Parses a Halmos timeout, a duration in milliseconds unless it ends in `ms`, `s`, `m`, or `h`,
+/// into whole seconds, rounded up.
+fn parse_halmos_timeout(value: &str) -> Option<u32> {
+    let (number, scale) = [("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0)]
+        .into_iter()
+        .find_map(|(unit, scale)| value.strip_suffix(unit).map(|number| (number, scale)))
+        .unwrap_or((value, 0.001));
+    let number =
+        number.parse::<f64>().ok().filter(|number| number.is_finite() && *number >= 0.0)?;
+    let seconds = (number * scale).ceil();
+    (seconds <= f64::from(u32::MAX)).then_some(seconds as u32)
 }
 
 fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<(), String> {
@@ -937,7 +963,8 @@ contract FuzzInlineConf is DSTest {
             contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
             function: Some("invariant_state".to_string()),
             line: "10:1".to_string(),
-            docs: "@custom:halmos --width=32 --depth 128 --solver-timeout-branching 5".to_string(),
+            docs: "@custom:halmos --width=32 --depth 128 --solver-timeout-assertion 5000"
+                .to_string(),
         };
 
         assert_eq!(
@@ -948,6 +975,53 @@ contract FuzzInlineConf is DSTest {
                 "default.symbolic.timeout = 5",
             ]
         );
+    }
+
+    #[test]
+    fn translates_halmos_solver_timeouts_as_durations() {
+        let translate = |args: &str| {
+            NatSpec {
+                contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
+                function: Some("check_timeout".to_string()),
+                line: "10:1".to_string(),
+                docs: format!("@custom:halmos {args}"),
+            }
+            .halmos_config_values()
+        };
+        for (args, expected) in [
+            ("--solver-timeout-assertion 1500", vec!["default.symbolic.timeout = 2"]),
+            ("--solver-timeout-assertion=200ms", vec!["default.symbolic.timeout = 1"]),
+            ("--solver-timeout-assertion 0.5", vec!["default.symbolic.timeout = 1"]),
+            ("--solver-timeout-assertion 1.5s", vec!["default.symbolic.timeout = 2"]),
+            ("--solver-timeout-assertion 2m", vec!["default.symbolic.timeout = 120"]),
+            ("--solver-timeout-assertion 1h", vec!["default.symbolic.timeout = 3600"]),
+            // `0` keeps the configured timeout, also after an earlier value.
+            ("--solver-timeout-assertion 0", vec![]),
+            ("--solver-timeout-assertion 0s", vec![]),
+            ("--solver-timeout-assertion 5000 --solver-timeout-assertion 0ms", vec![]),
+            // The last flag that sets the timeout wins.
+            (
+                "--solver-timeout-assertion 5000 --solver-timeout 10",
+                vec!["default.symbolic.timeout = 10"],
+            ),
+            (
+                "--solver-timeout 10 --solver-timeout-assertion 3s",
+                vec!["default.symbolic.timeout = 3"],
+            ),
+            // The branching timeout has no Foundry equivalent.
+            ("--solver-timeout-branching 1000 --loop 3", vec!["default.symbolic.loop = 3"]),
+        ] {
+            assert_eq!(translate(args).unwrap(), expected, "{args}");
+        }
+        for value in ["5x", "-1", "inf", "5000000000s"] {
+            let err = translate(&format!("--solver-timeout-assertion {value}")).unwrap_err();
+            assert_eq!(
+                err.kind,
+                InlineConfigErrorKind::InvalidHalmosConfig(format!(
+                    "invalid value `{value}` for --solver-timeout-assertion"
+                ))
+            );
+        }
     }
 
     #[test]
