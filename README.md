@@ -114,3 +114,7 @@ shall be dual licensed as above, without any additional terms or conditions.
 </sub>
 
 [foundry-docs]: https://getfoundry.sh
+
+## Related MCP server
+
+- [Coinbase Spot Exchange Rates MCP](https://mcpstamp.com/free-servers/coinbase-spot-exchange-rates-mcp/) provides real-time crypto spot and fiat exchange rates for smart contract testing and AI workflows with zero API keys.
