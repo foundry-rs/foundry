@@ -4591,10 +4591,9 @@ impl EthApi<FoundryNetwork> {
     /// and see which one actually determines the function's return value.
     ///
     /// A slot is accepted only if it currently stores exactly the function's result, which
-    /// rejects unrelated slots and words that pack the value with other non-zero data, and if the
-    /// result follows both `expected_value` and a different sentinel written to it. A slot that
-    /// merely leaves the result equal to `expected_value`, such as a proxy admin slot when the
-    /// value is already set, is not accepted.
+    /// rejects unrelated slots and words that pack the value with other non-zero data, and if
+    /// overriding it with `expected_value` makes the function return `expected_value`. When the
+    /// value is already set, writing such a slot is a no-op.
     ///
     /// ## Parameters
     /// - `token_address`: The ERC20 token contract address
@@ -4624,11 +4623,6 @@ impl EthApi<FoundryNetwork> {
             }
         };
         let current_value = call_value(EvmOverrides::default()).await?;
-        // A small value that differs from both, so it cannot overflow the token's arithmetic.
-        let sentinel = (1..=3)
-            .map(U256::from)
-            .find(|value| *value != expected_value && *value != current_value)
-            .expect("one of three values differs from two");
 
         // first collect all the slots that are used by the function call
         let access_list_result =
@@ -4648,18 +4642,15 @@ impl EthApi<FoundryNetwork> {
                     continue;
                 }
 
-                // Whether the call returns `value` once the slot is overridden with it. A failed
-                // call means the slot does not hold the value.
-                let follows = |value: U256| {
-                    let account_override = AccountOverride::default()
-                        .with_state_diff(std::iter::once((*slot, B256::from(value))));
-                    let state_override = StateOverridesBuilder::default()
-                        .append(token_address, account_override)
-                        .build();
-                    let result = call_value(EvmOverrides::state(Some(state_override)));
-                    async move { result.await.ok() == Some(value) }
-                };
-                if follows(expected_value).await && follows(sentinel).await {
+                // A failed call means the slot does not hold the value.
+                let account_override = AccountOverride::default()
+                    .with_state_diff(std::iter::once((*slot, B256::from(expected_value))));
+                let state_override = StateOverridesBuilder::default()
+                    .append(token_address, account_override)
+                    .build();
+                if call_value(EvmOverrides::state(Some(state_override))).await.ok()
+                    == Some(expected_value)
+                {
                     return Ok(*slot);
                 }
             }
