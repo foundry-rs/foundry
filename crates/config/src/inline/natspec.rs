@@ -10,7 +10,7 @@ use solar::{
     ast::{self, Span},
     interface::Session,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fmt, path::Path};
 
 const HALMOS_CONFIG_PREFIX: &str = "@custom:halmos";
 
@@ -239,31 +239,29 @@ fn emit_halmos_arg(values: &mut Vec<String>, arg: HalmosArg, value: &str) -> Res
             let value = value
                 .parse::<u32>()
                 .map_err(|_| format!("invalid value `{value}` for {}", arg.flag))?;
-            push_last_halmos_value(values, arg.foundry_field, Some(value));
+            push_last_halmos_value(values, arg.foundry_field, value);
             Ok(())
         }
         HalmosArgParser::String => {
-            values.push(format!("default.symbolic.{} = {}", arg.foundry_field, toml_string(value)));
+            push_last_halmos_value(values, arg.foundry_field, toml_string(value));
             Ok(())
         }
         HalmosArgParser::Timeout => {
             let seconds = parse_halmos_timeout(value)
                 .ok_or_else(|| format!("invalid value `{value}` for {}", arg.flag))?;
-            // `0` means no timeout in Halmos, which leaves the configured timeout in place.
-            push_last_halmos_value(values, arg.foundry_field, (seconds > 0).then_some(seconds));
+            // Like Halmos, `0` means no timeout.
+            push_last_halmos_value(values, arg.foundry_field, seconds);
             Ok(())
         }
     }
 }
 
-/// Sets a numeric symbolic field like Halmos, where the last of repeated flags wins, also across
-/// flags that map to the same field. `None` drops earlier values.
-fn push_last_halmos_value(values: &mut Vec<String>, field: &str, value: Option<u32>) {
+/// Sets a symbolic field like Halmos, where the last of repeated flags wins, also across flags
+/// that map to the same field.
+fn push_last_halmos_value(values: &mut Vec<String>, field: &str, value: impl fmt::Display) {
     let key = format!("default.symbolic.{field} =");
     values.retain(|entry| !entry.starts_with(&key));
-    if let Some(value) = value {
-        values.push(format!("{key} {value}"));
-    }
+    values.push(format!("{key} {value}"));
 }
 
 /// Parses a Halmos timeout, a duration in milliseconds unless it ends in `ms`, `s`, `m`, or `h`,
@@ -280,7 +278,13 @@ fn parse_halmos_timeout(value: &str) -> Option<u32> {
 }
 
 fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<(), String> {
-    match parse_halmos_array_lengths(value)? {
+    // Both forms set Halmos's single `--array-lengths` value, so the last one replaces either.
+    let lengths = parse_halmos_array_lengths(value)?;
+    values.retain(|entry| {
+        !entry.starts_with("default.symbolic.array_lengths =")
+            && !entry.starts_with("default.symbolic.dynamic_lengths =")
+    });
+    match lengths {
         HalmosArrayLengths::Positional(lengths) => {
             values.push(format!(
                 "default.symbolic.array_lengths = [{}]",
@@ -306,10 +310,8 @@ fn push_halmos_lengths(
     value: &str,
     flag: &str,
 ) -> Result<(), String> {
-    values.push(format!(
-        "default.symbolic.{field} = [{}]",
-        parse_halmos_lengths(value, flag)?.iter().format(", ")
-    ));
+    let lengths = parse_halmos_lengths(value, flag)?;
+    push_last_halmos_value(values, field, format_args!("[{}]", lengths.iter().format(", ")));
     Ok(())
 }
 
@@ -995,11 +997,14 @@ contract FuzzInlineConf is DSTest {
             ("--solver-timeout-assertion 1.5s", vec!["default.symbolic.timeout = 2"]),
             ("--solver-timeout-assertion 2m", vec!["default.symbolic.timeout = 120"]),
             ("--solver-timeout-assertion 1h", vec!["default.symbolic.timeout = 3600"]),
-            // `0` keeps the configured timeout, also after an earlier value.
-            ("--solver-timeout-assertion 0", vec![]),
-            ("--solver-timeout-assertion 0s", vec![]),
-            ("--solver-timeout-assertion 5000 --solver-timeout-assertion 0ms", vec![]),
-            // The last flag that sets the timeout wins.
+            // `0` means no timeout, also after an earlier value.
+            ("--solver-timeout-assertion 0", vec!["default.symbolic.timeout = 0"]),
+            ("--solver-timeout-assertion 0s", vec!["default.symbolic.timeout = 0"]),
+            (
+                "--solver-timeout-assertion 5000 --solver-timeout-assertion 0ms",
+                vec!["default.symbolic.timeout = 0"],
+            ),
+            // The last flag that sets a field wins.
             (
                 "--solver-timeout-assertion 5000 --solver-timeout 10",
                 vec!["default.symbolic.timeout = 10"],
@@ -1007,6 +1012,15 @@ contract FuzzInlineConf is DSTest {
             (
                 "--solver-timeout 10 --solver-timeout-assertion 3s",
                 vec!["default.symbolic.timeout = 3"],
+            ),
+            ("--solver z3 --solver cvc5", vec!["default.symbolic.solver = \"cvc5\""]),
+            (
+                "--default-bytes-lengths 1 --default-bytes-lengths 2,3",
+                vec!["default.symbolic.default_bytes_lengths = [2, 3]"],
+            ),
+            (
+                "--array-lengths x=1 --array-lengths 2,3",
+                vec!["default.symbolic.array_lengths = [2, 3]"],
             ),
             // The branching timeout has no Foundry equivalent.
             ("--solver-timeout-branching 1000 --loop 3", vec!["default.symbolic.loop = 3"]),

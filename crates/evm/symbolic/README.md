@@ -887,13 +887,14 @@ Supported compatibility flags are:
 - `--invariant-depth`
 - `--solver-timeout`, a Foundry alias for `timeout` in seconds
 - `--solver-timeout-assertion`, read as Halmos reads it: milliseconds unless it ends in `ms`,
-  `s`, `m`, or `h`, rounded up to whole seconds. `0` keeps the configured timeout, including one
-  set for the contract or profile.
+  `s`, `m`, or `h`, rounded up to whole seconds. Like Halmos, `0` means no timeout.
 - `--solver`
 - `--solver-command`
 
-Other flags, such as `--solver-timeout-branching`, are ignored. Native `forge-config:` values win
-when both native and compatibility annotations set the same symbolic option.
+Other flags, such as `--solver-timeout-branching`, are ignored. As in Halmos, the last of
+repeated compatibility flags wins, also across flags that set the same option. Native
+`forge-config:` values win when both native and compatibility annotations set the same symbolic
+option.
 
 ## SVM Compatibility Helpers
 
