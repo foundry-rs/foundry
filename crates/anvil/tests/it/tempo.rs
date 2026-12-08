@@ -80,7 +80,7 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU64,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderResponse};
 use tempo_contracts::{
@@ -6400,6 +6400,21 @@ async fn test_block_timestamps_are_monotonic() {
         "Block timestamps must be strictly increasing: {timestamp2} should be > {timestamp1}",
     );
     assert_eq!(timestamp2, future_timestamp, "Block timestamp should match the set value");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_block_burst_tracks_wall_clock() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+
+    for _ in 0..10 {
+        api.mine_one().await.unwrap();
+    }
+
+    // Blocks mined within the same second share its timestamp instead of each adding a second.
+    let latest = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!(latest.header.timestamp <= now + 1, "{} ran ahead of {now}", latest.header.timestamp);
 }
 
 // ============================================================================

@@ -1638,6 +1638,9 @@ impl NodeConfig {
 
         self.apply_tempo_fork_beneficiary_default(&mut evm_env);
 
+        // Tempo has sub-second blocks, so consecutive blocks may share a whole-second timestamp.
+        self.allow_equal_timestamps |= self.networks.is_tempo();
+
         let genesis = GenesisConfig {
             number: self.get_genesis_number(),
             timestamp: genesis_timestamp,
