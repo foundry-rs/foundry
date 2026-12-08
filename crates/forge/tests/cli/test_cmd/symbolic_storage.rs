@@ -4292,3 +4292,63 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 "#]]);
     }
 }
+
+// Without a fork, a slot the backend has not loaded holds zero, so a counterexample that reads one
+// at a symbolic key replays where the model keeps it zero. A property that only fails for a nonzero
+// value of such a slot still has no replayable counterexample.
+#[forgetest_init]
+fn symbolic_counterexample_prefers_zero_unloaded_storage(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_counterexample_prefers_zero_unloaded_storage");
+
+    prj.add_test(
+        "SymbolicUnloadedStorage.t.sol",
+        r#"
+contract SymbolicUnloadedStorage {
+    mapping(uint256 => uint256) values;
+    mapping(uint256 => uint256) empty;
+    uint256 total = 5;
+
+    function setUp() public {
+        values[1] = 11;
+    }
+
+    function checkEmptyPlusTotal(uint256 key, uint256 amount) public view {
+        uint256 sum;
+        unchecked {
+            sum = empty[key] + total + amount;
+        }
+        assert(sum != 21);
+    }
+
+    function checkValuesAtKey(uint256 key, uint256 amount) public view {
+        uint256 sum;
+        unchecked {
+            sum = values[key % 4] + total + amount;
+        }
+        assert(sum != 21);
+    }
+
+    function checkValueIsNotSeven(uint256 key) public view {
+        assert(values[key] != 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicUnloadedStorage",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

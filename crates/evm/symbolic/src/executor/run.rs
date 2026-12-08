@@ -682,9 +682,31 @@ impl SymbolicExecutor {
         state: &PathState,
     ) -> Result<SymbolicModel, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
-        if !state.witness_preferences.is_empty() {
+        // Replay cannot set slots the backend has not loaded, which hold zero without a fork, so
+        // prefer models where they do.
+        let mut vars = SymbolicVars::default();
+        if !self.cx.unloaded_storage_symbols().is_empty() {
+            state.constraints.iter().for_each(|constraint| constraint.collect_vars(&mut vars));
+        }
+        let zero = SymExpr::zero(&mut self.cx);
+        vars.retain(|symbol| {
+            self.cx.unloaded_storage_symbols().contains(symbol)
+                && !replayable_storage.contains(symbol)
+        });
+        let unloaded_zero = vars
+            .into_iter()
+            .map(|symbol| {
+                let value = SymExpr::get_var(&mut self.cx, symbol);
+                SymBoolExpr::eq(&mut self.cx, value, zero.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut attempts = vec![[state.witness_preferences.as_slice(), &unloaded_zero].concat()];
+        if !unloaded_zero.is_empty() {
+            attempts.push(state.witness_preferences.clone());
+        }
+        for preferences in attempts.into_iter().filter(|preferences| !preferences.is_empty()) {
             let mut constraints = state.constraints.clone();
-            constraints.extend(state.witness_preferences.iter().cloned());
+            constraints.extend(preferences);
             if let Ok(model) = self.solver.model_with_replayable_storage(
                 &mut self.cx,
                 &constraints,
