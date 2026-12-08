@@ -152,11 +152,6 @@ pub(crate) struct SmtLibSubprocessSolver {
     unknown_deadline: Option<Instant>,
     max_queries: usize,
     queries: usize,
-    /// Issued queries that do not count against `max_queries`, such as optional preference
-    /// attempts. `queries` still includes them, so reported stats cover every issued query.
-    budget_exempt_queries: usize,
-    /// Whether optional preference queries are exempt from `max_solver_queries` in this run.
-    preference_budget_exempt: bool,
     dump_smt: bool,
     portfolio_scheduler: PortfolioScheduler,
     heuristic_witnesses: usize,
@@ -199,8 +194,6 @@ impl SmtLibSubprocessSolver {
             unknown_deadline: None,
             max_queries: config.max_solver_queries as usize,
             queries: 0,
-            budget_exempt_queries: 0,
-            preference_budget_exempt: true,
             dump_smt: config.dump_smt,
             portfolio_scheduler: PortfolioScheduler::default(),
             heuristic_witnesses: 0,
@@ -262,11 +255,6 @@ impl SmtLibSubprocessSolver {
     /// Sets when the current run times out, or `None` for no wall-clock limit.
     pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
-    }
-
-    /// Sets whether optional preference queries are exempt from `max_solver_queries`.
-    pub(crate) const fn set_preference_budget_exempt(&mut self, exempt: bool) {
-        self.preference_budget_exempt = exempt;
     }
 
     /// Returns when the time that the last call left to queries after one the solver left
@@ -341,22 +329,6 @@ impl SmtLibSubprocessSolver {
         replayable_storage: &SymbolicVars,
     ) -> Result<SymbolicModel, SymbolicError> {
         self.with_replayable_storage(replayable_storage, |solver| solver.model(cx, constraints))
-    }
-
-    /// Returns a model like [`Self::model_with_replayable_storage`] for an optional preference,
-    /// whose queries do not count against the query budget unless the run charges them.
-    pub(crate) fn preferred_model_with_replayable_storage(
-        &mut self,
-        cx: &mut SymCx,
-        constraints: &[SymBoolExpr],
-        replayable_storage: &SymbolicVars,
-    ) -> Result<SymbolicModel, SymbolicError> {
-        let queries = self.queries;
-        let model = self.model_with_replayable_storage(cx, constraints, replayable_storage);
-        if self.preference_budget_exempt {
-            self.budget_exempt_queries += self.queries - queries;
-        }
-        model
     }
 
     fn with_replayable_storage<T>(
@@ -985,7 +957,7 @@ impl SmtLibSubprocessSolver {
     }
 
     pub(crate) const fn reserve_query(&self) -> Result<(), SymbolicError> {
-        if self.queries - self.budget_exempt_queries >= self.max_queries {
+        if self.queries >= self.max_queries {
             return Err(SymbolicError::SolverQueryLimit(self.max_queries));
         }
         Ok(())

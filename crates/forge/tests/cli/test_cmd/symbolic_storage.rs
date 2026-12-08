@@ -4353,8 +4353,8 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// The zero preference for unloaded storage is optional, so its model attempts, with or without a
-// model, do not spend the query budget that corpus seeding needs.
+// The zero preference for unloaded storage only applies to counterexamples, so it does not spend
+// the query budget that corpus seeding needs.
 #[forgetest_init]
 fn symbolic_zero_storage_preference_keeps_seed_budget(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_zero_storage_preference_keeps_seed_budget");
@@ -4413,7 +4413,8 @@ contract SymbolicSeedBudget {
         assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
     }
 
-    // Reported stats still count the preference's model query, after two satisfiability queries.
+    // The plain model already keeps the slot zero, so no preference query adds to the two
+    // satisfiability queries and the model query.
     let output = cmd
         .forge_fuse()
         .args(["test", "--symbolic", "--json", "--match-test", "checkZeroValue"])

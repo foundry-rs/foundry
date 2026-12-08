@@ -346,8 +346,8 @@ fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
     );
 }
 
-// The frontier's model reads an unloaded mapping slot, so the solver also tries the zero storage
-// preference, whose queries must count against the campaign-wide query cap.
+// The frontier's model reads an unloaded mapping slot, and the campaign-wide query cap must still
+// hold, as the zero storage preference only applies to counterexamples.
 #[forgetest_init]
 fn symbolic_live_query_cap_counts_storage_preference(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_live_query_cap_counts_storage_preference");
