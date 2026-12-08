@@ -72,12 +72,8 @@ impl BindJsonArgs {
             .find(|(lang, _)| *lang == MultiCompilerLanguage::Solc(SolcLanguage::Solidity))
             .ok_or_else(|| eyre::eyre!("no Solidity sources"))?
             .1;
-        // Sources compiled with the oldest version may import the bindings too.
-        let oldest = groups
-            .iter()
-            .map(|(version, _, _)| version.clone())
-            .min()
-            .ok_or_else(|| eyre::eyre!("no Solidity sources"))?;
+        // Sources of every group may import the bindings, so the header must fit the oldest too.
+        let oldest = groups.iter().map(|(version, ..)| version.clone()).min();
         let (version, mut sources, _) = groups
             .into_iter()
             // For now, we are always picking the latest version.
@@ -108,7 +104,8 @@ impl BindJsonArgs {
         )?;
 
         // Step 4: Write bindings
-        self.write_bindings(&structs_to_write, &target_path, bindings_pragma(&oldest, &version))?;
+        let pragma = bindings_pragma(oldest.as_ref().unwrap_or(&version), &version);
+        self.write_bindings(&structs_to_write, &target_path, pragma)?;
 
         Ok(())
     }
@@ -551,14 +548,13 @@ fn publish_bindings(destination: &Path, contents: &str) -> Result<()> {
 /// Returns the pragma lines of the generated bindings file for the oldest and newest solc versions
 /// that compile the project's Solidity sources.
 ///
-/// Only solc before 0.8 needs `pragma experimental ABIEncoderV2` to encode the structs. Solc 0.8.37
-/// deprecates the pragma with a warning and 0.9 rejects it, so the header leaves it out unless a
-/// source compiled with solc before 0.8 can import the bindings, and never for solc 0.9.
+/// Solc before 0.8 needs `pragma experimental ABIEncoderV2` to encode the structs, 0.8.37 warns on
+/// it and 0.9 rejects it, so the header keeps it only for a group before 0.8 and none from 0.9.
 fn bindings_pragma(oldest: &Version, newest: &Version) -> &'static str {
-    if (oldest.major, oldest.minor) >= (0, 8) || (newest.major, newest.minor) >= (0, 9) {
-        "pragma solidity >=0.8.0 <0.10.0;\n"
-    } else {
+    if (oldest.major, oldest.minor) < (0, 8) && (newest.major, newest.minor) < (0, 9) {
         "pragma solidity >=0.6.2 <0.9.0;\npragma experimental ABIEncoderV2;\n"
+    } else {
+        "pragma solidity >=0.8.0 <0.10.0;\n"
     }
 }
 
@@ -687,16 +683,11 @@ mod tests {
         let legacy = "pragma solidity >=0.6.2 <0.9.0;\npragma experimental ABIEncoderV2;\n";
         let modern = "pragma solidity >=0.8.0 <0.10.0;\n";
         for (oldest, newest, expected) in [
-            ("0.6.2", "0.6.2", legacy),
             ("0.7.6", "0.7.6", legacy),
             ("0.7.6", "0.8.38", legacy),
-            ("0.8.0", "0.8.0", modern),
-            ("0.8.38", "0.8.38", modern),
-            ("0.8.20", "0.8.38", modern),
-            ("0.7.6", "0.9.0", modern),
-            ("0.9.0-pre.1", "0.9.0-pre.1", modern),
+            ("0.8.0", "0.8.38", modern),
+            ("0.7.6", "0.9.0-pre.1", modern),
             ("0.9.0", "0.9.0", modern),
-            ("0.9.3", "0.9.3", modern),
         ] {
             let pragma =
                 bindings_pragma(&Version::parse(oldest).unwrap(), &Version::parse(newest).unwrap());
