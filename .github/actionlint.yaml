@@ -17,6 +17,9 @@ paths:
   .github/workflows/finalize-release.yml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/release-crates.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'
   .github/workflows/release.yml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section\.'

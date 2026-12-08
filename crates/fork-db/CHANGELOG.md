@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Bug Fixes
+
+- [fork-db] Simulate each call once per block ([foundry-core#347](https://github.com/foundry-rs/foundry-core/issues/347))
+- [fork-db] Evict keys in the handler ([foundry-core#332](https://github.com/foundry-rs/foundry-core/issues/332))
+- [fork-db] Encode hash-pinned state reads as objects ([foundry-core#208](https://github.com/foundry-rs/foundry-core/issues/208))
+- [fork-db] Support required account-info reads ([foundry-core#194](https://github.com/foundry-rs/foundry-core/issues/194))
+- [fork-db] Omit requireCanonical from anchored block id ([foundry-core#190](https://github.com/foundry-rs/foundry-core/issues/190))
+- [fork-db] Resolve Arbitrum block hashes in the EVM ([foundry-core#159](https://github.com/foundry-rs/foundry-core/issues/159))
+
+### Dependencies
+
+- [deps] Bump alloy to 2.7.0 ([foundry-core#370](https://github.com/foundry-rs/foundry-core/issues/370))
+- [deps] Bump the cargo-weekly group with 21 updates ([foundry-core#296](https://github.com/foundry-rs/foundry-core/issues/296))
+- [deps] Bump the cargo-weekly group with 8 updates ([foundry-core#197](https://github.com/foundry-rs/foundry-core/issues/197))
+- [deps] Bump revm to 43.0.0 ([foundry-core#170](https://github.com/foundry-rs/foundry-core/issues/170))
+- [deps] Bump the cargo-weekly group with 2 updates ([foundry-core#144](https://github.com/foundry-rs/foundry-core/issues/144))
+- Bump Alloy to 2.2.0 ([foundry-core#119](https://github.com/foundry-rs/foundry-core/issues/119))
+
+### Features
+
+- [fork-db] Export StateBlockId ([foundry-core#337](https://github.com/foundry-rs/foundry-core/issues/337))
+- [fork-db] Drop prefetched state on request ([foundry-core#330](https://github.com/foundry-rs/foundry-core/issues/330))
+- [fork-db] Cache account extensions ([foundry-core#329](https://github.com/foundry-rs/foundry-core/issues/329))
+- [fork-db] Prefetch the access list of a simulated call ([foundry-core#322](https://github.com/foundry-rs/foundry-core/issues/322))
+- [fork-db] Drop revm dependency ([foundry-core#286](https://github.com/foundry-rs/foundry-core/issues/286))
+- [fork-db] Keep unread prefetches out of the cache file ([foundry-core#268](https://github.com/foundry-rs/foundry-core/issues/268))
+- [fork-db] Add number-addressed anchored backend ([foundry-core#191](https://github.com/foundry-rs/foundry-core/issues/191))
+- [fork-db] Preserve exact fork ancestry ([foundry-core#157](https://github.com/foundry-rs/foundry-core/issues/157))
+- [fork-db] Expose cache hit/miss metrics ([foundry-core#97](https://github.com/foundry-rs/foundry-core/issues/97))
+
+### Performance
+
+- [fork-db] Serve cached reads without the handler ([foundry-core#364](https://github.com/foundry-rs/foundry-core/issues/364))
+- [fork-db] Avoid cloning cache maps ([foundry-core#237](https://github.com/foundry-rs/foundry-core/issues/237))
+
+### Refactor
+
+- Make implicit state machines explicit ([foundry-core#320](https://github.com/foundry-rs/foundry-core/issues/320))
+
+### Testing
+
+- [fork-db] Streamline tests with a mock RPC server ([foundry-core#345](https://github.com/foundry-rs/foundry-core/issues/345))
+
 ## [0.27.0](https://github.com/foundry-rs/foundry-core/releases/tag/fork-db-v0.27.0) - 2026-06-15
 
 ### Bug Fixes
