@@ -10863,8 +10863,8 @@ contract SvmSetUpRevert {
 "#,
     );
 
-    let svm_reason =
-        "svm.* symbolic helpers do not work in setUp, which runs concretely; use them in the test";
+    let svm_reason = "svm.* symbolic helpers do not work in setUp, which runs concretely; call them \
+                      in a check* or prove* test instead";
     // Solidity checks for code before calling a helper without a return value, so the call never
     // reaches the helper address.
     for (contract, reason) in [
