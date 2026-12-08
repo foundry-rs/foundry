@@ -132,7 +132,7 @@ library JsonBindings {
 #[forgetest]
 fn test_bind_json_solc_0_9(prj: _, cmd: _) {
     prj.update_config(|config| {
-        config.solc = Some(foundry_config::SolcReq::Version("0.9.0-pre.1".parse().unwrap()));
+        config.solc = Some(foundry_config::SolcReq::Version("0.9.0".parse().unwrap()));
     });
     prj.add_source(
         "Structs",
@@ -156,9 +156,7 @@ struct Point {
         "{bindings}"
     );
 
-    cmd.forge_fuse()
-        .args(["build", "utils/JsonBindings.sol", "--ignored-error-codes", "3805"])
-        .assert_success();
+    cmd.forge_fuse().args(["build", "utils/JsonBindings.sol"]).assert_success();
 }
 
 // Bindings generated for solc < 0.9 must not stop bind-json from regenerating them after the
@@ -166,7 +164,7 @@ struct Point {
 #[forgetest]
 fn test_bind_json_solc_0_9_replaces_stale_bindings(prj: _, cmd: _) {
     prj.update_config(|config| {
-        config.solc = Some(foundry_config::SolcReq::Version("0.9.0-pre.1".parse().unwrap()));
+        config.solc = Some(foundry_config::SolcReq::Version("0.9.0".parse().unwrap()));
     });
     std::fs::create_dir_all(prj.root().join("utils")).unwrap();
     std::fs::write(
@@ -202,7 +200,7 @@ contract UsesBindings {
     assert!(bindings.contains("pragma solidity >=0.8.0 <0.10.0;\n"), "{bindings}");
     assert!(!bindings.contains("ABIEncoderV2"), "{bindings}");
 
-    cmd.forge_fuse().args(["build", "--ignored-error-codes", "3805"]).assert_success();
+    cmd.forge_fuse().args(["build"]).assert_success();
 }
 
 // The bindings placeholder has no version pragma, so it must not get a compiler group of its own
