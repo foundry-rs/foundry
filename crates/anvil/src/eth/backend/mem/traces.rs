@@ -961,26 +961,9 @@ where
                 Some(GethDebugTracerType::BuiltInTracer(
                     GethDebugBuiltInTracerType::CallTracer,
                 )) => {
-                    call_config_from_tracer_config(opts.tracer_config.clone()).ok().map(|config| {
-                        self.replay_block_geth_traces(
-                            block,
-                            |inspector| {
-                                inspector.with_tracing_config(
-                                    TracingInspectorConfig::from_geth_call_config(&config),
-                                )
-                            },
-                            |inspector, _, gas_limit, mined| {
-                                let tracer = inspector.tracer.expect("the replay inspector traces");
-                                DebugTrace::Geth(
-                                    tracer
-                                        .with_transaction_gas_limit(gas_limit)
-                                        .geth_builder()
-                                        .geth_call_traces(config, mined.gas_used)
-                                        .into(),
-                                )
-                            },
-                        )
-                    })
+                    call_config_from_tracer_config(opts.tracer_config.clone())
+                        .ok()
+                        .map(|config| self.replay_block_call_tracer_traces(block, config))
                 }
                 None => Some(self.replay_block_geth_traces(
                     block,
@@ -1018,6 +1001,29 @@ where
     fn is_local_genesis(&self, block: &Block) -> bool {
         !self.is_fork()
             && !self.blockchain.storage.read().blocks.contains_key(&block.header.parent_hash)
+    }
+
+    /// Replays a local block for callTracer, retaining Tempo handler logs on reverted roots.
+    fn replay_block_call_tracer_traces(
+        &self,
+        block: &Block,
+        call_config: CallConfig,
+    ) -> Result<Vec<TraceResult<DebugTrace, String>>, BlockchainError> {
+        self.replay_block_geth_traces(
+            block,
+            |inspector| {
+                inspector.with_tracing_config(TracingInspectorConfig::from_geth_call_config(
+                    &call_config,
+                ))
+            },
+            |inspector, _, gas_limit, mined| {
+                DebugTrace::Geth(
+                    inspector
+                        .into_geth_call_traces(call_config, gas_limit, mined.gas_used)
+                        .into(),
+                )
+            },
+        )
     }
 
     /// Replays a local block once, keeping each transaction's committed state for the next call.
@@ -1074,12 +1080,13 @@ where
                                 )
                             },
                             |_, _, inspector, prepared, _| {
-                                let tracer = inspector.tracer.expect("the replay inspector traces");
                                 DebugTrace::Geth(
-                                    tracer
-                                        .with_transaction_gas_limit(prepared.tx.gas_limit())
-                                        .geth_builder()
-                                        .geth_call_traces(call_config, tx.info.gas_used)
+                                    inspector
+                                        .into_geth_call_traces(
+                                            call_config,
+                                            prepared.tx.gas_limit(),
+                                            tx.info.gas_used,
+                                        )
                                         .into(),
                                 )
                             },
