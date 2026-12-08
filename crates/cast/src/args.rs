@@ -313,6 +313,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             if s.len() > 64 {
                 eyre::bail!("string >32 bytes");
             }
+            if s.len() % 2 != 0 {
+                eyre::bail!("odd number of digits");
+            }
 
             let padded = format!("{s:0<64}");
             print_scalar(padded.parse::<B256>()?.to_string())?;
