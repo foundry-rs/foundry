@@ -66,7 +66,7 @@ fn interface_accepts_abi_without_json_extension(prj: _, cmd: _) {
     cmd.args(["interface", "contract-abi", "--name", "Extensionless"]).assert_success().stdout_eq(
         str![[r#"
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface Extensionless {}
 
