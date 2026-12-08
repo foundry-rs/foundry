@@ -204,7 +204,7 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, calc_gas_balance_spending,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -11261,27 +11261,53 @@ where
                 // The pool queues transactions ahead of their nonce lane; evm2 has no
                 // validation-only entry point.
                 BlockchainError::InvalidTransaction(InvalidTransactionError::NonceTooHigh) => {
-                    // The nonce check runs before fees are collected, so check FeeAMM liquidity
-                    // again past it. Other failures may depend on the transactions filling the
-                    // gap, such as a key they authorize or fees they fund.
-                    let mut evm_env = evm_env.clone();
-                    evm_env.cfg_env.disable_nonce_check = true;
-                    let mut evm = build_evm::<TempoEvmNetwork>(&*state, &evm_env, &opts)?;
-                    evm.ext_mut().skip_valid_after_check = true;
-                    TempoEvmNetwork::set_tx_context(&mut evm, &evm_tx, &TxContext::default());
-                    match evm.transact(&evm_tx) {
-                        Err(HandlerError::External(err))
-                            if matches!(
-                                err.downcast_ref(),
-                                Some(TempoInvalidTransaction::CollectFeePreTx(
-                                    FeePaymentError::InsufficientAmmLiquidity { .. }
-                                ))
-                            ) =>
-                        {
-                            Err(HandlerError::External(err).into())
-                        }
-                        _ => Ok(()),
+                    // The nonce check runs before fees are collected, so check the FeeAMM route
+                    // directly, as the Tempo pool does at every nonce, without depending on an
+                    // access key or balance the transactions filling the gap may provide.
+                    let Ok(fee_payer) = evm_tx.fee_payer() else { return Ok(()) };
+                    let hardfork = opts.hardfork.into();
+                    let mut db = EvmDb::for_storage(&*state);
+                    let mut db: &mut dyn DynDatabase = &mut db;
+                    let actions = StorageActions::disabled();
+                    let Ok(fee_token) = TempoFeeManager::new().resolve_fee_token(
+                        &mut db,
+                        &evm_tx,
+                        fee_payer,
+                        hardfork,
+                        actions.clone(),
+                    ) else {
+                        return Ok(());
+                    };
+                    let base_fee = evm_env.block_env.basefee;
+                    let fee = calc_gas_balance_spending(
+                        evm_tx.evm_tx().gas_limit(),
+                        evm_tx.evm_tx().effective_gas_price(Some(base_fee)),
+                    );
+                    // Execution collects no fee, and so needs no liquidity, when it is zero.
+                    if fee.is_zero() {
+                        return Ok(());
                     }
+                    let beneficiary = evm_env.block_env.beneficiary;
+                    let (validator_token, route) = db
+                        .with_read_only_storage_ctx(hardfork, actions, || {
+                            let fee_manager = TipFeeManager::new();
+                            let validator_token = fee_manager.get_validator_token(beneficiary)?;
+                            let (route, ..) =
+                                fee_manager.plan_fee_route(fee_token, validator_token, fee)?;
+                            Ok::<_, TempoPrecompileError>((validator_token, route))
+                        })
+                        .map_err(|err| BlockchainError::Message(err.to_string()))?;
+                    if route.is_some() {
+                        return Ok(());
+                    }
+                    Err(HandlerError::external(TempoInvalidTransaction::CollectFeePreTx(
+                        FeePaymentError::InsufficientAmmLiquidity {
+                            user_token: Some(fee_token),
+                            validator_token: Some(validator_token),
+                            fee,
+                        },
+                    ))
+                    .into())
                 }
                 err => Err(err),
             }

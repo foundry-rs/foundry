@@ -5839,8 +5839,23 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
     });
     provider.raw_request::<_, Address>("anvil_tempoCreateToken".into(), (request,)).await.unwrap();
     // The current protocol nonce, a future protocol nonce, and a future nonce on a new lane.
-    for (nonce_key, nonce) in [(0, 0), (0, 1), (1, 1)] {
-        let raw = encode(transfer(fee_token, nonce_key, nonce, None), &dev_key(0)).await;
+    // The last case is signed by an access key nothing has authorized yet, which a transaction
+    // filling the gap could still authorize.
+    let access_key = PrivateKeySigner::random();
+    for (nonce_key, nonce, keychain) in [(0, 0, false), (0, 1, false), (1, 1, false), (0, 1, true)]
+    {
+        let tx = transfer(fee_token, nonce_key, nonce, None);
+        let raw = if keychain {
+            let hash = KeychainSignature::signing_hash(tx.signature_hash(), accounts[0]);
+            let signature = access_key.sign_hash(&hash).await.unwrap();
+            let signature = TempoSignature::Keychain(KeychainSignature::new(
+                accounts[0],
+                PrimitiveSignature::Secp256k1(signature),
+            ));
+            TempoTxEnvelope::AA(tx.into_signed(signature)).encoded_2718()
+        } else {
+            encode(tx, &dev_key(0)).await
+        };
         let err = provider.send_raw_transaction(&raw).await.unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -5849,7 +5864,7 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
                  insufficient liquidity in FeeAMM pool to swap fee tokens for pair {fee_token} -> \
                  {PATH_USD} (required: 13300)"
             ),
-            "nonce key {nonce_key}, nonce {nonce}"
+            "nonce key {nonce_key}, nonce {nonce}, keychain {keychain}"
         );
     }
 

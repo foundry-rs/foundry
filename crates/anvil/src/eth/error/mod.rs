@@ -233,13 +233,9 @@ impl From<HandlerError> for BlockchainError {
                         TempoInvalidTransaction::CollectFeePreTx(
                             FeePaymentError::InsufficientFeeTokenBalance { .. },
                         ) => Self::InvalidTransaction(InvalidTransactionError::InsufficientFunds),
-                        // A passed validBefore, an unauthorized, expired or revoked access key
-                        // and a key authorization the keychain rejects make the transaction
-                        // invalid, so the miner drops it from the pool instead of retrying it in
-                        // every block.
-                        TempoInvalidTransaction::ValidBefore { .. }
-                        | TempoInvalidTransaction::KeychainValidationFailed { .. }
-                        | TempoInvalidTransaction::KeychainPrecompileError { .. } => {
+                        // A passed validBefore makes the transaction invalid, so the miner drops
+                        // it from the pool instead of retrying it in every block.
+                        TempoInvalidTransaction::ValidBefore { .. } => {
                             Self::InvalidTransaction(InvalidTransactionError::Rejected(format!(
                                 "tempo transaction error: {err}"
                             )))
