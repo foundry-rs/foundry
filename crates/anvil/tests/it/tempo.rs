@@ -23,7 +23,7 @@ use alloy_provider::{
     PendingTransactionBuilder, Provider,
     ext::{DebugApi, TraceApi, TxPoolApi},
 };
-use alloy_rlp::Decodable;
+use alloy_rlp::{Decodable, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     Authorization, BlockId, BlockNumberOrTag, EIP1186AccountProofResponse, TransactionRequest,
     anvil::Forking,
@@ -3091,6 +3091,88 @@ fn fee_payer_service_encoded(tx: &AASigned) -> Bytes {
     let mut buf = Vec::new();
     tx.encode_for_fee_payer_service(&mut buf);
     buf.into()
+}
+
+/// Encodes a Tempo AA transaction in ox's fee payer format, as viem's relay transport submits
+/// sponsorship requests: the `0x78` type byte with the sender address in the fee payer signature
+/// field and the fee token omitted.
+fn fee_payer_format_encoded(tx: &AASigned, sender: Address) -> Bytes {
+    let service_encoded = fee_payer_service_encoded(tx);
+    let mut encoded_fields = &service_encoded[1..];
+    let PayloadView::List(fields) = Header::decode_raw(&mut encoded_fields).unwrap() else {
+        panic!("expected an RLP list");
+    };
+    let mut payload = Vec::new();
+    for (index, field) in fields.into_iter().enumerate() {
+        if index == 11 {
+            sender.encode(&mut payload);
+        } else {
+            payload.extend_from_slice(field);
+        }
+    }
+    let mut raw = vec![0x78];
+    Header { list: true, payload_length: payload.len() }.encode(&mut raw);
+    raw.extend_from_slice(&payload);
+    raw.into()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_sponsors_fee_payer_format_requests() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let sponsor = handle.dev_accounts().last().unwrap();
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+
+    // Sign-only relay mode: the node returns the sponsored transaction for the client to send.
+    let unsigned = sponsorship_requested_transfer(
+        chain_id,
+        gas_price,
+        0,
+        Address::random(),
+        U256::ONE,
+        None,
+        0,
+    )
+    .await;
+    let signed_raw = provider
+        .raw_request::<_, Bytes>(
+            "eth_signRawTransaction".into(),
+            (fee_payer_format_encoded(&unsigned, sender),),
+        )
+        .await
+        .unwrap();
+    let TempoTxEnvelope::AA(signed) =
+        TempoTxEnvelope::decode_2718(&mut signed_raw.as_ref()).unwrap()
+    else {
+        panic!("expected a Tempo AA transaction");
+    };
+    assert_eq!(signed.signature(), unsigned.signature(), "sender signature must be preserved");
+    assert_eq!(signed.tx().recover_fee_payer(sender).unwrap(), sponsor);
+    let receipt =
+        provider.send_raw_transaction(&signed_raw).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status(), "sponsored transaction should succeed");
+
+    // Sign-and-broadcast relay mode: the node sponsors the request on submission.
+    let unsigned = sponsorship_requested_transfer(
+        chain_id,
+        gas_price,
+        0,
+        Address::random(),
+        U256::ONE,
+        None,
+        1,
+    )
+    .await;
+    let receipt = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_sendRawTransactionSync".into(),
+            (fee_payer_format_encoded(&unsigned, sender),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {receipt}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
