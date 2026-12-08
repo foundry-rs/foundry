@@ -1001,7 +1001,10 @@ ANVIL_EPOCH_LENGTH_ARGS=()
 if [[ -n "${TEMPO_EPOCH_LENGTH:-}" ]]; then
   ANVIL_EPOCH_LENGTH_ARGS=(--tempo.epoch-length "$TEMPO_EPOCH_LENGTH")
 fi
-anvil --tempo "${ANVIL_HARDFORK_ARGS[@]}" "${ANVIL_EPOCH_LENGTH_ARGS[@]}" --fork-url "$ETH_RPC_URL" --port $ANVIL_PORT --retries 10 --timeout 60000 &
+# Forking Tempo fetches many accounts at once. Back off longer on rate limits (429)
+# so a burst does not exhaust the retries before genesis is built.
+anvil --tempo "${ANVIL_HARDFORK_ARGS[@]}" "${ANVIL_EPOCH_LENGTH_ARGS[@]}" --fork-url "$ETH_RPC_URL" --port $ANVIL_PORT \
+  --retries 20 --compute-units-per-second 100 --timeout 60000 &
 ANVIL_PID=$!
 
 # Ensure anvil is stopped on script exit
