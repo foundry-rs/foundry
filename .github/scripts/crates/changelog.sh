@@ -33,55 +33,68 @@ if [ ! -f "$group_root/cliff.toml" ]; then
     exit 1
 fi
 
-# Incremental mode: if the CHANGELOG already has at least one release section,
-# only prepend the new --unreleased section. This keeps historical sections
-# frozen so we never re-process pre-migration commits (which can reference PRs
-# in upstream repos like foundry-rs/foundry, foundry-rs/compilers, etc.).
+# Incremental mode: if the CHANGELOG already has at least one release section, only write the new
+# section. This keeps historical sections frozen so we never re-process pre-migration commits (which
+# can reference PRs in upstream repos like foundry-rs/foundry, foundry-rs/compilers, etc.).
 #
 # Full-regen mode: if no prior release exists in the file, generate the entire
 # CHANGELOG. Run manually to bootstrap or rebuild from scratch.
 if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANGELOG.md"; then
-    core_root=41b8ef9c84d2298a82134dad6b77f5efc4a9d697
+    # Releases made in foundry-core are not in this repository's history: the move back into
+    # foundry was squash-merged, and its changes since each group's last release were written into
+    # the `## [Unreleased]` sections. Generate entries since the group's last release tag in this
+    # history, or since the move for a group not released from here yet.
+    migration=781901af26a399510aa2dcfb361976ce3da4cc3f
     tag_pattern=$(sed -n 's/^tag_pattern = "\(.*\)"$/\1/p' "$group_root/cliff.toml")
-    prev_tag=$(git -C "$root" tag -l --sort=-v:refname | grep -E "^${tag_pattern}" | head -1 || true)
-    # Without the previous release's tag, git-cliff would list every commit since the crate was
-    # created as unreleased. The tags of releases made from foundry-core are pushed here after the
-    # migration; fail instead of writing a wrong section when one is missing.
-    if [ -z "$prev_tag" ]; then
-        echo "error: no tag matching '$tag_pattern' for the release in $group_root/CHANGELOG.md; fetch tags (git fetch --tags) or push the missing release tag" >&2
+    base=$(git -C "$root" tag -l --merged HEAD --sort=-v:refname | grep -E "^${tag_pattern}" | head -1 || true)
+    base=${base:-$migration}
+    if ! git -C "$root" cat-file -e "$base^{commit}" 2>/dev/null; then
+        echo "error: $base is not in this checkout; fetch the full history (git fetch --unshallow)" >&2
         exit 1
     fi
 
-    # Strip any stale `## [Unreleased]` section so it doesn't linger above the
-    # new release entry that --prepend is about to insert.
-    if grep -q '^## \[Unreleased\]' "$group_root/CHANGELOG.md"; then
-        run_unless_dry_run awk '
-            /^## \[Unreleased\]/ { skip = 1; next }
-            skip && /^## \[/ { skip = 0 }
-            !skip { print }
-        ' "$group_root/CHANGELOG.md" > "$group_root/CHANGELOG.md.tmp" \
-            && run_unless_dry_run mv "$group_root/CHANGELOG.md.tmp" "$group_root/CHANGELOG.md"
-    fi
-
-    # Foundry's history from before these crates moved to foundry-core and back also touches their
-    # paths, and is reachable from HEAD without being in any release. Skip exactly those commits:
-    # the ones that do not descend from foundry-core's root commit, "init workspace". Commits from
-    # branches that forked before the previous release and merged after it still descend from it.
-    skip=()
-    while read -r sha; do
-        skip+=(--skip-commit "$sha")
-    done < <(comm -23 \
-        <(git -C "$root" rev-list "$prev_tag..HEAD" -- "${crate#"$root/"}" | sort) \
-        <({ echo "$core_root"; git -C "$root" rev-list --ancestry-path "$core_root..HEAD"; } | sort))
-
-    run_unless_dry_run git cliff \
+    # git-cliff renders nothing without commits, so a placeholder commit, dropped below, keeps the
+    # section heading for a group that only has entries carried over in `## [Unreleased]`.
+    generated=$(git cliff \
         --repository "$root" \
         --config "$group_root/cliff.toml" \
         --include-path "$crate_glob" \
+        --exclude-path "${group_root#"$root/"}/CHANGELOG.md" \
+        --exclude-path "${group_root#"$root/"}/cliff.toml" \
         --unreleased \
-        "${skip[@]}" \
+        --strip all \
+        --with-commit "chore: __placeholder__" \
         "${@}" \
-        --prepend "$group_root/CHANGELOG.md"
+        "$base..HEAD")
+
+    # Merge the generated section into the `## [Unreleased]` one, so entries written by hand there
+    # are kept and a rerun adds nothing twice: generated entries come first within each group, and
+    # the generated heading wins when a version is given with --tag.
+    merged=$(awk -v generated="$generated" '
+        function add(line, src) {
+            if (line ~ /^### /) { group = line; if (!(group in seen)) { seen[group] = 1; order[++n] = group } }
+            else if (line ~ /^## /) { if (heading == "" || src == "g") heading = line }
+            else if (line == "" || line == "- __placeholder__" || (group, line) in have) return
+            else { have[group, line] = 1; if (group != "") items[group] = items[group] line "\n"; else notes = notes line "\n" }
+        }
+        BEGIN { k = split(generated, lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = "" }
+        /^## \[Unreleased\]/ { inside = 1; add($0, "f"); next }
+        inside && /^## \[/ { inside = 0 }
+        inside { add($0, "f"); next }
+        !done && /^## \[[0-9]/ {
+            if (heading != "") print heading "\n"
+            if (notes != "") print notes
+            for (i = 1; i <= n; i++) if (items[order[i]] != "") printf "%s\n\n%s\n", order[i], items[order[i]]
+            done = 1
+        }
+        { print }
+    ' "$group_root/CHANGELOG.md")
+
+    if [ "$DRY_RUN" = "true" ]; then
+        echo "$merged"
+    else
+        printf '%s\n' "$merged" > "$group_root/CHANGELOG.md"
+    fi
 else
     run_unless_dry_run git cliff \
         --repository "$root" \

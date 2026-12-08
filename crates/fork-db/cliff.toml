@@ -15,7 +15,7 @@ body = """
 {% if version %}\
     ## [{{ version | trim_start_matches(pat="fork-db-v") }}](https://github.com/foundry-rs/foundry/releases/tag/{{ version }}) - {{ timestamp | date(format="%Y-%m-%d") }}
 {% else %}\
-    ## [Unreleased](https://github.com/foundry-rs/foundry/compare/{{ previous.version }}...HEAD)
+    ## [Unreleased]{% if previous.version is defined %}(https://github.com/foundry-rs/foundry/compare/{{ previous.version }}...HEAD){% endif %}
 {% endif %}\
 {% for group, commits in commits | group_by(attribute="group") %}
     ### {{ group | title }}
