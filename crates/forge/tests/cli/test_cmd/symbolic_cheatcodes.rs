@@ -10749,6 +10749,11 @@ fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
         r#"
 interface SVM {
     function createUint256(string memory name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+}
+
+interface Vm {
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
 }
 
 contract SvmSetUpCreate {
@@ -10761,6 +10766,31 @@ contract SvmSetUpCreate {
 
     function checkSupply(uint256 x) public view {
         assert(supply + x >= x);
+    }
+}
+
+contract SvmSetUpStorage {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        svm.enableSymbolicStorage(address(this));
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpUserMock {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        vm.mockCall(address(svm), "", abi.encode(uint256(5)));
+    }
+
+    function testUserMockSurvivesSetUp() public {
+        require(svm.createUint256("x") == 5, "mock removed");
     }
 }
 
@@ -10781,9 +10811,13 @@ contract SvmSetUpRevert {
 
     let svm_reason =
         "svm.* symbolic helpers do not work in setUp, which runs concretely; use them in the test";
-    for (contract, reason) in
-        [("SvmSetUpCreate", svm_reason), ("SvmSetUpRevert", "EvmError: Revert")]
-    {
+    // Solidity checks for code before calling a helper without a return value, so the call never
+    // reaches the helper address.
+    for (contract, reason) in [
+        ("SvmSetUpCreate", svm_reason),
+        ("SvmSetUpStorage", "EvmError: Revert"),
+        ("SvmSetUpRevert", "EvmError: Revert"),
+    ] {
         cmd.forge_fuse()
             .args(["test", "--symbolic", "--match-contract", contract])
             .assert_failure()
@@ -10791,4 +10825,9 @@ contract SvmSetUpRevert {
                 "...\nRan 1 test for test/SvmSetUp.t.sol:{contract}\n[FAIL: {reason}] setUp() ([GAS])\n..."
             ));
     }
+
+    // A user's mock of every helper call made in `setUp` stays in place for the tests.
+    cmd.forge_fuse()
+        .args(["test", "--symbolic", "--match-contract", "SvmSetUpUserMock"])
+        .assert_success();
 }

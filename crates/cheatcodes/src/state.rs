@@ -179,10 +179,16 @@ impl CheatcodesCore {
         true
     }
 
-    /// Removes the mock of every call to `callee` that [`Self::mock_all_calls_revert`] added.
-    pub fn clear_mock_all_calls(&mut self, callee: Address) {
-        if let Some(mocks) = self.mocked_calls.get_mut(&callee) {
-            mocks.remove(&MockCallDataContext { calldata: Bytes::new(), value: None });
+    /// Removes the mock that [`Self::mock_all_calls_revert`] added for `callee` with `data`, unless
+    /// another mock of every call replaced it.
+    pub fn clear_mock_all_calls_revert(&mut self, callee: Address, data: &Bytes) {
+        let key = MockCallDataContext { calldata: Bytes::new(), value: None };
+        if let Some(mocks) = self.mocked_calls.get_mut(&callee)
+            && mocks
+                .get(&key)
+                .is_some_and(|queue| queue.len() == 1 && queue[0].reverts && queue[0].data == *data)
+        {
+            mocks.remove(&key);
             if mocks.is_empty() {
                 self.mocked_calls.remove(&callee);
             }
