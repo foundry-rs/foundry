@@ -471,9 +471,14 @@ impl Settings {
         if *version >= Version::new(0, 8, 27)
             && let Some(model_checker) = &mut self.model_checker
             && let Some(solvers) = &mut model_checker.solvers
+            && solvers.contains(&ModelCheckerSolver::Cvc4)
         {
             // renamed to `cvc5` in 0.8.27 <https://github.com/ethereum/solidity/releases/tag/v0.8.27>
             solvers.retain(|solver| *solver != ModelCheckerSolver::Cvc4);
+            // An empty list disables the analysis, so let solc pick its default solvers instead.
+            if solvers.is_empty() {
+                model_checker.solvers = None;
+            }
         }
 
         // Compare the minor version so that 0.9 pre-releases are included.
@@ -2406,6 +2411,17 @@ mod tests {
         ] {
             assert_eq!(sanitize(targets, version), expected, "{version}");
         }
+
+        // Dropping the only solver must not leave an empty list, which disables the analysis.
+        let settings = Settings {
+            model_checker: Some(ModelCheckerSettings {
+                solvers: Some(vec![ModelCheckerSolver::Cvc4]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let i = settings.sanitized(&Version::new(0, 9, 0), SolcLanguage::Solidity);
+        assert_eq!(i.model_checker.unwrap().solvers, None);
     }
 
     #[test]

@@ -11,7 +11,6 @@ use foundry_compilers::{
     project::ProjectCompiler,
     resolver::parse::SolData,
     solc::Solc,
-    utils::find_version_pragma,
 };
 use foundry_config::{
     Config, EtherscanConfigs, FoundryHardfork, RpcEndpoints, SolcReq, cache::CachedEndpoints,
@@ -589,8 +588,10 @@ fn vm_source() -> Source {
 }
 
 /// Returns the compiler versions a `Vm` interface source supports, from its version pragma.
+///
+/// Parses the source so that pragmas inside comments are ignored.
 fn vm_version_req(source: &str) -> Option<VersionReq> {
-    SolData::parse_version_req(find_version_pragma(source)?.as_str()).ok()
+    SolData::parse(source, Path::new("Vm.sol")).version_req
 }
 
 impl<FEN: FoundryEvmNetwork> Clone for SessionSource<FEN> {
@@ -975,6 +976,12 @@ mod tests {
             config.detect_solc().unwrap();
             assert_eq!(config.no_vm, no_vm, "{version}");
         }
+    }
+
+    #[test]
+    fn vm_version_req_ignores_commented_pragmas() {
+        let source = "// pragma solidity 0.8.38;\npragma solidity 0.8.39;\ninterface Vm {}";
+        assert_eq!(vm_version_req(source), Some("=0.8.39".parse().unwrap()));
     }
 
     #[test]
