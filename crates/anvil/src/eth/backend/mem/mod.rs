@@ -11261,7 +11261,27 @@ where
                 // The pool queues transactions ahead of their nonce lane; evm2 has no
                 // validation-only entry point.
                 BlockchainError::InvalidTransaction(InvalidTransactionError::NonceTooHigh) => {
-                    Ok(())
+                    // The nonce check runs before fees are collected, so check FeeAMM liquidity
+                    // again past it. Other failures may depend on the transactions filling the
+                    // gap, such as a key they authorize or fees they fund.
+                    let mut evm_env = evm_env.clone();
+                    evm_env.cfg_env.disable_nonce_check = true;
+                    let mut evm = build_evm::<TempoEvmNetwork>(&*state, &evm_env, &opts)?;
+                    evm.ext_mut().skip_valid_after_check = true;
+                    TempoEvmNetwork::set_tx_context(&mut evm, &evm_tx, &TxContext::default());
+                    match evm.transact(&evm_tx) {
+                        Err(HandlerError::External(err))
+                            if matches!(
+                                err.downcast_ref(),
+                                Some(TempoInvalidTransaction::CollectFeePreTx(
+                                    FeePaymentError::InsufficientAmmLiquidity { .. }
+                                ))
+                            ) =>
+                        {
+                            Err(HandlerError::External(err).into())
+                        }
+                        _ => Ok(()),
+                    }
                 }
                 err => Err(err),
             }

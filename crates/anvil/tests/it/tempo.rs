@@ -5786,8 +5786,9 @@ async fn test_tempo_aa_valid_after_pool_limit() {
 }
 
 /// Transactions that can never be included leave the pool instead of blocking the sender's nonce:
-/// a fee token without FeeAMM liquidity is rejected on submission, and a transaction whose
-/// `validBefore` passes while it waits is dropped when a block is mined.
+/// a fee token without FeeAMM liquidity is rejected on submission, at the current nonce or ahead of
+/// it, and a transaction whose `validBefore` passes while it waits is dropped when a block is
+/// mined while its successor waits for a replacement.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_drops_transactions_that_cannot_be_included() {
     let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
@@ -5800,7 +5801,7 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
     let pool_time = block.header.timestamp + 1;
     api.evm_set_next_block_timestamp(pool_time).unwrap();
     let calldata: Bytes = token.transfer(accounts[1], U256::ONE).calldata().clone();
-    let transfer = |fee_token, valid_before| TempoTransaction {
+    let transfer = |fee_token, nonce_key, nonce, valid_before| TempoTransaction {
         chain_id,
         fee_token: Some(fee_token),
         max_priority_fee_per_gas: base_fee / 10,
@@ -5812,8 +5813,8 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
             input: calldata.clone(),
         }],
         access_list: Default::default(),
-        nonce_key: U256::ZERO,
-        nonce: 0,
+        nonce_key: U256::from(nonce_key),
+        nonce,
         fee_payer_signature: None,
         valid_before,
         valid_after: None,
@@ -5837,30 +5838,42 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
         "mint": [{ "to": accounts[0], "amount": U256::from(u64::MAX) }],
     });
     provider.raw_request::<_, Address>("anvil_tempoCreateToken".into(), (request,)).await.unwrap();
-    let raw = encode(transfer(fee_token, None), &dev_key(0)).await;
-    let err = provider.send_raw_transaction(&raw).await.unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "server returned an error response: error code -32603: tempo transaction error: \
-             insufficient liquidity in FeeAMM pool to swap fee tokens for pair {fee_token} -> \
-             {PATH_USD} (required: 13300)"
-        )
-    );
+    // The current protocol nonce, a future protocol nonce, and a future nonce on a new lane.
+    for (nonce_key, nonce) in [(0, 0), (0, 1), (1, 1)] {
+        let raw = encode(transfer(fee_token, nonce_key, nonce, None), &dev_key(0)).await;
+        let err = provider.send_raw_transaction(&raw).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "server returned an error response: error code -32603: tempo transaction error: \
+                 insufficient liquidity in FeeAMM pool to swap fee tokens for pair {fee_token} -> \
+                 {PATH_USD} (required: 13300)"
+            ),
+            "nonce key {nonce_key}, nonce {nonce}"
+        );
+    }
 
+    // Nonce 0 on lane 1 expires; nonce 1 waits for a replacement instead of being dropped.
     let valid_before = pool_time + 10;
-    let raw = encode(transfer(ALPHA_USD, NonZeroU64::new(valid_before)), &dev_key(0)).await;
+    let raw = encode(transfer(ALPHA_USD, 1, 0, NonZeroU64::new(valid_before)), &dev_key(0)).await;
     let expired = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
+    let raw = encode(transfer(ALPHA_USD, 1, 1, None), &dev_key(0)).await;
+    let successor = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
     api.evm_set_next_block_timestamp(valid_before).unwrap();
     api.mine_one().await.unwrap();
-    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 1));
     assert!(provider.get_transaction_by_hash(expired).await.unwrap().is_none());
+    assert!(provider.get_transaction_receipt(successor).await.unwrap().is_none());
 
-    // The nonce is free again.
-    let raw = encode(transfer(ALPHA_USD, None), &dev_key(0)).await;
-    let tx = provider.send_raw_transaction(&raw).await.unwrap();
+    // The nonce is free again, and filling it releases the successor.
+    let raw = encode(transfer(ALPHA_USD, 1, 0, None), &dev_key(0)).await;
+    let replacement = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
     api.mine_one().await.unwrap();
-    assert!(tx.get_receipt().await.unwrap().status());
+    let replacement = provider.get_transaction_receipt(replacement).await.unwrap().unwrap();
+    let successor = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
+    assert!(replacement.status() && successor.status());
+    assert_eq!(replacement.block_number, successor.block_number);
 }
 
 #[tokio::test(flavor = "multi_thread")]
