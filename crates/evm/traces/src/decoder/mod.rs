@@ -905,6 +905,17 @@ impl CallTraceDecoder {
         functions: &'a [Function],
         trace: &CallTrace,
     ) -> &'a [Function] {
+        // Without the immutable args of a clone proxy, the calldata must be exactly the ABI
+        // encoding of the function inputs.
+        if let Some(args) = immutable_args_call_args(trace) {
+            if let Some(func) = functions.iter().find(|func| is_abi_encoded_input(func, args)) {
+                return std::slice::from_ref(func);
+            }
+            if !is_abi_call_data(&trace.data) {
+                return &[];
+            }
+        }
+
         // Suffixed calldata must start with the exact ABI encoding of the function inputs, so
         // packed calldata isn't decoded as a function with fewer inputs. Cheatcode calls are
         // always decoded to redact sensitive inputs.
@@ -1142,7 +1153,7 @@ impl CallTraceDecoder {
             };
         }
 
-        if is_abi_call_data(cdata) {
+        if is_abi_call_data(cdata) || immutable_args_call_args(trace).is_some() {
             let selector = Selector::from_slice(&cdata[..SELECTOR_LEN]);
             let mut identified_functions = Vec::new();
             let functions = match self.functions_for_selector(trace.address, &selector) {
@@ -1939,6 +1950,19 @@ fn suffixed_abi_args(data: &[u8]) -> Option<&[u8]> {
     let args = erc8021::strip_suffix(data).get(SELECTOR_LEN..)?;
     let (args, suffix) = args.split_at(args.len() - args.len() % 32);
     (args.starts_with(&[0; 12]) && suffix.iter().any(|byte| *byte != 0)).then_some(args)
+}
+
+/// Returns the ABI-shaped arguments of a delegate call without the immutable args that a
+/// `ClonesWithImmutableArgs` proxy appends to the calldata: the packed args, then their length in 2
+/// big-endian bytes.
+fn immutable_args_call_args(trace: &CallTrace) -> Option<&[u8]> {
+    if !trace.kind.is_delegate() {
+        return None;
+    }
+    let (data, len) = trace.data.split_last_chunk::<2>()?;
+    let args = data.get(SELECTOR_LEN..)?;
+    let args = &args[..args.len().checked_sub(usize::from(u16::from_be_bytes(*len)))?];
+    is_abi_data(args).then_some(args)
 }
 
 /// Returns `true` if `args` is exactly the ABI encoding of the function inputs.
