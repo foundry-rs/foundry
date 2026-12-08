@@ -206,6 +206,55 @@ contract UsesBindings {
     cmd.forge_fuse().args(["build", "--ignored-error-codes", "3805"]).assert_success();
 }
 
+// A source compiled with solc before 0.8 can import bindings generated for a newer group, so the
+// bindings keep the header that solc 0.7 accepts.
+#[forgetest]
+fn test_bind_json_imported_from_solc_0_7(prj: _, cmd: _) {
+    prj.add_source(
+        "Point",
+        r#"
+pragma solidity >=0.7.0;
+
+struct Point {
+    uint256 x;
+}
+"#,
+    );
+    prj.add_source(
+        "Old",
+        r#"
+pragma solidity ^0.7.6;
+pragma abicoder v2;
+
+import {JsonBindings} from "utils/JsonBindings.sol";
+import {Point} from "./Point.sol";
+
+contract Old {
+    function x(string memory json) public pure returns (uint256) {
+        return JsonBindings.deserializePoint(json).x;
+    }
+}
+"#,
+    );
+    prj.add_source(
+        "New",
+        r#"
+pragma solidity ^0.8.0;
+
+import {Point} from "./Point.sol";
+
+contract New {
+    function x(Point memory point) public pure returns (uint256) {
+        return point.x;
+    }
+}
+"#,
+    );
+
+    cmd.arg("bind-json").assert_success();
+    cmd.forge_fuse().arg("build").assert_success();
+}
+
 // The bindings placeholder has no version pragma, so it must not get a compiler group of its own
 // that wins over the project's pinned versions.
 #[forgetest]
