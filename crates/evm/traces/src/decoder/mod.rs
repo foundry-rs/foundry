@@ -905,9 +905,20 @@ impl CallTraceDecoder {
         functions: &'a [Function],
         trace: &CallTrace,
     ) -> &'a [Function] {
+        // Suffixed calldata must start with the exact ABI encoding of the function inputs, so
+        // packed calldata isn't decoded as a function with fewer inputs. Cheatcode calls are
+        // always decoded to redact sensitive inputs.
+        let suffixed_args =
+            if trace.address == CHEATCODE_ADDRESS { None } else { suffixed_abi_args(&trace.data) };
+        if let Some(args) = suffixed_args
+            && let Some(func) = functions.iter().find(|func| is_abi_encoded_input(func, args))
+        {
+            return std::slice::from_ref(func);
+        }
+
         // Without the immutable args of a clone proxy, the calldata must be exactly the ABI
-        // encoding of the function inputs. A function that matches the complete calldata comes
-        // first.
+        // encoding of the function inputs. This is tried only when the calldata itself matches
+        // no function.
         if let Some(args) = immutable_args_call_args(trace)
             && !functions.iter().any(|func| is_abi_encoded_input(func, &trace.data[SELECTOR_LEN..]))
         {
@@ -918,17 +929,8 @@ impl CallTraceDecoder {
                 return &[];
             }
         }
-
-        // Suffixed calldata must start with the exact ABI encoding of the function inputs, so
-        // packed calldata isn't decoded as a function with fewer inputs. Cheatcode calls are
-        // always decoded to redact sensitive inputs.
-        if trace.address != CHEATCODE_ADDRESS
-            && let Some(args) = suffixed_abi_args(&trace.data)
-        {
-            return functions
-                .iter()
-                .find(|func| is_abi_encoded_input(func, args))
-                .map_or(&[], std::slice::from_ref);
+        if suffixed_args.is_some() {
+            return &[];
         }
 
         // When there are selector collisions, try to decode the calldata with each function
@@ -2268,12 +2270,16 @@ mod tests {
         assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
 
         // A delegate call whose last bytes read as a clone args length keeps the function that
-        // matches the complete calldata.
+        // matches the complete calldata, also with a router tag.
         let mut data = trace.data.to_vec();
         *data.last_mut().unwrap() = 0x3e;
-        let trace = CallTrace { kind: CallKind::DelegateCall, data: data.into(), ..trace };
-        let result = decoder.select_contract_function(&functions, &trace);
-        assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+        let tagged = [&trace.data[..], &[0, 0, 0, 0x42]].concat();
+        for data in [data, tagged] {
+            let trace =
+                CallTrace { kind: CallKind::DelegateCall, data: data.into(), ..trace.clone() };
+            let result = decoder.select_contract_function(&functions, &trace);
+            assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+        }
     }
 
     #[test]
