@@ -697,33 +697,37 @@ impl SymbolicExecutor {
                 .model_with_replayable_storage(&mut self.cx, &constraints, &replayable_storage)
                 .ok()
         };
-        let model = match model {
-            Some(model) => model,
-            None => self.solver.model_with_replayable_storage(
-                &mut self.cx,
-                &state.constraints,
-                &replayable_storage,
-            )?,
+        let (model, preferences) = match model {
+            Some(model) => (model, state.witness_preferences.as_slice()),
+            None => (
+                self.solver.model_with_replayable_storage(
+                    &mut self.cx,
+                    &state.constraints,
+                    &replayable_storage,
+                )?,
+                [].as_slice(),
+            ),
         };
         if !counterexample || self.cx.unloaded_storage_symbols().is_empty() {
             return Ok(model);
         }
 
-        // Retry only when the model gives such a slot a nonzero value, so the common case keeps
-        // the cached model without another query.
+        // A retry must pin every unloaded slot in these constraints. Pinning only the nonzero
+        // ones lets the solver move a nonzero value to another unloaded slot.
         let mut vars = SymbolicVars::default();
-        state.constraints.iter().for_each(|constraint| constraint.collect_vars(&mut vars));
+        for constraint in state.constraints.iter().chain(preferences) {
+            constraint.collect_vars(&mut vars);
+        }
         vars.retain(|symbol| {
             self.cx.unloaded_storage_symbols().contains(symbol)
                 && !replayable_storage.contains(symbol)
-                && model.get(symbol).is_some_and(|value| !value.is_zero())
         });
-        if vars.is_empty() {
+        if !vars.iter().any(|symbol| model.get(symbol).is_some_and(|value| !value.is_zero())) {
             return Ok(model);
         }
         let zero = SymExpr::zero(&mut self.cx);
         let mut constraints = state.constraints.clone();
-        constraints.extend(state.witness_preferences.iter().cloned());
+        constraints.extend_from_slice(preferences);
         for symbol in vars {
             let value = SymExpr::get_var(&mut self.cx, symbol);
             constraints.push(SymBoolExpr::eq(&mut self.cx, value, zero.clone()));

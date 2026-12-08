@@ -4307,6 +4307,7 @@ contract SymbolicUnloadedStorage {
     mapping(uint256 => uint256) values;
     mapping(uint256 => uint256) empty;
     uint256 total = 5;
+    mapping(uint256 => uint256) otherEmpty;
 
     function setUp() public {
         values[1] = 11;
@@ -4318,6 +4319,12 @@ contract SymbolicUnloadedStorage {
             sum = empty[key] + total + amount;
         }
         assert(sum != 21);
+    }
+
+    function checkTwoUnloadedSlots(uint256 key, uint256 amount) public view {
+        unchecked {
+            assert(empty[key] + otherEmpty[key] + amount != 21);
+        }
     }
 
     function checkValuesAtKey(uint256 key, uint256 amount) public view {
@@ -4344,11 +4351,12 @@ contract SymbolicUnloadedStorage {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+Ran 4 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
