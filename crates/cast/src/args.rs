@@ -1193,8 +1193,8 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                     }
                 );
                 if lane {
-                    // A node that reports no Tempo hardfork, such as a non-Tempo one, gets the
-                    // rules of the latest hardfork active on Tempo mainnet.
+                    // Any error reading the node's Tempo hardfork, such as from a non-Tempo node,
+                    // falls back to the rules of the latest hardfork active on Tempo mainnet.
                     let hardfork = active_tempo_hardfork(&utils::get_provider(&config)?)
                         .await
                         .unwrap_or_else(|_| latest_active_tempo_hardfork());
@@ -2148,15 +2148,9 @@ mod tests {
         assert!(decode_raw_transaction::<TempoNetwork>(&tempo_trailing).is_err());
 
         let mut encoded = hex::decode(ethereum_tx).unwrap();
-        let classify = |encoded: &[u8]| {
-            format_lane_classification(
-                encoded,
-                TempoHardfork::T15,
-                "failed to decode raw transaction",
-            )
-        };
-        assert!(classify(&encoded).is_ok());
+        let context = "failed to decode raw transaction";
+        assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_ok());
         encoded.push(0xff);
-        assert!(classify(&encoded).is_err());
+        assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_err());
     }
 }

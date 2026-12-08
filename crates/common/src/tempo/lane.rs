@@ -44,7 +44,7 @@ pub enum PaymentLane {
 pub enum PaymentLaneReason {
     /// The active network is not Tempo.
     NotTempo,
-    /// Tempo is active but the payment lane is not: it starts at T5.
+    /// Tempo is active but the T5 payment-lane classifier is not.
     T5NotActive,
     /// The transaction type cannot be classified by Tempo's payment-lane classifier.
     UnsupportedTransactionType,
@@ -54,13 +54,16 @@ pub enum PaymentLaneReason {
 
 /// Classifies a raw EIP-2718 encoded transaction with Tempo's payment-lane rules at `hardfork`.
 ///
-/// Before T5 there is no payment lane, so every transaction classifies as
-/// [`PaymentLaneReason::T5NotActive`]. From T15 a static-only payment call may carry up to 32
-/// trailing bytes, and a channel voucher may carry a configurable account signature (TIP-1166).
+/// Before T5 Tempo uses legacy prefix-only rules that this function does not apply, so every
+/// transaction classifies as [`PaymentLaneReason::T5NotActive`]. From T15 a static-only payment
+/// call may carry up to [`MAX_PAYMENT_TRAILING_BYTES`] trailing bytes, and a channel voucher may
+/// carry a configurable account signature (TIP-1166).
 ///
 /// Bytes that do not decode as a Tempo envelope (e.g. EIP-4844 or Optimism deposit
 /// transactions) classify as [`PaymentLaneReason::UnsupportedTransactionType`]; callers that
 /// need to reject invalid transactions should validate the bytes beforehand.
+///
+/// [`MAX_PAYMENT_TRAILING_BYTES`]: tempo_alloy::contracts::precompiles::tip20::MAX_PAYMENT_TRAILING_BYTES
 pub fn classify_payment_lane(raw: &[u8], hardfork: TempoHardfork) -> PaymentLaneClassification {
     if !hardfork.is_t5() {
         return PaymentLaneClassification::general(PaymentLaneReason::T5NotActive);

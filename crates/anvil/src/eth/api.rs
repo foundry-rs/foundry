@@ -3505,7 +3505,7 @@ impl EthApi<FoundryNetwork> {
             transaction => transaction,
         };
 
-        if self.backend.is_tempo() && TempoHardfork::from(self.backend.hardfork()).is_t5() {
+        if self.backend.is_tempo() {
             let classification = classify_payment_lane(raw.as_ref(), self.backend.tempo_hardfork());
             trace!(target: "node", tx = ?transaction.hash(), ?classification, "classified transaction lane");
         }
