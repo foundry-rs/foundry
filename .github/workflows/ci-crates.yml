@@ -131,6 +131,10 @@ jobs:
     name: test ${{ matrix.rust }} ${{ matrix.flags }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    defaults:
+      run:
+        # Windows defaults to PowerShell, which does not expand $CRATES.
+        shell: bash
     permissions:
       contents: read
       id-token: write
