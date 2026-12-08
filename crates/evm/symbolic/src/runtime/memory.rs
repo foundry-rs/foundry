@@ -1002,6 +1002,11 @@ impl SymCode {
         self.bytes.is_empty()
     }
 
+    /// Returns the code bytes, which identify the code.
+    pub(crate) const fn bytes(&self) -> &SymBytes {
+        &self.bytes
+    }
+
     /// Returns whether `dest` is a valid jump destination.
     ///
     /// Fails when a symbolic code byte at or before `dest` can change the jump table.

@@ -12,7 +12,8 @@ tests, and prepared the concrete executor backend.
 
 ## Quick Start
 
-Symbolic tests are Solidity functions named `check*` or `prove*`.
+Symbolic tests are Solidity functions named `check*` or `prove*` in `.t.sol`
+files or under the configured test directory.
 
 ```solidity
 // SPDX-License-Identifier: UNLICENSED
@@ -46,7 +47,10 @@ Requirements:
   on macOS or `sudo apt-get install z3` on Ubuntu. Foundry avoids launching it
   when bounded local model search can validate a satisfiable path directly.
 - `check*` and `prove*` tests are only selected when `--symbolic` is enabled
-  and the contract is in a source path Forge compiles for the current project.
+  and the contract is in a `.t.sol` file or under the configured test
+  directory, so production contracts with functions such as `checkOwner` are
+  not run as tests. A contract-level `symbolic.enabled = true` inline config
+  selects them in any project source file.
 - A reported counterexample must replay concretely before Forge prints it as a
   failure.
 
@@ -394,6 +398,47 @@ remainder and a quotient that fits a word. A quotient whose path shows
 `high(a * b) == 0 && a * b < d`. Models are still validated against the
 original bytecode terms and counterexamples are still replayed. Other
 properties of these terms go to the solver and can time out.
+
+### Loop-exit merging
+
+A loop whose condition depends on a symbolic value forks once per feasible
+iteration count, and a few such loops in a row, such as the digit loops of a
+decimal conversion, can exceed `symbolic.max_paths`. When a stateless test
+exceeds the path limit after reaching a symbolic `JUMPI` that controls a pure
+loop, the test runs once more with the exits of such loops merged. A loop is
+pure when every instruction that can reach its `JUMPI` again only computes on
+the stack (arithmetic, comparisons, bitwise and shift operations, `DUP`,
+`SWAP`, `POP`, and constant environment reads) or jumps to a pushed
+destination.
+
+The second pass explores a pure loop as one region. It runs each branch under
+its condition, gives the paths that leave the loop elsewhere, such as a revert
+inside the body, back to the worklist as ordinary paths charged to the path
+budget, and joins the paths that reach the loop exit into one path. Each stack
+word of the joined path selects the word of each joined path by its branch
+conditions, and the path is constrained to the disjunction of those conditions,
+so every model of the joined path is a model of exactly one of the forked paths
+with the same stack. Within a region, a word that a step adds a constant to,
+subtracts a constant from, or divides by a constant is folded into the constant
+of its operand, `(a - c1) - c2` into `a - (c1 + c2)` and `(a / c1) / c2` into
+`a / (c1 * c2)`, or into zero when the product does not fit a word, so the words
+of a joined path do not nest once per iteration. A region gives up when a step
+would add a constraint, create a symbol, fork, or touch memory, storage, or
+another account, when it exceeds its step or path count or the total size of
+the paths its branch checks take, or when only the solver could decide one of
+its branches; that loop then forks as usual. The last bound keeps a region to
+seconds, since each check takes the whole path, which grows with every
+iteration.
+
+The second pass is skipped when `symbolic.loop` is set, during equivalence
+checks, and for invariant runs. Like the search that remains after the solver
+leaves a branch undecided, it is bounded by one more `symbolic.timeout`, or by
+what is left of that timeout when the first pass already started it. Its result
+replaces the first one only when it proves the test or finds a counterexample;
+otherwise, including when it times out, the path-limit result is reported. Both
+passes share `symbolic.max_solver_queries`, and the metrics count the paths and
+solver work of both. Counterexamples are replayed as usual. Properties over the
+merged values themselves can still be hard for the solver.
 
 ## Writing Symbolic Tests
 
@@ -879,18 +924,22 @@ function check_legacy(bytes memory a, bytes memory b) external {
 Supported compatibility flags are:
 
 - `--array-lengths`
+- `--default-array-lengths`
+- `--default-bytes-lengths`
 - `--loop`
 - `--width`
 - `--depth`
 - `--invariant-depth`
-- `--solver-timeout`
-- `--solver-timeout-branching`
-- `--solver-timeout-assertion`
+- `--solver-timeout`, a Foundry alias for `timeout` in seconds
+- `--solver-timeout-assertion`, read as Halmos reads it: milliseconds unless it ends in `ms`,
+  `s`, `m`, or `h`, rounded up to whole seconds. Like Halmos, `0` means no timeout.
 - `--solver`
 - `--solver-command`
 
-Native `forge-config:` values win when both native and compatibility annotations
-set the same symbolic option.
+Other flags, such as `--solver-timeout-branching`, are ignored. As in Halmos, the last of
+repeated compatibility flags wins, also across flags that set the same option. Native
+`forge-config:` values win when both native and compatibility annotations set the same symbolic
+option.
 
 ## SVM Compatibility Helpers
 
@@ -1140,10 +1189,10 @@ start with test`, check the following:
 1. The binary was built from a revision that includes native symbolic test
    discovery. `forge test --help` should list `--symbolic` options, and the
    source should include the `check*` / `prove*` symbolic entrypoint path.
-2. The file is under the current project's configured test or source paths and
-   is compiled by this `forge test` invocation. A file outside the project, or
-   outside the active profile's `src` / `test` paths, can compile in another
-   project but will not be discovered here.
+2. The contract is in a `.t.sol` file or under the active profile's `test`
+   path, and is compiled by this `forge test` invocation. Contracts elsewhere,
+   such as production code under `src`, are only discovered when they set
+   `symbolic.enabled = true` in contract-level inline config.
 3. `--match-test` filters function names/signatures. Use `--match-contract` for
    contract names:
 
@@ -1184,7 +1233,8 @@ At the crate boundary, symbolic execution returns:
 Incomplete runs carry a stop reason:
 
 - `Stuck`: unsupported symbolic construct or configured width/depth/query limit.
-- `RevertAll`: every explored path ended in an ordinary revert.
+- `RevertAll`: every explored path ended in an ordinary revert, and no path was left
+  undecided or unsupported.
 - `Timeout`: solver timeout or solver `unknown`.
 - `Error`: backend, ABI, bytecode, or solver process failure.
 

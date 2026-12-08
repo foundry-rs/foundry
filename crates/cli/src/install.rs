@@ -575,10 +575,7 @@ impl Installer<'_> {
     }
 
     fn remove_nested_git_dirs_inner(root: &Path, dir: &Path) -> Result<()> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => return Ok(()),
-        };
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
         for entry in entries {
             let entry = entry?;
             let ft = entry.file_type()?;
