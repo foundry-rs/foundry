@@ -1421,6 +1421,11 @@ mod tests {
             apply_gas_estimate_multiplier(15_000_000, Some(130), Some(1), None).unwrap(),
             1 << 24
         );
+        // Arbitrum keeps the whole margin, since its own cap does not count L1 data gas.
+        assert_eq!(
+            apply_gas_estimate_multiplier(15_000_000, Some(130), Some(42161), None).unwrap(),
+            19_500_000
+        );
         // Chains without a known cap keep the whole margin.
         assert_eq!(
             apply_gas_estimate_multiplier(25_000_000, Some(130), Some(31337), None).unwrap(),

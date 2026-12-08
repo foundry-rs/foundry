@@ -6,6 +6,8 @@ use alloy_primitives::{B256, BlockNumber, keccak256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
 use foundry_common::provider::BlockNotFound;
+use foundry_evm_hardforks::FoundryHardfork;
+use foundry_evm_networks::arbitrum;
 use foundry_fork_db::StateBlockId;
 use std::{
     fmt,
@@ -106,6 +108,19 @@ impl Fork {
     /// Returns the endpoint and execution context observed when the fork was prepared.
     pub const fn context(&self) -> ForkContext {
         self.context
+    }
+
+    /// Returns the exact hardfork of the fork block: the one the endpoint reports, or the one the
+    /// block's header pins when its timestamp alone is ambiguous.
+    pub fn exact_hardfork(&self) -> Option<FoundryHardfork> {
+        self.context.hardfork.or_else(|| {
+            let header = &self.block.header;
+            arbitrum::block_hardfork(
+                self.context.source_chain_id,
+                header.timestamp(),
+                header.mix_hash(),
+            )
+        })
     }
 
     /// Returns an exact state selector that remains valid for a retained noncanonical block.
@@ -237,8 +252,10 @@ fn encode_source_part(encoded: &mut Vec<u8>, part: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_chains::NamedChain;
     use alloy_network::{AnyHeader, AnyRpcHeader};
     use alloy_rpc_types::Block;
+    use foundry_evm_hardforks::EthereumHardfork;
     use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
     use serde_json::json;
     use std::collections::HashSet;
@@ -396,5 +413,42 @@ mod tests {
         assert_eq!(implicit.context(), explicit.context());
         assert_eq!(implicit.fingerprint(), explicit.fingerprint());
         assert_eq!(HashSet::from([implicit, explicit]).len(), 1);
+    }
+
+    #[test]
+    fn exact_hardfork_pins_arbitrum_blocks_before_dia() {
+        // Arbitrum Sepolia blocks 217208471 (ArbOS 40) and 217208472 (ArbOS 50 Dia) share a
+        // timestamp, and an endpoint-reported hardfork still wins over the header.
+        let fork = |number, arbos_version: u64, hardfork| {
+            let mut mix_hash = B256::ZERO;
+            mix_hash[16..24].copy_from_slice(&arbos_version.to_be_bytes());
+            let header = AnyHeader {
+                number,
+                timestamp: 1_763_658_890,
+                mix_hash: Some(mix_hash),
+                ..Default::default()
+            };
+            let block = AnyRpcBlock::new(
+                Block::new(AnyRpcHeader::from_sealed(header.seal(B256::ZERO)), Default::default())
+                    .into(),
+            );
+            let chain_id = NamedChain::ArbitrumSepolia as u64;
+            let context = ForkContext {
+                execution_chain_id: chain_id,
+                source_chain_id: chain_id,
+                hardfork,
+                ..context(number)
+            };
+            let opts = EvmOpts::default();
+            Fork::new(&opts, opts.fork_rpc_client("http://localhost:8545").unwrap(), block, context)
+        };
+        let osaka = Some(EthereumHardfork::Osaka.into());
+
+        assert_eq!(
+            fork(217_208_471, 40, None).exact_hardfork(),
+            Some(EthereumHardfork::Prague.into())
+        );
+        assert_eq!(fork(217_208_472, 50, None).exact_hardfork(), None);
+        assert_eq!(fork(217_208_471, 40, osaka).exact_hardfork(), osaka);
     }
 }
