@@ -723,7 +723,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
                     "svm.* symbolic helpers do not work in setUp, which runs concretely; \
                      use them in the test",
                 );
-                (SYMBOLIC_VM_COMPAT_ADDRESS, data)
+                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
             });
             if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
                 cheats.core.symbolic_helper_revert = svm_revert;

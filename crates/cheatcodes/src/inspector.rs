@@ -1607,14 +1607,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return Some(message_result(call, stop, return_data.data));
         }
 
-        if let Some((address, data)) = &self.core.symbolic_helper_revert
+        if let Some((address, selectors, data)) = &self.core.symbolic_helper_revert
+            && matches!(call.kind, MessageKind::Call | MessageKind::StaticCall)
             && call.call_target == *address
             && call
                 .input
                 .to_bytes(interp.memory())
                 .get(..4)
-                .and_then(|selector| selector.try_into().ok())
-                .is_some_and(spec::SymbolicVm::SymbolicVmCalls::valid_selector)
+                .is_some_and(|selector| selectors.iter().any(|helper| helper == selector))
             && interp
                 .host()
                 .state_mut()

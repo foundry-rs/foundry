@@ -10750,6 +10750,7 @@ fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
 interface SVM {
     function createUint256(string memory name) external returns (uint256);
     function enableSymbolicStorage(address target) external;
+    function snapshotState() external returns (uint256);
 }
 
 interface Vm {
@@ -10822,6 +10823,31 @@ contract SvmSetUpPlainCall {
     function testPlainCallInSetUp() public pure {}
 }
 
+contract SvmSetUpSnapshot {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 snapshot;
+
+    function setUp() public {
+        snapshot = svm.snapshotState();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpDelegateCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) =
+            address(svm).delegatecall(abi.encodeWithSelector(SVM.createUint256.selector, "x"));
+        require(ok, "delegatecall failed");
+    }
+
+    function testDelegateCallInSetUp() public pure {}
+}
+
 contract SvmSetUpRevert {
     SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
 
@@ -10843,6 +10869,7 @@ contract SvmSetUpRevert {
     // reaches the helper address.
     for (contract, reason) in [
         ("SvmSetUpCreate", svm_reason),
+        ("SvmSetUpSnapshot", svm_reason),
         ("SvmSetUpStorage", "EvmError: Revert"),
         ("SvmSetUpRevert", "EvmError: Revert"),
     ] {
@@ -10855,8 +10882,10 @@ contract SvmSetUpRevert {
     }
 
     // A user's mock of the helper, or code etched at it, answers the calls made in `setUp`, and
-    // calls without a helper selector behave as before.
-    for contract in ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall"] {
+    // calls that cannot reach a helper, without its selector or by delegatecall, behave as before.
+    for contract in
+        ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall", "SvmSetUpDelegateCall"]
+    {
         cmd.forge_fuse()
             .args(["test", "--symbolic", "--match-contract", contract])
             .assert_success();

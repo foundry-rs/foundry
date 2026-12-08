@@ -53,9 +53,10 @@ pub struct CheatcodesCore {
     pub mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
     /// Mocked functions. Maps target address to be mocked to pair of (calldata, mock address).
     pub mocked_functions: HashMap<Address, HashMap<Bytes, Address>>,
-    /// The address of the symbolic `svm.*` helpers and the data its calls revert with while it has
-    /// no code, unless a mock answers them. Only calls that carry a helper selector revert.
-    pub symbolic_helper_revert: Option<(Address, Bytes)>,
+    /// The address of the symbolic `svm.*` helpers, their selectors, and the data a `CALL` or
+    /// `STATICCALL` with one of these selectors reverts with while the address has no code,
+    /// unless a mock answers it.
+    pub symbolic_helper_revert: Option<(Address, Vec<[u8; 4]>, Bytes)>,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
