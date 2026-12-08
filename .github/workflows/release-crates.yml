@@ -75,14 +75,21 @@ jobs:
           unpublished=()
           for package in $PACKAGES; do
             version="$(jq -r --arg name "$package" '.packages[] | select(.name == $name) | .version' <<<"$metadata")"
-            status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            # The sparse index is static files, so it has no API rate limit. Every package name here
+            # is longer than three characters, which places it under <first two>/<next two>/<name>.
+            index="$(mktemp)"
+            status="$(curl -sS -o "$index" -w '%{http_code}' \
               -A "foundry-rs/foundry release-crates (https://github.com/foundry-rs/foundry)" \
-              "https://crates.io/api/v1/crates/$package/$version")"
+              "https://index.crates.io/${package:0:2}/${package:2:2}/$package")"
             case "$status" in
-              200) ;;
-              404) unpublished+=("$package") ; echo "- \`$package\` $version" >> "$GITHUB_STEP_SUMMARY" ;;
-              *) echo "::error::crates.io returned HTTP $status for $package $version."; exit 1 ;;
+              200) published="$(jq -r --arg v "$version" 'select(.vers == $v) | .vers' "$index")" ;;
+              404) published="" ;;
+              *) echo "::error::the crates.io index returned HTTP $status for $package."; exit 1 ;;
             esac
+            if [[ -z "$published" ]]; then
+              unpublished+=("$package")
+              echo "- \`$package\` $version" >> "$GITHUB_STEP_SUMMARY"
+            fi
           done
           if [[ ${#unpublished[@]} == 0 ]]; then
             echo "Every crate version is already on crates.io; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
