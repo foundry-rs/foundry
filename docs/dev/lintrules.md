@@ -9,22 +9,17 @@ The `forge-lint` system operates by analyzing Solidity source code through a dua
 
 1. **Parsing**: Solidity source files are parsed into an Abstract Syntax Tree (AST) using `solar`. This AST represents the syntactic structure of the code.
 2. **HIR Generation**: The AST is then lowered into a High-level Intermediate Representation (HIR) that includes type information and semantic analysis.
-3. **Early Lint Passes**: The `EarlyLintVisitor` traverses the AST, invoking registered "early lint passes" (`EarlyLintPass` implementations) for syntax-level checks.
-4. **Late Lint Passes**: The `LateLintVisitor` traverses the HIR, invoking registered "late lint passes" (`LateLintPass` implementations) for semantic analysis.
-5. **Emitting Diagnostics**: If a lint pass identifies a violation, it uses the `LintContext` to emit a diagnostic (either `warning` or `note`) that pinpoints the issue. Lints can also provide code fix suggestions through the `Suggestion` API, which integrates with solar's diagnostic system to support different applicability levels.
+3. **Lint Passes**: Solar's lint driver runs the registered early (AST), late (HIR) and project
+   passes, which emit diagnostics and optional code fix suggestions.
 
 ### Key Components
 
-- **`Linter` Trait**: Defines a generic interface for linters. `SolidityLinter` is the concrete implementation tailored for Solidity.
-- **`Lint` Trait & `SolLint` Struct**:
-  - `Lint`: A trait that defines the essential properties of a lint rule, such as its unique ID, severity, description, and an optional help message/URL.
-  - `SolLint`: A struct implementing the `Lint` trait, used to hold the metadata for each specific Solidity lint rule.
-- **`EarlyLintPass<'ast>` Trait**: Lints that operate directly on AST nodes implement this trait. It contains methods (like `check_expr`, `check_item_function`, etc.) called by the AST visitor.
-- **`LateLintPass<'hir>` Trait**: Lints that require type information and semantic analysis implement this trait. It contains methods (like `check_contract`, `check_function`, etc.) called by the HIR visitor.
-- **`LintContext<'s>`**: Provides contextual information to lint passes during execution, such as access to the session for emitting diagnostics and methods for emitting suggestions.
-- **`EarlyLintVisitor<'a, 's, 'ast>`**: The visitor that traverses the AST and dispatches checks to the registered `EarlyLintPass` instances.
-- **`LateLintVisitor<'a, 's, 'hir>`**: The visitor that traverses the HIR and dispatches checks to the registered `LateLintPass` instances.
-- **`Suggestion` Struct**: Represents code fix suggestions with different kinds (fix or example) and applicability levels, integrated with solar's diagnostic system.
+The pass traits, visitors, `LintContext`, `Lint` and `Suggestion` come from `solar_lint` and are
+re-exported by [`crates/lint/src/linter/mod.rs`](../../crates/lint/src/linter/mod.rs); late passes
+implement `LateLintPass<'gcx>` and project-wide passes implement `ProjectLintPass<'ast>`. Foundry
+defines the `Linter` trait, its Solidity implementation `SolidityLinter`, and the
+[`declare_forge_lint!` and `register_lints!`](../../crates/lint/src/sol/macros.rs) macros that
+declare `SolLint` metadata and register passes.
 
 ## Developing a new lint rule
 
@@ -165,12 +160,6 @@ cx.emit_with_suggestion(
     Suggestion::example("some example")
 );
 ```
-
-**Applicability Levels:**
-- `MachineApplicable`: The suggestion can be applied automatically with high confidence
-- `MaybeIncorrect`: The suggestion might not be correct in all cases and should be reviewed
-- `HasPlaceholders`: The suggestion contains placeholders that need to be filled in
-- `Unspecified`: No applicability specified
 
 3. Add comprehensive tests in `lint/testdata/`:
    - Create `MyNewLint.sol` with various examples (triggering and non-triggering cases, edge cases).

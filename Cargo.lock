@@ -855,6 +855,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloy-signer-azure"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fa0360f5eb615ed2a064cde5a116bccc4ac459db0f7e6db267387a8b942ef94"
+dependencies = [
+ "alloy-consensus",
+ "alloy-network",
+ "alloy-primitives",
+ "alloy-signer",
+ "async-trait",
+ "azure_core",
+ "azure_identity",
+ "azure_security_keyvault_keys",
+ "k256 0.13.4",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "alloy-signer-gcp"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -880,6 +899,7 @@ checksum = "331a3608a481f62a8e4e803c49fec70fbab25dd27226c13f17cb37f67d078787"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eip7702",
  "alloy-network",
  "alloy-primitives",
  "alloy-signer",
@@ -1872,6 +1892,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ascii"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1893,6 +1919,17 @@ dependencies = [
  "compression-core",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "async-lock"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
+dependencies = [
+ "event-listener 5.4.2",
+ "event-listener-strategy",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -2477,6 +2514,72 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "azure_core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e41cbd819986ba41904c207d8ffc4106f8f8352a548d773e9554906379bb2fb"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "azure_core_macros",
+ "bytes",
+ "futures",
+ "pin-project",
+ "rustc_version 0.4.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "typespec",
+ "typespec_client_core",
+]
+
+[[package]]
+name = "azure_core_macros"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9b52dba6a345f3ad2d42ff8d0d63df9d0994cfa29657bf18ffdbf149f78a4f5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "tracing",
+]
+
+[[package]]
+name = "azure_identity"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32edf96b356ca7c51d7590c4925cc36efc3947a5da4468e8e0b25c56ecbb3de5"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "azure_core",
+ "futures",
+ "pin-project",
+ "serde",
+ "serde_json",
+ "time",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "azure_security_keyvault_keys"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30f1956e1a87b5e2cfcc41febeed0a0131bfc40631ff54b4912f75b2ccbe1271"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "azure_core",
+ "futures",
+ "rustc_version 0.4.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3536,6 +3639,12 @@ dependencies = [
  "wasm-bindgen",
  "windows-link",
 ]
+
+[[package]]
+name = "chunked_transfer"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "ciborium"
@@ -5826,6 +5935,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "foreign-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+dependencies = [
+ "foreign-types-shared",
+]
+
+[[package]]
+name = "foreign-types-shared"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+
+[[package]]
 name = "forge"
 version = "1.10.2"
 dependencies = [
@@ -6120,7 +6244,6 @@ dependencies = [
 [[package]]
 name = "foundry-block-explorers"
 version = "0.26.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-chains",
  "alloy-json-abi",
@@ -6132,9 +6255,12 @@ dependencies = [
  "semver 1.0.28",
  "serde",
  "serde_json",
+ "serial_test",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6386,7 +6512,6 @@ dependencies = [
 [[package]]
 name = "foundry-compilers"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6394,10 +6519,13 @@ dependencies = [
  "derive_more",
  "dirs",
  "dyn-clone",
+ "fd-lock",
  "flate2",
  "foundry-compilers-artifacts",
  "foundry-compilers-core",
  "fs_extra",
+ "futures-timer",
+ "futures-util",
  "itertools 0.15.0",
  "path-slash",
  "rand 0.10.3",
@@ -6408,13 +6536,16 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "simdutf8",
+ "snapbox",
  "solar-compiler",
  "svm-rs",
  "svm-rs-builds",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "winnow",
  "yansi",
  "zip",
@@ -6423,7 +6554,6 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "foundry-compilers-artifacts-solc",
  "foundry-compilers-artifacts-vyper",
@@ -6432,11 +6562,11 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-solc"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
  "foundry-compilers-core",
+ "futures-util",
  "memchr",
  "path-slash",
  "rayon",
@@ -6444,7 +6574,9 @@ dependencies = [
  "semver 1.0.28",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "yansi",
 ]
@@ -6452,7 +6584,6 @@ dependencies = [
 [[package]]
 name = "foundry-compilers-artifacts-vyper"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -6460,12 +6591,12 @@ dependencies = [
  "foundry-compilers-core",
  "semver 1.0.28",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "foundry-compilers-core"
 version = "0.21.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-primitives",
  "dunce",
@@ -6825,20 +6956,22 @@ dependencies = [
 [[package]]
 name = "foundry-fork-db"
 version = "0.27.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
  "alloy-json-rpc",
  "alloy-primitives",
  "alloy-provider",
+ "alloy-rpc-client",
  "alloy-rpc-types",
  "eyre",
  "futures",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tiny_http",
  "tokio",
  "tower",
  "tracing",
@@ -6940,14 +7073,15 @@ dependencies = [
 [[package]]
 name = "foundry-wallets"
 version = "0.2.0"
-source = "git+https://github.com/foundry-rs/foundry-core?rev=fd27ba5ac3803547f1eb81d63353ccff1e722fe4#fd27ba5ac3803547f1eb81d63353ccff1e722fe4"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
+ "alloy-eips",
  "alloy-network",
  "alloy-primitives",
  "alloy-signer",
  "alloy-signer-aws",
+ "alloy-signer-azure",
  "alloy-signer-gcp",
  "alloy-signer-ledger",
  "alloy-signer-local",
@@ -6964,6 +7098,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "hidapi-rusb",
+ "reqwest 0.13.5",
  "rpassword",
  "rusb",
  "serde",
@@ -7674,6 +7809,22 @@ dependencies = [
  "hyper-util",
  "pin-project-lite",
  "tokio",
+ "tower-service",
+]
+
+[[package]]
+name = "hyper-tls"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "native-tls",
+ "tokio",
+ "tokio-native-tls",
  "tower-service",
 ]
 
@@ -8922,6 +9073,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "native-tls"
+version = "0.2.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465500e14ea162429d264d44189adc38b199b62b1c21eea9f69e4b73cb03bbf2"
+dependencies = [
+ "libc",
+ "log",
+ "openssl",
+ "openssl-probe",
+ "openssl-sys",
+ "schannel",
+ "security-framework",
+ "security-framework-sys",
+ "tempfile",
+]
+
+[[package]]
 name = "ndk-context"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9446,10 +9614,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "openssl"
+version = "0.10.82"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "foreign-types",
+ "libc",
+ "openssl-macros",
+ "openssl-sys",
+]
+
+[[package]]
+name = "openssl-macros"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.118"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "opentelemetry"
@@ -10908,11 +11113,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-rustls",
+ "hyper-tls",
  "hyper-util",
  "js-sys",
  "log",
  "mime",
  "mime_guess",
+ "native-tls",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -10924,6 +11131,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
+ "tokio-native-tls",
  "tokio-rustls",
  "tokio-util",
  "tower",
@@ -12479,9 +12687,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap 2.14.2",
@@ -12596,6 +12804,31 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
+]
+
+[[package]]
+name = "serial_test"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6df5ed973ad8d834e09f824f9e9f449af6b9a3745f78dec7cc752770bd3bf11"
+dependencies = [
+ "futures-executor",
+ "futures-util",
+ "log",
+ "once_cell",
+ "parking_lot 0.12.5",
+ "serial_test_derive",
+]
+
+[[package]]
+name = "serial_test_derive"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a22144e767da4ddd8416dbf383700542ffd8a5dc493dfecedfe1fe3ad03c98ae"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -13755,7 +13988,7 @@ dependencies = [
 [[package]]
 name = "tempo-alloy"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -13812,7 +14045,7 @@ dependencies = [
 [[package]]
 name = "tempo-chainspec"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -13849,7 +14082,7 @@ dependencies = [
 [[package]]
 name = "tempo-contracts"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -13866,7 +14099,7 @@ dependencies = [
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -13877,7 +14110,7 @@ dependencies = [
 [[package]]
 name = "tempo-evm"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -13926,7 +14159,7 @@ dependencies = [
 [[package]]
 name = "tempo-hardfork"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -13939,7 +14172,7 @@ dependencies = [
 [[package]]
 name = "tempo-nitro-attestation"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -13954,7 +14187,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -13979,7 +14212,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles-macros"
 version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14013,7 +14246,7 @@ dependencies = [
 [[package]]
 name = "tempo-primitives"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490#0aba3a8eeca6bae0880cedb2ce1e0bcaddec7490"
+source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14194,6 +14427,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiny_http"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
+dependencies = [
+ "ascii",
+ "chunked_transfer",
+ "httpdate",
+ "log",
+]
+
+[[package]]
 name = "tinystr"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14246,6 +14491,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "tokio-native-tls"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
+dependencies = [
+ "native-tls",
+ "tokio",
 ]
 
 [[package]]
@@ -14700,6 +14955,57 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "typespec"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "753a2fe021e407d4fc9ee6f4f0a33403cc306d5c54c4e4ebe1b8cbde0ca052b9"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "typespec_client_core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0373af0f9d4f580b3a1a9d9639cedaabe015ed262b35bfbe13941bfb14fe1ea6"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "dyn-clone",
+ "futures",
+ "pin-project",
+ "rand 0.10.3",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "typespec",
+ "typespec_macros",
+ "url",
+ "uuid 1.28.0",
+]
+
+[[package]]
+name = "typespec_macros"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c608f4427943f8adb211abc95c87672b1b98847152783507d54e3246e502f60"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustc_version 0.4.1",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "ucd-trie"

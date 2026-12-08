@@ -45,6 +45,14 @@ Rust formatting uses nightly.
 - `crates/script`: script execution support
 - `crates/verify`: contract verification support
 
+`crates/block-explorers`, `crates/compilers`, `crates/fork-db`, and
+`crates/wallets` are published to crates.io independently of Foundry, each with
+its own version, `CHANGELOG.md`, and release tag (`<group>-vX.Y.Z`). They declare
+their dependencies in their own manifests instead of inheriting Foundry's
+workspace dependencies, so their published requirements do not change with
+Foundry's; they must not depend on unpublished Foundry crates.
+Compiler fixtures live in `crates/compilers/test-data/`.
+
 Foundry's EVM execution tooling is built around `evm2`; see
 [`docs/dev/evm2.md`](docs/dev/evm2.md). Cheatcodes are calls to the fixed
 cheatcode address and are dispatched through the cheatcode inspector.
@@ -77,7 +85,6 @@ at the outermost boundary, and do not add family checks below that dispatch.
 - Add tests for code changes that fix behavior or add functionality.
 - Use focused unit tests for small pure logic.
 - Use integration tests for CLI behavior and larger workflows.
-- Tests that use forking must contain `fork` in their name.
 - Forge integration fixtures live under `testdata/`.
 - Lint rule tests live under `crates/lint/testdata/` with blessed `.stderr`
   output.
@@ -162,9 +169,6 @@ When adding a cheatcode:
 4. Run `cargo cheats` twice to update generated JSON assets.
 5. Add an integration test under `testdata/default/cheats/`.
 
-Cheatcode functions and structs must be documented and function parameters must
-be named.
-
 ## Commit and PR Style
 
 Default format is conventional commits:
@@ -241,8 +245,6 @@ performance claims.
 - Use `RUST_LOG=<filter>` for debugging CLI internals, for example
   `RUST_LOG=forge` or `RUST_LOG=cast`.
 - Do not send spelling-only or grammar-only documentation PRs.
-- Keep release feature lists aligned between the root `Makefile` and release
-  workflows when changing published CLI feature surfaces.
 
 ## Code Style
 
@@ -263,7 +265,6 @@ performance claims.
 - Put conditional imports after unconditional imports, separated by a blank line. Group imports with the same `#[cfg(...)]` condition together, with a blank line between different conditions. Apply this to every feature, platform, and test gate, including imports in nested modules. Within each group, merge imports from the same crate when their conditions and other attributes match. Keep the full condition on each `use`; do not introduce import-only modules or macros to avoid repeated attributes. Apply the same ordering within the separate `pub use` group, keeping local re-exports after their module declarations.
 - In test modules, always import the parent module with `use super::*`.
 - In `Cargo.toml`, generally group optional dependencies for a feature together. Put a comment immediately above the group containing only the feature name, for example `# jit`.
-- Prefer `let Some(x) = x else { return };` / `let Ok(x) = x else { return };` over `match x { Some(x) => x, _ => return }`.
 - Use `let ... else` only for a single early-exit guard. When multiple conditions or patterns gate the same block, prefer a combined `if let` / `let` chain instead of several sequential `let ... else` statements.
 - Use combined `if let` chains (`if let Some(x) = x && let Some(y) = y { ... }`) instead of nesting (`if let Some(x) = x { if let Some(y) = y { ... } }`).
 - In loops, prefer an `if let` chain around the loop body over multiple `let ... else { continue };` statements when the body only runs if all patterns match.

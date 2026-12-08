@@ -10,24 +10,6 @@ execution behavior. It defines the external semantics: symbolic tests are
 `Safe`, replay-confirmed `Counterexample`, or `Incomplete`; and `PASS` is only
 scoped to the modeled EVM surface and configured bounds.
 
-## Internal Structure
-
-- `src/lib.rs`: crate boundary and public symbolic run inputs/results.
-- `src/abi.rs`: ABI-to-symbolic calldata/value construction and replay value
-  extraction.
-- `src/executor/`: bytecode execution, calls/creates, cheatcodes, branch
-  constraints, and bounded invariant sequences.
-- `src/runtime/`: symbolic runtime data structures: path state, world overlay,
-  memory, bytes, calldata, expressions, solver integration, precompiles, and
-  EVM helpers.
-- `src/runtime/expr/`: symbolic word/bool expressions, hash-consing, symbol
-  interning, simplification, canonicalization, SMT emission, traversal, and
-  folding.
-- `src/runtime/solver/`: solver orchestration, query scheduling, caches, budgets,
-  and model validation. Its `normalize/`, `reasoning/`, `fallback/`, and `smt/`
-  folders own normalization, lightweight proof passes, bounded witness fallback,
-  and query-level SMT emission respectively.
-
 ## Expression Invariants
 
 - `SymCx` owns expression storage and symbol interning.

@@ -3,7 +3,7 @@
 //! Provides [`FoundryHardfork`], a unified enum over Ethereum, Optimism, Tempo, and Monad hardforks
 //! with `FromStr`/`Serialize`/`Deserialize` support for CLI and config usage.
 
-use alloy_chains::Chain;
+use alloy_chains::{Chain, NamedChain};
 use alloy_rpc_types::BlockNumberOrTag;
 use evm2::SpecId;
 use foundry_compilers::artifacts::EvmVersion;
@@ -13,8 +13,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(all(feature = "optimism", not(feature = "base")))]
-use alloy_chains::NamedChain;
 #[cfg(feature = "optimism")]
 use op_evm2::OpSpecId;
 
@@ -181,7 +179,7 @@ impl FoundryHardfork {
     /// Tries Ethereum, then Optimism, Tempo, and Monad. Returns `None` for unknown chains.
     pub fn from_chain_and_timestamp(chain_id: u64, timestamp: u64) -> Option<Self> {
         let chain = Chain::from_id(chain_id);
-        if let Some(fork) = EthereumHardfork::from_chain_and_timestamp(chain, timestamp) {
+        if let Some(fork) = ethereum_hardfork_at(chain, timestamp) {
             return Some(Self::Ethereum(fork));
         }
         #[cfg(feature = "base")]
@@ -755,6 +753,28 @@ pub fn ethereum_hardfork_from_block_tag(block: impl Into<BlockNumberOrTag>) -> E
     EthereumHardfork::from_mainnet_block_number(num)
 }
 
+/// Timestamp of Arbitrum One block 419260688, the first block of ArbOS 51 Dia, which brought the
+/// Osaka EVM changes.
+const ARBITRUM_ONE_OSAKA_TIMESTAMP: u64 = 1_767_891_600;
+
+/// Timestamp of Arbitrum Sepolia block 217208472, the first block of ArbOS 50 Dia, which brought
+/// the Osaka EVM changes. The block before it, still on ArbOS 40, has the same timestamp, so it
+/// resolves to Osaka too.
+const ARBITRUM_SEPOLIA_OSAKA_TIMESTAMP: u64 = 1_763_658_890;
+
+/// Returns the Ethereum hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
+///
+/// Extends the Arbitrum schedules of `alloy-hardforks`, which end at Prague, with Osaka.
+pub fn ethereum_hardfork_at(chain: Chain, timestamp: u64) -> Option<EthereumHardfork> {
+    let fork = EthereumHardfork::from_chain_and_timestamp(chain, timestamp)?;
+    let osaka_timestamp = match chain.named() {
+        Some(NamedChain::Arbitrum) => ARBITRUM_ONE_OSAKA_TIMESTAMP,
+        Some(NamedChain::ArbitrumSepolia) => ARBITRUM_SEPOLIA_OSAKA_TIMESTAMP,
+        _ => return Some(fork),
+    };
+    Some(if timestamp >= osaka_timestamp { fork.max(EthereumHardfork::Osaka) } else { fork })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,6 +1333,22 @@ mod tests {
                 FoundryHardfork::from_chain_and_timestamp(base_chain_id, u64::MAX),
                 Some(FoundryHardfork::Optimism(_))
             ));
+        }
+    }
+
+    #[test]
+    fn arbitrum_resolves_osaka_from_dia() {
+        for (chain_id, osaka) in
+            [(42161, ARBITRUM_ONE_OSAKA_TIMESTAMP), (421614, ARBITRUM_SEPOLIA_OSAKA_TIMESTAMP)]
+        {
+            assert_eq!(
+                FoundryHardfork::from_chain_and_timestamp(chain_id, osaka - 1),
+                Some(FoundryHardfork::Ethereum(EthereumHardfork::Prague))
+            );
+            assert_eq!(
+                FoundryHardfork::from_chain_and_timestamp(chain_id, osaka),
+                Some(FoundryHardfork::Ethereum(EthereumHardfork::Osaka))
+            );
         }
     }
 }

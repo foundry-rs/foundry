@@ -698,6 +698,14 @@ interface Vm {
     #[cheatcode(group = Evm, safety = Unsafe)]
     function txGasPrice(uint256 newGasPrice) external;
 
+    /// Sets `tx.gasprice` for the next call or create at this call depth only, restoring the previous
+    /// gas price once it returns, even if it reverts.
+    ///
+    /// Like a configured `gas_price`, it applies below `vm.txGasPrice`: an override set before or
+    /// during the call takes precedence and persists after it.
+    #[cheatcode(group = Evm, safety = Unsafe)]
+    function nextCallGasPrice(uint256 newGasPrice) external;
+
     /// Sets `block.timestamp`.
     #[cheatcode(group = Evm, safety = Unsafe)]
     function warp(uint256 newTimestamp) external;

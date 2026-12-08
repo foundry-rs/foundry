@@ -24,7 +24,7 @@ use foundry_evm::{
         },
     },
     fuzz::{
-        CallDetails, CounterExample, FuzzCase, FuzzFixtures, FuzzTestResult,
+        CallDetails, CounterExample, FuzzCase, FuzzFixtures, FuzzTestResult, GasStarvation,
         strategies::EvmFuzzState,
     },
     traces::{CallTraceArena, CallTraceDecoder, TraceKind, Traces},
@@ -1185,6 +1185,9 @@ pub struct SymbolicCounterexampleCall {
     /// `tx.gasprice` the call reads, when fuzzed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_price: Option<u64>,
+    /// Call to another contract that runs short of gas, when the call was starved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_starvation: Option<GasStarvation>,
     /// Human-readable contract identifier, when known.
     pub contract_name: Option<String>,
     /// ABI function name, when known.
@@ -1216,6 +1219,7 @@ impl SymbolicCounterexampleCall {
             calldata: counterexample.calldata.clone(),
             value: counterexample.value,
             gas_price: counterexample.gas_price,
+            gas_starvation: counterexample.gas_starvation,
             contract_name: counterexample.contract_name.clone(),
             function_name: counterexample.func_name.clone(),
             signature: counterexample.signature.clone(),
@@ -1235,6 +1239,7 @@ impl SymbolicCounterexampleCall {
             calldata: self.calldata.clone(),
             value: self.value,
             gas_price: self.gas_price,
+            gas_starvation: self.gas_starvation,
             contract_name: self.contract_name.clone(),
             func_name: self.function_name.clone(),
             signature: self.signature.clone(),
@@ -1258,6 +1263,7 @@ impl SymbolicCounterexampleCall {
                 calldata: self.calldata.clone(),
                 value: self.value,
                 gas_price: self.gas_price,
+                gas_starvation: self.gas_starvation,
             },
         }
     }

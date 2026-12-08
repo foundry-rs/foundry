@@ -2133,19 +2133,19 @@ impl EthApi<FoundryNetwork> {
             highest_gas_limit = highest_gas_limit.min(cap.into());
         }
 
-        // Tempo AA transactions pay fees in ERC-20 tokens, not ETH. Only treat requests as
-        // Tempo AA in Tempo mode, otherwise `feeToken` should not bypass ETH funds checks.
-        let is_tempo_aa_tx = self.backend.is_tempo() && request.is_tempo();
-        // Like a Tempo node, a Tempo AA estimate charges no fee: charging the sender warms and
+        // Every Tempo transaction, Tempo AA or not, pays fees in TIP-20 fee tokens, not ETH.
+        // Outside Tempo mode, `feeToken` does not bypass ETH funds checks.
+        let pays_fee_token = self.backend.is_tempo();
+        // Like a Tempo node, a Tempo estimate charges no fee: charging the sender warms and
         // dirties its fee token balance, which a sponsored transaction leaves cold. The fee
         // payer's fee token balance caps the gas instead, below.
-        let disable_fee_charge = is_tempo_aa_tx || inner.from.is_none();
+        let disable_fee_charge = pays_fee_token || inner.from.is_none();
 
         // Requests without a sender historically estimate value transfers without requiring the
         // default caller to hold ETH. Fund only the simulation overlay so the execution probe
         // preserves that behavior, including transfers that need new-account state gas.
         let mut funded_state;
-        let state = if !is_tempo_aa_tx
+        let state = if !pays_fee_token
             && inner.from.is_none()
             && let Some(value) = inner.value
             && !value.is_zero()
@@ -2164,7 +2164,7 @@ impl EthApi<FoundryNetwork> {
         // request has a non-zero gas price. Only enforce this for explicit senders: calls without
         // `from` historically estimate against the default caller and must not be capped by the
         // zero address balance.
-        if !is_tempo_aa_tx && let Some(from) = inner.from {
+        if !pays_fee_token && let Some(from) = inner.from {
             let mut available_funds = self.backend.get_balance_with_state(state, from)?;
             if let Some(value) = inner.value {
                 if value > available_funds {
@@ -2193,7 +2193,7 @@ impl EthApi<FoundryNetwork> {
                 highest_gas_limit = std::cmp::min(highest_gas_limit, allowance.saturating_to());
             }
         }
-        if is_tempo_aa_tx
+        if pays_fee_token
             && inner.from.is_some()
             && let Some(allowance) = self.backend.tempo_fee_payer_gas_allowance(
                 state,
@@ -3505,8 +3505,8 @@ impl EthApi<FoundryNetwork> {
             transaction => transaction,
         };
 
-        if self.backend.is_tempo() && TempoHardfork::from(self.backend.hardfork()).is_t5() {
-            let classification = classify_payment_lane(raw.as_ref());
+        if self.backend.is_tempo() {
+            let classification = classify_payment_lane(raw.as_ref(), self.backend.tempo_hardfork());
             trace!(target: "node", tx = ?transaction.hash(), ?classification, "classified transaction lane");
         }
 
@@ -3535,7 +3535,7 @@ impl EthApi<FoundryNetwork> {
         self.send_raw_transaction(tx).await
     }
 
-    /// Classifies a raw transaction with the active Anvil Tempo/T5 payment-lane classifier.
+    /// Classifies a raw transaction with the Tempo payment-lane rules of the active hardfork.
     pub fn anvil_classify_transaction(&self, tx: Bytes) -> Result<PaymentLaneClassification> {
         rpc_info!("anvil_classifyTransaction");
         if tx.is_empty() {
@@ -3553,11 +3553,7 @@ impl EthApi<FoundryNetwork> {
             return PaymentLaneClassification::general(PaymentLaneReason::NotTempo);
         }
 
-        if !TempoHardfork::from(self.backend.hardfork()).is_t5() {
-            return PaymentLaneClassification::general(PaymentLaneReason::T5NotActive);
-        }
-
-        classify_payment_lane(raw)
+        classify_payment_lane(raw, self.backend.tempo_hardfork())
     }
 
     /// Sends signed transaction, returning its receipt.
@@ -3711,11 +3707,16 @@ impl EthApi<FoundryNetwork> {
             request.max_fee_per_blob_gas,
         )?
         .or_zero_fees();
-        let CallOutcome { exit, output, gas_used, .. } =
-            self.backend.call_from_runtime(request, fees, Some(block_request), overrides).await?;
-        trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
+        // this can be blocking for a bit, especially in forking mode
+        // <https://github.com/foundry-rs/foundry/issues/6036>
+        self.on_blocking_task(|this| async move {
+            let CallOutcome { exit, output, gas_used, .. } =
+                this.backend.call(request, fees, Some(block_request), overrides).await?;
+            trace!(target : "node", "Call status {:?}, gas {}", exit, gas_used);
 
-        ensure_return_ok(exit, output)
+            ensure_return_ok(exit, output)
+        })
+        .await
     }
 
     pub async fn call_many(
@@ -4584,11 +4585,16 @@ impl EthApi<FoundryNetwork> {
     }
 
     /// Helper function to find the storage slot for an ERC20 function call by testing slots
-    /// from an access list until one produces the expected result.
+    /// from an access list until one holds the function's result.
     ///
     /// Rather than trying to reverse-engineer the storage layout, this function uses a
     /// "trial and error" approach: try overriding each slot that the function accesses,
-    /// and see which one actually affects the function's return value.
+    /// and see which one actually determines the function's return value.
+    ///
+    /// A slot is accepted only if it currently stores exactly the function's result, which
+    /// rejects unrelated slots and words that pack the value with other non-zero data, and if
+    /// overriding it with `expected_value` makes the function return `expected_value`. When the
+    /// value is already set, writing such a slot is a no-op.
     ///
     /// ## Parameters
     /// - `token_address`: The ERC20 token contract address
@@ -4607,40 +4613,45 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<B256> {
         let tx = TransactionRequest::default().with_to(token_address).with_input(calldata.clone());
 
+        // Returns the decoded result of the call with `overrides` applied.
+        let call_value = |overrides: EvmOverrides| {
+            let tx = WithOtherFields::new(tx.clone());
+            async move {
+                let result = self.call(tx, None, overrides).await?;
+                U256::abi_decode(&result).map_err(|_| {
+                    BlockchainError::Message("ERC20 call did not return a uint256".to_string())
+                })
+            }
+        };
+        let current_value = call_value(EvmOverrides::default()).await?;
+
         // first collect all the slots that are used by the function call
         let access_list_result =
             self.create_access_list(WithOtherFields::new(tx.clone()), None, None).await?;
         let access_list = access_list_result.access_list;
 
-        // iterate over all the accessed slots and try to find the one that contains the
-        // target value by overriding the slot and checking the function call result
+        // iterate over all the accessed slots and try to find the one that holds the result by
+        // overriding the slot and checking the function call result
         for item in access_list.0 {
             if item.address != token_address {
                 continue;
             };
             for slot in &item.storage_keys {
+                if self.storage_at(token_address, (*slot).into(), None).await?
+                    != B256::from(current_value)
+                {
+                    continue;
+                }
+
+                // A failed call means the slot does not hold the value.
                 let account_override = AccountOverride::default()
                     .with_state_diff(std::iter::once((*slot, B256::from(expected_value))));
-
                 let state_override = StateOverridesBuilder::default()
                     .append(token_address, account_override)
                     .build();
-
-                let evm_override = EvmOverrides::state(Some(state_override));
-
-                let Ok(result) =
-                    self.call(WithOtherFields::new(tx.clone()), None, evm_override).await
-                else {
-                    // overriding this slot failed
-                    continue;
-                };
-
-                let Ok(result_value) = U256::abi_decode(&result) else {
-                    // response returned something other than a U256
-                    continue;
-                };
-
-                if result_value == expected_value {
+                if call_value(EvmOverrides::state(Some(state_override))).await.ok()
+                    == Some(expected_value)
+                {
                     return Ok(*slot);
                 }
             }
@@ -6514,44 +6525,6 @@ mod tests {
             assert_eq!(result.is_ok(), to == succeeds);
             assert_eq!(std::fs::read_to_string(file.path()).unwrap(), expected);
         }
-    }
-
-    // A call that can block on more than its own EVM work keeps the blocking task. Trace printing
-    // uses `block_in_place`, which panics in a `LocalSet` even on a multi-thread runtime. Calls at
-    // a past block wait for each other on the `states` lock, and a pending call builds the pending
-    // block first. A fork that `anvil_reset` installs after the first check is seen under the
-    // database guard of the call.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn call_keeps_blocking_task_when_it_can_block_or_forks() {
-        let local = tokio::task::LocalSet::new();
-        let (api, handle) = spawn(NodeConfig::test().with_print_traces(true)).await;
-        let from = handle.dev_accounts().next().unwrap();
-        let request = WithOtherFields::new(
-            TransactionRequest::default().from(from).to(Address::repeat_byte(0x42)),
-        );
-        local.run_until(api.call(request.clone(), None, Default::default())).await.unwrap();
-
-        let (api, _handle) = spawn(NodeConfig::test()).await;
-        api.mine_one().await.unwrap();
-        assert!(api.backend.call_may_block(Some(&BlockRequest::Number(0))));
-        assert!(!api.backend.call_may_block(Some(&BlockRequest::Number(1))));
-        assert!(!api.backend.call_may_block(None));
-        assert!(api.backend.call_may_block(Some(&BlockRequest::Pending(Vec::new()))));
-
-        // Queue the reset on the database before the call, so the call passes the first check
-        // without a fork and reads the database after the reset installs one.
-        let (_source, source) = spawn(NodeConfig::test()).await;
-        let (api, _handle) = spawn(NodeConfig::test()).await;
-        let forking = Forking { json_rpc_url: Some(source.http_endpoint()), block_number: None };
-        let staged = api.backend.prepare_fork_reset(forking, api.instance_id()).await.unwrap();
-        let db = api.backend.get_db().write().await;
-        let mut commit = Box::pin(api.backend.commit_fork_reset(staged));
-        assert!(futures::poll!(commit.as_mut()).is_pending());
-        let mut call = Box::pin(api.call(request, None, Default::default()));
-        assert!(futures::poll!(call.as_mut()).is_pending());
-        drop(db);
-        commit.await.unwrap();
-        local.run_until(call).await.unwrap();
     }
 
     // The pending block executes the queued transactions again for every request that reads it.

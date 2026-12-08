@@ -59,7 +59,7 @@ use commonware_cryptography::bls12381::primitives::{
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::{RetryProvider, redact_url},
-    tempo::configurable_account::abi_owners,
+    tempo::{PaymentLaneClassification, configurable_account::abi_owners},
 };
 use foundry_evm_core::tempo::{
     ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, ITIP20ChannelReserve, PATH_USD_ADDRESS,
@@ -85,7 +85,10 @@ use std::{
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderResponse};
 use tempo_contracts::{
     CREATEX_ADDRESS,
-    precompiles::{IConfigurableAccount, configurable_account::IConfigurableAccountShim},
+    precompiles::{
+        IConfigurableAccount, configurable_account::IConfigurableAccountShim,
+        tip20::MAX_PAYMENT_TRAILING_BYTES,
+    },
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_hardfork::{
@@ -5971,6 +5974,48 @@ async fn test_gas_estimation_for_contract_call() {
     assert!(gas_estimate > 21000, "Contract call should use more than 21000 gas");
 }
 
+/// A plain priced request from an account that holds only fee tokens, like every real Tempo
+/// account, is estimated against its fee token balance, and mines with the estimate.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gas_estimation_plain_request_pays_fee_token() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+
+    let signer = PrivateKeySigner::random();
+    let sender = signer.address();
+    api.anvil_deal_tip20(sender, PATH_USD, U256::from(100_000_000)).await.unwrap();
+
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let max_fee_per_gas = provider.get_gas_price().await.unwrap() * 2;
+    let max_priority_fee_per_gas = max_fee_per_gas / 20;
+    let input: Bytes =
+        IERC20::transferCall { to: Address::random(), amount: U256::from(1_000_000) }
+            .abi_encode()
+            .into();
+    let request = TransactionRequest::default()
+        .with_from(sender)
+        .with_to(PATH_USD)
+        .with_input(input.clone())
+        .with_max_fee_per_gas(max_fee_per_gas)
+        .with_max_priority_fee_per_gas(max_priority_fee_per_gas);
+    let gas_limit = provider.estimate_gas(WithOtherFields::new(request)).await.unwrap();
+
+    let tx = TxEip1559 {
+        chain_id,
+        nonce: 0,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to: TxKind::Call(PATH_USD),
+        input,
+        ..Default::default()
+    };
+    let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
+    let raw = FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718();
+    let receipt = provider.send_raw_transaction(&raw).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_gas_estimation_with_value_fails() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -10209,4 +10254,19 @@ async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
     for hash in [high, low] {
         assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
     }
+}
+
+// `anvil_classifyTransaction` applies the T15 payment-lane rules on T15: a TIP-20 transfer may
+// carry up to 32 bytes after its arguments, such as an attribution tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_classify_transaction_uses_t15_rules() {
+    let mut input = IERC20::transferCall { to: Address::random(), amount: U256::ONE }.abi_encode();
+    input.extend([0xab; MAX_PAYMENT_TRAILING_BYTES]);
+    let tx = TxEip1559 { to: TxKind::Call(PATH_USD), input: input.into(), ..Default::default() };
+    let signature = PrivateKeySigner::random().sign_hash(&tx.signature_hash()).await.unwrap();
+    let raw = Bytes::from(FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718());
+
+    let (api, _handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    assert_eq!(api.anvil_classify_transaction(raw).unwrap(), PaymentLaneClassification::payment());
 }

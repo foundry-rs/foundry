@@ -1,1 +1,7 @@
 * @danipopes @mattsse @grandizzy @0xrusowsky @mablr @figtracer @stevencartavia
+
+# Independently released crates.
+/crates/block-explorers/ @danipopes @mattsse @grandizzy @onbjerg @0xrusowsky @mablr @figtracer @stevencartavia
+/crates/compilers/ @danipopes @mattsse @grandizzy @onbjerg @0xrusowsky @mablr @figtracer @stevencartavia
+/crates/fork-db/ @danipopes @mattsse @grandizzy @onbjerg @0xrusowsky @mablr @figtracer @stevencartavia
+/crates/wallets/ @danipopes @mattsse @grandizzy @onbjerg @0xrusowsky @mablr @figtracer @stevencartavia
