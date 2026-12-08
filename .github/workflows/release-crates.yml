@@ -3,7 +3,8 @@
 #
 # It runs when a stable Foundry tag is pushed, and can be run by hand from master to release crates
 # without a Foundry release. Either way it publishes every crate whose version at that commit is not
-# on crates.io yet, once a crates-release environment reviewer approves. Versions are bumped
+# on crates.io yet, once a crates-release environment reviewer approves; when there is none, it
+# stops without asking for approval. Versions are bumped
 # beforehand with `make bump-crates`. Rerun it to retry: crates already on crates.io are skipped.
 name: Release crates
 
@@ -46,6 +47,8 @@ jobs:
     permissions:
       contents: read
       id-token: write # secure-runner only: crates.io trusts only the crates-release environment.
+    outputs:
+      unpublished: ${{ steps.unpublished.outputs.packages }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
@@ -64,13 +67,37 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
           toolchain: 1.100.0
-      - uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      # Most Foundry releases bump no crate; then nothing is built and no reviewer is asked.
+      - name: Find crate versions not on crates.io yet
+        id: unpublished
+        run: |
+          set -euo pipefail
+          metadata="$(cargo metadata --format-version 1 --no-deps --locked)"
+          unpublished=()
+          for package in $PACKAGES; do
+            version="$(jq -r --arg name "$package" '.packages[] | select(.name == $name) | .version' <<<"$metadata")"
+            status="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A "foundry-rs/foundry release-crates (https://github.com/foundry-rs/foundry)" \
+              "https://crates.io/api/v1/crates/$package/$version")"
+            case "$status" in
+              200) ;;
+              404) unpublished+=("$package") ; echo "- \`$package\` $version" >> "$GITHUB_STEP_SUMMARY" ;;
+              *) echo "::error::crates.io returned HTTP $status for $package $version."; exit 1 ;;
+            esac
+          done
+          if [[ ${#unpublished[@]} == 0 ]]; then
+            echo "Every crate version is already on crates.io; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "packages=${unpublished[*]}" >> "$GITHUB_OUTPUT"
+      - if: steps.unpublished.outputs.packages != ''
+        uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
           packages: ${{ env.PACKAGES }}
           dry-run: true
 
   publish:
     needs: check
+    if: needs.check.outputs.unpublished != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: crates-release
