@@ -483,8 +483,9 @@ pub struct Config {
     /// selects the EVM rules used by `forge test` and `forge script`.
     ///
     /// If the selected compiler version doesn't support the configured EVM version, the newest one
-    /// it supports is used for compilation. Pin the version if you rely on it for compatibility,
-    /// since the default follows new hardforks:
+    /// it supports is used for compilation. Solc 0.9 and later reject EVM versions before
+    /// `constantinople`, so those fail to compile. Pin the version if you rely on it for
+    /// compatibility, since the default follows new hardforks:
     ///
     /// ```toml
     /// [profile.default]
@@ -674,14 +675,18 @@ pub struct Config {
     ///
     /// - `contracts`: the contracts to check, as a table from source path to contract names.
     ///   Without it every contract is checked, which can take a long time.
-    /// - `engine`: `chc` (constrained Horn clauses, recommended), `bmc` (bounded model checker),
-    ///   `all` (both) or `none`. solc runs no engine unless one is set.
+    /// - `engine`: `chc` (constrained Horn clauses, recommended), `bmc` (bounded model checker,
+    ///   removed in solc 0.9), `all` (every available engine) or `none`. solc runs no engine
+    ///   unless one is set.
     /// - `timeout`: the solver timeout per query, in milliseconds.
     /// - `targets`: what to check: `assert`, `underflow`, `overflow`, `divByZero`,
     ///   `constantCondition`, `popEmptyArray`, `outOfBounds` and `balance`. When omitted, Forge
-    ///   checks only `assert`, unlike solc, which checks all targets.
+    ///   checks only `assert`, unlike solc, which checks all targets. Forge drops
+    ///   `constantCondition` for solc 0.9 and later, which removed it, and checks `assert` if no
+    ///   other target is left.
     /// - `invariants`: invariants to report: `contract` and `reentrancy` (solc 0.8.10 or later).
-    /// - `solvers`: `cvc4`, `eld` (solc 0.8.18 or later), `smtlib2` and `z3`.
+    /// - `solvers`: `cvc4` (solc 0.8.26 or earlier), `eld` (solc 0.8.18 or later), `smtlib2` and
+    ///   `z3`. Forge drops `cvc4` for solc 0.8.27 and later, which renamed it to `cvc5`.
     /// - `showUnproved`, `showUnsupported` and `showProvedSafe`: whether to report unproved
     ///   targets, unsupported language features and targets proved safe (the last two need solc
     ///   0.8.20).
