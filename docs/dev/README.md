@@ -79,6 +79,16 @@ PR-based notes in a draft GitHub release. After reviewing the notes and successf
 tag. It verifies the tagged workflow and recorded Docker digest before publishing and promoting
 eligible Docker aliases. Nightlies continue through the scheduled release workflow.
 
+The independently published crates in `crates/block-explorers`, `crates/compilers`,
+`crates/fork-db`, and `crates/wallets` keep their own versions and are released with stable Foundry
+releases. In the release prep PR, run `make bump-crates group=<group> version=X.Y.Z` for each group
+that changed; it bumps the group's crates and their in-workspace dependents and writes the group's
+`CHANGELOG.md` section. When the stable tag is pushed, the
+[crates release workflow](../../.github/workflows/release-crates.yml) publishes every crate version
+not on crates.io yet, once a `crates-release` environment reviewer approves. To release crates
+without a Foundry release, merge the bump and run that workflow from master. Rerun it to retry; it
+skips crates already published.
+
 For contribution policy and support channels, see [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 
 [foundry-book]: https://getfoundry.sh
