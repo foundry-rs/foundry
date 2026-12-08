@@ -51,6 +51,14 @@ pub(crate) fn emit_symbolic_regressions(
         if contract.ends_with("_SymbolicRegression") {
             continue;
         }
+        // A Solidity test cannot limit the gas of a call that a handler makes.
+        if artifact.calls.iter().any(|call| call.gas_starvation.is_some()) {
+            sh_warn!(
+                "Skipping regression test for {}: a Solidity test cannot reproduce its gas starvation",
+                artifact.test.test
+            )?;
+            continue;
+        }
         let key = (
             artifact.test.contract.clone(),
             artifact.test.test.clone(),
@@ -238,6 +246,9 @@ fn plan_symbolic_regression(
             contents,
             "    function mockCalls(address callee, bytes calldata data, bytes[] calldata returnData) external;"
         )?;
+    }
+    if artifact.calls.iter().any(|call| call.gas_price.is_some()) {
+        writeln!(contents, "    function nextCallGasPrice(uint256 newGasPrice) external;")?;
     }
     writeln!(contents, "    function prank(address msgSender) external;")?;
     writeln!(contents, "    function roll(uint256 newHeight) external;")?;
@@ -446,6 +457,11 @@ fn write_call(
         )?;
         writeln!(out, "        }}")?;
     }
+    // The call reads its fuzzed gas price where the campaign sets it, below `vm.txGasPrice`
+    // overrides, and the previous price is restored once it returns.
+    if let Some(gas_price) = call.gas_price {
+        writeln!(out, "        __foundrySymbolicVm.nextCallGasPrice({gas_price});")?;
+    }
     writeln!(out, "        __foundrySymbolicVm.prank({});", call.sender)?;
     let value = sequence_call_index
         .filter(|_| call.value.is_some_and(|value| !value.is_zero()))
@@ -623,6 +639,7 @@ mod tests {
             calldata: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
             value: Some(U256::from(10)),
             gas_price: None,
+            gas_starvation: None,
             contract_name: None,
             function_name: None,
             signature: None,
@@ -699,6 +716,24 @@ mod tests {
                 "__foundrysymbolicvm.deal(0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0, 10);"
             )
         );
+    }
+
+    #[test]
+    fn sequence_regression_replays_gas_price() {
+        let priced = crate::result::SymbolicCounterexampleCall {
+            value: None,
+            gas_price: Some(56),
+            ..value_call(Address::repeat_byte(0x7f))
+        };
+        let contents = plan(SymbolicCounterexampleArtifactKind::Sequence, vec![priced]);
+
+        assert!(contents.contains("function nextCallGasPrice(uint256 newGasPrice) external;"));
+        assert!(contents.to_lowercase().contains(
+            "__foundrysymbolicvm.nextcallgasprice(56);
+        __foundrysymbolicvm.prank(0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0);
+        bool __foundrysymbolicok0 = __foundrysymbolicregressioncall(address(0x7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f), hex\"12345678\", 0, false);"
+        ));
+        assert!(!contents.contains("tx.gasprice"));
     }
 
     #[test]

@@ -45,6 +45,30 @@ async fn test_gas_limit_disabled_from_config() {
     assert_eq!(api.gas_limit(), U256::from(U64::MAX));
 }
 
+// Calls without a gas limit run out of gas instead of forever when the block gas limit is
+// disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gas_limit_disabled_caps_calls_without_gas() {
+    let (api, handle) = spawn(NodeConfig::test().disable_block_gas_limit(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // JUMPDEST PUSH1 0 JUMP: loops until it runs out of gas.
+    let looping = Address::random();
+    api.anvil_set_code(looping, bytes!("5b600056")).await.unwrap();
+    // Calldata keeps the send off the plain transfer gas fallback.
+    let tx =
+        TransactionRequest::default().with_from(from).with_to(looping).with_input(bytes!("00"));
+
+    assert!(provider.call(tx.clone().into()).await.is_err());
+    assert!(provider.estimate_gas(tx.clone().into()).await.is_err());
+
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(!receipt.status());
+    assert_eq!(receipt.gas_used, 1 << 30);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_basefee_full_block() {
     let (_api, handle) = spawn(
@@ -1288,6 +1312,56 @@ async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
 
     for hash in [deploy, call] {
         let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction sent without fees is filled with a zero tip when the minimum tip is disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_without_fees_on_zero_fee_chain() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_base_fee(Some(0)).disable_min_priority_fee(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (from, to) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_arbitrum_osaka_lifts_tx_gas_limit_cap() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(NamedChain::Arbitrum as u64))
+            .with_hardfork(Some(EthereumHardfork::Osaka.into()))
+            .enable_tx_gas_limit(true)
+            .with_gas_limit(Some(40_000_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let accounts = provider.get_accounts().await.unwrap();
+    // Arbitrum caps L2 execution gas, while the gas limit also covers L1 gas, so a limit above
+    // both Ethereum's and Arbitrum's caps is accepted, at startup and after a reset.
+    let tx = TransactionRequest::default()
+        .with_from(accounts[0])
+        .with_to(accounts[1])
+        .with_gas_limit(33_000_000);
+    for reset in [false, true] {
+        if reset {
+            api.anvil_reset(None).await.unwrap();
+        }
+        let receipt = provider
+            .send_transaction(WithOtherFields::new(tx.clone()))
+            .await
+            .unwrap()
+            .get_receipt()
+            .await
+            .unwrap();
         assert!(receipt.status());
     }
 }

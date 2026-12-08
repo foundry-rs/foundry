@@ -38,12 +38,12 @@ use crate::{
     mem::storage::MinedBlockOutcome,
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, map::AddressMap};
 use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use parking_lot::{Mutex, RwLock};
-use std::{collections::VecDeque, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc};
 
 #[cfg(feature = "base")]
 use alloy_consensus::Typed2718;
@@ -199,8 +199,12 @@ impl<T> Pool<T> {
         pool.clear();
     }
 
-    /// Remove the given transactions from the pool
-    pub fn remove_invalid(&self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>> {
+    /// Removes the given transactions from the pool and queues the ready transactions that depend
+    /// on them until their missing nonces are provided again.
+    pub fn remove_invalid(&self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>>
+    where
+        T: Transaction + Clone,
+    {
         self.inner.write().remove_invalid(tx_hashes)
     }
 
@@ -210,8 +214,6 @@ impl<T> Pool<T> {
     }
 
     /// Removes a single transaction from the pool
-    ///
-    /// This is similar to `[Pool::remove_invalid()]` but for a single transaction.
     ///
     /// **Note**: this will also drop any transaction that depend on the `tx`
     pub fn drop_transaction(&self, tx: TxHash) -> Option<Arc<PoolTransaction<T>>> {
@@ -277,7 +279,7 @@ impl<T: Clone> Pool<T> {
     }
 }
 
-impl<T: Transaction> Pool<T> {
+impl<T: Transaction + Clone> Pool<T> {
     /// Invoked when a set of transactions ([Self::ready_transactions()]) was executed.
     ///
     /// This will remove the transactions from the pool.
@@ -285,7 +287,14 @@ impl<T: Transaction> Pool<T> {
     /// Returns `true` if ready transactions left behind by the block can be included by mining
     /// again right away, e.g. because the block hit `max_transactions` or ran out of gas.
     pub fn on_mined_block(self: &Arc<Self>, outcome: MinedBlockOutcome<T>) -> bool {
-        let MinedBlockOutcome { block_number, included, stale, invalid, not_yet_valid } = outcome;
+        let MinedBlockOutcome {
+            block_number,
+            included,
+            stale,
+            invalid,
+            not_yet_valid,
+            account_nonces,
+        } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
         // can never be included. Not-yet-valid txs and their dependents are retried by the delayed
         // re-notify.
@@ -294,6 +303,9 @@ impl<T: Transaction> Pool<T> {
 
         // remove invalid transactions from the pool
         self.remove_invalid(invalid.into_iter().map(|tx| tx.hash()).collect());
+
+        // Execution can consume nonces without a sender transaction, e.g. through EIP-7702.
+        self.prune_account_nonces(&account_nonces);
 
         // Prune mined and stale markers; both are satisfied by the resulting state.
         let res = self.prune_markers(
@@ -336,6 +348,16 @@ impl<T: Transaction> Pool<T> {
         res
     }
 
+    /// Drops queued transactions below the given account nonces and promotes those at them.
+    ///
+    /// Nonces can move without a pool transaction, e.g. through EIP-7702 or `anvil_setNonce`.
+    pub fn prune_account_nonces(&self, nonces: &AddressMap<u64>) {
+        let res = self.inner.write().prune_account_nonces(nonces);
+        for tx in &res.promoted {
+            self.notify_ready(tx);
+        }
+    }
+
     /// Adds a new transaction to the pool
     pub fn add_transaction(
         &self,
@@ -363,7 +385,7 @@ impl<T: Transaction> Pool<T> {
 }
 
 #[cfg(feature = "base")]
-impl<T: Typed2718> Pool<T> {
+impl<T: Transaction + Clone> Pool<T> {
     /// Removes every transaction with the given EIP-2718 type.
     pub fn clear_transaction_type(&self, tx_type: u8) -> Vec<Arc<PoolTransaction<T>>> {
         let hashes = {
@@ -434,15 +456,30 @@ impl<T> PoolInner<T> {
     }
 
     /// Remove the given transactions from the pool
-    fn remove_invalid(&mut self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>> {
+    fn remove_invalid(&mut self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>>
+    where
+        T: Transaction + Clone,
+    {
         // early exit in case there is no invalid transactions.
         if tx_hashes.is_empty() {
             return vec![];
         }
         trace!(target: "txpool", "Removing invalid transactions: {:?}", tx_hashes);
 
-        let mut removed = self.ready_transactions.remove_with_markers(tx_hashes.clone(), None);
+        let (mut removed, dependents) = self
+            .ready_transactions
+            .remove_with_markers(tx_hashes.clone(), None)
+            .into_iter()
+            .partition::<Vec<_>, _>(|tx| tx_hashes.contains(&tx.hash()));
         removed.extend(self.pending_transactions.remove(tx_hashes));
+
+        // Demote ready dependents instead of dropping them: they wait behind the gap until a
+        // replacement provides the missing nonce.
+        for tx in dependents {
+            if let Err(err) = self.add_transaction((*tx).clone()) {
+                warn!(target: "txpool", ?err, "failed to queue transaction [{:?}]", tx.hash());
+            }
+        }
 
         trace!(target: "txpool", "Removed invalid transactions: {:?}", removed.iter().map(|tx| tx.hash()).collect::<Vec<_>>());
 
@@ -681,6 +718,30 @@ impl<T: Transaction> PoolInner<T> {
 
         PruneResult { pruned, failed, promoted }
     }
+
+    /// Drops queued transactions below the account nonce and promotes the queued transaction at it.
+    ///
+    /// Mining prunes stale ready transactions. Custom nonce lanes don't follow the account nonce.
+    fn prune_account_nonces(&mut self, nonces: &AddressMap<u64>) -> PruneResult<T> {
+        let mut stale = Vec::new();
+        let mut markers = Vec::new();
+        for tx in self.pending_transactions.transactions() {
+            let sender = *tx.pending_transaction.sender();
+            let nonce = tx.pending_transaction.nonce();
+            if let Some(&state_nonce) = nonces.get(&sender)
+                && tx.provides == [to_marker(nonce, sender)]
+            {
+                match nonce.cmp(&state_nonce) {
+                    Ordering::Less => stale.push(tx.hash()),
+                    Ordering::Equal => markers.extend(tx.requires.iter().cloned()),
+                    Ordering::Greater => {}
+                }
+            }
+        }
+        // Keep the successors of stale transactions; the one at the account nonce is promoted.
+        self.pending_transactions.remove(stale);
+        self.prune_markers(markers)
+    }
 }
 
 /// Represents the outcome of a prune
@@ -758,7 +819,8 @@ impl<T> AddedTransaction<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::U256;
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+    use alloy_primitives::{Signature, U256};
     use futures::StreamExt;
     use std::task::{Context, Poll, Waker};
 
@@ -794,5 +856,37 @@ mod tests {
         let hash = TxHash::from(U256::MAX);
         pool.notify_listener(hash);
         assert_eq!(ordinary.poll_next_unpin(&mut cx), Poll::Ready(Some(hash)));
+    }
+
+    #[test]
+    fn account_nonces_drop_stale_and_promote_queued_transactions() {
+        let pool = Pool::default();
+        let sender = Address::with_last_byte(1);
+        let add = |nonce, requires, provides| {
+            let transaction = TxEnvelope::Legacy(
+                TxLegacy { nonce, ..Default::default() }.into_signed(Signature::test_signature()),
+            );
+            let mut tx =
+                PoolTransaction::new(PendingTransaction::with_impersonated(transaction, sender));
+            tx.requires = requires;
+            tx.provides = provides;
+            *pool.add_transaction(tx).unwrap().hash()
+        };
+        // Nonce 2 waits for nonce 1, which is not in the pool, and nonce 3 waits for nonce 2.
+        let stale = add(2, vec![to_marker(1, sender)], vec![to_marker(2, sender)]);
+        let next = add(3, vec![to_marker(2, sender)], vec![to_marker(3, sender)]);
+        // Custom lanes and ready transactions are left alone.
+        let lane = add(1, vec![b"lane:0".to_vec()], vec![b"lane:1".to_vec()]);
+        let ready_stale = add(0, vec![], vec![to_marker(0, sender)]);
+        let mut ready = pool.add_ready_listener();
+
+        pool.prune_account_nonces(&[(sender, 3)].into_iter().collect());
+
+        assert!(!pool.contains(&stale));
+        assert!(pool.contains(&lane));
+        assert!(pool.contains(&ready_stale));
+        assert_eq!(pool.txpool_status(), TxpoolStatus { pending: 2, queued: 1 });
+        assert_eq!(ready.try_recv().unwrap(), next);
+        assert!(ready.try_recv().is_err());
     }
 }

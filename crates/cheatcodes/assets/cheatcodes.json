@@ -8033,6 +8033,26 @@
     },
     {
       "func": {
+        "id": "nextCallGasPrice",
+        "description": "Sets `tx.gasprice` for the next call or create at this call depth only, restoring the previous\ngas price once it returns, even if it reverts.\nLike a configured `gas_price`, it applies below `vm.txGasPrice`: an override set before or\nduring the call takes precedence and persists after it.",
+        "declaration": "function nextCallGasPrice(uint256 newGasPrice) external;",
+        "visibility": "external",
+        "mutability": "",
+        "signature": "nextCallGasPrice(uint256)",
+        "selector": "0x6bb83845",
+        "selectorBytes": [
+          107,
+          184,
+          56,
+          69
+        ]
+      },
+      "group": "evm",
+      "status": "stable",
+      "safety": "unsafe"
+    },
+    {
+      "func": {
         "id": "noAccessList",
         "description": "Utility cheatcode to remove any EIP-2930 access list set by `accessList` cheatcode.",
         "declaration": "function noAccessList() external;",

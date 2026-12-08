@@ -823,6 +823,11 @@ async fn test_fork_transaction_hash_replay_resolves_source_hardfork() {
         [target_hash]
     );
     assert!(replayed.header.parent_beacon_block_root.is_none());
+
+    // Parity traces replay the prefix block with the hardfork that mined it.
+    let traces = fork_api.trace_transaction(target_hash).await.unwrap().unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(fork_api.trace_block(BlockNumberOrTag::Number(1)).await.unwrap(), traces);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3550,6 +3555,50 @@ async fn test_set_erc20_allowance() {
     assert_eq!(allowance, value);
 }
 
+// Setting a value a holder already has must write the slot that holds it, not a slot that only
+// leaves the result unchanged, such as USDC's proxy admin. Dealing 0 to an empty stETH holder
+// must not wipe a share accounting slot that makes its balance 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_erc20_slot_probe_ignores_slots_that_keep_the_value() {
+    let config = fork_config();
+    let owner = config.genesis_accounts[0].address();
+    let spender = config.genesis_accounts[1].address();
+    let (api, handle) = spawn(config).await;
+    let provider = handle.http_provider();
+
+    alloy_sol_types::sol! {
+       #[sol(rpc)]
+       contract ERC20 {
+            function balanceOf(address owner) external view returns (uint256);
+            function allowance(address owner, address spender) external view returns (uint256);
+            function totalSupply() external view returns (uint256);
+       }
+    }
+
+    let usdc = ERC20::new(address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), &provider);
+    // `keccak256("org.zeppelinos.proxy.admin")`.
+    let admin_slot =
+        b256!("0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b").into();
+    let admin = api.storage_at(*usdc.address(), admin_slot, None).await.unwrap();
+    let value = U256::from(1_000_000_000);
+    for _ in 0..2 {
+        api.anvil_deal_erc20(owner, *usdc.address(), value).await.unwrap();
+        api.anvil_set_erc20_allowance(owner, spender, *usdc.address(), value).await.unwrap();
+    }
+    assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), value);
+    assert_eq!(usdc.allowance(owner, spender).call().await.unwrap(), value);
+    assert_eq!(api.storage_at(*usdc.address(), admin_slot, None).await.unwrap(), admin);
+
+    let steth = ERC20::new(address!("0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84"), &provider);
+    let total_supply = steth.totalSupply().call().await.unwrap();
+    // The shares slot of this holder, `keccak256(abi.encode(holder, 0))` = `0xfec8…`, sorts after
+    // every accounting slot `balanceOf` reads, so those are probed first.
+    let holder = Address::with_last_byte(0x4c);
+    api.anvil_deal_erc20(holder, *steth.address(), U256::ZERO).await.unwrap();
+    assert_eq!(steth.balanceOf(holder).call().await.unwrap(), U256::ZERO);
+    assert_eq!(steth.totalSupply().call().await.unwrap(), total_supply);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_add_balance() {
     let config: NodeConfig = fork_config();
@@ -4316,6 +4365,81 @@ async fn test_arbitrum_forks_accept_nitro_headers_without_blob_fields() {
             Bytes::from(vec![0; 32]),
             "{chain}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_arbitrum_fork_infers_osaka_from_arbos_version() {
+    // Arbitrum Sepolia's last pre-Dia block shares its timestamp with the first Dia block, so the
+    // ArbOS version in the header's `mixHash` decides whether a fork or a replay runs as Osaka.
+    let dia_timestamp = 1_763_658_890u64;
+    let (origin_api, origin) = spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(NamedChain::ArbitrumSepolia as u64))
+            .with_hardfork(Some(EthereumHardfork::Osaka.into()))
+            .with_genesis_timestamp(Some(dia_timestamp))
+            .with_allow_equal_timestamps(true),
+    )
+    .await;
+    origin_api.anvil_set_auto_mine(false).await.unwrap();
+    let origin_provider = origin.http_provider();
+    let senders = origin.dev_wallets().take(2).map(|wallet| wallet.address()).collect::<Vec<_>>();
+    // Each block deploys initcode that runs `CLZ`, then sends a transfer to fork the replay at.
+    let mut blocks = Vec::new();
+    for (nonce, arbos_version) in [40u64, arbitrum::ARBOS_DIA_VERSION].into_iter().enumerate() {
+        // Nitro headers store the ArbOS version as a big-endian `u64` in `mixHash` bytes 16..24.
+        let mut mix_hash = B256::ZERO;
+        mix_hash[16..24].copy_from_slice(&arbos_version.to_be_bytes());
+        origin_api.anvil_set_next_block_prevrandao(mix_hash).await.unwrap();
+        origin_api.evm_set_next_block_timestamp(dia_timestamp).unwrap();
+        let _deploy = origin_provider
+            .send_transaction(WithOtherFields::new(
+                TransactionRequest::default()
+                    .from(senders[0])
+                    .with_deploy_code(bytes!("60011e5f5260205ff3"))
+                    .nonce(nonce as u64),
+            ))
+            .await
+            .unwrap();
+        let transfer = origin_provider
+            .send_transaction(WithOtherFields::new(
+                TransactionRequest::default()
+                    .from(senders[1])
+                    .to(Address::random())
+                    .value(U256::ONE)
+                    .nonce(nonce as u64),
+            ))
+            .await
+            .unwrap();
+        origin_api.mine_one().await.unwrap();
+        blocks.push((senders[0].create(nonce as u64), *transfer.tx_hash()));
+    }
+    let fork_url =
+        spawn_rpc_proxy_with_blob_header_fields(origin.http_endpoint(), None, None).await;
+    let fork_url = spawn_rpc_proxy_rejecting_method_after(fork_url, "anvil_nodeInfo", 0).await;
+
+    for (block, spec) in [(1u64, SpecId::PRAGUE), (2, SpecId::OSAKA)] {
+        let (api, _handle) = spawn(
+            NodeConfig::test()
+                .with_no_storage_caching(true)
+                .with_eth_rpc_url(Some(fork_url.clone()))
+                .with_fork_block_number(Some(block)),
+        )
+        .await;
+        assert_eq!(api.backend.spec_id(), spec, "block {block}");
+    }
+    // Replaying the ArbOS 40 block runs it as Prague, where the deployment fails.
+    for ((deployed, transfer), deploys) in blocks.into_iter().zip([false, true]) {
+        let (_api, handle) = spawn(
+            NodeConfig::test()
+                .with_no_storage_caching(true)
+                .with_eth_rpc_url(Some(fork_url.clone()))
+                .with_fork_transaction_hash(Some(transfer))
+                .with_no_mining(true),
+        )
+        .await;
+        let code = handle.http_provider().get_code_at(deployed).await.unwrap();
+        assert_eq!(!code.is_empty(), deploys, "{deployed}");
     }
 }
 

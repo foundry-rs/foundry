@@ -21,6 +21,7 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
+            loop_merge: LoopMerge::default(),
         }
     }
 
@@ -38,6 +39,7 @@ impl SymbolicExecutor {
         self.deferred_incomplete = None;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
+        self.loop_merge.reset();
         self.deadline = if use_wall_clock_deadline {
             self.config
                 .timeout
@@ -46,6 +48,7 @@ impl SymbolicExecutor {
         } else {
             None
         };
+        self.solver.set_deadline(self.deadline);
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
@@ -68,12 +71,25 @@ impl SymbolicExecutor {
     }
 
     /// Defers a solver-unknown result while continuing with decidable sibling paths.
+    ///
+    /// The run can then no longer pass, so like the deferred hard-arithmetic phase, the search
+    /// for counterexamples that remains is bounded by one timeout, which started when the solver
+    /// first left the query undecided.
     pub(super) fn defer_solver_unknown(&mut self) {
         if self
             .deferred_incomplete
             .is_none_or(|reason| reason == DeferredIncomplete::HardArithmetic)
         {
             self.deferred_incomplete = Some(DeferredIncomplete::SolverUnknown);
+        }
+        if self.deadline.is_none() {
+            self.deadline = self.solver.unknown_deadline().or_else(|| {
+                self.config
+                    .timeout
+                    .filter(|seconds| *seconds > 0)
+                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
+            });
+            self.solver.set_deadline(self.deadline);
         }
     }
 
@@ -215,6 +231,9 @@ impl SymbolicExecutor {
         let first =
             match self.run_inner(&input, branch_candidates.as_deref_mut(), &mut completed_paths) {
                 Ok(result) => result,
+                Err(err) if err.is_path_limit() && branch_candidates.is_none() => {
+                    return self.retry_with_merged_loop_exits(&input, err, completed_paths);
+                }
                 Err(err) => {
                     return SymbolicRunResult::Incomplete {
                         kind: err.stop_reason(),
@@ -231,10 +250,7 @@ impl SymbolicExecutor {
             && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
             && matches!(
                 &first,
-                SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::RevertAll | SymbolicStopReason::Timeout,
-                    ..
-                }
+                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
             );
         if !retry_nested_deferred {
             return first;
@@ -264,10 +280,7 @@ impl SymbolicExecutor {
             && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
             && matches!(
                 &prioritized,
-                SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::RevertAll | SymbolicStopReason::Timeout,
-                    ..
-                }
+                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
             );
         if !drain_nested_deferred {
             return prioritized;
@@ -444,11 +457,7 @@ impl SymbolicExecutor {
                     completed_paths = *completed_paths,
                     path_limit, "symbolic path limit reached"
                 );
-                return Ok(SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::Stuck,
-                    reason: format!("symbolic path limit exceeded ({path_limit})"),
-                    stats: self.stats_with_paths(*completed_paths),
-                });
+                return Err(SymbolicError::PathLimit(path_limit));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 self.collect_branch_candidate(
@@ -484,7 +493,8 @@ impl SymbolicExecutor {
                 }
                 state.depth += 1;
 
-                let outcome = match code.opcode(&mut self.cx, state.pc)? {
+                let op = code.opcode(&mut self.cx, state.pc)?;
+                let outcome = match op {
                     Some(op) => {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
                         self.step(
@@ -594,6 +604,22 @@ impl SymbolicExecutor {
                             svm_returns,
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
+                            // A failure in a call or create the test made can be caught, and a
+                            // failed `vm.expectEmit` fails the path whatever the test reverts with.
+                            test_frame_failure: !matches!(
+                                op,
+                                Some(
+                                    opcode::CALL
+                                        | opcode::CALLCODE
+                                        | opcode::DELEGATECALL
+                                        | opcode::STATICCALL
+                                        | opcode::CREATE
+                                        | opcode::CREATE2
+                                )
+                            ) && !state
+                                .expected_emit
+                                .as_ref()
+                                .is_some_and(ExpectedEmit::failed),
                             stats: self.stats_with_paths(*completed_paths + 1),
                         });
                     }
@@ -601,19 +627,19 @@ impl SymbolicExecutor {
             }
         }
 
+        if let Some((kind, reason)) = self.deferred_incomplete() {
+            return Ok(SymbolicRunResult::Incomplete {
+                kind,
+                reason,
+                stats: self.stats_with_paths(*completed_paths),
+            });
+        }
+
         if normal_paths == 0 && reverted_paths > 0 {
             debug!(completed_paths = *completed_paths, "all symbolic paths reverted");
             return Ok(SymbolicRunResult::Incomplete {
                 kind: SymbolicStopReason::RevertAll,
                 reason: "all symbolic paths reverted".to_string(),
-                stats: self.stats_with_paths(*completed_paths),
-            });
-        }
-
-        if let Some((kind, reason)) = self.deferred_incomplete() {
-            return Ok(SymbolicRunResult::Incomplete {
-                kind,
-                reason,
                 stats: self.stats_with_paths(*completed_paths),
             });
         }
@@ -859,11 +885,10 @@ impl SymbolicExecutor {
                                 }
 
                                 if completed_paths >= path_limit {
+                                    let err = SymbolicError::PathLimit(path_limit);
                                     return Ok(SymbolicInvariantRunResult::Incomplete {
-                                        kind: SymbolicStopReason::Stuck,
-                                        reason: format!(
-                                            "symbolic path limit exceeded ({path_limit})"
-                                        ),
+                                        kind: err.stop_reason(),
+                                        reason: err.to_string(),
                                         stats: self.stats_with_paths(completed_paths),
                                     });
                                 }
