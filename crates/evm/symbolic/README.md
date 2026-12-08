@@ -12,7 +12,8 @@ tests, and prepared the concrete executor backend.
 
 ## Quick Start
 
-Symbolic tests are Solidity functions named `check*` or `prove*`.
+Symbolic tests are Solidity functions named `check*` or `prove*` in `.t.sol`
+files or under the configured test directory.
 
 ```solidity
 // SPDX-License-Identifier: UNLICENSED
@@ -46,7 +47,10 @@ Requirements:
   on macOS or `sudo apt-get install z3` on Ubuntu. Foundry avoids launching it
   when bounded local model search can validate a satisfiable path directly.
 - `check*` and `prove*` tests are only selected when `--symbolic` is enabled
-  and the contract is in a source path Forge compiles for the current project.
+  and the contract is in a `.t.sol` file or under the configured test
+  directory, so production contracts with functions such as `checkOwner` are
+  not run as tests. A contract-level `symbolic.enabled = true` inline config
+  selects them in any project source file.
 - A reported counterexample must replay concretely before Forge prints it as a
   failure.
 
@@ -1144,10 +1148,10 @@ start with test`, check the following:
 1. The binary was built from a revision that includes native symbolic test
    discovery. `forge test --help` should list `--symbolic` options, and the
    source should include the `check*` / `prove*` symbolic entrypoint path.
-2. The file is under the current project's configured test or source paths and
-   is compiled by this `forge test` invocation. A file outside the project, or
-   outside the active profile's `src` / `test` paths, can compile in another
-   project but will not be discovered here.
+2. The contract is in a `.t.sol` file or under the active profile's `test`
+   path, and is compiled by this `forge test` invocation. Contracts elsewhere,
+   such as production code under `src`, are only discovered when they set
+   `symbolic.enabled = true` in contract-level inline config.
 3. `--match-test` filters function names/signatures. Use `--match-contract` for
    contract names:
 
