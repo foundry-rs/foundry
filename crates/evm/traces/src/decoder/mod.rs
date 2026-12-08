@@ -906,8 +906,11 @@ impl CallTraceDecoder {
         trace: &CallTrace,
     ) -> &'a [Function] {
         // Without the immutable args of a clone proxy, the calldata must be exactly the ABI
-        // encoding of the function inputs.
-        if let Some(args) = immutable_args_call_args(trace) {
+        // encoding of the function inputs. A function that matches the complete calldata comes
+        // first.
+        if let Some(args) = immutable_args_call_args(trace)
+            && !functions.iter().any(|func| is_abi_encoded_input(func, &trace.data[SELECTOR_LEN..]))
+        {
             if let Some(func) = functions.iter().find(|func| is_abi_encoded_input(func, args)) {
                 return std::slice::from_ref(func);
             }
@@ -2262,6 +2265,14 @@ mod tests {
 
         // Should return only the function that can decode the calldata (func1)
         assert_eq!(result.len(), 1);
+        assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+
+        // A delegate call whose last bytes read as a clone args length keeps the function that
+        // matches the complete calldata.
+        let mut data = trace.data.to_vec();
+        *data.last_mut().unwrap() = 0x3e;
+        let trace = CallTrace { kind: CallKind::DelegateCall, data: data.into(), ..trace };
+        let result = decoder.select_contract_function(&functions, &trace);
         assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
     }
 
