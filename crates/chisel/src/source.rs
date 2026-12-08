@@ -9,7 +9,9 @@ use foundry_compilers::{
     Artifact, ProjectCompileOutput,
     artifacts::{ConfigurableContractArtifact, Source, Sources},
     project::ProjectCompiler,
+    resolver::parse::SolData,
     solc::Solc,
+    utils::find_version_pragma,
 };
 use foundry_config::{
     Config, EtherscanConfigs, FoundryHardfork, RpcEndpoints, SolcReq, cache::CachedEndpoints,
@@ -21,7 +23,7 @@ use foundry_evm::{
     opts::EvmOpts,
 };
 use foundry_evm_networks::NetworkConfigs;
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use solar::{
     ast::{ItemKind, StmtKind as AstStmtKind, yul},
@@ -34,7 +36,7 @@ use solar::{
 };
 use std::{
     cell::OnceCell,
-    fmt,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -359,18 +361,50 @@ impl<FEN: FoundryEvmNetwork> SessionSourceConfig<FEN> {
 
     /// Detect the solc version to know if VM can be injected.
     pub fn detect_solc(&mut self) -> Result<()> {
+        // The REPL imports forge-std's `Vm`, so prefer the newest compiler that supports it.
+        let forge_std_vm_req = if self.no_vm {
+            None
+        } else {
+            self.forge_std_vm_path()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .and_then(|source| vm_version_req(&source))
+        };
         if self.foundry_config.solc.is_none() {
-            let version = Solc::ensure_installed(&"*".parse().unwrap())?;
+            let version =
+                Solc::ensure_installed(forge_std_vm_req.as_ref().unwrap_or(&VersionReq::STAR))?;
             self.foundry_config.solc = Some(SolcReq::Version(version));
         }
         if !self.no_vm
             && let Some(version) = self.foundry_config.solc_version()
-            && version < MIN_VM_VERSION
         {
-            info!(%version, minimum=%MIN_VM_VERSION, "Disabling VM injection");
-            self.no_vm = true;
+            // Without forge-std, the built-in `Vm` is compiled with the REPL, so it must
+            // support the compiler too.
+            let vm_req = forge_std_vm_req.or_else(|| {
+                (!self.foundry_config.get_all_remappings().any(|r| r.name.starts_with("forge-std")))
+                    .then(|| vm_version_req(VM_SOURCE))
+                    .flatten()
+            });
+            if version < MIN_VM_VERSION || vm_req.as_ref().is_some_and(|req| !req.matches(&version))
+            {
+                info!(%version, minimum=%MIN_VM_VERSION, ?vm_req, "Disabling VM injection");
+                self.no_vm = true;
+            }
         }
         Ok(())
+    }
+
+    /// Returns forge-std's `Vm.sol` when a `forge-std/` remapping provides it.
+    fn forge_std_vm_path(&self) -> Option<PathBuf> {
+        let remapping = self
+            .foundry_config
+            .remappings
+            .iter()
+            .find(|remapping| remapping.name == "forge-std/")?;
+        WalkDir::new(&remapping.path.path)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name() == "Vm.sol")
+            .map(|e| e.into_path())
     }
 
     /// Removes credentials from legacy caches while retaining whether the session was forked.
@@ -552,6 +586,11 @@ pub struct SessionSource<FEN: FoundryEvmNetwork> {
 
 fn vm_source() -> Source {
     Source::new(VM_SOURCE)
+}
+
+/// Returns the compiler versions a `Vm` interface source supports, from its version pragma.
+fn vm_version_req(source: &str) -> Option<VersionReq> {
+    SolData::parse_version_req(find_version_pragma(source)?.as_str()).ok()
 }
 
 impl<FEN: FoundryEvmNetwork> Clone for SessionSource<FEN> {
@@ -757,19 +796,11 @@ impl<FEN: FoundryEvmNetwork> SessionSource<FEN> {
         // Check if there's any `forge-std` remapping and determine proper path to it by
         // searching remapping path.
         if !config.no_vm
-            && let Some(remapping) = config
-                .foundry_config
-                .remappings
-                .iter()
-                .find(|remapping| remapping.name == "forge-std/")
-            && let Some(vm_path) = WalkDir::new(&remapping.path.path)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .find(|e| e.file_name() == "Vm.sol")
+            && let Some(vm_path) = config.forge_std_vm_path()
         {
             vm_import = format!(
                 "import {{Vm}} from \"{}\";\n",
-                vm_path.path().to_string_lossy().replace('\\', "/")
+                vm_path.to_string_lossy().replace('\\', "/")
             );
             vm_constant = "Vm internal constant vm = Vm(address(uint160(uint256(keccak256(\"hevm cheat code\")))));\n".to_string();
         }
@@ -829,7 +860,6 @@ mod tests {
     use super::*;
     use foundry_compilers::artifacts::remappings::{RelativeRemapping, RelativeRemappingPathBuf};
     use foundry_evm::core::evm::EthEvmNetwork;
-    use std::fs;
 
     #[test]
     fn initialize_local_context_migrates_legacy_session() {
@@ -928,6 +958,23 @@ mod tests {
             "Vm import path must not contain backslashes, got: {import_line}"
         );
         assert!(import_line.contains('/'), "Vm import path must use forward slashes");
+    }
+
+    /// The built-in `Vm` interface excludes solc 0.9, so a pinned 0.9 compiler must skip it
+    /// instead of failing to compile every input.
+    #[test]
+    fn detect_solc_skips_vm_unsupported_by_pinned_version() {
+        for (version, no_vm) in [(Version::new(0, 8, 38), false), (Version::new(0, 9, 0), true)] {
+            let mut config = SessionSourceConfig::<EthEvmNetwork> {
+                foundry_config: Config {
+                    solc: Some(SolcReq::Version(version.clone())),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.detect_solc().unwrap();
+            assert_eq!(config.no_vm, no_vm, "{version}");
+        }
     }
 
     #[test]
