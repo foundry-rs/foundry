@@ -39,11 +39,19 @@ else
     echo "note: install cargo-semver-checks to check the bump against the last release" >&2
 fi
 
+# Write the changelog first: it is the step that needs the full history, so a failure there changes
+# no manifest. If the version bump fails after it, restore the changelog so a retry starts over.
+changelog="crates/$GROUP/CHANGELOG.md"
+backup="$(mktemp)"
+cp "$changelog" "$backup"
+trap 'cp "$backup" "$changelog"; rm -f "$backup"' ERR
+WORKSPACE_ROOT="$root" CRATE_ROOT="$root/crates/$GROUP" \
+    .github/scripts/crates/changelog.sh --tag "${GROUP}-v${VERSION}"
+
 # Also updates the version requirements of in-workspace dependents, such as block-explorers'
 # requirement on foundry-compilers.
 cargo release version "$VERSION" "${packages[@]}" --execute --no-confirm
-
-WORKSPACE_ROOT="$root" CRATE_ROOT="$root/crates/$GROUP" \
-    .github/scripts/crates/changelog.sh --tag "${GROUP}-v${VERSION}"
+trap - ERR
+rm -f "$backup"
 
 echo "Bumped $GROUP to $VERSION. Review crates/$GROUP/CHANGELOG.md and commit with the release prep."

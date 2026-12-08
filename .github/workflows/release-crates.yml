@@ -39,9 +39,9 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
-      # The Latest release is always the highest stable version on master: finalize-release never
-      # marks release candidates or patch releases of older versions as Latest. Other finalize runs
-      # leave it unchanged, so this job finds nothing new to publish.
+      # The Latest release is the highest stable version: finalize-release never marks release
+      # candidates as Latest. Other finalize runs leave it unchanged, so this job finds nothing new
+      # to publish.
       - name: Resolve the Latest Foundry release
         id: release
         env:
@@ -60,21 +60,31 @@ jobs:
           ref: ${{ steps.release.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Check the release commit is on master
+      # Crates are only released from master. A patch release cut on a release branch can still
+      # become Latest; its crate bumps ship with the next release from master that carries them.
+      # Releases from before crates were published from here have no release plan to run.
+      - name: Check the release commit
         id: sha
         env:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse "$TAG^{commit}")"
-          git merge-base --is-ancestor "$sha" origin/master
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Releasing crates from Foundry $TAG ($sha)." >> "$GITHUB_STEP_SUMMARY"
-      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+          if ! git merge-base --is-ancestor "$sha" origin/master; then
+            echo "::notice::Foundry $TAG is not on master; no crates are released from it."
+          elif [[ ! -x .github/scripts/crates/release-plan.sh ]]; then
+            echo "::notice::Foundry $TAG predates crate releases; no crates are released from it."
+          else
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "Releasing crates from Foundry $TAG ($sha)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.sha.outputs.sha != ''
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
           toolchain: 1.100.0
       - name: Plan
         id: plan
+        if: steps.sha.outputs.sha != ''
         run: .github/scripts/crates/release-plan.sh
       - if: steps.plan.outputs.packages != ''
         uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
@@ -127,6 +137,15 @@ jobs:
         run: |
           set -euo pipefail
           for tag in $TAGS; do
+            # A rerun after a partial failure finds the tags it already created.
+            existing="$(gh api "repos/$REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)"
+            if [[ "$existing" == "$SHA" ]]; then
+              echo "$tag already points at $SHA." >> "$GITHUB_STEP_SUMMARY"
+              continue
+            elif [[ -n "$existing" ]]; then
+              echo "::error::$tag already exists at $existing, not $SHA."
+              exit 1
+            fi
             gh api --method POST "repos/$REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$SHA" > /dev/null
             echo "Tagged $tag at $SHA." >> "$GITHUB_STEP_SUMMARY"
           done

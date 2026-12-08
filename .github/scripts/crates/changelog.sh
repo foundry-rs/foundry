@@ -70,21 +70,25 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
     # Merge the generated section into the `## [Unreleased]` one, so entries written by hand there
     # are kept and a rerun adds no entry twice: generated entries come first within each group, the
     # generated heading wins when a version is given with --tag, and other lines, such as prose
-    # or code blocks, are kept as written. The generated text is read from the environment because
+    # or fenced code, are kept as written. The generated text is read from the environment because
     # `awk -v` would interpret backslashes in it, such as the ones in Windows paths.
     merged=$(generated="$generated" awk '
         function add(line, src) {
-            if (line ~ /^### /) { group = line; fresh = 1; if (!(group in seen)) { seen[group] = 1; order[++n] = group }; return }
-            if (line ~ /^## /) { fresh = 1; if (heading == "" || src == "g") heading = line; return }
-            if (line == "- __placeholder__" || (line == "" && (src == "g" || fresh))) return
+            # Fenced code is kept verbatim, so headings and bullets inside it are not parsed.
+            if (line ~ /^ *(```|~~~)/) fence = !fence
+            else if (!fence) {
+                if (line ~ /^### /) { group = line; fresh = 1; if (!(group in seen)) { seen[group] = 1; order[++n] = group }; return }
+                if (line ~ /^## /) { fresh = 1; if (heading == "" || src == "g") heading = line; return }
+                if (line == "- __placeholder__" || (line == "" && (src == "g" || fresh))) return
+                if (line ~ /^- /) { if ((group, line) in have) return; have[group, line] = 1 }
+            }
             fresh = 0
-            if (line ~ /^- /) { if ((group, line) in have) return; have[group, line] = 1 }
             if (group != "") items[group] = items[group] line "\n"; else notes = notes line "\n"
         }
         function trim(text) { sub(/^\n+/, "", text); sub(/\n+$/, "\n", text); return text }
-        BEGIN { k = split(ENVIRON["generated"], lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = "" }
+        BEGIN { k = split(ENVIRON["generated"], lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = ""; fence = 0 }
         /^## \[Unreleased\]/ { inside = 1; add($0, "f"); next }
-        inside && /^## \[/ { inside = 0 }
+        inside && !fence && /^## \[/ { inside = 0 }
         inside { add($0, "f"); next }
         !done && /^## \[[0-9]/ {
             if (heading != "") print heading "\n"
