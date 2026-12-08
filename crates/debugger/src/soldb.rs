@@ -584,7 +584,7 @@ struct ExecutedProgram<'a> {
     solc: bool,
     source_map: Option<&'a SourceMap>,
     pc_ic_map: Option<&'a PcIcMap>,
-    /// The compiler's ETHDebug program, when the build has one.
+    /// The compiler's ETHDebug program, when the build has one with usable instructions.
     ethdebug: Option<&'a Value>,
     /// The sources of the build that compiled the program, by source id.
     build_sources: &'a HashMap<u32, Arc<SourceData>>,
@@ -649,7 +649,7 @@ fn executed_programs<'a>(
                 ContractIdentity::External(_) => None,
             };
             indices.insert(key, programs.len());
-            programs.push(Some(ExecutedProgram {
+            let mut program = ExecutedProgram {
                 address: trace.address,
                 name,
                 code,
@@ -663,7 +663,13 @@ fn executed_programs<'a>(
                 ethdebug,
                 build_sources,
                 storage_layout,
-            }));
+            };
+            // Without usable ETHDebug instructions, soldb reads the source map instead.
+            if program.ethdebug.is_some_and(|ethdebug| ethdebug_info(&program, ethdebug).is_none())
+            {
+                program.ethdebug = None;
+            }
+            programs.push(Some(program));
         }
     }
     programs.into_iter().flatten().collect()
@@ -1471,5 +1477,31 @@ mod tests {
         assert!(program.missing_sources.is_empty());
         let offsets = program.info.instructions.iter().map(|i| i.offset).collect::<Vec<_>>();
         assert_eq!(offsets, [2]);
+
+        // A program without instructions falls back to the source map.
+        let (mut sources, arena, names) = executed_c();
+        sources.artifacts_by_name.get_mut("C").unwrap()[0].ethdebug_runtime =
+            Some(json!({ "environment": "call", "instructions": [] }));
+        let (arenas, names) = (vec![arena], vec![names]);
+        let programs = executed_programs(&arenas, &names, &sources, &Default::default());
+        let contract = contract_debug_info(&programs[0], &mut SourceCache::default()).unwrap();
+        assert_eq!(contract.code_generator, Some(CodeGenerator::Legacy));
+        let offsets = contract.info.instructions.iter().map(|i| i.offset).collect::<Vec<_>>();
+        assert_eq!(offsets, [0, 2, 3]);
+
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), arenas, Vec::new(), &names, &sources, &Default::default())
+            .unwrap();
+        let program = soldb_ethdebug::load_debug_program_with_sources(
+            &dir.path().join(&address),
+            "C",
+            SourceMapEnvironment::Runtime,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(program.legacy);
+        let offsets = program.info.instructions.iter().map(|i| i.offset).collect::<Vec<_>>();
+        assert_eq!(offsets, [0, 2, 3]);
     }
 }

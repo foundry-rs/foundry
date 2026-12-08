@@ -3503,8 +3503,8 @@ impl Config {
     ///
     /// Solar emits them for every build. Solc emits them from 0.8.29, only through the IR pipeline
     /// with the optimizer disabled, and needs `experimental` from 0.8.35; older versions ignore the
-    /// request. Solc builds that can enable the optimizer, including through compiler profiles or
-    /// restrictions, are left unchanged.
+    /// request. Solc builds that can enable the optimizer, including the Yul optimizer through
+    /// `optimizer_details`, compiler profiles or restrictions, are left unchanged.
     ///
     /// With solc, the executed code does not change, but `experimental` adds a field to the CBOR
     /// metadata, so the deployed code grows by a few bytes.
@@ -3513,6 +3513,7 @@ impl Config {
         if !solar
             && (!self.via_ir
                 || self.optimizer == Some(true)
+                || self.optimizer_details.as_ref().is_some_and(|details| details.yul == Some(true))
                 || !self.additional_compiler_profiles.is_empty()
                 || !self.compilation_restrictions.is_empty())
         {
@@ -12087,6 +12088,13 @@ mod tests {
         for mut config in [
             Config::default(),
             Config { via_ir: true, optimizer: Some(true), ..Default::default() },
+            // Solc rejects ETHDebug when `optimizer_details.yul` turns on the Yul optimizer.
+            Config {
+                via_ir: true,
+                optimizer: Some(false),
+                optimizer_details: Some(OptimizerDetails { yul: Some(true), ..Default::default() }),
+                ..Default::default()
+            },
             Config {
                 via_ir: true,
                 additional_compiler_profiles: vec![SettingsOverrides {
