@@ -6418,7 +6418,7 @@ async fn test_tempo_block_burst_tracks_wall_clock() {
 }
 
 /// Blocks that share a second still order by their millisecond timestamp, including the first
-/// block of a fork and a replayed fork block.
+/// block of a fork, a replayed fork block, and the pending block.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_same_second_blocks_advance_millisecond_timestamp() {
     async fn timestamp(handle: &anvil::NodeHandle, block: BlockNumberOrTag) -> (u64, u64) {
@@ -6443,6 +6443,8 @@ async fn test_tempo_same_second_blocks_advance_millisecond_timestamp() {
         timestamps.push(timestamp(&source, BlockNumberOrTag::Number(number)).await);
     }
     assert_eq!(timestamps, [(second, 0), (second, 1), (second, 2)]);
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Pending).await, (second, 3));
 
     // The first local block continues after the fork block's millisecond timestamp.
     let (fork_api, fork) =
@@ -6471,6 +6473,26 @@ async fn test_tempo_same_second_blocks_advance_millisecond_timestamp() {
     )
     .await;
     assert_eq!(timestamp(&replay, BlockNumberOrTag::Number(4)).await, (second, 3));
+
+    // Once the second is used up, the pending block and calls move to the next one, as mining does.
+    for _ in 4..1000 {
+        source_api.evm_set_next_block_timestamp(second).unwrap();
+        source_api.mine_one().await.unwrap();
+    }
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second, 999));
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Pending).await, (second + 1, 0));
+    // Init code returning TIMESTAMP.
+    let call = TransactionRequest::default().input(bytes!("4260005260206000f3").into());
+    let pending_timestamp = source
+        .http_provider()
+        .call(WithOtherFields::new(call))
+        .block(BlockId::pending())
+        .await
+        .unwrap();
+    assert_eq!(U256::from_be_slice(&pending_timestamp), U256::from(second + 1));
+    source_api.mine_one().await.unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second + 1, 0));
 }
 
 // ============================================================================

@@ -2308,9 +2308,17 @@ impl<N: Network> Backend<N> {
         evm_env.block_env.number = evm_env.block_env.number.saturating_add(U256::ONE);
         evm_env.block_env.basefee = self.base_fee();
         evm_env.block_env.blob_excess_gas_and_price = self.excess_blob_gas_and_price();
-        let pending =
-            self.prepare_block_timestamp(db, evm_env.block_env.timestamp.saturating_to(), false)?;
-        evm_env.block_env.timestamp = U256::from(pending.timestamp);
+        let mut timestamp = self
+            .prepare_block_timestamp(db, evm_env.block_env.timestamp.saturating_to(), false)?
+            .timestamp;
+        // Execute at the second the next mined block will use.
+        if self.is_tempo() {
+            let best_hash = self.blockchain.storage.read().best_hash;
+            timestamp =
+                tempo_next_timestamp_millis(self.tempo_timestamp_millis(best_hash), timestamp)
+                    / 1000;
+        }
+        evm_env.block_env.timestamp = U256::from(timestamp);
         Ok(evm_env)
     }
 
@@ -7124,13 +7132,9 @@ where
                     evm_env.block_env.timestamp.saturating_to(),
                     pin_timestamp,
                 )?;
-                // Tempo blocks can share a second, but their millisecond timestamps must advance
-                // past the parent's. This moves to a later second when the parent used up the
-                // requested one or the clock was set behind the parent.
+                // Tempo blocks can share a second but must advance their millisecond timestamps.
                 let tempo_timestamp_millis_part = tempo_parent_timestamp_millis.map(|parent| {
-                    let millis = parent
-                        .saturating_add(1)
-                        .max(pending_timestamp.timestamp.saturating_mul(1000));
+                    let millis = tempo_next_timestamp_millis(parent, pending_timestamp.timestamp);
                     pending_timestamp.timestamp = millis / 1000;
                     millis % 1000
                 });
@@ -7534,7 +7538,14 @@ where
             BlockExecutionKind::Complete,
             |state, header, pool, receipts| {
                 let root = state.maybe_state_root().unwrap_or_default();
-                let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+                let mut block =
+                    self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+                // Report the millisecond timestamp the next mined block will use.
+                if let FoundryHeader::Tempo(header) = &mut block.block.header {
+                    let parent = self.tempo_timestamp_millis(header.inner.parent_hash);
+                    header.timestamp_millis_part =
+                        tempo_next_timestamp_millis(parent, header.inner.timestamp) % 1000;
+                }
                 f(Box::new(state), block)
             },
         )
@@ -12292,6 +12303,14 @@ fn foundry_header(tempo_hardfork: Option<TempoHardfork>, header: Header) -> Foun
         header.shared_gas_limit = shared_gas_limit;
     }
     header
+}
+
+/// Returns the millisecond timestamp of a Tempo block mined at `timestamp` on a parent at
+/// `parent_millis`. Tempo blocks can share a second, but their millisecond timestamps must advance
+/// past the parent's, so this moves to a later second when the parent used up the requested one
+/// or the clock was set behind the parent.
+fn tempo_next_timestamp_millis(parent_millis: u64, timestamp: u64) -> u64 {
+    parent_millis.saturating_add(1).max(timestamp.saturating_mul(1000))
 }
 
 /// Returns the general (non-payment) and shared gas limits of a Tempo block, as Tempo's consensus
