@@ -4383,6 +4383,10 @@ contract SymbolicSeedBudget {
         if (sum == 11) return;
         result = key;
     }
+
+    function checkZeroValue(uint256 key) public view {
+        assert(values[key] != 0);
+    }
 }
 "#,
     );
@@ -4408,4 +4412,16 @@ contract SymbolicSeedBudget {
             .any(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().contains(&seed));
         assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
     }
+
+    // Reported stats still count the preference's model query, after two satisfiability queries.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-test", "checkZeroValue"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkZeroValue(uint256)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 3);
 }

@@ -152,6 +152,9 @@ pub(crate) struct SmtLibSubprocessSolver {
     unknown_deadline: Option<Instant>,
     max_queries: usize,
     queries: usize,
+    /// Issued queries that do not count against `max_queries`, such as optional preference
+    /// attempts. `queries` still includes them, so reported stats cover every issued query.
+    budget_exempt_queries: usize,
     dump_smt: bool,
     portfolio_scheduler: PortfolioScheduler,
     heuristic_witnesses: usize,
@@ -194,6 +197,7 @@ impl SmtLibSubprocessSolver {
             unknown_deadline: None,
             max_queries: config.max_solver_queries as usize,
             queries: 0,
+            budget_exempt_queries: 0,
             dump_smt: config.dump_smt,
             portfolio_scheduler: PortfolioScheduler::default(),
             heuristic_witnesses: 0,
@@ -341,7 +345,7 @@ impl SmtLibSubprocessSolver {
     ) -> Result<SymbolicModel, SymbolicError> {
         let queries = self.queries;
         let model = self.model_with_replayable_storage(cx, constraints, replayable_storage);
-        self.queries = queries;
+        self.budget_exempt_queries += self.queries - queries;
         model
     }
 
@@ -971,7 +975,7 @@ impl SmtLibSubprocessSolver {
     }
 
     pub(crate) const fn reserve_query(&self) -> Result<(), SymbolicError> {
-        if self.queries >= self.max_queries {
+        if self.queries - self.budget_exempt_queries >= self.max_queries {
             return Err(SymbolicError::SolverQueryLimit(self.max_queries));
         }
         Ok(())
