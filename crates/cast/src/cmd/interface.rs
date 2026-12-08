@@ -40,7 +40,7 @@ pub struct InterfaceArgs {
     name: Option<String>,
 
     /// Solidity pragma version.
-    #[arg(long, short, default_value = "^0.8.4", value_name = "VERSION")]
+    #[arg(long, short, default_value = ">=0.8.4 <0.10.0", value_name = "VERSION")]
     pragma: String,
 
     /// The path to the output file.
