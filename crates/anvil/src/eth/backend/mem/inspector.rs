@@ -2,6 +2,7 @@
 
 use crate::eth::macros::node_info;
 use alloy_primitives::{Address, Log, LogData, U256};
+use alloy_rpc_types::trace::geth::{CallConfig, CallFrame, CallLogFrame};
 use alloy_sol_types::{SolEvent, SolInterface, SolValue};
 use evm2::{
     EvmTypes, Inspector, InspectorConfig,
@@ -30,6 +31,11 @@ pub struct AnvilInspector {
     pub log_collector: Option<LogCollector>,
     /// Collects canonical and synthetic transfer logs for an `eth_simulateV1` response.
     simulation_logs: Option<SimulationLogCollector>,
+    /// Handler logs attached while no call frame was active.
+    ///
+    /// evm2-inspectors 1.0.0 drops root logs when the root is an error, so these are retained
+    /// separately and reapplied after `geth_call_traces` for callTracer/withLog.
+    handler_logs: Vec<CallLog>,
     /// Number of frames the tracer has entered.
     ///
     /// The tracer must not see step hooks outside a frame. It does see log hooks there: Tempo
@@ -214,12 +220,47 @@ impl AnvilInspector {
         }
         // A failed transaction can stop inside a frame.
         self.tracer_depth = 0;
+        self.handler_logs.clear();
 
         // Preserve the installed collector: handling console calls can affect execution even
         // when their output is suppressed. Only the captured logs belong to the finished tx.
         if let Some(collector) = &mut self.log_collector {
             collector.logs.clear();
         }
+    }
+
+    /// Builds a callTracer frame and keeps Tempo handler logs that the pinned builder would drop
+    /// on a reverted root.
+    pub fn into_geth_call_traces(
+        mut self,
+        opts: CallConfig,
+        gas_limit: u64,
+        gas_used: u64,
+    ) -> CallFrame {
+        let tracer = self.tracer.take().expect("call tracer").with_transaction_gas_limit(gas_limit);
+        let mut frame = tracer.into_geth_builder().geth_call_traces(opts, gas_used);
+        self.retain_handler_logs_on_frame(&mut frame, opts.with_log.unwrap_or_default());
+        frame
+    }
+
+    /// Reapplies depth-0 handler logs after `geth_call_traces` strips them from a failed root.
+    pub fn retain_handler_logs_on_frame(&self, frame: &mut CallFrame, with_log: bool) {
+        if !with_log || self.handler_logs.is_empty() {
+            return;
+        }
+        for log in &self.handler_logs {
+            if frame.logs.iter().any(|existing| existing.index == Some(log.index)) {
+                continue;
+            }
+            frame.logs.push(CallLogFrame {
+                address: Some(log.address),
+                topics: Some(log.raw_log.topics().to_vec()),
+                data: Some(log.raw_log.data.clone()),
+                position: Some(log.position),
+                index: Some(log.index),
+            });
+        }
+        frame.logs.sort_by_key(|log| log.index.unwrap_or(u64::MAX));
     }
 
     /// Called after the inspecting the evm
@@ -357,6 +398,7 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
     }
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
+        let mut handler_log = None;
         if let Some(tracer) = &mut self.tracer {
             // Tempo (and similar handlers) emit logs before the root frame starts and after it
             // ends. evm2-inspectors 1.0.0 still counts those for the receipt index but drops them
@@ -366,14 +408,18 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
                 let index = host.logs().len();
                 let root = &mut tracer.traces_mut().nodes_mut()[0];
                 let position = root.children.len() as u64;
+                let call_log =
+                    CallLog::from(log.clone()).with_position(position).with_index(index as u64);
                 root.ordering.push(TraceMemberOrder::Log(root.logs.len()));
-                root.logs.push(
-                    CallLog::from(log.clone()).with_position(position).with_index(index as u64),
-                );
+                root.logs.push(call_log.clone());
                 tracer.set_next_log_index(index + 1);
+                handler_log = Some(call_log);
             } else {
                 Inspector::<T>::log(tracer, log, host);
             }
+        }
+        if let Some(call_log) = handler_log {
+            self.handler_logs.push(call_log);
         }
         if let Some(collector) = &mut self.log_collector {
             collector.logs.push(log.clone());

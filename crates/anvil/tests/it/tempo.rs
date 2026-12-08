@@ -10323,6 +10323,47 @@ async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
     }
 }
 
+/// A reverted Tempo transaction still keeps its fee settlement log on the callTracer root, matching
+/// the receipt. The pinned inspector would otherwise drop root logs when the root is an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_call_tracer_keeps_fee_log_on_reverted_root() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    // Holds enough for fees but not for the transfer.
+    let account = handle.dev_accounts().nth(4).unwrap();
+    api.anvil_deal_tip20(account, PATH_USD, U256::from(10u64.pow(9))).await.unwrap();
+    let recipient = Address::random();
+    let path_usd = IERC20::new(PATH_USD, &provider);
+    let transfer = path_usd.transfer(recipient, U256::from(10u64.pow(12))).from(account);
+    let receipt = transfer.gas(5_000_000).send().await.unwrap().get_receipt().await.unwrap();
+    assert!(!receipt.status(), "transfer should revert: {receipt:?}");
+    let receipt_logs = receipt.inner.logs();
+    assert!(!receipt_logs.is_empty(), "reverted Tempo tx still keeps its fee log: {receipt:?}");
+    let fee = receipt_logs.last().unwrap();
+    assert_eq!(
+        fee.topics().get(2).copied(),
+        Some(TIP_FEE_MANAGER_ADDRESS.into_word()),
+        "expected fee settlement log: {receipt:?}"
+    );
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace = provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+    assert!(
+        frame.error.is_some(),
+        "root frame should report the revert: {frame:?}"
+    );
+    assert!(
+        frame.logs.iter().any(|log| {
+            log.index == Some((receipt_logs.len() - 1) as u64)
+                && log.address == Some(fee.address())
+                && log.topics.as_deref() == Some(fee.topics())
+                && log.data.as_ref() == Some(&fee.data().data)
+        }),
+        "fee log should survive on the reverted root frame: receipt={receipt:?} frame={frame:?}"
+    );
+}
+
 mod subscriptions;
 
 mod create_token;
