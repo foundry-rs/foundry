@@ -5785,6 +5785,84 @@ async fn test_tempo_aa_valid_after_pool_limit() {
     }
 }
 
+/// Transactions that can never be included leave the pool instead of blocking the sender's nonce:
+/// a fee token without FeeAMM liquidity is rejected on submission, and a transaction whose
+/// `validBefore` passes while it waits is dropped when a block is mined.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_drops_transactions_that_cannot_be_included() {
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts: Vec<Address> = handle.dev_accounts().collect();
+    let token = IERC20::new(PATH_USD, &provider);
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let base_fee = provider.get_gas_price().await.unwrap();
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let pool_time = block.header.timestamp + 1;
+    api.evm_set_next_block_timestamp(pool_time).unwrap();
+    let calldata: Bytes = token.transfer(accounts[1], U256::ONE).calldata().clone();
+    let transfer = |fee_token, valid_before| TempoTransaction {
+        chain_id,
+        fee_token: Some(fee_token),
+        max_priority_fee_per_gas: base_fee / 10,
+        max_fee_per_gas: base_fee * 2,
+        gas_limit: TIP20_TRANSFER_GAS,
+        calls: vec![Call {
+            to: TxKind::Call(PATH_USD),
+            value: U256::ZERO,
+            input: calldata.clone(),
+        }],
+        access_list: Default::default(),
+        nonce_key: U256::ZERO,
+        nonce: 0,
+        fee_payer_signature: None,
+        valid_before,
+        valid_after: None,
+        key_authorization: None,
+        tempo_authorization_list: vec![],
+    };
+    let encode = async |tx: TempoTransaction, signer: &PrivateKeySigner| {
+        let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
+        TempoTxEnvelope::AA(tx.into_signed(signature.into())).encoded_2718()
+    };
+
+    // A new USD token has no FeeAMM pool into the validator's fee token.
+    let fee_token = address!("0x20c000000000000000000000c0ffeec0ffeec0ff");
+    let request = serde_json::json!({
+        "address": fee_token,
+        "name": "TUSD",
+        "symbol": "TUSD",
+        "currency": "USD",
+        "quoteToken": PATH_USD,
+        "admin": accounts[0],
+        "mint": [{ "to": accounts[0], "amount": U256::from(u64::MAX) }],
+    });
+    provider.raw_request::<_, Address>("anvil_tempoCreateToken".into(), (request,)).await.unwrap();
+    let raw = encode(transfer(fee_token, None), &dev_key(0)).await;
+    let err = provider.send_raw_transaction(&raw).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "server returned an error response: error code -32003: tempo transaction error: \
+             insufficient liquidity in FeeAMM pool to swap fee tokens for pair {fee_token} -> \
+             {PATH_USD} (required: 13300)"
+        )
+    );
+
+    let valid_before = pool_time + 10;
+    let raw = encode(transfer(ALPHA_USD, NonZeroU64::new(valid_before)), &dev_key(0)).await;
+    let expired = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+    assert!(provider.get_transaction_by_hash(expired).await.unwrap().is_none());
+
+    // The nonce is free again.
+    let raw = encode(transfer(ALPHA_USD, None), &dev_key(0)).await;
+    let tx = provider.send_raw_transaction(&raw).await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(tx.get_receipt().await.unwrap().status());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_nonce_replay_same_key() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;

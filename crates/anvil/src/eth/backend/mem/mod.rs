@@ -11240,9 +11240,8 @@ where
         let opts = self.evm_options(&evm_env);
         self.with_database_at(None, move |state, _| {
             let mut evm = build_evm::<TempoEvmNetwork>(&*state, &evm_env, &opts)?;
-            // Pool admission does not require the lower validity bound or fee AMM liquidity.
+            // Pool admission does not require the lower validity bound.
             evm.ext_mut().skip_valid_after_check = true;
-            evm.ext_mut().skip_liquidity_check = true;
             let evm_tx = TempoEvmNetwork::prepared_evm_tx(&tx, opts.cheats.as_ref())?;
             TempoEvmNetwork::set_tx_context(&mut evm, &evm_tx, &TxContext::default());
             let Err(err) = evm.transact(&evm_tx) else { return Ok(()) };
@@ -11259,12 +11258,11 @@ where
                 .into());
             }
             match err.into() {
-                // The pool queues transactions ahead of their nonce lane, and fee AMM liquidity
-                // is only required at inclusion; evm2 has no validation-only entry point.
+                // The pool queues transactions ahead of their nonce lane; evm2 has no
+                // validation-only entry point.
                 BlockchainError::InvalidTransaction(InvalidTransactionError::NonceTooHigh) => {
                     Ok(())
                 }
-                err if err.to_string().contains("InsufficientLiquidity") => Ok(()),
                 err => Err(err),
             }
         })
