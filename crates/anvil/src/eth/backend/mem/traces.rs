@@ -966,15 +966,9 @@ where
                 Some(GethDebugTracerType::BuiltInTracer(
                     GethDebugBuiltInTracerType::CallTracer,
                 )) => {
-                    call_config_from_tracer_config(opts.tracer_config.clone()).ok().map(|config| {
-                        self.replay_block_geth_traces(
-                            block,
-                            TracingInspectorConfig::from_geth_call_config(&config),
-                            |inspector, gas_used, _, _| {
-                                inspector.geth_builder().geth_call_traces(config, gas_used).into()
-                            },
-                        )
-                    })
+                    call_config_from_tracer_config(opts.tracer_config.clone())
+                        .ok()
+                        .map(|config| self.replay_block_call_tracer_traces(block, config))
                 }
                 None => Some(self.replay_block_geth_traces(
                     block,
@@ -1015,6 +1009,45 @@ where
     fn is_local_genesis(&self, block: &Block) -> bool {
         !self.is_fork()
             && !self.blockchain.storage.read().blocks.contains_key(&block.header.parent_hash)
+    }
+
+    /// Replays a local block for callTracer, retaining Tempo handler logs on reverted roots.
+    fn replay_block_call_tracer_traces(
+        &self,
+        block: &Block,
+        call_config: CallConfig,
+    ) -> Result<Vec<TraceResult>, BlockchainError> {
+        let tracing_config = TracingInspectorConfig::from_geth_call_config(&call_config);
+        let mined = self.mined_block_transactions(block)?;
+        self.with_parent_state(block, |parent_state| {
+            let (mut cache_db, evm_env, hardfork) =
+                self.prepare_block_replay(block, &mined, parent_state)?;
+            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
+            let mut traces = Vec::with_capacity(block.body.transactions.len());
+            for (index, (tx, mined)) in block.body.transactions.iter().zip(&mined).enumerate() {
+                let mined = &mined.info;
+                let mut inspector =
+                    self.build_replay_inspector(mined).with_tracing_config(tracing_config);
+                let pending = self.pending_mined_transaction(tx.clone(), mined)?;
+                let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
+                let executed = self.replay_envelope_with_inspector_ref_and_context(
+                    &cache_db,
+                    &evm_env,
+                    &mut inspector,
+                    &pending,
+                    EnvelopeExecution::replay(transaction_context, hardfork, mined),
+                )?;
+                ensure_replay_matches_mined(mined, &executed)?;
+                traces.push(TraceResult::Success {
+                    result: inspector
+                        .into_geth_call_traces(call_config, tx.gas_limit(), mined.gas_used)
+                        .into(),
+                    tx_hash: Some(tx.hash()),
+                });
+                commit_pending(&mut cache_db, &executed.state);
+            }
+            Ok(traces)
+        })
     }
 
     /// Replays a local block once, keeping each transaction's committed state for the next call.
@@ -1069,14 +1102,13 @@ where
                                     TracingInspectorConfig::from_geth_call_config(&call_config),
                                 )
                             },
-                            |_, _, mut inspector, prepared, _| {
+                            |_, _, inspector, prepared, _| {
                                 inspector
-                                    .tracer
-                                    .take()
-                                    .expect("call tracer")
-                                    .with_transaction_gas_limit(prepared.tx.gas_limit())
-                                    .into_geth_builder()
-                                    .geth_call_traces(call_config, tx.info.gas_used)
+                                    .into_geth_call_traces(
+                                        call_config,
+                                        prepared.tx.gas_limit(),
+                                        tx.info.gas_used,
+                                    )
                                     .into()
                             },
                         );
