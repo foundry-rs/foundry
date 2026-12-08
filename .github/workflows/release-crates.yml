@@ -15,9 +15,11 @@ on:
       - "v*.*.*"
   workflow_dispatch:
 
+# Every queued run is kept, so a run waiting for approval never drops another tag's release.
 concurrency:
   group: release-crates
   cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,11 +35,12 @@ env:
 
 jobs:
   # Builds every crate as crates.io will, without credentials, so no dependency build script runs in
-  # the job crates.io trusts. Release candidate tags release no crates.
+  # the job crates.io trusts. Only stable vX.Y.Z tags and manual runs from master release crates.
   check:
     if: >-
       github.repository == 'foundry-rs/foundry' &&
-      (github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-'))
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' ||
+       github.event_name == 'push' && !contains(github.ref_name, '-'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -46,6 +49,15 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      - name: Check the tag is a stable release
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG is not a stable vX.Y.Z tag."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
