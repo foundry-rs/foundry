@@ -243,6 +243,7 @@ mod tests {
                     source_map: None,
                     link_references: Default::default(),
                     coverage_aliases: Vec::new(),
+                    ethdebug: None,
                 }),
                 deployed_bytecode: Some(CompactDeployedBytecode {
                     bytecode: Some(CompactBytecode {
@@ -250,6 +251,7 @@ mod tests {
                         source_map: None,
                         link_references: Default::default(),
                         coverage_aliases: Vec::new(),
+                        ethdebug: None,
                     }),
                     immutable_references: Default::default(),
                 }),

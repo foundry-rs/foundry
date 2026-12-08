@@ -30,6 +30,7 @@ impl From<Bytecode> for solc_artifacts::Bytecode {
             generated_sources: Default::default(),
             link_references: Default::default(),
             coverage_aliases: Default::default(),
+            ethdebug: Default::default(),
         }
     }
 }

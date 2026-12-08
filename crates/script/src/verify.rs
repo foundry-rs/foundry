@@ -727,6 +727,7 @@ mod tests {
                     source_map: None,
                     link_references: Default::default(),
                     coverage_aliases: Vec::new(),
+                    ethdebug: None,
                 }),
                 deployed_bytecode: None,
             },

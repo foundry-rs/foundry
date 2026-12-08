@@ -183,6 +183,8 @@ impl<'de> Deserialize<'de> for DirectDeployed {
             immutable_references: BTreeMap<String, Vec<Offsets>>,
             #[serde(default)]
             coverage_aliases: Vec<crate::CoverageAlias>,
+            #[serde(default)]
+            ethdebug: Option<serde_json::Value>,
         }
 
         struct MapVisitor;
@@ -204,6 +206,7 @@ impl<'de> Deserialize<'de> for DirectDeployed {
                         source_map: fields.source_map,
                         link_references: fields.link_references,
                         coverage_aliases: fields.coverage_aliases,
+                        ethdebug: fields.ethdebug,
                     }),
                     immutable_references: fields.immutable_references,
                 }))
@@ -427,6 +430,8 @@ mod tests {
             r#"{"object":"0x12","object":"0x34"}"#,
             r#"{"object":"0x12","sourceMap":null,"sourceMap":null}"#,
             r#"{"object":"0x12","immutableReferences":null}"#,
+            r#"{"object":"0x12","ethdebug":{"instructions":[{"offset":0,"operation":{"mnemonic":"STOP"}}]}}"#,
+            r#"{"object":"0x12","ethdebug":null}"#,
             r#"{"immutableReferences":{"1":[{"start":0,"length":32}]}}"#,
             r#"["0x12",null,{},{}]"#,
             "true",

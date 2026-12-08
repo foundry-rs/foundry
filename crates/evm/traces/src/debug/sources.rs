@@ -114,6 +114,10 @@ pub struct ArtifactData {
     pub functions_runtime: CodeFunctions,
     /// The signatures of the external functions by selector, from the ABI.
     pub selectors: HashMap<[u8; 4], String>,
+    /// The compiler's ETHDebug program for the creation code, when it was requested.
+    pub ethdebug: Option<serde_json::Value>,
+    /// The compiler's ETHDebug program for the runtime code, when it was requested.
+    pub ethdebug_runtime: Option<serde_json::Value>,
 }
 
 impl ArtifactData {
@@ -141,10 +145,12 @@ impl ArtifactData {
 
             source_map.map(|source_map| (source_map, pc_ic_map, jumpdests))
         };
-        let (source_map, pc_ic_map, jumpdests) = parse(&bytecode.bytecode, "creation")?;
-        let (source_map_runtime, pc_ic_map_runtime, jumpdests_runtime) = bytecode
-            .deployed_bytecode
-            .bytecode
+        let ContractBytecodeSome { bytecode: mut creation, deployed_bytecode, .. } = bytecode;
+        let ethdebug = creation.ethdebug.take();
+        let (source_map, pc_ic_map, jumpdests) = parse(&creation, "creation")?;
+        let mut runtime = deployed_bytecode.bytecode;
+        let ethdebug_runtime = runtime.as_mut().and_then(|runtime| runtime.ethdebug.take());
+        let (source_map_runtime, pc_ic_map_runtime, jumpdests_runtime) = runtime
             .map(|b| parse(&b, "runtime"))
             .unwrap_or_else(|| Ok((None, None, HashSet::new())))?;
 
@@ -172,6 +178,8 @@ impl ArtifactData {
                 .flat_map(|abi| abi.functions())
                 .map(|function| (function.selector().0, function.signature()))
                 .collect(),
+            ethdebug,
+            ethdebug_runtime,
         })
     }
 

@@ -1273,6 +1273,7 @@ mod tests {
                 source_map: Some("creation-map".to_string()),
                 link_references: BTreeMap::new(),
                 coverage_aliases: Vec::new(),
+                ethdebug: None,
             }),
             deployed_bytecode: Some(CompactDeployedBytecode {
                 bytecode: Some(CompactBytecode {
@@ -1280,6 +1281,7 @@ mod tests {
                     source_map: Some("runtime-map".to_string()),
                     link_references: BTreeMap::new(),
                     coverage_aliases: Vec::new(),
+                    ethdebug: None,
                 }),
                 immutable_references: BTreeMap::new(),
             }),

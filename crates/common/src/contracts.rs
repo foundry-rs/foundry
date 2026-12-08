@@ -958,6 +958,7 @@ mod tests {
                         source_map: None,
                         link_references: Default::default(),
                         coverage_aliases: Vec::new(),
+                        ethdebug: None,
                     }),
                     immutable_references,
                 }),
@@ -976,6 +977,7 @@ mod tests {
             source_map: None,
             link_references,
             coverage_aliases: Vec::new(),
+            ethdebug: None,
         });
         (id, artifact)
     }
@@ -992,6 +994,7 @@ mod tests {
             source_map: None,
             link_references: Default::default(),
             coverage_aliases: Vec::new(),
+            ethdebug: None,
         });
         (id, artifact)
     }
@@ -1509,6 +1512,7 @@ mod tests {
                     BTreeMap::from([("Lib".to_string(), vec![Offsets { start: 3, length: 20 }])]),
                 )]),
                 coverage_aliases: Vec::new(),
+                ethdebug: None,
             }),
             immutable_references: Default::default(),
         });

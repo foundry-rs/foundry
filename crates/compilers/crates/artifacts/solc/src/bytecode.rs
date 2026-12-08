@@ -36,6 +36,12 @@ pub struct Bytecode {
     /// another counter of this object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coverage_aliases: Vec<CoverageAlias>,
+    /// ETHDebug program for this bytecode.
+    ///
+    /// Present only if `evm.bytecode.ethdebug` or `evm.deployedBytecode.ethdebug` was selected.
+    /// See <https://ethdebug.github.io/format/spec/program>.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethdebug: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +59,12 @@ pub struct CompactBytecode {
     /// another counter of this object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coverage_aliases: Vec<CoverageAlias>,
+    /// ETHDebug program for this bytecode.
+    ///
+    /// Present only if `evm.bytecode.ethdebug` or `evm.deployedBytecode.ethdebug` was selected.
+    /// See <https://ethdebug.github.io/format/spec/program>.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ethdebug: Option<serde_json::Value>,
 }
 
 impl CompactBytecode {
@@ -64,6 +76,7 @@ impl CompactBytecode {
             source_map: None,
             link_references: Default::default(),
             coverage_aliases: Default::default(),
+            ethdebug: None,
         }
     }
 
@@ -116,6 +129,7 @@ impl From<Bytecode> for CompactBytecode {
             source_map: bcode.source_map,
             link_references: bcode.link_references,
             coverage_aliases: bcode.coverage_aliases,
+            ethdebug: bcode.ethdebug,
         }
     }
 }
@@ -127,6 +141,7 @@ impl From<CompactBytecode> for Bytecode {
             source_map: bcode.source_map,
             link_references: bcode.link_references,
             coverage_aliases: bcode.coverage_aliases,
+            ethdebug: bcode.ethdebug,
             function_debug_data: Default::default(),
             opcodes: Default::default(),
             generated_sources: Default::default(),
@@ -144,6 +159,7 @@ impl From<BytecodeObject> for Bytecode {
             generated_sources: Default::default(),
             link_references: Default::default(),
             coverage_aliases: Default::default(),
+            ethdebug: Default::default(),
         }
     }
 }
