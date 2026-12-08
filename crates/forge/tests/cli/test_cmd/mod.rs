@@ -34,6 +34,7 @@ mod fork_prefetch;
 mod fork_state_by_number;
 mod fuzz;
 mod halts;
+mod internal_calls;
 mod invariant;
 mod logs;
 mod mutation;
@@ -1566,6 +1567,73 @@ fn test_json_trace_depth_removes_nested_nodes(prj: _, cmd: _) {
         assert_eq!(arena.len(), 1);
         assert!(arena[0]["children"].as_array().unwrap().is_empty());
     }
+}
+
+#[forgetest]
+fn json_output_suppresses_successful_traces(prj: _, cmd: _) {
+    prj.add_test(
+        "Mixed.t.sol",
+        r#"
+contract MixedTest {
+    function test_Pass() public pure {}
+
+    function test_Reverts() public pure {
+        require(false, "boom");
+    }
+}
+"#,
+    );
+    let traces = |results: &serde_json::Value, test: &str| {
+        results["test/Mixed.t.sol:MixedTest"]["test_results"][test]["traces"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    // Without `-s`, passing tests keep their traces.
+    let output = cmd.args(["test", "-vvv", "--json"]).assert_failure().get_output().stdout.clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_ne!(traces(&results, "test_Pass()"), 0);
+
+    // With `-s`, only failing tests keep their traces.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "-vvv", "--json", "-s"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    assert_ne!(traces(&results, "test_Reverts()"), 0);
+
+    let json_path = prj.root().join("results.json");
+    cmd.forge_fuse().args(["test", "-vvv", "-s", "--json-file"]).arg(&json_path).assert_failure();
+    let results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    assert_ne!(traces(&results, "test_Reverts()"), 0);
+
+    // With `--debug`, both JSON outputs still suppress traces while the debugger keeps them.
+    let dump_dir = prj.root().join("dump");
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "-vvv", "-s", "--json", "--mt", "test_Pass", "--debug", "--dump"])
+        .arg(&dump_dir)
+        .arg("--json-file")
+        .arg(&json_path)
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    let results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    let dump: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dump_dir.join("trace.json")).unwrap()).unwrap();
+    assert_ne!(dump, serde_json::Value::Null);
 }
 
 #[forgetest]
@@ -5160,6 +5228,28 @@ Suite result: ok. 0 passed; 0 failed; 6 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 6 skipped (6 total tests)
 
 "#]]);
+
+    // A revert reason that starts with "skipped" is a failure, not a skip.
+    prj.add_source(
+        "SkippedReason.t.sol",
+        r#"
+        contract SkippedReasonTest {
+            function testFuzz_skippedReason(uint256) public pure {
+                revert("skipped: fee was not charged");
+            }
+        }
+    "#,
+    );
+
+    cmd.forge_fuse().args(["test", "--mc", "SkippedReasonTest"]).assert_failure().stdout_eq(str![[
+        r#"
+...
+Ran 1 test for src/SkippedReason.t.sol:SkippedReasonTest
+[FAIL: skipped: fee was not charged; counterexample: [..]] testFuzz_skippedReason(uint256) (runs: 0, [AVG_GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
 }
 
 #[forgetest_init]
@@ -5201,6 +5291,31 @@ Suite result: ok. 0 passed; 0 failed; 1 skipped; [ELAPSED]
 
 Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 1 skipped (1 total tests)
 
+"#]]);
+
+    // A skipped suite is not a failure, so fail-fast still runs the suite after it. With one
+    // thread the skipped suite runs first.
+    prj.add_test(
+        "Failing.t.sol",
+        r#"
+contract FailingAfterSkipTest {
+    function test_fails() public pure {
+        revert("real failure");
+    }
+}
+    "#,
+    );
+
+    cmd.forge_fuse().args(["test", "--fail-fast", "-j1"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/Counter.t.sol:SkipCounterSetup
+[SKIP: skipped: skip counter test] setUp() ([GAS])
+Suite result: ok. 0 passed; 0 failed; 1 skipped; [ELAPSED]
+
+Ran 1 test for test/Failing.t.sol:FailingAfterSkipTest
+[FAIL: real failure] test_fails() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
 "#]]);
 }
 
@@ -9543,4 +9658,72 @@ contract SecretTest {
 "#]]
         .is_json(),
     );
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_cli_flags(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testDefault() public view { require(vm.verbosity() == 0); }
+            function testVerbose() public view { require(vm.verbosity() == 3); }
+        }
+    "#,
+    );
+    cmd.args(["test", "--match-test", "testDefault"]).assert_success();
+    cmd.forge_fuse().args(["test", "-vvv", "--match-test", "testVerbose"]).assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_project_config(prj: _, cmd: _) {
+    prj.update_config(|config| config.verbosity = 2);
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testConfigured() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.arg("test").assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_environment_variable(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testConfigured() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.env("FOUNDRY_VERBOSITY", "2");
+    cmd.arg("test").assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_ignores_gas_report_bump(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testGasReportDefault() public view { require(vm.verbosity() == 0); }
+            function testGasReportVerbose() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.args(["test", "--gas-report", "--mt", "testGasReportDefault"]).assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--gas-report", "-vv", "--mt", "testGasReportVerbose"])
+        .assert_success();
 }

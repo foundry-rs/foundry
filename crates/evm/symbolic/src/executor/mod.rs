@@ -51,6 +51,44 @@ enum CallPathKind {
     Sequence,
 }
 
+enum CallPathBudget<'a> {
+    /// A top-level sequence step; each completed path increments the shared counter.
+    Sequence(&'a mut usize),
+    /// A nested external call; carries completed top-level paths plus outcomes already collected
+    /// by enclosing external calls without incrementing the top-level counter.
+    External(usize),
+}
+
+impl CallPathBudget<'_> {
+    const fn kind(&self) -> CallPathKind {
+        match self {
+            Self::Sequence(_) => CallPathKind::Sequence,
+            Self::External(_) => CallPathKind::External,
+        }
+    }
+
+    const fn used_paths(&self, outcomes_len: usize) -> usize {
+        match self {
+            Self::Sequence(completed_paths) => **completed_paths,
+            Self::External(used_paths) => used_paths.saturating_add(outcomes_len),
+        }
+    }
+
+    const fn record_completion(
+        &mut self,
+        outcomes_len: usize,
+        path_limit: usize,
+    ) -> Result<(), SymbolicError> {
+        if self.used_paths(outcomes_len) >= path_limit {
+            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+        }
+        if let Self::Sequence(completed_paths) = self {
+            **completed_paths += 1;
+        }
+        Ok(())
+    }
+}
+
 enum CallPathOpcode {
     Execute(u8),
     Halt,
@@ -143,6 +181,7 @@ impl SymbolicExecutor {
                     .timeout
                     .filter(|seconds| *seconds > 0)
                     .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+                self.solver.set_deadline(self.deadline);
             }
             self.check_timeout()?;
             trace!("escalating deferred hard arithmetic branch to SMT solver");
@@ -337,6 +376,11 @@ impl SymbolicExecutor {
                 outcome.state.frame.return_data =
                     SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
             }
+            // The call still ran deeper, which passes Forge's depth check for a revert the
+            // pending expectation catches later.
+            if let Some(expected) = &mut parent.expected_revert {
+                expected.mark_deeper_frame_ran();
+            }
             return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
         }
         // Like Forge, the first failure inside the call precedes the call's own failure, which
@@ -416,9 +460,9 @@ impl SymbolicExecutor {
         code: &SymCode,
         worklist: &mut VecDeque<PathState>,
         deferred_worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
-        kind: CallPathKind,
+        mut budget: CallPathBudget<'_>,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
+        let kind = budget.kind();
         let mut outcomes = Vec::new();
         let mut outcomes_before_deferred = None;
         let path_limit = self.config.path_width() as usize;
@@ -455,14 +499,15 @@ impl SymbolicExecutor {
                 outcomes_before_deferred = Some(outcomes.len());
             }
             let mut state = next.state;
-            if *completed_paths >= path_limit {
+            if budget.used_paths(outcomes.len()) >= path_limit {
                 return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
-                *completed_paths += 1;
+                budget.record_completion(outcomes.len(), path_limit)?;
                 outcomes.push(CallOutcome { status: CallStatus::Revert, state });
                 continue;
             }
+            let completed_paths = budget.used_paths(outcomes.len());
             let _path_span = matches!(kind, CallPathKind::Sequence).then(|| {
                 trace_span!("symbolic_path", completed_paths, worklist_size = worklist.len())
                     .entered()
@@ -495,15 +540,10 @@ impl SymbolicExecutor {
                             let mut out_of_bounds_constraints = state.constraints.clone();
                             out_of_bounds_constraints.push(condition.not(&mut self.cx));
                             if self.is_sat_with_state(&state, &out_of_bounds_constraints)? {
-                                if *completed_paths >= path_limit {
-                                    return Err(SymbolicError::Unsupported(
-                                        "symbolic path limit exceeded",
-                                    ));
-                                }
+                                budget.record_completion(outcomes.len(), path_limit)?;
                                 let mut halted = state.clone();
                                 halted.constraints = out_of_bounds_constraints;
                                 halted.return_data = SymReturnData::empty(&mut self.cx);
-                                *completed_paths += 1;
                                 let status =
                                     self.successful_call_status(executor, kind, &mut halted)?;
                                 outcomes.push(CallOutcome { status, state: halted });
@@ -524,10 +564,7 @@ impl SymbolicExecutor {
                         if !self.completed_path_is_feasible(&mut state, StepOutcome::Halt)? {
                             break;
                         }
-                        if *completed_paths >= path_limit {
-                            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
-                        }
-                        *completed_paths += 1;
+                        budget.record_completion(outcomes.len(), path_limit)?;
                         // Running past the end of code stops like STOP, with no output.
                         state.return_data = SymReturnData::empty(&mut self.cx);
                         let status = self.successful_call_status(executor, kind, &mut state)?;
@@ -539,36 +576,33 @@ impl SymbolicExecutor {
 
                 let _step_span = matches!(kind, CallPathKind::Sequence)
                     .then(|| trace_span!("symbolic_step", pc = state.pc, op).entered());
-                let outcome =
-                    self.step(executor, code, &mut state, &mut *worklist, completed_paths, op)?;
+                let outcome = self.step(
+                    executor,
+                    code,
+                    &mut state,
+                    &mut *worklist,
+                    budget.used_paths(outcomes.len()),
+                    op,
+                )?;
                 if !self.completed_path_is_feasible(&mut state, outcome)? {
                     break;
                 }
                 match outcome {
                     StepOutcome::Continue => {}
                     StepOutcome::Halt => {
-                        if *completed_paths >= path_limit {
-                            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
-                        }
-                        *completed_paths += 1;
+                        budget.record_completion(outcomes.len(), path_limit)?;
                         let status = self.successful_call_status(executor, kind, &mut state)?;
                         outcomes.push(CallOutcome { status, state });
                         break;
                     }
                     StepOutcome::Revert => {
-                        if *completed_paths >= path_limit {
-                            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
-                        }
-                        *completed_paths += 1;
+                        budget.record_completion(outcomes.len(), path_limit)?;
                         let status = Self::failed_call_status(kind, &state, CallStatus::Revert);
                         outcomes.push(CallOutcome { status, state });
                         break;
                     }
                     StepOutcome::ExceptionalHalt => {
-                        if *completed_paths >= path_limit {
-                            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
-                        }
-                        *completed_paths += 1;
+                        budget.record_completion(outcomes.len(), path_limit)?;
                         // An exceptional halt returns no output.
                         state.return_data = SymReturnData::empty(&mut self.cx);
                         let status =
@@ -577,10 +611,7 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::Failure => {
-                        if *completed_paths >= path_limit {
-                            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
-                        }
-                        *completed_paths += 1;
+                        budget.record_completion(outcomes.len(), path_limit)?;
                         outcomes.push(CallOutcome { status: CallStatus::Failure, state });
                         break;
                     }

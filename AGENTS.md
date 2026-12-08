@@ -45,6 +45,14 @@ Rust formatting uses nightly.
 - `crates/script`: script execution support
 - `crates/verify`: contract verification support
 
+`crates/block-explorers`, `crates/compilers`, `crates/fork-db`, and
+`crates/wallets` are published to crates.io independently of Foundry, each with
+its own version, `CHANGELOG.md`, and release tag (`<group>-vX.Y.Z`). They declare
+their dependencies in their own manifests instead of inheriting Foundry's
+workspace dependencies, so their published requirements do not change with
+Foundry's; they must not depend on unpublished Foundry crates.
+Compiler fixtures live in `crates/compilers/test-data/`.
+
 Foundry's EVM execution tooling is built around `evm2`; see
 [`docs/dev/evm2.md`](docs/dev/evm2.md). Cheatcodes are calls to the fixed
 cheatcode address and are dispatched through the cheatcode inspector.
@@ -77,7 +85,6 @@ at the outermost boundary, and do not add family checks below that dispatch.
 - Add tests for code changes that fix behavior or add functionality.
 - Use focused unit tests for small pure logic.
 - Use integration tests for CLI behavior and larger workflows.
-- Tests that use forking must contain `fork` in their name.
 - Forge integration fixtures live under `testdata/`.
 - Lint rule tests live under `crates/lint/testdata/` with blessed `.stderr`
   output.
@@ -126,8 +133,11 @@ workspace Clippy configuration forbids direct `std::print*` and `std::eprint*`.
 When adding or changing a `foundry.toml` setting:
 
 1. Define the field and its documentation in `crates/config`, including an
-   explicit default and any required serde behavior. Keep related settings in a
-   dedicated nested config type when they form a coherent section.
+   explicit default and any required serde behavior. The field's doc comment is
+   the user-facing reference: start with a one-sentence summary, then describe
+   behavior, valid values, interactions, and warnings. Do not repeat the type,
+   default, or environment variable; they are generated. Keep related settings
+   in a dedicated nested config type when they form a coherent section.
 2. Wire the setting through every command that consumes it. If a CLI flag can
    override the setting, resolve precedence in one shared place and test config,
    CLI, and combined behavior.
@@ -137,15 +147,17 @@ When adding or changing a `foundry.toml` setting:
    a targeted deprecation warning that points to the canonical key. Test aliases,
    profiles, inheritance, environment variables, collisions, and malformed values
    where those providers are affected.
-5. Document the setting in `foundry-rs/book` under
-   `src/pages/config/reference/`, including its section, type, default, environment
-   variable when supported, behavior, and a valid TOML example. Update the config
-   reference navigation and `default-config.mdx` in the same documentation PR.
-6. Keep CLI option text in the Rust clap definition; the book's CLI reference is
+5. Run `cargo config-reference` and commit the updated
+   `crates/config/assets/config-reference.json`. The test fails for settings
+   without doc comments.
+6. `foundry-rs/book` imports that file into `src/pages/config/reference/`. A
+   new key lands in the Book's fallback region until a Book PR moves it to a
+   fitting page; workflows that span several settings belong in the Book's
+   prose.
+7. Keep CLI option text in the Rust clap definition; the book's CLI reference is
    generated from command help and should not be edited by hand.
 
-Use the implementation, defaults, and tests as the source of truth. Do not merge
-new user-facing configuration without the corresponding book update.
+Use the implementation, defaults, and tests as the source of truth.
 
 ## Cheatcodes
 
@@ -156,9 +168,6 @@ When adding a cheatcode:
 3. Update `spec::Cheatcodes::new` if `Vm` gained a struct, enum, error, or event.
 4. Run `cargo cheats` twice to update generated JSON assets.
 5. Add an integration test under `testdata/default/cheats/`.
-
-Cheatcode functions and structs must be documented and function parameters must
-be named.
 
 ## Commit and PR Style
 
@@ -236,8 +245,6 @@ performance claims.
 - Use `RUST_LOG=<filter>` for debugging CLI internals, for example
   `RUST_LOG=forge` or `RUST_LOG=cast`.
 - Do not send spelling-only or grammar-only documentation PRs.
-- Keep release feature lists aligned between the root `Makefile` and release
-  workflows when changing published CLI feature surfaces.
 
 ## Code Style
 
@@ -258,7 +265,6 @@ performance claims.
 - Put conditional imports after unconditional imports, separated by a blank line. Group imports with the same `#[cfg(...)]` condition together, with a blank line between different conditions. Apply this to every feature, platform, and test gate, including imports in nested modules. Within each group, merge imports from the same crate when their conditions and other attributes match. Keep the full condition on each `use`; do not introduce import-only modules or macros to avoid repeated attributes. Apply the same ordering within the separate `pub use` group, keeping local re-exports after their module declarations.
 - In test modules, always import the parent module with `use super::*`.
 - In `Cargo.toml`, generally group optional dependencies for a feature together. Put a comment immediately above the group containing only the feature name, for example `# jit`.
-- Prefer `let Some(x) = x else { return };` / `let Ok(x) = x else { return };` over `match x { Some(x) => x, _ => return }`.
 - Use `let ... else` only for a single early-exit guard. When multiple conditions or patterns gate the same block, prefer a combined `if let` / `let` chain instead of several sequential `let ... else` statements.
 - Use combined `if let` chains (`if let Some(x) = x && let Some(y) = y { ... }`) instead of nesting (`if let Some(x) = x { if let Some(y) = y { ... } }`).
 - In loops, prefer an `if let` chain around the loop body over multiple `let ... else { continue };` statements when the body only runs if all patterns match.

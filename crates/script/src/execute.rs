@@ -1,4 +1,4 @@
-use super::{JsonResult, NestedValue, ScriptResult, runner::ScriptRunner};
+use super::{JsonResult, NestedValue, ScriptResult, revert_error, runner::ScriptRunner};
 use crate::{
     ScriptArgs, ScriptConfig,
     build::{CompiledState, LinkedBuildData},
@@ -25,7 +25,8 @@ use foundry_config::{Chain, NamedChain};
 use foundry_debugger::DebuggerBuilder;
 use foundry_evm::{
     core::evm::FoundryEvmNetwork,
-    decode::decode_console_logs,
+    decode::{RevertDecoder, decode_console_logs},
+    hardforks::FoundryHardfork,
     inspectors::cheatcodes::BroadcastableTransactions,
     traces::{
         CallTraceDecoder, CallTraceDecoderBuilder, DebugTraceIdentifier, TraceKind,
@@ -177,6 +178,8 @@ impl<FEN: FoundryEvmNetwork> PreExecutionState<FEN> {
         let (address, mut setup_result) = runner.setup(
             &self.build_data.predeploy_libraries,
             self.execution_data.bytecode.clone(),
+            &RevertDecoder::new()
+                .with_abis(self.build_data.known_contracts.values().map(|contract| &contract.abi)),
             needs_setup(&self.execution_data.abi),
             &self.script_config,
             self.args.broadcast,
@@ -194,6 +197,8 @@ impl<FEN: FoundryEvmNetwork> PreExecutionState<FEN> {
             setup_result.returned = script_result.returned;
             setup_result.exit_reason = script_result.exit_reason;
             setup_result.breakpoints = script_result.breakpoints;
+            setup_result.chain_labels = script_result.chain_labels;
+            setup_result.rpc_failure = script_result.rpc_failure;
 
             match (&mut setup_result.transactions, script_result.transactions) {
                 (Some(txs), Some(new_txs)) => {
@@ -253,6 +258,10 @@ pub struct RpcData {
     pub missing_rpc: bool,
     /// Chain IDs already fetched for each RPC URL.
     pub(crate) chain_ids: HashMap<String, u64>,
+    /// Hardfork that each RPC URL's transactions were simulated under, for the specs that report
+    /// one: Tempo, Base, and Monad, but not Ethereum or Optimism. Caps gas estimate margins on
+    /// chains whose hardfork schedule is unknown.
+    pub(crate) hardforks: HashMap<String, FoundryHardfork>,
 }
 
 impl RpcData {
@@ -261,7 +270,12 @@ impl RpcData {
         let missing_rpc = txs.iter().any(|tx| tx.rpc.is_none());
         let total_rpcs = txs.iter().filter_map(|tx| tx.rpc.clone()).collect::<HashSet<_>>();
 
-        Self { total_rpcs, missing_rpc, chain_ids: HashMap::default() }
+        Self {
+            total_rpcs,
+            missing_rpc,
+            chain_ids: HashMap::default(),
+            hardforks: HashMap::default(),
+        }
     }
 
     /// Returns true if script might be multi-chain.
@@ -519,13 +533,17 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
         sh_println!("{json}")?;
 
         if !self.execution_result.success {
-            return Err(eyre::eyre!(
-                "script failed: {}",
-                &self
-                    .execution_artifacts
-                    .decoder
-                    .revert_decoder
-                    .decode(&result.returned[..], result.exit_reason)
+            let reason = self
+                .execution_artifacts
+                .decoder
+                .revert_decoder
+                .decode(&result.returned[..], result.exit_reason);
+            return Err(revert_error(
+                format!("script failed: {reason}"),
+                &result.returned,
+                &reason,
+                result.exit_reason,
+                result.rpc_failure.as_ref(),
             ));
         }
 

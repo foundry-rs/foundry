@@ -355,6 +355,7 @@ async fn test_beacon_api_get_blobs_by_slot() {
     // Hashes and tags still address one execution block, not the whole slot.
     assert!(get_blobs(&api.backend.best_hash().to_string()).await.as_deref() == Some(&blobs[3..]));
     assert!(get_blobs("latest").await.as_deref() == Some(&blobs[3..]));
+    assert!(get_blobs("head").await.as_deref() == Some(&blobs[3..]));
     // Filtered requests return only the requested number of occurrences, across all blocks.
     assert!(
         get_blobs(&format!("3?versioned_hashes={}", hashes[2])).await.as_deref()
@@ -366,6 +367,7 @@ async fn test_beacon_api_get_blobs_by_slot() {
     );
     // Slot 0 holds the genesis block, which has no blobs.
     assert!(get_blobs("0").await.as_deref() == Some(&[][..]));
+    assert!(get_blobs("genesis").await.as_deref() == Some(&[][..]));
     // Slots without a block are not found, even when a block has that number.
     assert!(get_blobs("1").await.is_none());
     assert!(get_blobs("4").await.is_none());

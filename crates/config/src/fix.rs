@@ -88,9 +88,7 @@ impl TomlFile {
             self.get_mut(Config::PROFILE_SECTION).expect("exists per above")
         };
         // ensure the profile section is a table
-        let profile_map = if let Some(table) = profile_map.as_table_like_mut() {
-            table
-        } else {
+        let Some(profile_map) = profile_map.as_table_like_mut() else {
             return Err(InsertProfileError {
                 message: format!("Expected [{}] to be a Table", Config::PROFILE_SECTION),
                 value,
@@ -172,9 +170,12 @@ pub fn fix_tomls_with_root(root: impl AsRef<Path>) -> Vec<Warning> {
         if let Some(global_toml) = Config::foundry_dir_toml().filter(|p| p.exists()) {
             tomls.push(global_toml);
         }
-        let local_toml =
-            TomlFileProvider::new(Some("FOUNDRY_CONFIG"), root.as_ref().join(Config::FILE_NAME))
-                .file();
+        let local_toml = TomlFileProvider::new(
+            Some("FOUNDRY_CONFIG"),
+            root.as_ref().join(Config::FILE_NAME),
+            Config::DEFAULT_PROFILE,
+        )
+        .file();
         if local_toml.exists() {
             tomls.push(local_toml);
         } else {

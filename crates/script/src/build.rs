@@ -4,7 +4,9 @@ use crate::{
         BundledState, refused_after_revert, remaining_operation_indices,
         remaining_unsigned_transactions_for_recovery,
     },
+    coded,
     execute::LinkedState,
+    json_failure,
     multi_sequence::MultiChainSequence,
     progress::ScriptProgress,
     receipts::is_mined_receipt_for,
@@ -20,16 +22,16 @@ use alloy_signer::Signer;
 use eyre::{ContextCompat, OptionExt, Result};
 use forge_script_sequence::ScriptSequence;
 use foundry_cheatcodes::Wallets;
-use foundry_cli::opts::TempoOpts;
+use foundry_cli::{json::JsonMessage, opts::TempoOpts};
 use foundry_common::{
     ContractData, ContractsByArtifact, ContractsByArtifactBuilder,
     compile::ProjectCompiler,
     external_compiler::is_builtin_compiler_source,
     fs::canonicalize_path,
     namespaced_storage,
-    provider::ProviderBuilder,
+    provider::{ProviderBuilder, set_chain_poll_interval},
     tempo::configurable_account::{
-        detect_configurable_account, parse_config, reaches_threshold, stored_owner_keys,
+        detect_configurable_account, parse_config, select_owners, stored_owner_keys,
     },
 };
 use foundry_compilers::{
@@ -42,11 +44,13 @@ use foundry_compilers::{
 };
 use foundry_evm::{
     core::evm::FoundryEvmNetwork,
-    traces::{CallTraceDecoder, debug::ContractSources},
+    traces::{
+        CallTraceDecoder,
+        debug::{ContractSources, lower_sources},
+    },
 };
 use foundry_linking::Linker;
 use foundry_wallets::{MultiWalletOpts, wallet_browser::signer::BrowserSigner};
-use itertools::Itertools;
 use std::{
     path::{Path, PathBuf},
     str::FromStr,
@@ -180,6 +184,7 @@ impl LinkedBuildData {
         predeploy_libraries: ScriptPredeployLibraries,
         mut build_data: BuildData,
     ) -> Result<Self> {
+        lower_sources(&mut build_data.output);
         let sources = ContractSources::from_project_output(
             &build_data.output,
             &build_data.project_root,
@@ -231,7 +236,9 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
             !(args.no_compile && script_config.config.decode_external_storage),
             "`--no-compile` cannot be used with `decode_external_storage`"
         );
-        let mut project = script_config.config.project()?;
+        // Setting up the compiler, such as installing solc, fails here.
+        let mut project =
+            script_config.config.project().map_err(|err| coded(err.into(), "compiler.error"))?;
         eyre::ensure!(
             !args.no_compile || project.cached,
             "`--no-compile` needs the build cache, which `cache = false`, `--no-cache`, and \
@@ -272,12 +279,20 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
             compiler.target_files([target_path.clone()])
         };
         let output = compiler.compile(&project).map_err(|err| {
-            let Some(SolcError::StaleSources(files)) = err.downcast_ref() else { return err };
-            let files = files.iter().map(|file| file.strip_prefix(project.root()).unwrap_or(file));
-            eyre::eyre!(
+            let Some(SolcError::StaleSources(files)) = err.downcast_ref() else {
+                return coded(err, "compiler.error");
+            };
+            let files = files
+                .iter()
+                .map(|file| file.strip_prefix(project.root()).unwrap_or(file).display().to_string())
+                .collect::<Vec<_>>();
+            let message = format!(
                 "compilation disabled by --no-compile; sources need compiling:\n{}",
-                files.map(|file| file.display()).join("\n")
-            )
+                files.join("\n")
+            );
+            let error = JsonMessage::error("compiler.stale", message)
+                .with_details(serde_json::json!({ "files": files }));
+            json_failure(error).into()
         })?;
 
         let mut target_id: Option<ArtifactId> = None;
@@ -422,6 +437,7 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                         sequence.rpc_url(index),
                     )?
                     .build()?;
+                    set_chain_poll_interval(&provider, sequence.sequences()[index].chain);
                     // A saved signed attempt whose response was lost before its hash was recorded
                     // is reconciled before requesting signers when its receipt shows it was mined.
                     for operation in 0..sequence.sequences()[index].transactions.len() {
@@ -472,7 +488,7 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
             match errors.len() {
                 0 => {}
                 1 => return Err(errors.remove(0)),
-                _ => eyre::bail!("{}", errors.iter().format("\n")),
+                _ => return Err(crate::joined(errors)),
             }
         }
         // Resume refuses new operations after a recorded revert. Saved attempts after it are still
@@ -731,15 +747,16 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
     available: bool,
 ) -> Result<bool> {
     let tempo = &script_config.tempo;
-    if !script_config.evm_opts.networks.is_tempo() || tempo.eoa || remaining.is_empty() {
+    if !script_config.evm_opts.networks.is_tempo() || tempo.configurable.eoa || remaining.is_empty()
+    {
         return Ok(available);
     }
     let signers = script_wallets
         .signers()
         .map_err(|e| eyre::eyre!("Failed to get available signers: {}", e))?;
-    let config = tempo.configurable_account_config.as_deref().map(parse_config).transpose()?;
+    let config = tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     // Broadcast also signs with the `--tempo.owner` keys.
-    let Ok(owners) = tempo.owner_signers().await else { return Ok(false) };
+    let Ok(owners) = tempo.configurable.owner_signers().await else { return Ok(false) };
     let keys =
         signers.iter().copied().chain(owners.iter().map(Signer::address)).collect::<Vec<_>>();
     let mut scopes = remaining.to_vec();
@@ -749,8 +766,8 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
     for scope in scopes {
         let own_key = signers.contains(&scope.sender);
         // As in broadcast, the configurable account options describe the account they name.
-        let explicit = !own_key || tempo.configurable_account == Some(scope.sender);
-        if !own_key && tempo.configurable_account.is_some_and(|account| account != scope.sender) {
+        let explicit = !own_key || tempo.configurable.account == Some(scope.sender);
+        if !own_key && tempo.configurable.account.is_some_and(|account| account != scope.sender) {
             return Ok(false);
         }
         // The endpoint broadcast uses, which honours `--rpc-url` on a single-chain resume.
@@ -774,12 +791,12 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
         .await;
         match detected {
             Ok(Some(config)) => {
-                let keys = keys
-                    .iter()
-                    .copied()
-                    .chain(stored_owner_keys(scope.chain, &config).iter().map(|key| key.address()))
-                    .collect::<Vec<_>>();
-                if !reaches_threshold(&config, &keys) {
+                let stored = stored_owner_keys(scope.chain, &config);
+                if select_owners(&config, |owner| {
+                    keys.contains(owner) || stored.iter().any(|key| key.address() == *owner)
+                })
+                .is_err()
+                {
                     return Ok(false);
                 }
             }

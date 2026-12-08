@@ -5,9 +5,12 @@ use foundry_common::{
         inline_config::{InlineConfig, InlineConfigItem},
     },
     errors::convert_solar_errors,
+    fs::canonicalize_path,
     sh_warn,
 };
-use foundry_compilers::{ProjectPathsConfig, solc::SolcLanguage};
+use foundry_compilers::{
+    ProjectPathsConfig, solc::SolcLanguage, utils::normalize_solidity_import_path,
+};
 use foundry_config::{
     DenyLevel,
     lint::{LintSpecificConfig, Severity},
@@ -22,7 +25,7 @@ use solar::{
 };
 use solar_lint::{LintRegistry, LintRunContext, LintRunError, LintSource, LintSuite, run_lints};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, LazyLock},
@@ -60,6 +63,10 @@ static ALL_REGISTERED_LINTS: LazyLock<Vec<&'static str>> =
 
 static DEFAULT_LINT_SPECIFIC_CONFIG: LazyLock<LintSpecificConfig> =
     LazyLock::new(LintSpecificConfig::default);
+
+/// IDs of the lints that also run on files under the configured test and script directories.
+pub const TEST_AND_SCRIPT_LINTS: &[&str] =
+    &["unsafe-cheatcode", "environment-read-across-mutation"];
 
 struct OwnedLintPolicy {
     inline: Option<Arc<InlineConfig<Vec<String>>>>,
@@ -133,10 +140,7 @@ impl ForgeLintSuite {
                 self.include_lint(**lint)
                     && path.is_none_or(|path| {
                         !self.path_config.is_test_or_script(path)
-                            || matches!(
-                                lint.id,
-                                "unsafe-cheatcode" | "environment-read-across-mutation"
-                            )
+                            || TEST_AND_SCRIPT_LINTS.contains(&lint.id)
                     })
             })
             .map(|lint| lint.id)
@@ -336,37 +340,62 @@ impl<'a> Linter for SolidityLinter<'a> {
             note_count_before = compiler.dcx().note_count();
 
             let gcx = compiler.gcx();
+            let mut suite = self.to_suite();
             let mut targets = Vec::with_capacity(input.len());
-            let mut seen_sources = HashSet::new();
+            let mut sources = Vec::<SourceLintPolicy>::with_capacity(input.len());
+            let mut seen_sources = HashMap::<_, usize>::new();
             for path in input {
                 let path = self.path_config.root.join(path);
-                let Some((_, source)) = gcx.get_ast_source(&path) else {
+                // Builds preserve source names for relative imports. Standalone lint can load
+                // the same source under its canonical path.
+                let canonical = canonicalize_path(&path).ok();
+                let source =
+                    gcx.get_ast_source(&path).or_else(|| gcx.get_ast_source(canonical.as_ref()?));
+                let Some((_, source)) = source else {
                     // Issue a warning rather than panicking when some input files use old
                     // Solidity versions that Solar does not support.
                     _ = sh_warn!("AST source not found for {}", path.display());
                     continue;
                 };
-                if seen_sources.insert(source.file.start_pos) {
-                    targets.push(path);
-                }
-            }
-
-            let mut suite = self.to_suite();
-            let mut sources = targets
-                .iter()
-                .map(|path| {
-                    let (_, source) =
-                        gcx.get_ast_source(path).expect("lint target was validated above");
-                    let ast = source.ast.as_ref().expect("lint target AST was validated above");
-                    let comments =
-                        Comments::new(&source.file, gcx.sess.source_map(), false, false, None);
-                    SourceLintPolicy {
-                        file: source.file.clone(),
-                        inline: Arc::new(parse_inline_config(gcx.sess, &comments, ast)),
-                        active: suite.active_lints(Some(path)),
+                // A file gets the test or script policy when a directory it is named under
+                // resolves into the test or script directory, including through symlinks. A file
+                // alias keeps the policy of the directory that holds it.
+                let named = normalize_solidity_import_path(&self.path_config.root, &path)
+                    .unwrap_or_else(|_| path.clone());
+                let policy_path = named
+                    .ancestors()
+                    .skip(1)
+                    .find_map(|dir| {
+                        let canonical = canonicalize_path(dir).ok()?;
+                        let rest = named.strip_prefix(dir).ok()?;
+                        self.path_config.is_test_or_script(&canonical).then(|| canonical.join(rest))
+                    })
+                    .unwrap_or(named);
+                let active = suite.active_lints(Some(&policy_path));
+                // Inputs that resolve to the same source share one target with their combined
+                // lints.
+                match seen_sources.entry(source.file.start_pos) {
+                    Entry::Occupied(entry) => {
+                        let policy = &mut sources[*entry.get()];
+                        for id in active {
+                            if !policy.active.contains(&id) {
+                                policy.active.push(id);
+                            }
+                        }
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>();
+                    Entry::Vacant(entry) => _ = entry.insert(sources.len()),
+                }
+                let ast = source.ast.as_ref().expect("AST source has an AST");
+                let comments =
+                    Comments::new(&source.file, gcx.sess.source_map(), false, false, None);
+                sources.push(SourceLintPolicy {
+                    file: source.file.clone(),
+                    inline: Arc::new(parse_inline_config(gcx.sess, &comments, ast)),
+                    active,
+                });
+                targets.push(source.file.name.as_real().expect("looked up by path").to_path_buf());
+            }
             sources.sort_unstable_by_key(|source| source.file.start_pos);
             suite.run_active = Some(Arc::new(
                 suite

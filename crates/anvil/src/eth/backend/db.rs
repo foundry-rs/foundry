@@ -22,6 +22,7 @@ use evm2::evm::{
 };
 use foundry_common::errors::FsPathError;
 use foundry_evm_core::evm::{FoundryDatabase, existing_account};
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -65,6 +66,31 @@ pub struct MonadBlockReplayProfile {
     /// Monad hardfork active when the block was executed.
     #[serde(with = "alloy_serde::displayfromstr")]
     pub hardfork: foundry_evm_hardforks::MonadHardfork,
+}
+
+/// Execution inputs of a block mined by a transaction-hash fork replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ForkReplayedBlock {
+    /// Local block gas limit to restore after the replayed block.
+    pub local_gas_limit: u64,
+    /// Hardfork the replay executed with. Dumps from older versions do not have it.
+    pub hardfork: Option<FoundryHardfork>,
+}
+
+impl<'de> Deserialize<'de> for ForkReplayedBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Older dumps store only the local gas limit.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            LocalGasLimit(u64),
+            Block { local_gas_limit: u64, hardfork: Option<FoundryHardfork> },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::LocalGasLimit(local_gas_limit) => Self { local_gas_limit, hardfork: None },
+            Repr::Block { local_gas_limit, hardfork } => Self { local_gas_limit, hardfork },
+        })
+    }
 }
 
 /// Inserts a block hash, discards entries outside the EVM-visible cache, and returns its head.
@@ -278,6 +304,9 @@ fn deserialize_snapshot_code<'de, D: Deserializer<'de>>(
 /// maps it to evm2's absent account where execution requires it.
 #[auto_impl::auto_impl(&, Box)]
 pub trait DatabaseRef: Debug {
+    /// Starts independent upstream reads for state a block is about to access.
+    fn prefetch(&self, _accounts: &[Address], _slots: &[(Address, U256)]) {}
+
     /// Returns the account at `address`, with its bytecode when available.
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>>;
 
@@ -291,7 +320,8 @@ pub trait DatabaseRef: Debug {
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256>;
 }
 
-/// The empty backing database of local state: every account exists and is empty.
+/// The empty backing database of local state: every account exists and is empty, and no block
+/// hash is known.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmptyDb;
 
@@ -308,8 +338,8 @@ impl DatabaseRef for EmptyDb {
         Ok(U256::ZERO)
     }
 
-    fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256> {
-        Ok(keccak256(number.to_string().as_bytes()))
+    fn block_hash_ref(&self, _number: u64) -> DatabaseResult<B256> {
+        Ok(B256::ZERO)
     }
 }
 
@@ -641,6 +671,25 @@ pub(crate) fn commit_changes(cache: &mut Cache, changes: &BlockStateAccumulator)
 }
 
 impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
+    fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
+        let accounts = accounts
+            .iter()
+            .copied()
+            .filter(|address| !self.cache.accounts.contains_key(address))
+            .collect::<Vec<_>>();
+        let slots = slots
+            .iter()
+            .copied()
+            .filter(|(address, slot)| {
+                self.cache.accounts.get(address).is_none_or(|account| {
+                    !account.account_state.is_storage_cleared()
+                        && !account.storage.contains_key(slot)
+                })
+            })
+            .collect::<Vec<_>>();
+        self.db.prefetch(&accounts, &slots);
+    }
+
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
         match self.cache.accounts.get(&address) {
             Some(account) => Ok(account.info().map(|mut info| {
@@ -752,6 +801,12 @@ pub trait MaybeFullDatabase: DatabaseRef {
         self.maybe_as_full_db().cloned()
     }
 
+    /// Returns one account of [`Self::maybe_full_db`], or the default account if it does not
+    /// exist.
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.maybe_as_full_db().map(|accounts| accounts.get(&address).cloned().unwrap_or_default())
+    }
+
     /// Returns the accounts if they are stored behind a shared, immutable allocation.
     fn maybe_shared_full_db(&self) -> Option<Arc<AddressMap<DbAccount>>> {
         None
@@ -786,6 +841,10 @@ impl<'a, T: 'a + MaybeFullDatabase + ?Sized> MaybeFullDatabase for &'a T {
         T::maybe_full_db(self)
     }
 
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        T::maybe_full_account(self, address)
+    }
+
     fn is_persistent(&self) -> bool {
         T::is_persistent(self)
     }
@@ -814,6 +873,10 @@ impl<T: MaybeFullDatabase + ?Sized> MaybeFullDatabase for Box<T> {
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         T::maybe_full_db(self)
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        T::maybe_full_account(self, address)
     }
 
     fn maybe_shared_full_db(&self) -> Option<Arc<AddressMap<DbAccount>>> {
@@ -1052,6 +1115,25 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
         Some(accounts)
     }
 
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        let Some(overlay) = self.cache.accounts.get(&address) else {
+            return self.db.maybe_full_account(address);
+        };
+        // An account that was deleted or created here does not depend on the underlying state.
+        if overlay.account_state == AccountState::NotExisting {
+            return Some(DbAccount::default());
+        }
+        if overlay.account_state.is_storage_cleared() {
+            return Some(overlay.clone());
+        }
+
+        let mut account = self.db.maybe_full_account(address)?;
+        account.info = overlay.info.clone();
+        account.account_state = overlay.account_state.clone();
+        account.storage.extend(overlay.storage.clone());
+        Some(account)
+    }
+
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
         let state_snapshot = self.read_as_state_snapshot();
         self.cache = Cache::default();
@@ -1113,6 +1195,10 @@ impl MaybeFullDatabase for EmptyDb {
         Some(AddressMap::default())
     }
 
+    fn maybe_full_account(&self, _address: Address) -> Option<DbAccount> {
+        Some(DbAccount::default())
+    }
+
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
         StateSnapshot::default()
     }
@@ -1153,6 +1239,10 @@ impl StateDb {
 }
 
 impl DatabaseRef for StateDb {
+    fn prefetch(&self, accounts: &[Address], slots: &[(Address, U256)]) {
+        self.0.prefetch(accounts, slots);
+    }
+
     fn basic_ref(&self, address: Address) -> DatabaseResult<Option<AccountInfo>> {
         self.0.basic_ref(address)
     }
@@ -1177,6 +1267,10 @@ impl MaybeFullDatabase for StateDb {
 
     fn maybe_full_db(&self) -> Option<AddressMap<DbAccount>> {
         self.0.maybe_full_db()
+    }
+
+    fn maybe_full_account(&self, address: Address) -> Option<DbAccount> {
+        self.0.maybe_full_account(address)
     }
 
     fn maybe_shared_full_db(&self) -> Option<Arc<AddressMap<DbAccount>>> {
@@ -1341,9 +1435,9 @@ pub struct SerializableState {
     /// Note: This is an Option for backwards compatibility.
     #[serde(default)]
     pub historical_states: Option<SerializableHistoricalStates>,
-    /// Local gas limits that transaction-hash fork replays executed with, by replayed block hash.
+    /// Blocks mined by transaction-hash fork replays, by block hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fork_replayed_blocks: BTreeMap<B256, u64>,
+    pub fork_replayed_blocks: BTreeMap<B256, ForkReplayedBlock>,
 }
 
 impl SerializableState {
@@ -1802,5 +1896,32 @@ mod test {
         };
         assert_eq!(code(1), Bytecode::new_eip7702(delegate).original_bytes());
         assert_eq!(code(2), Bytecode::new_eip7702(delegate).original_bytes());
+    }
+
+    #[test]
+    fn fork_replayed_blocks_load_legacy_gas_limits() {
+        let legacy = B256::with_last_byte(1);
+        let current = B256::with_last_byte(2);
+        let mut state = serde_json::to_value(SerializableState::default()).unwrap();
+        state["fork_replayed_blocks"] = serde_json::json!({
+            legacy.to_string(): 30_000_000,
+            current.to_string(): {"local_gas_limit": 40_000_000, "hardfork": "shanghai"}
+        });
+        let state = serde_json::from_value::<SerializableState>(state).unwrap();
+
+        assert_eq!(
+            state.fork_replayed_blocks[&legacy],
+            ForkReplayedBlock { local_gas_limit: 30_000_000, hardfork: None }
+        );
+        let block = ForkReplayedBlock {
+            local_gas_limit: 40_000_000,
+            hardfork: Some(foundry_evm_hardforks::EthereumHardfork::Shanghai.into()),
+        };
+        assert_eq!(state.fork_replayed_blocks[&current], block);
+        assert_eq!(
+            serde_json::from_value::<ForkReplayedBlock>(serde_json::to_value(block).unwrap())
+                .unwrap(),
+            block
+        );
     }
 }

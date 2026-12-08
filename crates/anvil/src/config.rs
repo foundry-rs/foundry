@@ -50,7 +50,7 @@ use foundry_evm_core::{
     utils::get_blob_params_by_hardfork,
 };
 use foundry_evm_hardforks::FoundryHardfork;
-use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
 use foundry_evm_traces::{CallTraceDecoderBuilder, identifier::SignaturesIdentifier};
 use foundry_fork_db::ForkBlock;
 use parking_lot::RwLock;
@@ -80,6 +80,9 @@ pub const NODE_PORT: u16 = 8545;
 pub const CHAIN_ID: u64 = 31337;
 /// The default gas limit for all transactions
 pub const DEFAULT_GAS_LIMIT: u64 = 30_000_000;
+
+/// The block gas limit of Tempo's mainnet, Moderato and localnet genesis.
+pub const TEMPO_GAS_LIMIT: u64 = 500_000_000;
 /// The default number of slots in an epoch used for safe/finalized block tags.
 pub const DEFAULT_SLOTS_IN_AN_EPOCH: u64 = 32;
 /// Default mnemonic for dev accounts
@@ -266,6 +269,8 @@ pub struct NodeConfig {
     pub no_mining: bool,
     /// Enables auto and interval mining mode
     pub mixed_mining: bool,
+    /// Allows blocks without an explicit timestamp to share their parent's timestamp.
+    pub allow_equal_timestamps: bool,
     /// port to use for the server
     pub port: u16,
     /// maximum number of transactions in a block
@@ -327,8 +332,6 @@ pub struct NodeConfig {
     pub compute_units_per_second: u64,
     /// The ipc path
     pub ipc_path: Option<Option<String>>,
-    /// Enable transaction/call steps tracing for debug calls returning geth-style traces
-    pub enable_steps_tracing: bool,
     /// Enable printing of `console.log` invocations.
     pub print_logs: bool,
     /// Enable printing of traces.
@@ -373,6 +376,10 @@ pub struct NodeConfig {
     pub tempo_consensus_seed: Option<B256>,
     /// Do not print log messages.
     pub silent: bool,
+    /// The verbosity level (number of `-v` flags), which controls the scope of the node logs.
+    ///
+    /// See [`RPC_LOG_MIN_VERBOSITY`](crate::logging::RPC_LOG_MIN_VERBOSITY).
+    pub verbosity: u8,
     /// The path where persisted states are cached (used with `max_persisted_states`).
     /// This does not affect the fork RPC cache location.
     pub cache_path: Option<PathBuf>,
@@ -526,7 +533,7 @@ Gas Limit
                         if self.fork_choice.is_some() {
                             "Forked".to_string()
                         } else {
-                            DEFAULT_GAS_LIMIT.to_string()
+                            self.gas_limit().to_string()
                         }
                     })
                 }
@@ -677,6 +684,7 @@ impl Default for NodeConfig {
             transaction_coalescing_window: INSTANT_COALESCE_WINDOW,
             no_mining: false,
             mixed_mining: false,
+            allow_equal_timestamps: false,
             port: NODE_PORT,
             max_transactions: 1_000,
             fork_urls: vec![],
@@ -686,7 +694,6 @@ impl Default for NodeConfig {
             disable_min_priority_fee: false,
             blob_excess_gas_and_price: None,
             enable_tracing: true,
-            enable_steps_tracing: false,
             print_logs: true,
             print_traces: false,
             enable_auto_impersonate: false,
@@ -731,6 +738,7 @@ impl Default for NodeConfig {
             tempo_epoch_length: None,
             tempo_consensus_seed: None,
             silent: false,
+            verbosity: 0,
             cache_path: None,
             funded_accounts: HashMap::default(),
         }
@@ -755,15 +763,24 @@ impl NodeConfig {
         }
     }
 
-    /// Sets the execution spec and the transaction gas limit cap.
+    /// Sets the execution spec of `hardfork` and its transaction gas limit cap.
     ///
     /// The EIP-7825 cap is lifted unless `enable_tx_gas_limit` is set, except under EIP-8037, where
     /// the cap divides a transaction's gas into regular gas and the state gas reservoir instead of
-    /// limiting it.
-    pub(crate) fn set_cfg_spec(&self, cfg: &mut CfgEnv, spec: SpecId) {
+    /// limiting it. Tempo always applies its own cap, 30M from T1A, which decides whether a
+    /// deployment fits. Arbitrum chains keep the cap lifted, because Arbitrum caps L2 execution
+    /// gas, which excludes the L1 gas that a transaction's gas limit includes.
+    pub(crate) fn set_cfg_spec(&self, cfg: &mut CfgEnv, hardfork: FoundryHardfork) {
+        let spec = SpecId::from(hardfork);
         cfg.spec = spec;
         let is_amsterdam = spec >= SpecId::AMSTERDAM;
-        cfg.tx_gas_limit_cap = (!self.enable_tx_gas_limit && !is_amsterdam).then_some(u64::MAX);
+        cfg.tx_gas_limit_cap = if self.networks.is_tempo() {
+            TempoHardfork::from(hardfork).tx_gas_limit_cap()
+        } else {
+            let lifted =
+                !self.enable_tx_gas_limit || arbitrum::is_arbitrum_chain(self.protocol_chain_id());
+            (lifted && !is_amsterdam).then_some(u64::MAX)
+        };
     }
 
     /// Returns the memory limit of the node
@@ -1075,6 +1092,13 @@ impl NodeConfig {
         self
     }
 
+    /// Allows blocks without an explicit timestamp to share their parent's timestamp.
+    #[must_use]
+    pub const fn with_allow_equal_timestamps(mut self, allow: bool) -> Self {
+        self.allow_equal_timestamps = allow;
+        self
+    }
+
     /// Sets the auto-mining coalescing window. Zero disables the delay.
     #[must_use]
     pub const fn with_transaction_coalescing_window(mut self, window: Duration) -> Self {
@@ -1259,13 +1283,6 @@ impl NodeConfig {
     #[must_use]
     pub const fn with_tracing(mut self, enable_tracing: bool) -> Self {
         self.enable_tracing = enable_tracing;
-        self
-    }
-
-    /// Sets whether to enable steps tracing
-    #[must_use]
-    pub const fn with_steps_tracing(mut self, enable_steps_tracing: bool) -> Self {
-        self.enable_steps_tracing = enable_steps_tracing;
         self
     }
 
@@ -1496,6 +1513,13 @@ impl NodeConfig {
         self
     }
 
+    /// Sets the verbosity level (number of `-v` flags), which controls the scope of the node logs
+    #[must_use]
+    pub const fn with_verbosity(mut self, verbosity: u8) -> Self {
+        self.verbosity = verbosity;
+        self
+    }
+
     /// Sets the path where persisted states are cached (used with `max_persisted_states`).
     ///
     /// Note: This does not control the fork RPC cache location, which uses endpoint-specific files
@@ -1529,7 +1553,7 @@ impl NodeConfig {
         // configure the revm environment
 
         let mut cfg = CfgEnv::default();
-        self.set_cfg_spec(&mut cfg, self.get_hardfork().into());
+        self.set_cfg_spec(&mut cfg, self.get_hardfork());
 
         cfg.chain_id = self.get_chain_id();
         cfg.limit_contract_code_size = self.code_size_limit;
@@ -1645,7 +1669,6 @@ impl NodeConfig {
             genesis,
             fees,
             Arc::new(RwLock::new(fork)),
-            self.enable_steps_tracing,
             self.print_logs,
             self.print_traces,
             Arc::new(decoder_builder.build()),
@@ -2216,9 +2239,7 @@ impl NodeConfig {
             self.chain_id_network_base = None;
         }
 
-        let block = if let Some(block) = block {
-            block
-        } else {
+        let Some(block) = block else {
             if let Ok(latest_block) = provider.get_block_number().await {
                 let mut message = format!(
                     "Failed to get block for block number: {fork_block_number}\n\
@@ -2293,7 +2314,11 @@ latest block number: {latest_block}"
             .hardfork
             .filter(|hardfork| hardfork.namespace() == effective_network.hardfork_namespace());
         let inferred_hardfork = endpoint_hardfork.or_else(|| {
-            effective_network.historical_hardfork(source_chain_id, block.header.timestamp())
+            let timestamp = block.header.timestamp();
+            effective_network.historical_hardfork(source_chain_id, timestamp).map(|hardfork| {
+                arbitrum::block_hardfork(source_chain_id, timestamp, block.header.mix_hash())
+                    .unwrap_or(hardfork)
+            })
         });
         let source_protocol_hardfork = fork_identity.hardfork.or_else(|| {
             source_hardfork(effective_network, source_chain_id, block.header.timestamp())
@@ -2303,7 +2328,7 @@ latest block number: {latest_block}"
         let fork_hardfork = self.hardfork.or(inferred_hardfork);
         let effective_hardfork = fork_hardfork.unwrap_or_else(|| self.get_hardfork());
         let effective_spec = SpecId::from(effective_hardfork);
-        self.set_cfg_spec(&mut evm_env.cfg_env, effective_spec);
+        self.set_cfg_spec(&mut evm_env.cfg_env, effective_hardfork);
         fees.set_execution_rules(
             effective_spec,
             self.networks.base_fee_params(block.header.timestamp()),
@@ -2486,6 +2511,7 @@ latest block number: {latest_block}"
             block_number: fork_block_number,
             evm_block_number: evm_env.block_env.number.saturating_to(),
             block_hash,
+            state_by_number: self.fork_state_by_number,
             transaction_hash: self.fork_choice.and_then(|fc| fc.transaction_hash()),
             provider,
             chain_id: source_chain_id,
@@ -2550,15 +2576,34 @@ latest block number: {latest_block}"
         }
     }
 
+    /// Returns the block gas limit set by `--gas-limit` or `--disable-block-gas-limit`, if any.
+    ///
+    /// A fork replaces `gas_limit` with the fork block's limit, so the user's value is read from
+    /// the fork overrides once a fork was set up.
+    pub(crate) fn gas_limit_override(&self) -> Option<u64> {
+        if self.disable_block_gas_limit {
+            return Some(u64::MAX);
+        }
+        self.fork_overrides.map_or(self.gas_limit, |overrides| overrides.gas_limit)
+    }
+
     /// Returns the gas limit for a non forked anvil instance
     ///
-    /// Checks the config for the `disable_block_gas_limit` flag
+    /// Checks the config for the `disable_block_gas_limit` flag, then `--gas-limit`, then the
+    /// genesis gas limit.
     pub(crate) fn gas_limit(&self) -> u64 {
         if self.disable_block_gas_limit {
             return u64::MAX;
         }
 
-        self.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT)
+        self.gas_limit
+            .or_else(|| self.genesis.as_ref().map(|g| g.gas_limit).filter(|&l| l > 0))
+            .unwrap_or_else(|| self.default_gas_limit())
+    }
+
+    /// Returns the block gas limit of a non-forked node without `--gas-limit`.
+    const fn default_gas_limit(&self) -> u64 {
+        if self.networks.is_tempo() { TEMPO_GAS_LIMIT } else { DEFAULT_GAS_LIMIT }
     }
 }
 

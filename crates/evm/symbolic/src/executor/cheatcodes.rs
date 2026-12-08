@@ -1,11 +1,12 @@
 use foundry_cheatcodes_spec::Vm::*;
-use foundry_common::{contracts::ContractsByArtifact, version::SEMVER_VERSION};
+use foundry_common::{contracts::ContractsByArtifact, shell, version::SEMVER_VERSION};
 use foundry_evm::{
     core::{backend::GLOBAL_FAIL_SLOT, decode::ASSERTION_FAILED_PREFIX},
     inspectors::cheatcodes::current_execution_context,
 };
 
 use super::{
+    CallKind,
     create::{runtime_exceeds_code_size_limit, runtime_has_rejected_prefix},
     *,
 };
@@ -312,7 +313,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         selector: [u8; 4],
         in_offset: usize,
         out_offset: SymExpr,
@@ -352,7 +353,7 @@ impl SymbolicExecutor {
             executor,
             state,
             worklist,
-            completed_paths,
+            used_paths,
             artifact,
             constructor_args,
             out_offset,
@@ -367,7 +368,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         artifact: String,
         constructor_args: Vec<u8>,
         out_offset: SymExpr,
@@ -453,7 +454,7 @@ impl SymbolicExecutor {
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
 
-        let outcomes = self.execute_external_call(executor, child, &initcode, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -700,8 +701,9 @@ impl SymbolicExecutor {
     /// with the known accounts to fork it over.
     ///
     /// `vm.etch` and the nonce cheatcodes through a free address fork over every known account
-    /// and precompile, since they need concrete code and nonces, and `vm.store` over the
-    /// precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and
+    /// and precompile, since they need concrete code and nonces. `vm.store` also decides arbitrary
+    /// storage targets, where its explicit-slot mark survives a revert, and precompiles, where
+    /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
     /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
@@ -803,12 +805,12 @@ impl SymbolicExecutor {
             }
             let store = selector == storeCall::SELECTOR;
             if store {
-                // `vm.store` writes the target under guards, except on the precompiles, where it
-                // reverts; the other arguments may still be guarded words.
+                // The explicit-slot mark on an arbitrary account survives a revert. Decide
+                // which of those accounts receives it before dispatching the write.
                 first_scanned = 1;
                 let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
                 if state.constrained_word(&mut self.cx, &word).is_none() {
-                    words.push((word, active_precompile_addresses(executor.spec_id)));
+                    words.push((word, state.world.arbitrary_store_candidates(executor)));
                 }
             }
             if [
@@ -942,39 +944,16 @@ impl SymbolicExecutor {
     /// Guards each of `words` for the candidates a fork is about to decide.
     ///
     /// An alias another cheatcode gave a word stands for the accounts the fork rules out, so a
-    /// branch that fixes the word to a known account sees that account. An alias may hold state
-    /// written while that account was not known yet, which such a branch would drop, so that
-    /// reports incomplete.
+    /// branch that fixes the word to a known account sees that account once the path settles
+    /// the word.
     pub(super) fn guard_free_address_words(
         &mut self,
         state: &mut PathState,
         words: &[(SymExpr, Vec<Address>)],
-    ) -> Result<(), SymbolicError> {
+    ) {
         for (word, candidates) in words {
-            let unguarded = state.world.unguarded_alias_candidates(
-                word,
-                candidates,
-                &state.persistent_accounts,
-            );
-            if !unguarded.is_empty() {
-                let address = word.clone().address_operand(&mut self.cx);
-                let names_candidate = unguarded
-                    .iter()
-                    .map(|&candidate| {
-                        SymBoolExpr::eq_word_const(&mut self.cx, &address, address_word(candidate))
-                    })
-                    .collect();
-                let names_candidate = SymBoolExpr::or(&mut self.cx, names_candidate);
-                if self.constraints_for_condition(state, names_candidate)?.is_some() {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic address whose representative account holds state from \
-                         before the run knew an account it may name",
-                    ));
-                }
-            }
-            state.world.guard_symbolic_address(word, candidates);
+            state.world.guard_symbolic_address(word, candidates, false);
         }
-        Ok(())
     }
 
     /// Forks an address word over `candidates`, concrete accounts the run knows, so a cheatcode
@@ -1953,23 +1932,43 @@ impl SymbolicExecutor {
                 }
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
+                self.resolve_folded_slot(&state.world, None, &slot);
+                // Forge marks the slot explicit for good, so its reads return the journal value
+                // even after a revert drops this write.
+                let marked_slot = match state.constrained_word(&mut self.cx, &slot) {
+                    Some(slot) => SymExpr::constant(&mut self.cx, slot),
+                    None => slot.clone(),
+                };
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
                 {
                     if !is_precompile_for_spec(address, executor.spec_id) {
-                        state.world.guarded_sstore(address, slot.clone(), value.clone(), condition);
+                        state.world.guarded_sstore(
+                            address,
+                            slot.clone(),
+                            value.clone(),
+                            condition.clone(),
+                        );
+                        state.world.mark_cheatcode_stored_slot(
+                            address,
+                            marked_slot.clone(),
+                            Some(condition),
+                        );
                     }
                 }
+                state.world.mark_cheatcode_stored_slot(target, marked_slot, None);
                 state.world.sstore(target, slot, value);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
+                self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
-                    state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                    state.world.load_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                state.link_slot_symbols();
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
             getNonce_0Call::SELECTOR => {
@@ -2182,12 +2181,30 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             isPersistentCall::SELECTOR => {
-                let account =
-                    read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
-                let exists = SymExpr::constant(
-                    &mut self.cx,
-                    U256::from(state.persistent_accounts.contains(&account)),
-                );
+                let word = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?
+                    .address_operand(&mut self.cx);
+                let exists = if let Some(account) = state.world.resolve_address(&word) {
+                    state.world.record_state_read(account);
+                    let exists = state.persistent_accounts.contains(&account);
+                    SymExpr::constant(&mut self.cx, U256::from(exists))
+                } else {
+                    // Only reads the address, so a free one takes no alias, which later reads
+                    // would resolve to an empty account.
+                    let mut accounts =
+                        state.persistent_accounts.iter().copied().collect::<Vec<_>>();
+                    accounts.sort_unstable();
+                    for &account in &accounts {
+                        state.world.record_state_read(account);
+                    }
+                    let conditions = accounts
+                        .into_iter()
+                        .map(|account| {
+                            state.world.symbolic_address_condition(&mut self.cx, &word, account)
+                        })
+                        .collect();
+                    let exists = SymBoolExpr::or(&mut self.cx, conditions);
+                    SymExpr::bool_word(&mut self.cx, exists)
+                };
                 Ok(CheatcodeOutcome::Continue(vec![exists]))
             }
             activeForkCall::SELECTOR => {
@@ -2265,9 +2282,23 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.revertToState snapshot",
                 )?;
+                // Like Forge, persistence survives the restore, so the aliases that name
+                // persistent accounts do too.
+                let persistent_aliases = state
+                    .persistent_accounts
+                    .iter()
+                    .filter_map(|&account| {
+                        state.world.symbolic_word_for_address(account).map(|word| (word, account))
+                    })
+                    .collect::<Vec<_>>();
                 let restored = state.world.restore_snapshot(id);
                 let success = restored.is_some();
                 if let Some((block, gas_price)) = restored {
+                    for (word, account) in persistent_aliases {
+                        if state.world.symbolic_word_for_address(account).is_none() {
+                            state.world.alias_symbolic_address(word, account);
+                        }
+                    }
                     state.block = block;
                     state.gas_price = gas_price;
                     state.persistent_writes.push(PersistentWrite::Restore);
@@ -2485,11 +2516,40 @@ impl SymbolicExecutor {
             | startSnapshotGas_0Call::SELECTOR
             | startSnapshotGas_1Call::SELECTOR
             | sleepCall::SELECTOR
-            | coolCall::SELECTOR
-            | accessListCall::SELECTOR
-            | warmSlotCall::SELECTOR
-            | coolSlotCall::SELECTOR
             | noAccessListCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
+            warmSlotCall::SELECTOR => {
+                // Forge reads a warm slot from its journal rather than drawing for it, and the
+                // world does not track how long the slot stays warm.
+                if state.world.has_arbitrary_storage() {
+                    let target = read_abi_address_arg(
+                        &mut self.cx,
+                        &state.memory,
+                        args_offset,
+                        0,
+                        "symbolic vm.warmSlot target with arbitrary storage",
+                    )?;
+                    if state.world.may_have_arbitrary_storage(target) {
+                        let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
+                        let slot = match state.constrained_word(&mut self.cx, &slot) {
+                            Some(slot) => SymExpr::constant(&mut self.cx, slot),
+                            None => slot,
+                        };
+                        state.world.mark_untracked_slot(target, slot);
+                    }
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
+            coolCall::SELECTOR | coolSlotCall::SELECTOR | accessListCall::SELECTOR => {
+                // Warmth decides whether Forge draws an arbitrary value for a read, so cooling
+                // a slot, or warming the slots of later calls, can change what reads return.
+                if state.world.has_arbitrary_storage() {
+                    return Err(SymbolicError::Unsupported(
+                        "symbolic vm.cool, vm.coolSlot, or vm.accessList with arbitrary storage \
+                         not modeled",
+                    ));
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
             setEvmVersionCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.setEvmVersion not modeled"))
             }
@@ -2499,6 +2559,12 @@ impl SymbolicExecutor {
             getFoundryVersionCall::SELECTOR => Ok(CheatcodeOutcome::ContinueData(
                 abi_concrete_bytes_return(&mut self.cx, SEMVER_VERSION.as_bytes()),
             )),
+            verbosityCall::SELECTOR => {
+                let verbosity = shell::verbosity()
+                    .max(executor.cheatcodes.map_or(0, |cheatcodes| cheatcodes.config.verbosity));
+                let level = SymExpr::constant(&mut self.cx, U256::from(verbosity));
+                Ok(CheatcodeOutcome::Continue(vec![level]))
+            }
             projectRootCall::SELECTOR => {
                 self.stateless_retry_safe = false;
                 let root = std::env::current_dir()
@@ -3263,7 +3329,7 @@ impl SymbolicExecutor {
             SymbolicVmCheatcode::EnableSymbolicStorage => {
                 let target =
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
-                state.world.enable_arbitrary_storage(target, false);
+                state.world.set_arbitrary_storage(&self.cx, target);
                 Ok(SymReturnData::empty(&mut self.cx))
             }
             SymbolicVmCheatcode::SnapshotStorage => {

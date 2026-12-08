@@ -28,7 +28,9 @@ use evm2::{
 };
 use foundry_cheatcodes_spec::{SymbolicVm, Vm};
 use foundry_common::FoundryTransactionBuilder;
-use foundry_config::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+use foundry_config::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 use foundry_evm::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS},
     core::{abi::console, evm::FoundryEvmNetwork},
@@ -170,6 +172,14 @@ pub fn symbolic_vm_selectors() -> impl Iterator<Item = [u8; 4]> {
         .filter(|selector| SymbolicVmCheatcode::from_selector(*selector).is_some())
 }
 
+/// Returns whether concrete revert data from a `check*` or `prove*` test call is a failure that
+/// symbolic execution reports instead of pruning: an assertion failure or a `CheatcodeError`, such
+/// as an unmet `vm.expectRevert`.
+pub fn is_symbolic_failure_revert(data: &[u8]) -> bool {
+    runtime::is_assertion_revert(data)
+        || data.starts_with(&<Vm::CheatcodeError as alloy_sol_types::SolError>::SELECTOR)
+}
+
 /// How a `createCalldata` call names its contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CreateCalldataTarget {
@@ -220,6 +230,10 @@ pub enum SymbolicRunResult {
         memory_halt_pc: Option<usize>,
         /// Concrete setup-storage values needed for replay.
         storage: Vec<SymbolicStorageAssignment>,
+        /// Whether a step of the test frame itself, not a call or create it made, failed the
+        /// path with no failed `vm.expectEmit` pending, so a replay that reverts must revert with
+        /// data that [`is_symbolic_failure_revert`] recognizes.
+        test_frame_failure: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
     },
@@ -569,6 +583,12 @@ pub struct SymbolicStats {
     /// Longest single backend solver subprocess query, in milliseconds.
     #[serde(default)]
     pub smt_max_query_time_ms: u64,
+    /// Number of queries raced against their integer encoding.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int_encoding_races: usize,
+    /// Number of raced queries whose `unsat` came from the integer encoding.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub int_encoding_unsat: usize,
 }
 
 /// SMT-LIB-backed symbolic executor.
@@ -615,4 +635,8 @@ enum DeferredIncomplete {
     Unsupported(&'static str),
     SolverUnknown,
     HardArithmetic,
+}
+
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
 }

@@ -46,6 +46,7 @@ impl SymbolicExecutor {
         } else {
             None
         };
+        self.solver.set_deadline(self.deadline);
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
@@ -68,12 +69,25 @@ impl SymbolicExecutor {
     }
 
     /// Defers a solver-unknown result while continuing with decidable sibling paths.
+    ///
+    /// The run can then no longer pass, so like the deferred hard-arithmetic phase, the search
+    /// for counterexamples that remains is bounded by one timeout, which started when the solver
+    /// first left the query undecided.
     pub(super) fn defer_solver_unknown(&mut self) {
         if self
             .deferred_incomplete
             .is_none_or(|reason| reason == DeferredIncomplete::HardArithmetic)
         {
             self.deferred_incomplete = Some(DeferredIncomplete::SolverUnknown);
+        }
+        if self.deadline.is_none() {
+            self.deadline = self.solver.unknown_deadline().or_else(|| {
+                self.config
+                    .timeout
+                    .filter(|seconds| *seconds > 0)
+                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
+            });
+            self.solver.set_deadline(self.deadline);
         }
     }
 
@@ -231,10 +245,7 @@ impl SymbolicExecutor {
             && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
             && matches!(
                 &first,
-                SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::RevertAll | SymbolicStopReason::Timeout,
-                    ..
-                }
+                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
             );
         if !retry_nested_deferred {
             return first;
@@ -264,10 +275,7 @@ impl SymbolicExecutor {
             && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
             && matches!(
                 &prioritized,
-                SymbolicRunResult::Incomplete {
-                    kind: SymbolicStopReason::RevertAll | SymbolicStopReason::Timeout,
-                    ..
-                }
+                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
             );
         if !drain_nested_deferred {
             return prioritized;
@@ -484,7 +492,8 @@ impl SymbolicExecutor {
                 }
                 state.depth += 1;
 
-                let outcome = match code.opcode(&mut self.cx, state.pc)? {
+                let op = code.opcode(&mut self.cx, state.pc)?;
+                let outcome = match op {
                     Some(op) => {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
                         self.step(
@@ -492,7 +501,7 @@ impl SymbolicExecutor {
                             &code,
                             &mut state,
                             &mut worklist,
-                            completed_paths,
+                            *completed_paths,
                             op,
                         )?
                     }
@@ -560,16 +569,16 @@ impl SymbolicExecutor {
                             .iter()
                             .map(|ret| ret.bytes.eval_model(&mut self.cx, &model).map(Bytes::from))
                             .collect::<Result<_, _>>()?;
-                        // Conflicting assignments replay without storage, leaving replay to
-                        // reject the counterexample if it depends on them. Storage the test
-                        // itself made arbitrary was concrete when the call started, so replay
-                        // does not set it either.
+                        // Symbolic keys with conflicting assignments replay without their
+                        // values, leaving replay to reject the counterexample if it depends on
+                        // them. Storage the test itself made arbitrary was concrete when the call
+                        // started, so replay does not set it either.
                         let generic =
                             matches!(self.config.storage_layout, SymbolicStorageLayout::Generic);
                         let executor = &input.executor;
                         let storage = state
                             .world
-                            .replay_storage_assignments(&model, true)
+                            .replay_storage_assignments(&self.cx, &model, true)
                             .inspect_err(|err| debug!(%err, "skipping symbolic storage replay"))
                             .unwrap_or_default()
                             .into_iter()
@@ -594,6 +603,22 @@ impl SymbolicExecutor {
                             svm_returns,
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
+                            // A failure in a call or create the test made can be caught, and a
+                            // failed `vm.expectEmit` fails the path whatever the test reverts with.
+                            test_frame_failure: !matches!(
+                                op,
+                                Some(
+                                    opcode::CALL
+                                        | opcode::CALLCODE
+                                        | opcode::DELEGATECALL
+                                        | opcode::STATICCALL
+                                        | opcode::CREATE
+                                        | opcode::CREATE2
+                                )
+                            ) && !state
+                                .expected_emit
+                                .as_ref()
+                                .is_some_and(ExpectedEmit::failed),
                             stats: self.stats_with_paths(*completed_paths + 1),
                         });
                     }
@@ -601,19 +626,19 @@ impl SymbolicExecutor {
             }
         }
 
+        if let Some((kind, reason)) = self.deferred_incomplete() {
+            return Ok(SymbolicRunResult::Incomplete {
+                kind,
+                reason,
+                stats: self.stats_with_paths(*completed_paths),
+            });
+        }
+
         if normal_paths == 0 && reverted_paths > 0 {
             debug!(completed_paths = *completed_paths, "all symbolic paths reverted");
             return Ok(SymbolicRunResult::Incomplete {
                 kind: SymbolicStopReason::RevertAll,
                 reason: "all symbolic paths reverted".to_string(),
-                stats: self.stats_with_paths(*completed_paths),
-            });
-        }
-
-        if let Some((kind, reason)) = self.deferred_incomplete() {
-            return Ok(SymbolicRunResult::Incomplete {
-                kind,
-                reason,
                 stats: self.stats_with_paths(*completed_paths),
             });
         }

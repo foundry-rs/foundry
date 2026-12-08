@@ -18,7 +18,7 @@ use alloy_eips::BlockId;
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{
-    Address, B256, Bytes, Log, U256, hex,
+    Address, B256, Bytes, ChainId, Log, U256, hex,
     map::{AddressHashMap, HashMap},
 };
 use alloy_signer::Signer;
@@ -30,6 +30,7 @@ use eyre::{ContextCompat, Result, WrapErr};
 use forge_script_sequence::{AdditionalContract, NestedValue};
 use forge_verify::{RetryArgs, VerifierArgs};
 use foundry_cli::{
+    json::{JsonEnvelope, JsonError, JsonMessage, print_json},
     opts::{BuildOpts, EvmArgs, GlobalArgs, TempoOpts, TracingArgs},
     utils::LoadConfig,
 };
@@ -37,7 +38,7 @@ use foundry_common::{
     ContractsByArtifact, FoundryTransactionBuilder, SELECTOR_LEN, TransactionMaybeSigned,
     abi::{encode_function_args, get_func},
     compile::ContractSizeLimits,
-    provider::ProviderBuilder,
+    provider::{ProviderBuilder, RpcFailure},
     shell,
     tempo::configurable_account::{detect_configurable_account, linked_account},
 };
@@ -51,7 +52,7 @@ use foundry_config::{
 };
 use foundry_debugger::ensure_dump_dir;
 use foundry_evm::{
-    backend::Backend,
+    backend::{Backend, rpc_failure_in},
     core::{
         Breakpoints,
         evm::{
@@ -65,7 +66,7 @@ use foundry_evm::{
         CheatsConfig,
         cheatcodes::{BroadcastableTransactions, Wallets, parse_json_as},
     },
-    opts::{EvmOpts, ExecutionSpecContext, ForkContext, resolve_execution_spec},
+    opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
     traces::{InternalTraceMode, TraceRequirements, Traces},
 };
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
@@ -256,8 +257,10 @@ pub struct ScriptArgs {
     /// `--broadcast` saves its transactions unsigned and prints the digest of each. Owners sign
     /// the digests with `cast wallet sign --no-hash <DIGEST>` or with a passkey, and `--resume`
     /// sends the transactions once their approvals reach the threshold. Repeat for each approval,
-    /// in any order. Takes a hex signature, a JSON signature, or a browser WebAuthn assertion, as
-    /// `cast wallet assemble` does; a value naming a file is read from it.
+    /// in any order. An owner who resumes with their own key, such as `--tempo.owner`,
+    /// `--private-key` or a keystore, approves without this option. Takes a hex signature, a JSON
+    /// signature, or a browser WebAuthn assertion, as `cast wallet assemble` does; a value naming
+    /// a file is read from it.
     #[arg(
         long = "tempo.owner-signature",
         value_name = "SIGNATURE",
@@ -458,7 +461,7 @@ impl ScriptArgs {
 
         // An explicit configurable account is the sender of a bare `vm.startBroadcast()`, as
         // `--sender` would make it; its owner keys must not broadcast in its place.
-        if let Some(account) = args.tempo.configurable_account
+        if let Some(account) = args.tempo.configurable.account
             && !args.resume
         {
             if let Some(sender) = args.evm.sender {
@@ -472,7 +475,7 @@ impl ScriptArgs {
         } else if !args.resume
             && !args.batch
             && args.evm.sender.is_none()
-            && !args.tempo.eoa
+            && !args.tempo.configurable.eoa
             && let Some((account, owner)) = args.linked_account_sender(&config, &evm_opts).await?
         {
             // `vm.startBroadcast()` without an address broadcasts from the provided sender, and
@@ -488,6 +491,10 @@ impl ScriptArgs {
         // `--json` keeps stdout for the result, so logs are captured into it.
         if shell::is_json() {
             config.live_logs = false;
+        }
+        // A cached run keeps the build it has: new outputs would make its sources stale.
+        if config.tracing.decode_internal && !args.debug && !args.no_compile {
+            config.enable_internal_call_artifacts();
         }
         if args.debug {
             if !config.extra_output.contains(&ContractOutputSelection::StorageLayout) {
@@ -518,9 +525,24 @@ impl ScriptArgs {
         Ok(PreprocessedState { args, script_config, script_wallets, browser_wallet })
     }
 
-    /// Executes the script
-    #[allow(clippy::large_stack_frames)]
+    /// Executes the script.
+    ///
+    /// With `--json`, a failure ends stdout with a failure envelope whose code tells a revert, an
+    /// RPC failure, a compiler failure, and any other failure apart.
     pub async fn run_script(self) -> Result<()> {
+        let result = Box::pin(self.execute_script()).await;
+        // The inner `forge script` of a wallet session reports its own failure.
+        if shell::is_json()
+            && let Err(err) = &result
+            && !err.is::<wallet_session::InnerScriptFailed>()
+        {
+            let _ = print_json_failure(err);
+        }
+        result
+    }
+
+    #[allow(clippy::large_stack_frames)]
+    async fn execute_script(self) -> Result<()> {
         trace!(target: "script", "executing script command");
 
         if self.tempo.sponsor_url.is_some() {
@@ -542,7 +564,8 @@ impl ScriptArgs {
             return self.run_wallet_session_wrapper();
         }
 
-        let (mut config, evm_opts) = self.load_config_and_evm_opts()?;
+        let (mut config, evm_opts) =
+            self.load_config_and_evm_opts().map_err(|err| coded(err, "config.error"))?;
         self.install_missing_dependencies(&mut config)?;
         let (config, evm_opts) = self.resolved_evm_opts(config, evm_opts).await?;
 
@@ -854,7 +877,7 @@ impl ScriptArgs {
                 .wrap_err_with(|| {
                     format!(
                         "could not check the configurable account {account} linked to the \
-                             keystore; pass --sender {owner} or --eoa to send from the key"
+                             keystore; pass --sender {owner} or --tempo.eoa to send from the key"
                     )
                 })?;
                 return Ok(config.map(|_| (account, owner)));
@@ -1136,6 +1159,12 @@ pub struct ScriptResult<N: Network> {
     pub address: Option<Address>,
     #[serde(skip)]
     pub breakpoints: Breakpoints,
+    /// Labels by the chain ID of the RPC fork active when they were set.
+    #[serde(skip)]
+    pub chain_labels: HashMap<(u64, Address), String>,
+    /// How the RPC request failed when a cheatcode error that failure caused is the revert data.
+    #[serde(skip)]
+    pub rpc_failure: Option<RpcFailure>,
 }
 
 impl<N: Network> Default for ScriptResult<N> {
@@ -1152,6 +1181,8 @@ impl<N: Network> Default for ScriptResult<N> {
             exit_reason: Default::default(),
             address: Default::default(),
             breakpoints: Default::default(),
+            chain_labels: Default::default(),
+            rpc_failure: Default::default(),
         }
     }
 }
@@ -1338,7 +1369,8 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
             return Ok(());
         }
         let (mut evm_env, _, fork_context) = self.evm_opts.env_with_fork_context::<FEN>().await?;
-        self.apply_execution_spec(&mut evm_env, fork_context);
+        let fork = fork_context.map(|context| (context.source_chain_id, context.hardfork));
+        self.apply_execution_spec(&mut evm_env, fork);
         Ok(())
     }
 
@@ -1447,19 +1479,21 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
         &mut self,
     ) -> Result<(EvmEnvFor<FEN>, TransactionRequestFor<FEN>)> {
         let (mut evm_env, tx) = self.backend.env(&self.evm_opts).await?;
-        let fork_context = self.backend.fork().map(|fork| fork.context());
-        self.apply_execution_spec(&mut evm_env, fork_context);
+        let fork =
+            self.backend.fork().map(|fork| (fork.context().source_chain_id, fork.exact_hardfork()));
+        self.apply_execution_spec(&mut evm_env, fork);
         Ok((evm_env, tx))
     }
 
-    /// Records the source chain and resolves the execution spec for `fork_context`.
+    /// Records the source chain and resolves the execution spec for a fork's source chain ID and
+    /// exact hardfork.
     fn apply_execution_spec(
         &mut self,
         evm_env: &mut EvmEnvFor<FEN>,
-        fork_context: Option<ForkContext>,
+        fork: Option<(ChainId, Option<FoundryHardfork>)>,
     ) {
-        let fork_chain_id = fork_context.map(|context| context.source_chain_id);
-        let fork_hardfork = fork_context.and_then(|context| context.hardfork);
+        let fork_chain_id = fork.map(|(chain_id, _)| chain_id);
+        let fork_hardfork = fork.and_then(|(_, hardfork)| hardfork);
         self.source_chain_id = fork_chain_id;
         self.hardfork = resolve_execution_spec::<EvmFactoryFor<FEN>>(
             self.config.evm_version,
@@ -1508,6 +1542,76 @@ const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequire
         } else {
             InternalTraceMode::None
         })
+}
+
+/// Returns the error of a script call that failed, coded as an RPC failure when a cheatcode's
+/// failed RPC request caused the revert, and as `script.error` when the call halted.
+fn revert_error(
+    message: String,
+    data: &Bytes,
+    reason: &str,
+    exit_reason: Option<InstrStop>,
+    rpc_failure: Option<&RpcFailure>,
+) -> eyre::Report {
+    let (code, mut details) = match rpc_failure {
+        Some(rpc) => (rpc.kind(), serde_json::json!(rpc)),
+        None if exit_reason == Some(InstrStop::Revert) => ("script.revert", serde_json::json!({})),
+        None => return json_failure(JsonMessage::error("script.error", message)).into(),
+    };
+    details["data"] = data.to_string().into();
+    details["reason"] = reason.into();
+    json_failure(JsonMessage::error(code, message).with_details(details)).into()
+}
+
+/// Returns a failure that `--json` reports as `error`.
+fn json_failure(error: JsonMessage) -> JsonError {
+    JsonError { data: serde_json::Value::Null, errors: vec![error] }
+}
+
+/// Returns `err` coded as `code` for `--json`, keeping its causes and its text.
+fn coded(err: eyre::Report, code: &str) -> eyre::Report {
+    // The handler drops the repeated top message when it prints the causes.
+    let message = err.chain().next().unwrap().to_string();
+    err.wrap_err(json_failure(JsonMessage::error(code, message)))
+}
+
+/// Returns a new report with `message`, keeping the `--json` code of `cause`.
+fn flattened(message: String, cause: &(dyn std::error::Error + 'static)) -> eyre::Report {
+    match rpc_failure_in(cause) {
+        Some(rpc) => json_failure(
+            JsonMessage::error(rpc.kind(), message).with_details(serde_json::json!(rpc)),
+        )
+        .into(),
+        None => eyre::eyre!(message),
+    }
+}
+
+/// Joins the errors of several sequences into one with all their messages, keeping the `--json`
+/// code of the first that is not an RPC failure, since a revert does not call for a retry, or else
+/// of the first.
+fn joined(mut errors: Vec<eyre::Report>) -> eyre::Report {
+    let message = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let is_rpc_failure = |err: &eyre::Report| match err.downcast_ref::<JsonError>() {
+        Some(json) => json.errors[0].code.starts_with("rpc."),
+        None => rpc_failure_in(err.as_ref()).is_some(),
+    };
+    let index = errors.iter().position(|err| !is_rpc_failure(err)).unwrap_or(0);
+    errors.swap_remove(index).wrap_err(message)
+}
+
+/// Prints the `--json` failure envelope of `err`, whose message is the text of the whole error.
+fn print_json_failure(err: &eyre::Report) -> Result<()> {
+    let message = err.to_string();
+    if let Some(json) = err.downcast_ref::<JsonError>() {
+        let mut errors = json.errors.clone();
+        errors[0].message = message;
+        return print_json(&JsonEnvelope::failure_with_data(&json.data, errors));
+    }
+    let error = match rpc_failure_in(err.as_ref()) {
+        Some(rpc) => JsonMessage::error(rpc.kind(), message).with_details(serde_json::json!(rpc)),
+        None => JsonMessage::error("script.error", message),
+    };
+    print_json(&JsonEnvelope::<()>::error(error))
 }
 
 /// Returns whether `value` has a JSON `null` where it would be parsed as `ty`.
@@ -2702,16 +2806,15 @@ mod tests {
             ..Default::default()
         };
 
-        let err = match args
+        let Err(err) = args
             .preprocess::<TempoEvmNetwork>(
                 Config::default(),
                 evm_opts,
                 ExecutorBuilder::<TempoEvmNetwork>::new(),
             )
             .await
-        {
-            Ok(_) => panic!("expected --tempo.session with --private-key to fail"),
-            Err(err) => err,
+        else {
+            panic!("expected --tempo.session with --private-key to fail")
         };
         assert!(err.to_string().contains("explicit wallet signer"), "{err}");
     }
@@ -3106,5 +3209,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.script_config.evm_opts.sender, key_address);
+    }
+
+    #[test]
+    fn joined_codes_a_revert_before_an_rpc_failure() {
+        let rpc = || eyre::Report::from(json_failure(JsonMessage::error("rpc.error", "receipt")));
+        let err = joined(vec![rpc(), eyre::eyre!("Transaction Failure: 0x01")]);
+        assert_eq!(err.to_string(), "receipt\nTransaction Failure: 0x01");
+        assert!(err.downcast_ref::<JsonError>().is_none());
+
+        let err = joined(vec![rpc(), rpc()]);
+        assert_eq!(err.downcast_ref::<JsonError>().unwrap().errors[0].code, "rpc.error");
     }
 }

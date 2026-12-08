@@ -1,5 +1,6 @@
 use clap_complete::{Shell as ClapCompleteShell, aot::Generator};
 use clap_complete_nushell::Nushell;
+use std::io::{self, Write};
 
 #[derive(Clone, Copy)]
 pub enum Shell {
@@ -41,4 +42,16 @@ impl Generator for Shell {
             Self::Nushell => Nushell.generate(cmd, buf),
         }
     }
+}
+
+/// Writes the completion script of `cmd` for `shell` to stdout.
+///
+/// The script is generated in memory first because [`clap_complete::generate`] panics when a
+/// write fails, for example when stdout is a closed pipe.
+pub fn print_completions(shell: Shell, cmd: &mut clap::Command, bin_name: &str) -> io::Result<()> {
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, cmd, bin_name, &mut buf);
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&buf)?;
+    stdout.flush()
 }

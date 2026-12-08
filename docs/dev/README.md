@@ -11,6 +11,7 @@ Keep each fact in the source that owns it and link to that source elsewhere:
 | --- | --- |
 | User-facing guides, configuration, and CLI workflows | [Foundry Book][foundry-book] |
 | Lint reference explanations | [`crates/lint/docs/`](../../crates/lint/docs/README.md), imported by the Book |
+| `foundry.toml` setting reference | Field doc comments in `crates/config`, exported by `cargo config-reference` for the Book |
 | Crate and module APIs, invariants, and implementation details | Source Rustdoc, published as [Foundry Rustdoc][foundry-rustdoc] |
 | Cross-crate contributor workflows | `docs/dev/` or [`CONTRIBUTING.md`](../../CONTRIBUTING.md) |
 | Agent-only repository instructions | [`AGENTS.md`](../../AGENTS.md) |
@@ -29,21 +30,19 @@ make test
 make pr
 ```
 
-Use focused unit tests for local logic and integration tests for user-visible workflows. Tests that
-use forking must contain `fork` in their name. Forge and Cast CLI tests live under
+Use focused unit tests for local logic and integration tests for user-visible workflows. Forge and Cast CLI tests live under
 `crates/forge/tests/cli/` and `crates/cast/tests/cli/`; shared integration fixtures live in
 `crates/test-utils`, and Solidity fixtures live under `testdata/`.
 
 ## Maintained guides
 
-- [Cheatcodes](./cheatcodes.md) explains cheatcode generation, dispatch, and implementation.
-- [Debugging](./debugging.md) collects contributor debugging techniques.
 - [Editor integrations](../../editors/README.md) covers the VS Code Development Host
   and the `forge lsp` launcher.
 - [evm2 execution](./evm2.md) points to the execution contracts and lists known divergences from
   revm.
 - [External compiler adapters](./external-compiler-adapters.md) defines the executable protocol,
   cache contract, and artifact integration for compiler-native EVM projects.
+- [Cheatcodes](./cheatcodes.md) explains cheatcode generation, dispatch, and implementation.
 - [Lint rules](./lintrules.md) covers the lint registry, UI fixtures, and documentation contract.
 - [Custom EVM integrations](./networks.md) describes network selection, execution ownership,
   state lifecycles, tool dispatch, and CI coverage.
@@ -69,8 +68,8 @@ duplicated instructions so updates cannot drift independently.
 
 CI runs tests through cargo-nextest. Nightly and stable release builds derive their enabled
 functionality from `RUST_FEATURES` in `.github/workflows/release.yml` and
-`.github/workflows/docker-publish.yml`. Keep those lists aligned with the default `FEATURES` in the
-root `Makefile` so published binaries expose the same surface as local release builds.
+`.github/workflows/docker-publish.yml`; CI checks that these match the default `FEATURES` in the
+root `Makefile`.
 
 Maintainers select stable and release-candidate versions, update the workspace version and
 `Cargo.lock`, and push the corresponding `vX.Y.Z` or `vX.Y.Z-rcN` tag at the intended commit.

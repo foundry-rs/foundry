@@ -1,4 +1,5 @@
 use alloy_primitives::{Address, U256, address, keccak256};
+use foundry_config::fs_permissions::PathPermission;
 use foundry_test_utils::{
     TestCommand, forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt,
 };
@@ -1484,6 +1485,100 @@ contract CoveragePrefixTest is Test {
     assert_eq!(sequence.len(), 1);
 }
 
+// Deploying a Solidity or Vyper contract with another immutable takes the same edges, in the
+// deploying call and in later ones, so the corpus does not admit a run for each new value.
+#[forgetest_init]
+fn invariant_corpus_ignores_immutables_of_deployed_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.vyper.path = Some(foundry_test_utils::util::get_vyper().path);
+        config.invariant.runs = 300;
+        config.invariant.depth = 5;
+        // The Vyper deployment must succeed for the test to cover it.
+        config.invariant.fail_on_revert = true;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    prj.add_raw_source(
+        "VyperChild.vy",
+        r#"
+X: immutable(uint256)
+
+@deploy
+def __init__(x: uint256):
+    X = x
+
+@external
+@view
+def poke(y: uint256) -> bool:
+    return y > X
+"#,
+    );
+    prj.add_test(
+        "ImmutableChildTest.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract Child {
+    uint256 immutable X;
+
+    constructor(uint256 x) {
+        X = x;
+    }
+
+    function poke(uint256 y) external view returns (bool) {
+        return y > X;
+    }
+}
+
+contract ChildFactory {
+    bytes vyperChild;
+    Child last;
+    bool poked;
+
+    constructor(bytes memory vyperChild_) {
+        vyperChild = vyperChild_;
+    }
+
+    function deployAndPoke(uint256 x, uint256 y) external {
+        last = new Child(x);
+        poked = last.poke(y);
+    }
+
+    function deployVyperAndPoke(uint256 x, uint256 y) external {
+        bytes memory initcode = abi.encodePacked(vyperChild, x);
+        Child child;
+        assembly {
+            child := create(0, add(initcode, 0x20), mload(initcode))
+        }
+        require(address(child) != address(0));
+        last = child;
+        poked = last.poke(y);
+    }
+
+    function pokeLast(uint256 y) external {
+        if (address(last) != address(0)) poked = last.poke(y);
+    }
+}
+
+contract ImmutableChildTest is Test {
+    function setUp() public {
+        targetContract(address(new ChildFactory(vm.getCode("VyperChild.vy"))));
+    }
+
+    function invariant_ok() public pure {}
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "ImmutableChildTest", "--fuzz-seed", "7"]).assert_success();
+
+    let corpus_dir = prj.root().join("invariant_corpus/ImmutableChildTest/worker0/corpus");
+    let entries = std::fs::read_dir(corpus_dir).unwrap().count();
+    assert!(entries < 20, "{entries} corpus entries");
+}
+
 #[forgetest_init]
 fn invariant_corpus_reuses_comparison_hints(prj: _, cmd: _) {
     prj.update_config(|config| {
@@ -2225,6 +2320,29 @@ contract CheckIntervalTest is Test {
         require(handler.counter() == 0 || handler.counter() == 10, "not multiple of depth");
     }
 }
+
+// The first call breaks the invariant and every later call reverts.
+contract BrickingHandler {
+    bool public broken;
+
+    function step() public {
+        require(!broken, "bricked");
+        broken = true;
+    }
+}
+
+contract CheckIntervalRevertTest is Test {
+    BrickingHandler handler;
+
+    function setUp() public {
+        handler = new BrickingHandler();
+        targetContract(address(handler));
+    }
+
+    function invariant_not_broken() public view {
+        require(!handler.broken(), "broken");
+    }
+}
    "#,
     );
 
@@ -2233,6 +2351,18 @@ contract CheckIntervalTest is Test {
 [PASS] invariant_counter_multiple_of_depth() (runs: 1, calls: 10, reverts: 0)
 ...
 "#]]);
+
+    // The last call reverts, and its check still runs.
+    cmd.forge_fuse().args(["test", "--mt", "invariant_not_broken"]).assert_failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: broken]
+[..][Sequence] (original: 1, shrunk: 1)
+[..]calldata=step() args=[]
+ invariant_not_broken() (runs: 1, calls: 10, reverts: 9)
+...
+"#]],
+    );
 }
 
 // Tests that check_interval=1 (default) asserts after every call.
@@ -2270,6 +2400,32 @@ contract CheckIntervalTest is Test {
         require(handler.counter() <= 5, "counter > 5");
     }
 }
+
+// Every call reverts, so only its time delay stays.
+contract RevertingHandler {
+    uint256 public writes;
+
+    function step() public {
+        writes++;
+        revert("always reverts");
+    }
+}
+
+contract CheckIntervalDelayTest is Test {
+    RevertingHandler handler;
+    uint256 start;
+
+    function setUp() public {
+        handler = new RevertingHandler();
+        targetContract(address(handler));
+        start = block.timestamp;
+    }
+
+    /// forge-config: default.invariant.max_time_delay = 1000
+    function invariant_time_does_not_move() public view {
+        require(block.timestamp == start, "time moved");
+    }
+}
    "#,
     );
 
@@ -2281,6 +2437,17 @@ contract CheckIntervalTest is Test {
 ...
 "#
     ]]);
+
+    // A reverted call keeps its time delay, so its check still runs.
+    assert_invariant(cmd.forge_fuse().args(["test", "--mt", "invariant_time"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: time moved]
+	[SEQUENCE]
+ invariant_time_does_not_move() ([RUNS])
+...
+"#]]);
 }
 
 // Tests that check_interval=N checks every N calls AND always on the last call.
@@ -2318,6 +2485,29 @@ contract CheckIntervalTest is Test {
         require(handler.counter() % 5 == 0, "not multiple of 5");
     }
 }
+
+// The first call breaks the invariant and every later call reverts.
+contract BrickingHandler {
+    bool public broken;
+
+    function step() public {
+        require(!broken, "bricked");
+        broken = true;
+    }
+}
+
+contract CheckIntervalRevertTest is Test {
+    BrickingHandler handler;
+
+    function setUp() public {
+        handler = new BrickingHandler();
+        targetContract(address(handler));
+    }
+
+    function invariant_not_broken() public view {
+        require(!handler.broken(), "broken");
+    }
+}
    "#,
     );
 
@@ -2326,6 +2516,18 @@ contract CheckIntervalTest is Test {
 [PASS] invariant_counter_multiple_of_five() (runs: 1, calls: 20, reverts: 0)
 ...
 "#]]);
+
+    // Call 5 reverts, and its check still runs.
+    cmd.forge_fuse().args(["test", "--mt", "invariant_not_broken"]).assert_failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: broken]
+[..][Sequence] (original: 1, shrunk: 1)
+[..]calldata=step() args=[]
+ invariant_not_broken() (runs: 1, calls: 5, reverts: 4)
+...
+"#]],
+    );
 }
 
 // Tests check_interval via inline config annotation.
@@ -4063,6 +4265,538 @@ contract CallGasReplayTest {
 ...
 [FAIL: corpus replay failed:
 corpus entry [..] failed during replay: invariant `invariant_never_low_gas` broken] invariant_never_low_gas() ([GAS])
+...
+"#]]);
+}
+
+// With `max_gas_price`, each handler call reads its own fuzzed `tx.gasprice` within the maximum,
+// even below the configured `gas_price`, while invariant checks keep reading the configured price
+// and a `vm.txGasPrice` override wins. Failures show the price, and the persisted failure replays
+// it after the setting is removed.
+#[forgetest_init]
+fn invariant_max_gas_price(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000);
+        config.gas_price = Some(10_000_000_000);
+    });
+    prj.add_test(
+        "GasPrice.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract PriceProbe {
+    uint256 public seen;
+    bool public called;
+
+    function poke() external {
+        seen = tx.gasprice;
+        called = true;
+    }
+}
+
+contract ConfiguredPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_checks_read_configured_price() public view {
+        require(tx.gasprice == 10 gwei, "fuzzed gas price leaked");
+        require(probe.seen() <= 1 gwei, "gas price above max");
+    }
+
+    function invariant_handler_reads_configured_price() public view {
+        require(!probe.called() || probe.seen() == 10 gwei, "fuzzed gas price");
+    }
+
+    function invariant_checks_read_unset_price() public view {
+        require(tx.gasprice == 0, "fuzzed gas price leaked");
+    }
+}
+
+contract OverriddenPriceTest is Test {
+    PriceProbe probe;
+
+    function setUp() public {
+        vm.txGasPrice(7);
+        probe = new PriceProbe();
+        targetContract(address(probe));
+    }
+
+    function invariant_never_called() public view {
+        require(!probe.called(), "called");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "invariant_checks_read_configured_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // Without a configured `gas_price`, checks read the default price again after each call.
+    prj.update_config(|config| config.gas_price = None);
+    cmd.forge_fuse()
+        .args(["test", "--mt", "invariant_checks_read_unset_price"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_checks_read_unset_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+    prj.update_config(|config| config.gas_price = Some(10_000_000_000));
+
+    cmd.forge_fuse()
+        .args(["test", "--mc", "OverriddenPriceTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: called]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=poke() args=[]
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "invariant_handler_reads_configured_price"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: fuzzed gas price]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasPrice.t.sol:PriceProbe]0x[..] gasprice=[..] calldata=poke() args=[]
+...
+"#]]);
+
+    // Without fuzzed prices a new campaign cannot break the invariant, so only the persisted
+    // failure, replayed at its recorded price, still does.
+    prj.update_config(|config| {
+        config.invariant.max_gas_price = None;
+        config.invariant.show_solidity = true;
+    });
+    cmd.assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: fuzzed gas price]
+	[Sequence] (original: [..], shrunk: 1)
+		vm.nextCallGasPrice([..]);
+		vm.prank([..]);
+		PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
+...
+"#]]);
+    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
+    cmd.assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_handler_reads_configured_price() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+}
+
+// The Solidity repro of a fuzzed gas price reproduces the campaign under `--optimize --via-ir`,
+// including a handler that pins the same price with `vm.txGasPrice`: the override persists after
+// the call, as in the campaign, instead of being taken for the fuzzed price and reset.
+#[forgetest]
+fn invariant_max_gas_price_solidity_repro(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000);
+        config.invariant.show_solidity = true;
+    });
+    prj.add_test(
+        "PinnedPrice.t.sol",
+        r#"
+import "./utils/Test.sol";
+
+contract Pinner {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function pin() external {
+        vm.txGasPrice(tx.gasprice);
+    }
+}
+
+contract PinnedPriceTest is Test {
+    Pinner pinner;
+
+    function setUp() public {
+        pinner = new Pinner();
+    }
+
+    function invariant_price_not_pinned() public view {
+        require(tx.gasprice == 0, "pinned");
+    }
+}
+   "#,
+    );
+
+    let stdout = cmd
+        .args(["test", "--mt", "invariant_price_not_pinned"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let repro = stdout
+        .lines()
+        .skip_while(|line| !line.contains("[Sequence]"))
+        .skip(1)
+        .take_while(|line| line.starts_with("\t\t"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(repro.contains("vm.nextCallGasPrice("), "{stdout}");
+    assert!(!repro.contains("tx.gasprice"), "{stdout}");
+
+    prj.add_test(
+        "PinnedPriceRegression.t.sol",
+        &format!(
+            r#"
+import "./PinnedPrice.t.sol";
+
+contract PinnedPriceRegression is PinnedPriceTest {{
+    function test_regression() public {{
+{repro}
+        invariant_price_not_pinned();
+    }}
+}}
+   "#
+        ),
+    );
+    for args in [&[][..], &["--optimize", "--via-ir"][..]] {
+        cmd.forge_fuse()
+            .args(["test", "--mt", "test_regression"])
+            .args(args)
+            .assert_failure()
+            .stdout_eq(str![[r#"
+...
+[FAIL: pinned] test_regression() ([GAS])
+...
+"#]]);
+    }
+}
+
+// With `gas_starvation_weight`, a handler call can run again with one of its calls to another
+// contract short of gas, and the starved run counts only when that call still succeeds. This
+// finds a vault that ignores that its ledger ran out of gas, while a payment that reverts for
+// lack of gas fails neither `fail_on_revert` nor a handler that records the failure. Failures
+// show the starved call and its gas, and the persisted failure and the corpus replay them after
+// the setting is removed.
+#[forgetest_init]
+fn invariant_gas_starvation(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.fuzz.seed = Some(U256::from(7u32));
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.fs_permissions.add(PathPermission::read_write("./journal.txt"));
+    });
+    let source = r#"
+import {CommonBase} from "forge-std/Base.sol";
+import {Test} from "forge-std/Test.sol";
+
+uint256 constant LEDGER_SLOTS = 32;
+
+contract Ledger {
+    mapping(uint256 => uint256) internal entries;
+    uint256 public records;
+
+    // Writes new storage slots, which costs about 700k gas for 32 of them.
+    function record() external {
+        for (uint256 i; i < LEDGER_SLOTS; ++i) {
+            entries[records * LEDGER_SLOTS + i] = 1;
+        }
+        ++records;
+    }
+}
+
+contract Vault {
+    Ledger public immutable ledger = new Ledger();
+    uint256 public paid;
+
+    // Ignores that the ledger ran out of gas.
+    function payWithTry() external {
+        ++paid;
+        try ledger.record() {} catch {}
+    }
+
+    // Ignores that the ledger ran out of gas.
+    function payWithLowLevelCall() external {
+        ++paid;
+        (bool recorded,) = address(ledger).call(abi.encodeCall(Ledger.record, ()));
+        recorded;
+    }
+
+    function payChecked() external {
+        ++paid;
+        ledger.record();
+    }
+}
+
+abstract contract VaultTest is Test {
+    Vault vault = new Vault();
+
+    function invariant_every_payment_is_recorded() public view {
+        require(vault.paid() == vault.ledger().records(), "payment not recorded");
+    }
+}
+
+contract TryHandler is Test {
+    Vault vault;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function pay(address payer) external {
+        vm.prank(payer);
+        vault.payWithTry();
+    }
+}
+
+contract TryTest is VaultTest {
+    function setUp() public {
+        targetContract(address(new TryHandler(vault)));
+    }
+}
+
+contract LowLevelCallHandler {
+    Vault vault;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function pay() external {
+        vault.payWithLowLevelCall();
+    }
+}
+
+contract LowLevelCallTest is VaultTest {
+    function setUp() public {
+        targetContract(address(new LowLevelCallHandler(vault)));
+    }
+}
+
+// A payment that reverts for lack of gas is not a bug. The handler must not see one, and it must
+// keep the gas for its own bookkeeping.
+contract CheckedHandler {
+    Vault vault;
+    bool public paymentFailed;
+    uint256[] internal ghosts;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function pay() external {
+        vault.payChecked();
+    }
+
+    function tryPay() external {
+        try vault.payChecked() {
+            for (uint256 i; i < 32; ++i) {
+                ghosts.push(i);
+            }
+        } catch {
+            paymentFailed = true;
+        }
+    }
+}
+
+contract CheckedTest is VaultTest {
+    CheckedHandler handler;
+
+    function setUp() public {
+        handler = new CheckedHandler(vault);
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_payment_never_fails() public view {
+        assertFalse(handler.paymentFailed(), "payment failed");
+    }
+}
+
+// Pays from its constructor.
+contract Payer {
+    constructor(Vault vault) {
+        vault.payWithTry();
+    }
+}
+
+contract CreateHandler {
+    Vault vault;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function pay() external {
+        new Payer(vault);
+    }
+}
+
+contract CreateTest is VaultTest {
+    function setUp() public {
+        targetContract(address(new CreateHandler(vault)));
+    }
+}
+
+contract FileHandler is CommonBase {
+    Vault vault;
+    uint256 public lines;
+
+    constructor(Vault vault_) {
+        vault = vault_;
+    }
+
+    function log() external {
+        ++lines;
+        vm.writeLine("journal.txt", "entry");
+        vault.payWithTry();
+    }
+
+    // Writes a line only in a run where the ledger ran out of gas.
+    function logMissingRecord() external {
+        vault.payWithTry();
+        if (vault.paid() != vault.ledger().records()) {
+            ++lines;
+            vm.writeLine("journal.txt", "entry");
+        }
+    }
+}
+
+contract FileTest is Test {
+    Vault vault = new Vault();
+    FileHandler handler = new FileHandler(vault);
+
+    function setUp() public {
+        vm.writeFile("journal.txt", "");
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    function invariant_one_line_per_write() public view {
+        uint256 lines = bytes(vm.readFile("journal.txt")).length / 6;
+        assertEq(lines, handler.lines(), "line not written once");
+    }
+}
+   "#;
+    prj.add_test("GasStarvation.t.sol", source);
+
+    // Calls run with all their gas by default.
+    cmd.args(["test", "--mc", "TryTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    prj.update_config(|config| config.invariant.gas_starvation_weight = 50);
+    cmd.forge_fuse().args(["test", "--mc", "CheckedTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
+...
+[PASS] invariant_payment_never_fails() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // The calls of a contract that the handler creates are not the handler's, so none is starved.
+    cmd.forge_fuse().args(["test", "--mc", "CreateTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // A call that writes a file runs once, and a second run does not write.
+    cmd.forge_fuse().args(["test", "--mc", "FileTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_one_line_per_write() (runs: 1, calls: 10, reverts: 0)
+...
+"#]]);
+
+    cmd.forge_fuse().args(["test", "--mc", "LowLevelCallTest"]).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: payment not recorded]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasStarvation.t.sol:LowLevelCallHandler]0x[..] starved_call=0 starved_gas=[..] calldata=pay() args=[]
+...
+"#
+    ]]);
+
+    // The replayed trace shows the ledger halt for lack of gas inside a payment that succeeds.
+    prj.update_config(|config| {
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+    });
+    cmd.forge_fuse().args(["test", "--mc", "TryTest", "-vvvv"]).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: payment not recorded]
+	[Sequence] (original: [..], shrunk: 1)
+		sender=[..] addr=[test/GasStarvation.t.sol:TryHandler]0x[..] starved_call=0 starved_gas=[..] calldata=pay(address) args=[[..]]
+...
+    ├─ [..] Vault::payWithTry()
+    │   ├─ [..] Ledger::record()
+    │   │   └─ ← [..] EvmError: [..]
+    │   └─ ← [Stop]
+...
+"#
+    ]]);
+
+    // Without starvation a new campaign cannot break the invariant, so only the persisted
+    // failure, replayed with its starved call, still does.
+    prj.update_config(|config| {
+        config.invariant.gas_starvation_weight = 0;
+        config.invariant.show_solidity = true;
+    });
+    cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: payment not recorded]
+	[Sequence] (original: [..], shrunk: 1)
+		// Gas starvation: call 0 runs with [..] gas.
+		vm.prank([..]);
+		TryHandler(0x[..]).pay([..]);
+...
+"#]]);
+
+    // The corpus entry of the failure holds the starved call too.
+    std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
+    let corpus_dir = prj.root().join("invariant_corpus");
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--mc", "TryTest", "--corpus-dir"])
+        .arg(&corpus_dir)
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: corpus replay failed:
+corpus entry [..] failed during replay: invariant `invariant_every_payment_is_recorded` broken] invariant_every_payment_is_recorded() ([GAS])
+...
+"#]]);
+
+    std::fs::remove_dir_all(&corpus_dir).unwrap();
+    cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
+...
+"#]]);
+
+    // A persisted gas limit replays as it is. The ledger then needs less gas than that limit, so
+    // the failure no longer reproduces.
+    prj.update_config(|config| {
+        config.invariant.gas_starvation_weight = 50;
+        config.invariant.corpus.corpus_dir = None;
+    });
+    cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_failure();
+    prj.update_config(|config| config.invariant.gas_starvation_weight = 0);
+    prj.add_test("GasStarvation.t.sol", &source.replace("LEDGER_SLOTS = 32", "LEDGER_SLOTS = 2"));
+    cmd.forge_fuse().args(["test", "--mc", "TryTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS] invariant_every_payment_is_recorded() (runs: 10, calls: 100, reverts: 0)
 ...
 "#]]);
 }

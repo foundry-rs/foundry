@@ -242,6 +242,7 @@ mod tests {
                     object: BytecodeObject::Bytecode(Bytes::copy_from_slice(creation)),
                     source_map: None,
                     link_references: Default::default(),
+                    coverage_aliases: Vec::new(),
                     ethdebug: None,
                 }),
                 deployed_bytecode: Some(CompactDeployedBytecode {
@@ -249,6 +250,7 @@ mod tests {
                         object: BytecodeObject::Bytecode(Bytes::copy_from_slice(runtime)),
                         source_map: None,
                         link_references: Default::default(),
+                        coverage_aliases: Vec::new(),
                         ethdebug: None,
                     }),
                     immutable_references: Default::default(),

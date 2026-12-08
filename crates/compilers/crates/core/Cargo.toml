@@ -1,0 +1,57 @@
+[package]
+name = "foundry-compilers-core"
+description = "Core utilities for foundry-compilers crates"
+
+version = "0.21.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives = { version = "1.6.0", features = ["getrandom", "rand", "map-fxhash", "map-foldhash"] }
+dunce = "1.0.5"
+semver = { version = "1.0.28", features = ["serde"] }
+serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+simdutf8 = "0.1.5"
+thiserror = "2.0.18"
+
+# hasher
+xxhash-rust = { version = "0.8.15", optional = true, features = ["xxh3"] }
+
+# regex
+regex = { version = "1.11.3", optional = true }
+
+# walkdir
+walkdir = { version = "2.5.0", optional = true }
+
+# svm-solc
+svm = { package = "svm-rs", version = "0.5.25", default-features = false, optional = true }
+# async
+tokio = { version = "1.47.1", features = ["rt-multi-thread"], optional = true }
+
+# project-util
+tempfile = { version = "3.20.0", optional = true }
+fs_extra = { version = "1.3.0", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+path-slash = "0.2.1"
+
+[dev-dependencies]
+tempfile = "3.20.0"
+
+[features]
+async = ["dep:tokio"]
+hasher = ["dep:xxhash-rust"]
+project-util = ["dep:tempfile", "dep:fs_extra"]
+regex = ["dep:regex"]
+svm-solc = ["dep:svm", "dep:tokio"]
+walkdir = ["dep:walkdir"]
+
+test-utils = ["dep:tempfile"]

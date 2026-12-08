@@ -10,7 +10,7 @@ use alloy_primitives::{
     Address, B256, Bytes, U256, b256, hex, keccak256,
     map::{AddressMap, AddressSet, B256Map, HashMap},
 };
-use alloy_rlp::Decodable;
+use alloy_rlp::decode_exact;
 use alloy_sol_types::{SolCall, SolValue};
 use evm2::{
     EvmFeatures, SpecId,
@@ -336,11 +336,9 @@ impl Cheatcode for loadCall {
 
         ccx.evm.state_mut().account(&target)?.warm();
         let (is_cold, mut value) = {
-            let mut slot = ccx
-                .evm
-                .state_mut()
-                .storage_slot(&target, slot.into())
-                .map_err(|e| fmt_err!("failed to load storage slot: {e}"))?;
+            let mut slot = ccx.evm.state_mut().storage_slot(&target, slot.into()).map_err(|e| {
+                fmt_err!("failed to load storage slot: {e}").with_rpc_failure_of(&e)
+            })?;
             (slot.warm(), slot.current())
         };
 
@@ -408,7 +406,8 @@ impl Cheatcode for loadAllocsCall {
         // Then, load the allocs into the database.
         TypesFor::<FEN>::sync_transaction(ccx.evm);
         let (evm, db) = ccx.evm_db_mut();
-        db.load_allocs(&allocs, evm).map_err(|e| fmt_err!("failed to load allocs: {e}"))?;
+        db.load_allocs(&allocs, evm)
+            .map_err(|e| fmt_err!("failed to load allocs: {e}").with_rpc_failure_of(&e))?;
         TypesFor::<FEN>::refresh_transaction(ccx.evm);
         Ok(Default::default())
     }
@@ -798,6 +797,17 @@ impl Cheatcode for txGasPriceCall {
     }
 }
 
+impl Cheatcode for nextCallGasPriceCall {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        let Self { newGasPrice } = self;
+        ensure!(*newGasPrice <= U256::from(u64::MAX), "gas price must be less than 2^64");
+        // The call sets the gas price that a configured `gas_price` sets, as invariant campaigns
+        // do for their fuzzed gas prices, so `vm.txGasPrice` overrides still take precedence.
+        ccx.state.set_next_call_gas_price(ccx.depth(), newGasPrice.saturating_to());
+        Ok(Default::default())
+    }
+}
+
 impl Cheatcode for warpCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { newTimestamp } = self;
@@ -925,7 +935,7 @@ impl Cheatcode for storeCall {
         let state = ccx.evm.state_mut();
         touch_account(state, target)?;
         warm_storage_slot(state, &target, slot.into())
-            .map_err(|e| fmt_err!("failed to store storage slot: {e}"))?
+            .map_err(|e| fmt_err!("failed to store storage slot: {e}").with_rpc_failure_of(&e))?
             .set(value.into());
         ccx.state.mark_arbitrary_storage_slot_explicit(target, slot.into());
         // A `fail()` fails the call where it is made, like an assertion.
@@ -1373,7 +1383,7 @@ impl Cheatcode for broadcastRawTransactionCall {
         ccx: &mut CheatsCtxt<'_, '_, FEN>,
         executor: &mut dyn CheatcodesExecutor<FEN>,
     ) -> Result {
-        let tx = TxEnvelopeFor::<FEN>::decode(&mut self.data.as_ref())
+        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.data)
             .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
 
         let sender =
@@ -1476,7 +1486,7 @@ impl Cheatcode for executeTransactionCall {
         }
 
         // Decode the RLP-encoded signed transaction.
-        let tx = TxEnvelopeFor::<FEN>::decode(&mut self.rawTx.as_ref())
+        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.rawTx)
             .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
 
         ensure!(
@@ -1540,7 +1550,9 @@ impl Cheatcode for executeTransactionCall {
             Some(env),
         );
         ccx.state.tx_warm_addresses = previous;
-        let res = res.map_err(|e| fmt_err!("transaction execution failed: {e}"))?;
+        let res = res.map_err(|e| {
+            fmt_err!("transaction execution failed: {e}").with_rpc_failure_of(e.as_ref())
+        })?;
 
         // Return output bytes.
         if !res.status {
@@ -1984,7 +1996,9 @@ fn set_eip2935_blockhash(
     }
     state
         .storage_slot(&HISTORY_STORAGE_ADDRESS, history_storage_slot(block_number))
-        .map_err(|e| fmt_err!("failed to store EIP-2935 history slot: {e}"))?
+        .map_err(|e| {
+            fmt_err!("failed to store EIP-2935 history slot: {e}").with_rpc_failure_of(&e)
+        })?
         .set(history_storage_value(block_hash));
     Ok(())
 }
@@ -2014,7 +2028,9 @@ fn clear_eip2935_history_storage(state: &mut State<'_>, features: EvmFeatures) -
             Ok(mut slot) => slot.set(U256::ZERO),
             Err(e) => {
                 state.rollback(checkpoint, features);
-                return Err(fmt_err!("failed to clear EIP-2935 history slot: {e}"));
+                return Err(
+                    fmt_err!("failed to clear EIP-2935 history slot: {e}").with_rpc_failure_of(&e)
+                );
             }
         }
     }
@@ -2057,13 +2073,15 @@ fn store_solidity_string(
 
     if bytes.len() <= 31 {
         warm_storage_slot(state, &target, base_slot)
-            .map_err(|e| fmt_err!("failed to store TIP-20 logo URI: {e}"))?
+            .map_err(|e| fmt_err!("failed to store TIP-20 logo URI: {e}").with_rpc_failure_of(&e))?
             .set(encode_short_string(bytes));
         return Ok(Default::default());
     }
 
     warm_storage_slot(state, &target, base_slot)
-        .map_err(|e| fmt_err!("failed to store TIP-20 logo URI length: {e}"))?
+        .map_err(|e| {
+            fmt_err!("failed to store TIP-20 logo URI length: {e}").with_rpc_failure_of(&e)
+        })?
         .set(U256::from(bytes.len() * 2 + 1));
 
     let slot_start = solidity_dynamic_data_slot(base_slot);
@@ -2071,7 +2089,9 @@ fn store_solidity_string(
         let mut chunk_bytes = [0u8; 32];
         chunk_bytes[..chunk.len()].copy_from_slice(chunk);
         warm_storage_slot(state, &target, slot_start + U256::from(index))
-            .map_err(|e| fmt_err!("failed to store TIP-20 logo URI data: {e}"))?
+            .map_err(|e| {
+                fmt_err!("failed to store TIP-20 logo URI data: {e}").with_rpc_failure_of(&e)
+            })?
             .set(U256::from_be_bytes(chunk_bytes));
     }
 
@@ -2085,7 +2105,9 @@ fn cleanup_long_string_tail(
     new_len: usize,
 ) -> Result<()> {
     let previous = warm_storage_slot(state, &target, base_slot)
-        .map_err(|e| fmt_err!("failed to load previous TIP-20 logo URI: {e}"))?
+        .map_err(|e| {
+            fmt_err!("failed to load previous TIP-20 logo URI: {e}").with_rpc_failure_of(&e)
+        })?
         .current();
     if !is_long_string(previous) {
         return Ok(());
@@ -2103,7 +2125,10 @@ fn cleanup_long_string_tail(
     let slot_start = solidity_dynamic_data_slot(base_slot);
     for index in new_chunks..previous_chunks {
         warm_storage_slot(state, &target, slot_start + U256::from(index))
-            .map_err(|e| fmt_err!("failed to clear previous TIP-20 logo URI data: {e}"))?
+            .map_err(|e| {
+                fmt_err!("failed to clear previous TIP-20 logo URI data: {e}")
+                    .with_rpc_failure_of(&e)
+            })?
             .set(U256::ZERO);
     }
 

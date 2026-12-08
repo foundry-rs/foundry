@@ -23,7 +23,7 @@ use evm2::{EvmFeatures, Version, env::BlockEnv};
 use eyre::{OptionExt, WrapErr};
 use foundry_common::{
     ALCHEMY_FREE_TIER_CUPS, NON_ARCHIVE_NODE_WARNING,
-    provider::{ProviderBuilder, is_rpc_method_not_found},
+    provider::{BlockNotFound, ProviderBuilder, is_rpc_method_not_found},
 };
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{Chain, Config, ExecutionSpec, FoundryHardfork, GasLimit, evm_spec_id};
@@ -1070,9 +1070,7 @@ impl EvmOpts {
         self.ensure_expected_fork_endpoint(&identity)?;
         self.ensure_inferred_execution_profile(&identity)?;
 
-        let block = if let Some(block) = block {
-            block
-        } else {
+        let Some(block) = block else {
             let block_number_message = match target {
                 BlockNumberOrTag::Number(block_number) => {
                     format!("block number: {block_number}")
@@ -1089,7 +1087,10 @@ impl EvmOpts {
             } else {
                 Default::default()
             };
-            eyre::bail!("failed to get {block_number_message}{latest_message}");
+            return Err(BlockNotFound(format!(
+                "failed to get {block_number_message}{latest_message}"
+            ))
+            .into());
         };
         let actual = BlockNumHash::new(block.header().number(), block.header().hash());
 

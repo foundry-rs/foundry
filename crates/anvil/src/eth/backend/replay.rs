@@ -4,7 +4,7 @@ use crate::{
     config::ForkTransactionReplay,
     eth::backend::{
         evm::{AnvilEvmNetwork, TxContext},
-        executor::{AnvilBlockExecutor, BlockExecutionResult, CommittedTx, transaction_info},
+        executor::{AnvilBlockExecutor, BlockExecutionResult, transaction_info},
     },
     mem::inspector::InspectorTxConfig,
 };
@@ -198,8 +198,8 @@ pub(crate) fn execute_historical_replay<N: AnvilEvmNetwork>(
             .nonce;
 
         let tx_context = context(replay);
-        let CommittedTx { result, traces } = executor
-            .execute_transaction(transaction, sender, &tx_context, inspector_config)
+        let result = executor
+            .execute_transaction(transaction, sender, false, &tx_context, inspector_config)
             .map_err(|err| {
                 eyre::eyre!(
                     "failed to execute source transaction {transaction_hash} at index {}: {err}",
@@ -213,7 +213,7 @@ pub(crate) fn execute_historical_replay<N: AnvilEvmNetwork>(
             transaction,
             nonce,
             &result,
-            traces,
+            executor.evm.version().chain_id,
         ));
         stored_transactions.push(MaybeImpersonatedTransaction::new(transaction.clone()));
     }

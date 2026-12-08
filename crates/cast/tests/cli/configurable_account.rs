@@ -3,9 +3,10 @@
 //! No public Tempo network schedules T14 yet, so the tests run against local Anvil T14 nodes.
 
 use alloy_consensus::Transaction;
+use alloy_dyn_abi::TypedData;
 use alloy_eips::Decodable2718;
 use alloy_network::ReceiptResponse;
-use alloy_primitives::{Address, B256, U256, hex, keccak256};
+use alloy_primitives::{Address, B256, U256, eip191_hash_message, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
@@ -13,7 +14,10 @@ use anvil::NodeConfig;
 use axum::{Router, http::StatusCode, routing::post};
 use base64::Engine;
 use foundry_cli::utils::parse_json;
-use foundry_common::{provider::RetryProvider, tempo::configurable_account::single_owner_account};
+use foundry_common::{
+    provider::RetryProvider,
+    tempo::configurable_account::{abi_owners, parse_config, single_owner_account},
+};
 use foundry_evm::core::tempo::ALPHA_USD_ADDRESS;
 use foundry_test_utils::{TestCommand, assert_data_eq, util::OutputExt};
 use p256::ecdsa::{SigningKey, signature::Signer as _};
@@ -25,7 +29,9 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tempo_contracts::precompiles::{ITIP20, PATH_USD_ADDRESS};
+use tempo_contracts::precompiles::{
+    CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount, ITIP20, PATH_USD_ADDRESS,
+};
 use tempo_hardfork::TempoHardfork;
 use tempo_primitives::{
     TempoTxEnvelope,
@@ -282,7 +288,7 @@ Error: [..] is not a registered configurable account. An account registers on it
         .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: [..] is not registered yet, so its owners and the gas of its registration are unknown. Send its first transaction with `cast wallet owners`, or pass --gas-limit
+Error: [..] is not registered yet. Pass --tempo.config to estimate its registration gas, or set --gas-limit
 
 "#]]);
 
@@ -328,7 +334,7 @@ Error: [..] is not registered yet, so its owners and the gas of its registration
         .args(["--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: the wallet [..] has weight 1 in [..], which requires 2. Collect the owners' approvals instead:
+Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
 then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
@@ -505,11 +511,90 @@ async fn tempo_t14_wallet_owners_remove_and_threshold(cmd: _) {
         .args(["--private-key", &key_arg, "--rpc-url", &rpc])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: the wallet 0x77952Ce83Ca3cad9F7AdcFabeDA85Bd2F1f52008 has weight 1 in 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20, which requires 3. Collect the owners' approvals instead:
+Error: 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20 is a Tempo configurable account that needs owner weight 3, but the local owner keys 0x77952Ce83Ca3cad9F7AdcFabeDA85Bd2F1f52008 reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20 --raw-unsigned --tempo.digest
 then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
+}
+
+/// The current quorum atomically replaces a registered account's owners, weights, and threshold.
+#[casttest]
+async fn tempo_t14_wallet_owners_set(cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let fee_token = ALPHA_USD_ADDRESS.to_string();
+    let options = ["--rpc-url", &rpc, "--tempo.fee-token", &fee_token];
+    let (account, config, [retired_a, retired_b, retained]) = two_of_three();
+    api.anvil_deal_tip20(account, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+    let account_arg = account.to_string();
+    let target = Address::repeat_byte(0x73).to_string();
+    let send = ["send", &target, "--from", &account_arg];
+    let old_quorum = [
+        "--private-key",
+        &private_key(&retired_a),
+        "--tempo.owner",
+        &format!("private-key://{}", private_key(&retired_b)),
+    ];
+    cmd.cast_fuse()
+        .args(send)
+        .args(["--tempo.config", &config])
+        .args(old_quorum)
+        .args(options)
+        .assert_success();
+    let nonce = provider.get_transaction_count(account).await.unwrap();
+
+    let added = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x64)).unwrap();
+    let added_address = added.address().to_string();
+    let retained_weight = format!("{}:2", retained.address());
+    let set = ["wallet", "owners", "set", &account_arg, "--threshold", "3"];
+    let owners = ["--owner", &retained_weight, "--owner", &added_address];
+    let new_quorum = [
+        "--private-key",
+        &private_key(&retained),
+        "--tempo.owner",
+        &format!("private-key://{}", private_key(&added)),
+    ];
+    cmd.cast_fuse().args(set).args(["--owner", &retained_weight, "--owner", &retained_weight])
+        .args(old_quorum).args(options).assert_failure().stderr_eq(
+            "Error: invalid new configuration: configurable account owners cannot contain duplicates\n"
+        );
+    // The proposed owners cannot approve their own installation.
+    cmd.cast_fuse().args(set).args(owners).args(new_quorum).args(options).assert_failure()
+        .stderr_eq(str![[r#"
+Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
+  cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+
+"#]]);
+    cmd.cast_fuse().args(set).args(owners).args(old_quorum).args(options).assert_success();
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce + 1);
+    cmd.cast_fuse()
+        .args(["wallet", "owners", &account_arg, "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Account:    0x585CD46bf4b174BD78B0AFf14d3F3f2fD410828c
+Version:    1
+Threshold:  3
+Salt:       0x0707070707070707070707070707070707070707070707070707070707070707
+Commitment: 0xec9f973c62d2dcb8d8743e6ddbbc374fc1b5cb2c05daa52da296184d7c293891
+Owners:
+  0x1c5E6f6F6C7866EF146B0c0220D857D12a9058F0 (weight 1)
+  0xFC5E22C7bE9D60db4bbe0345709734A815fB0E40 (weight 2)
+
+"#]]);
+
+    cmd.cast_fuse().args(send).args(old_quorum).args(options).assert_failure()
+        .stderr_eq(str![[r#"
+Error: [..] is a Tempo configurable account that needs owner weight 3, but no local key is an owner. Its owners are [..]. Pass the other owner keys with --tempo.owner, or have each owner sign the digest from `cast mktx --raw-unsigned --tempo.digest` with `cast wallet sign --no-hash` and combine the signatures with `cast wallet assemble`.
+
+"#]]);
+    cmd.cast_fuse().args(send).args(new_quorum).args(options).assert_success();
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce + 2);
 }
 
 /// `cast wallet upgrade` asks before converting an EOA, warns that the account can no longer
@@ -598,7 +683,7 @@ Error: [..] is already a configurable account
 /// A 2-of-3 configurable account over the keys `0x61..61`, `0x62..62` and `0x63..63`, the
 /// account it derives, its configuration as `--tempo.config` takes it, and the keys sorted by
 /// address.
-fn two_of_three() -> (Address, String, [PrivateKeySigner; 3]) {
+pub(super) fn two_of_three() -> (Address, String, [PrivateKeySigner; 3]) {
     let mut keys = [0x61, 0x62, 0x63]
         .map(|byte| PrivateKeySigner::from_bytes(&B256::repeat_byte(byte)).unwrap());
     keys.sort_by_key(|key| key.address());
@@ -625,6 +710,102 @@ fn two_of_three() -> (Address, String, [PrivateKeySigner; 3]) {
 
 fn private_key(key: &PrivateKeySigner) -> String {
     hex::encode_prefixed(key.to_bytes())
+}
+
+/// Two owners independently approve the first transaction of a 2-of-3 account. The public
+/// configuration suffices to derive its address, estimate registration gas and assemble it.
+#[casttest]
+async fn tempo_t14_wallet_assemble_first_two_of_three(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let (account, config, keys) = two_of_three();
+    let path = prj.root().join("config.json");
+    std::fs::write(&path, &config).unwrap();
+    let address = cmd
+        .cast_fuse()
+        .args(["wallet", "address", "--tempo.config"])
+        .arg(&path)
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let address = address.trim();
+    assert_eq!(address, account.to_checksum(None));
+
+    api.anvil_deal_tip20(account, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+    let target = Address::repeat_byte(0x73).to_string();
+    let fee_token = ALPHA_USD_ADDRESS.to_string();
+    let options = ["--from", address, "--rpc-url", &rpc, "--tempo.fee-token", &fee_token];
+    let other = keys[1].address();
+    cmd.cast_fuse()
+        .args(["mktx", &target, "--raw-unsigned", "--tempo.digest", "--tempo.config", &config])
+        .args(["--from", &other.to_string(), "--rpc-url", &rpc, "--gas-limit", "1000000"])
+        .assert_failure()
+        .stderr_eq(format!(
+            "Error: the given configuration does not derive {other}, which has no registered configuration\n"
+        ));
+    let estimate = cmd
+        .cast_fuse()
+        .args(["estimate", &target, "--tempo.config", &config])
+        .args(options)
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let prepared = cmd
+        .cast_fuse()
+        .args(["mktx", &target, "--raw-unsigned", "--tempo.digest", "--tempo.config"])
+        .arg(&path)
+        .args(options)
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let (unsigned, digest) = prepared.trim().split_once('\t').unwrap();
+    let [first, second] = [&keys[2], &keys[0]].map(|key| {
+        cmd.cast_fuse()
+            .args(["wallet", "sign", "--no-hash", digest, "--private-key", &private_key(key)])
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+    });
+    let assemble = ["wallet", "assemble", unsigned, "--from", address, "--rpc-url", &rpc];
+    cmd.cast_fuse()
+        .args(assemble)
+        .args(["--tempo.config", &config, first.trim()])
+        .assert_failure()
+        .stderr_eq(format!("Error: the approvals reach weight 1, but {account} requires 2\n"));
+    let raw = cmd
+        .cast_fuse()
+        .args(assemble)
+        .args(["--tempo.config", &config, first.trim(), second.trim()])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    cmd.cast_fuse().args(["publish", raw.trim(), "--rpc-url", &rpc]).assert_success();
+
+    let (limit, used) = last_tx_gas(&provider).await;
+    assert_eq!(limit, estimate.trim().parse::<u64>().unwrap());
+    assert!(used < limit, "the estimate covers two maximum-size WebAuthn approvals");
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), 1);
+    cmd.cast_fuse().args(["wallet", "owners", address, "--rpc-url", &rpc]).assert_success();
+
+    let mut changed = serde_json::from_str::<serde_json::Value>(&config).unwrap();
+    changed["version"] = 1.into();
+    let changed = changed.to_string();
+    cmd.cast_fuse()
+        .args(["wallet", "address", "--tempo.config", &changed])
+        .assert_failure()
+        .stderr_eq("Error: address derivation requires a version-zero configuration\n");
+    cmd.cast_fuse()
+        .args(assemble)
+        .args(["--tempo.config", &changed, first.trim(), second.trim()])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: the given configuration does not match the configuration commitment [..] of [..]
+
+"#]]);
 }
 
 /// Returns the receipt of the last transaction in the latest block, as JSON.
@@ -890,8 +1071,8 @@ async fn tempo_t14_send_configurable_account_sponsored(cmd: _) {
 }
 
 /// `cast wallet new` links a new keystore to its configurable account, and on T14 `--account`
-/// sends from that account. `--from` or `--eoa` sends from the owner key, a bare `--private-key`
-/// stays an EOA, and before T14 the keystore sends from its key.
+/// sends from that account, and `cast call` runs as it. `--from` or `--eoa` sends from the owner
+/// key, a bare `--private-key` stays an EOA, and before T14 the keystore sends from its key.
 // HOME does not override the default keystore directory on Windows.
 #[cfg(not(windows))]
 #[casttest]
@@ -951,6 +1132,9 @@ linked (Local)
     let password = password.to_str().unwrap();
     let keystore = ["--account", "linked", "--password-file", password];
 
+    // The account registers its configuration with its first transaction, after this block.
+    let unregistered = provider.get_block_number().await.unwrap().to_string();
+
     // On T14 the keystore sends from its account, and the gas estimate is exact.
     let paying = format!("Paying gas in AlphaUSD ({ALPHA_USD_ADDRESS})\n");
     assert_data_eq!(
@@ -975,6 +1159,94 @@ linked (Local)
     // Before T14 the keystore sends from its key.
     assert_data_eq!(send(&t13.http_endpoint(), &keystore), paying);
     assert_eq!(last_receipt(&t13.http_provider()).await["from"], serde_json::json!(owner));
+
+    // `cast wallet sign` signs with the key, offline too.
+    let mut sign = |args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["wallet", "sign", "hello"])
+            .args(args)
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+    };
+    assert_eq!(sign(&keystore), sign(&["--private-key", &key]));
+
+    // `call` runs as the account that `send` sends from, and `--eoa` as the key.
+    let echo = Address::repeat_byte(0x74);
+    // `mstore(0, caller())`, `return(0, 0x20)`.
+    let code = hex::decode("3360005260206000f3").unwrap();
+    for api in [&api, &t13_api] {
+        api.anvil_set_code(echo, code.clone().into()).await.unwrap();
+    }
+    let echo = echo.to_string();
+    let mut call = |rpc: &str, args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["call", &echo, "caller()(address)", "--rpc-url", rpc]).args(keystore).args(args);
+        cmd.assert_success().get_output().stdout_lossy()
+    };
+    assert_data_eq!(call(&rpc, &[]), format!("{account}\n"));
+    assert_data_eq!(call(&rpc, &["--eoa"]), format!("{owner}\n"));
+    assert_data_eq!(call(&t13.http_endpoint(), &[]), format!("{owner}\n"));
+
+    // As `send` does, `call` rejects a `--tempo.configurable-account` other than `--from`.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &rpc]).args(keystore);
+    cmd.args(["--from", &owner_arg, "--tempo.configurable-account", &account.to_string()]);
+    cmd.assert_failure().stderr_eq(format!(
+        "Error: --tempo.configurable-account {account} does not match the sender {owner}\n"
+    ));
+
+    // A trace looks the account up at the block it forks, chosen with `--block` or
+    // `fork_block_number`, where the account has no registered configuration yet.
+    let account_arg = account.to_string();
+    for (env, block) in
+        [(None, &["--block", unregistered.as_str()][..]), (Some(&unregistered), &[])]
+    {
+        cmd.cast_fuse();
+        if let Some(number) = env {
+            cmd.env("FOUNDRY_FORK_BLOCK_NUMBER", number);
+        }
+        cmd.args(["call", &echo, "--trace", "--rpc-url", &rpc]).args(block);
+        cmd.args(["--tempo.configurable-account", &account_arg]).assert_failure().stderr_eq(format!(
+            "Error: {account} is not a configurable account: it has no registered configuration, \
+             and no local owner key derives it. Pass its configuration with --tempo.config if it \
+             has not sent its first transaction yet\n"
+        ));
+    }
+
+    // Neither an access key nor `--curl`, which stops at the account lookup, can run as it.
+    for (command, args) in [
+        ("call", &["--tempo.access-key", &key, "--tempo.root-account", &owner_arg][..]),
+        ("call", &["--curl", "--from", &account_arg]),
+        ("access-list", &["--curl", "--from", &account_arg]),
+    ] {
+        cmd.cast_fuse().args([command, &echo, "--rpc-url", &rpc]).args(args);
+        cmd.args(["--tempo.configurable-account", &account_arg]).assert_failure().stderr_eq(str![
+            [r#"
+Error: Tempo configurable accounts cannot be combined with --browser, --curl or a Tempo access key
+
+"#]
+        ]);
+    }
+
+    // Other networks never read the keystore's link, even an unreadable one.
+    let (eth_api, eth) = anvil::spawn(NodeConfig::test()).await;
+    eth_api.anvil_set_code(echo.parse().unwrap(), code.into()).await.unwrap();
+    std::fs::write(home.join(".foundry/keystores/linked.tempo-account"), "not json").unwrap();
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &eth.http_endpoint()]);
+    cmd.args(keystore).assert_success().stdout_eq(format!("{owner}\n"));
+
+    // An unsigned transaction cannot be built for a configurable account, which needs its owners'
+    // signatures, instead of silently leaving the sender out.
+    cmd.cast_fuse()
+        .args(["batch-mktx", "--call", &target, "--raw-unsigned"])
+        .args(["--tempo.configurable-account", &account.to_string(), "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo configurable accounts cannot be combined with --raw-unsigned, --ethsign or a Tempo access key
+
+"#]]);
 }
 
 /// `cast tempo zone deposit` from a configurable account approves the portal and calls its
@@ -1105,4 +1377,157 @@ Private key: [..]
     );
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+/// A 2-of-3 account signs off-chain before registration. Registration preserves the signature,
+/// and rotating both signing owners invalidates it for the same address and typed data.
+#[casttest]
+async fn tempo_t14_wallet_sign_verify_configurable_account(cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let (account, config, [alice, bob, carol]) = two_of_three();
+    let address = account.to_string();
+    let contract = IConfigurableAccount::new(CONFIGURABLE_ACCOUNT_ADDRESS, handle.http_provider());
+    let commitment = contract.getConfigCommitment(account);
+    assert_eq!(commitment.call().await.unwrap(), B256::ZERO);
+    let signing = [
+        "--private-key",
+        &private_key(&alice),
+        "--tempo.owner",
+        &format!("private-key://{}", private_key(&bob)),
+    ];
+    let sign = ["wallet", "sign", "--tempo.configurable-account", &address, "--rpc-url", &rpc];
+    let verify = ["wallet", "verify", "--address", &address, "--rpc-url", &rpc];
+    let success = format!("Validation succeeded. Address {address} signed this message.\n");
+    let typed = r#"{"types":{"Note":[{"name":"text","type":"string"}]},"domain":{"name":"Notes"},"primaryType":"Note","message":{"text":"hello"}}"#;
+    let typed_hash = serde_json::from_str::<TypedData>(typed)
+        .unwrap()
+        .eip712_signing_hash()
+        .unwrap()
+        .to_string();
+    let message_hash = eip191_hash_message("hello").to_string();
+    let raw = B256::repeat_byte(0x42).to_string();
+    cmd.cast_fuse()
+        .args(sign)
+        .args(["--data", typed, "--tempo.config", &config, "--private-key", &private_key(&alice)])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: [..] needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass the other owner keys with --tempo.owner, or keep them in the Tempo Accounts store.
+
+"#]]);
+    let mut roundtrip = |input: &[&str], expected_hash: &str| {
+        let signature = cmd
+            .cast_fuse()
+            .args(sign)
+            .args(input)
+            .args(signing)
+            .args(["--tempo.config", &config])
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+            .trim()
+            .to_string();
+        cmd.cast_fuse()
+            .args(verify)
+            .args(input)
+            .arg(&signature)
+            .assert_success()
+            .stdout_eq(success.as_str());
+        cmd.cast_fuse()
+            .args(verify)
+            .args(["--no-hash", expected_hash, &signature])
+            .assert_success()
+            .stdout_eq(success.as_str());
+        signature
+    };
+    roundtrip(&["--no-hash", &raw], &raw);
+    roundtrip(&["0x68656c6c6f"], &message_hash);
+    let signature = roundtrip(&["--data", typed], &typed_hash);
+    cmd.cast_fuse().args(verify).args(["0x00", &signature]).assert_failure().stderr_eq(format!(
+        "Error: Validation failed. Address {address} did not sign this message.\n"
+    ));
+    assert_eq!(commitment.call().await.unwrap(), B256::ZERO);
+
+    api.anvil_deal_tip20(account, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+    let fee_token = ALPHA_USD_ADDRESS.to_string();
+    let send = ["send", "--from", &address, "--rpc-url", &rpc, "--tempo.fee-token", &fee_token];
+    cmd.cast_fuse()
+        .args(send)
+        .arg(&address)
+        .args(signing)
+        .args(["--tempo.config", &config])
+        .assert_success();
+    cmd.cast_fuse()
+        .args(verify)
+        .args(["--data", typed, &signature])
+        .assert_success()
+        .stdout_eq(success.as_str());
+
+    let current = parse_config(&config).unwrap();
+    let rotation = IConfigurableAccount::updateConfigCall {
+        current: IConfigurableAccount::ConfigurableAccountConfig {
+            salt: current.salt,
+            version: current.version,
+            threshold: current.threshold,
+            owners: abi_owners(&current),
+        },
+        threshold: 1,
+        owners: vec![IConfigurableAccount::ConfigurableAccountOwner {
+            owner: carol.address(),
+            weight: 1,
+        }],
+    };
+    cmd.cast_fuse()
+        .args(send)
+        .args([
+            &CONFIGURABLE_ACCOUNT_ADDRESS.to_string(),
+            &hex::encode_prefixed(rotation.abi_encode()),
+        ])
+        .args(signing)
+        .assert_success();
+    cmd.cast_fuse().args(verify).args(["--data", typed, &signature]).assert_failure().stderr_eq(
+        format!("Error: Validation failed. Address {address} did not sign this message.\n"),
+    );
+    let current = cmd
+        .cast_fuse()
+        .args(sign)
+        .args(["--data", typed, "--private-key", &private_key(&carol)])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    cmd.cast_fuse()
+        .args(verify)
+        .args(["--data", typed, current.trim()])
+        .assert_success()
+        .stdout_eq(success.as_str());
+}
+
+/// `--curl` prints the first request instead of sending it, so it would print the configurable
+/// account lookup instead of the transaction's request: every command that signs as a configurable
+/// account rejects the combination.
+#[casttest]
+fn curl_rejects_configurable_account(cmd: _) {
+    let account = Address::repeat_byte(0x11).to_string();
+    let to = Address::repeat_byte(0x73).to_string();
+    let key = private_key(&PrivateKeySigner::random());
+    for args in [
+        &["send", &to, "--private-key", &key][..],
+        &["mktx", &to, "--private-key", &key],
+        &["estimate", &to, "--from", &account],
+        &["batch-send", "--call", &to, "--private-key", &key],
+        &["batch-mktx", "--call", &to, "--private-key", &key],
+    ] {
+        cmd.cast_fuse().env("FOUNDRY_CHAIN_ID", "42431");
+        cmd.args(args);
+        cmd.args(["--curl", "--rpc-url", "http://127.0.0.1:1"]);
+        cmd.args(["--tempo.configurable-account", &account]).assert_failure().stderr_eq(str![[
+            r#"
+Error: Tempo configurable accounts cannot be combined with --curl
+
+"#
+        ]]);
+    }
 }

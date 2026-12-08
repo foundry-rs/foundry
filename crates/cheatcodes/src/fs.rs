@@ -628,7 +628,10 @@ fn deploy_code<FEN: FoundryEvmNetwork>(
         if charged_create_state_gas { create_state_gas } else { 0 },
     );
     let outer_output = ccx.state.deploy_code_output.take();
+    // Like the prank, the gas price set for the next call applies at the original depth.
+    ccx.state.apply_next_call_gas_price(depth);
     let outcome = exec_create(executor, message, ccx);
+    ccx.state.restore_next_call_gas_price(depth);
     ccx.state.deploy_code_depth = outer_deploy_code_depth;
     ccx.state.deploy_code_create_state_gas = outer_create_state_gas;
     // A create that runs isolated as the root of its own nested transaction returns no data from
@@ -1202,6 +1205,24 @@ impl Cheatcode for getDeploymentsCall {
     }
 }
 
+impl Cheatcode for getDeploymentByLabel_0Call {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        let Self { label } = self;
+        let chain_id = ccx.chain_id();
+        let reader =
+            BroadcastReader::new(String::new(), chain_id, &ccx.state.core.config.broadcast)?;
+        Ok(reader.read_latest_deployment_by_label::<AnyNetwork>(label)?.abi_encode())
+    }
+}
+
+impl Cheatcode for getDeploymentByLabel_1Call {
+    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+        let Self { label, chainId } = self;
+        let reader = BroadcastReader::new(String::new(), *chainId, &state.config.broadcast)?;
+        Ok(reader.read_latest_deployment_by_label::<AnyNetwork>(label)?.abi_encode())
+    }
+}
+
 fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> CallKind {
     match tx_type {
         BroadcastTxType::Call => CallKind::Call,
@@ -1458,6 +1479,7 @@ mod tests {
                     object: BytecodeObject::Bytecode(bytecode),
                     source_map: None,
                     link_references: Default::default(),
+                    coverage_aliases: Vec::new(),
                     ethdebug: None,
                 }),
                 deployed_bytecode: None,
