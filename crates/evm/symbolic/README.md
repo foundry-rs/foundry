@@ -12,7 +12,8 @@ tests, and prepared the concrete executor backend.
 
 ## Quick Start
 
-Symbolic tests are Solidity functions named `check*` or `prove*`.
+Symbolic tests are Solidity functions named `check*` or `prove*` in `.t.sol`
+files or under the configured test directory.
 
 ```solidity
 // SPDX-License-Identifier: UNLICENSED
@@ -46,7 +47,10 @@ Requirements:
   on macOS or `sudo apt-get install z3` on Ubuntu. Foundry avoids launching it
   when bounded local model search can validate a satisfiable path directly.
 - `check*` and `prove*` tests are only selected when `--symbolic` is enabled
-  and the contract is in a source path Forge compiles for the current project.
+  and the contract is in a `.t.sol` file or under the configured test
+  directory, so production contracts with functions such as `checkOwner` are
+  not run as tests. A contract-level `symbolic.enabled = true` inline config
+  selects them in any project source file.
 - A reported counterexample must replay concretely before Forge prints it as a
   failure.
 

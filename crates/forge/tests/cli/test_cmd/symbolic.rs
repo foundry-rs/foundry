@@ -186,6 +186,59 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
+fn symbolic_check_entrypoints_only_run_in_test_dir(prj: _, cmd: _) {
+    if !z3_available() {
+        let _ = sh_eprintln!(
+            "skipping symbolic_check_entrypoints_only_run_in_test_dir because z3 is not available"
+        );
+        return;
+    }
+
+    prj.add_source(
+        "Vault.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+contract Vault {
+    function checkSolvency(uint256 assets) public pure {
+        assert(assets != 42);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "VaultCheck.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+import {Vault} from "../src/Vault.sol";
+
+contract VaultCheck {
+    Vault vault = new Vault();
+
+    function checkSolvent(uint256 assets) public view {
+        if (assets != 42) vault.checkSolvency(assets);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/VaultCheck.t.sol:VaultCheck
+[PASS] checkSolvent(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
+
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_single_call_artifact_replay_honors_env_fields(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicSingleCallArtifactEnv.t.sol",

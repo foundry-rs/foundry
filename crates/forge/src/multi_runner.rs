@@ -13,7 +13,7 @@ use crate::{
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::{Address, Bytes, ChainId, U256};
 use eyre::Result;
-use foundry_cli::opts::configure_pcx_from_compile_output;
+use foundry_cli::{opts::configure_pcx_from_compile_output, utils::FoundryPathExt};
 use foundry_common::{
     ContractsByArtifact, ContractsByArtifactBuilder, EmptyTestFilter, LIBRARY_DEPLOYER,
     TestFunctionKind, external_compiler::external_artifact_is_test_eligible, get_contract_name,
@@ -45,7 +45,7 @@ use std::{
     borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Deref, DerefMut},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
@@ -1031,13 +1031,23 @@ impl<'a> TestFunctionMatcher<'a> {
     }
 
     fn symbolic_tests_enabled(&self, contract_id: &str) -> bool {
+        let inline = |default| {
+            self.inline_config.contract_symbolic_enabled(&self.config.profile, contract_id, default)
+        };
         self.symbolic_artifact_replay.is_some_and(|artifact| {
             artifact.artifact.kind == SymbolicCounterexampleArtifactKind::SingleCall
-        }) || self.inline_config.contract_symbolic_enabled(
-            &self.config.profile,
-            contract_id,
-            self.config.symbolic.enabled,
-        )
+        }) || inline(false)
+            || (self.is_test_source(contract_id) && inline(self.config.symbolic.enabled))
+    }
+
+    /// Returns whether the source of `contract_id`, a `path:Name` whose path is root-relative when
+    /// under the root, is a test file or in the test directory. Production contracts
+    /// often have `check*` functions that are not tests.
+    fn is_test_source(&self, contract_id: &str) -> bool {
+        let test_dir =
+            self.config.test.strip_prefix(&self.config.root).unwrap_or(&self.config.test);
+        let path = Path::new(contract_id.rsplit_once(':').map_or(contract_id, |(path, _)| path));
+        path.is_sol_test() || path.starts_with(test_dir)
     }
 
     pub(crate) fn test_function_kind(
