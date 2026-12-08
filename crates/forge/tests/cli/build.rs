@@ -1602,7 +1602,7 @@ integrity = "00"
 
     cmd.args(["build"]).assert_success().stderr_eq(str![[r#"
 Warning: Soldeer dependencies listed in `soldeer.lock` are not installed: dep-a~1.0.0. Run `forge soldeer install` to install them.
-Warning: Soldeer dependencies do not match `soldeer.lock`: dep-b~2.1.0. Run `forge soldeer install` to reinstall them.
+Warning: Soldeer dependencies do not match `soldeer.lock`: dep-b~2.1.0. Save any local changes before running `forge soldeer install` to reinstall them.
 
 "#]]);
 }

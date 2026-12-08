@@ -313,12 +313,12 @@ impl BuildArgs {
         let mut missing = Vec::new();
         let mut modified = Vec::new();
         for entry in &lockfile.entries {
-            let dep = format!("{}~{}", entry.name(), entry.version());
+            let dep = || format!("{}~{}", entry.name(), entry.version());
 
             // Use soldeer_core's integrity check
             match soldeer_core::install::check_dependency_integrity(entry, &deps_dir).await {
-                Ok(DependencyStatus::Missing) => missing.push(dep),
-                Ok(DependencyStatus::FailedIntegrity) => modified.push(dep),
+                Ok(DependencyStatus::Missing) => missing.push(dep()),
+                Ok(DependencyStatus::FailedIntegrity) => modified.push(dep()),
                 Ok(DependencyStatus::Installed) => {}
                 Err(e) => {
                     sh_warn!("Dependency '{}' integrity check error: {}", entry.name(), e).ok();
@@ -335,7 +335,7 @@ impl BuildArgs {
         }
         if !modified.is_empty() {
             sh_warn!(
-                "Soldeer dependencies do not match `soldeer.lock`: {}. Run `forge soldeer install` to reinstall them.",
+                "Soldeer dependencies do not match `soldeer.lock`: {}. Save any local changes before running `forge soldeer install` to reinstall them.",
                 modified.join(", ")
             )
             .ok();
