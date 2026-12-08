@@ -5842,7 +5842,7 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
     assert_eq!(
         err.to_string(),
         format!(
-            "server returned an error response: error code -32003: tempo transaction error: \
+            "server returned an error response: error code -32603: tempo transaction error: \
              insufficient liquidity in FeeAMM pool to swap fee tokens for pair {fee_token} -> \
              {PATH_USD} (required: 13300)"
         )
