@@ -1827,6 +1827,21 @@ impl<N: Network> Backend<N> {
         Ok(self.time.prepare_next_timestamp(pin_timestamp))
     }
 
+    /// Returns the millisecond timestamp of the block `hash`, the fork block when it is not stored
+    /// locally.
+    fn tempo_timestamp_millis(&self, hash: B256) -> u64 {
+        if let Some(block) = self.blockchain.storage.read().blocks.get(&hash) {
+            return block.header.as_tempo().map_or_else(
+                || block.header.timestamp().saturating_mul(1000),
+                |header| header.timestamp_millis(),
+            );
+        }
+        self.get_fork().map_or(0, |fork| {
+            let config = fork.config.read();
+            config.timestamp.saturating_mul(1000).saturating_add(config.timestamp_millis_part)
+        })
+    }
+
     /// Builds the required deposits from the same parent state used to prepare the clock.
     #[cfg(feature = "base")]
     fn base_system_transactions(
@@ -6731,6 +6746,9 @@ where
             if let Some(tempo) = &self.blockchain.storage.read().tempo
                 && let FoundryHeader::Tempo(header) = &mut block_info.block.header
             {
+                // Keep the source block's own millisecond timestamp (the helper reads it from
+                // the block it is given), which already follows its parent's.
+                header.timestamp_millis_part = tempo_simulation_parent_fields(&source_block).2;
                 tempo.prepare(header, self.tempo_hardfork())?;
             }
             let block_hash = block_info.block.header.hash_slow();
@@ -7054,6 +7072,8 @@ where
                 let storage = self.blockchain.storage.read();
                 (storage.best_number.saturating_add(1), storage.best_hash)
             };
+            let tempo_parent_timestamp_millis =
+                self.is_tempo().then(|| self.tempo_timestamp_millis(best_hash));
 
             // Advance the EVM number independently of the RPC header number. On Arbitrum
             // forks this preserves the L1 number read by NUMBER while the header tracks L2.
@@ -7099,11 +7119,21 @@ where
                 // finally set the next block timestamp, this is done just before execution, because
                 // there can be concurrent requests that can delay acquiring the db lock and we want
                 // to ensure the timestamp is as close as possible to the actual execution.
-                let pending_timestamp = self.prepare_block_timestamp(
+                let mut pending_timestamp = self.prepare_block_timestamp(
                     &**db,
                     evm_env.block_env.timestamp.saturating_to(),
                     pin_timestamp,
                 )?;
+                // Tempo blocks can share a second, but their millisecond timestamps must advance
+                // past the parent's. This moves to a later second when the parent used up the
+                // requested one or the clock was set behind the parent.
+                let tempo_timestamp_millis_part = tempo_parent_timestamp_millis.map(|parent| {
+                    let millis = parent
+                        .saturating_add(1)
+                        .max(pending_timestamp.timestamp.saturating_mul(1000));
+                    pending_timestamp.timestamp = millis / 1000;
+                    millis % 1000
+                });
                 let block_timestamp = pending_timestamp.timestamp;
                 evm_env.block_env.timestamp = U256::from(block_timestamp);
 
@@ -7196,6 +7226,7 @@ where
                 );
 
                 if let FoundryHeader::Tempo(header) = &mut block_info.block.header {
+                    header.timestamp_millis_part = tempo_timestamp_millis_part.unwrap_or_default();
                     let storage = self.blockchain.storage.read();
                     let tempo = storage.tempo.as_ref().expect("Tempo chain is initialized");
                     tempo.prepare(header, TempoHardfork::from(hardfork))?;
