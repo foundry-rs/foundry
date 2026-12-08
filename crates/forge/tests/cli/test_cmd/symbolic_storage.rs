@@ -4353,8 +4353,8 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// The zero preference for unloaded storage is optional, so a path that needs a nonzero slot does
-// not spend the query budget that corpus seeding needs.
+// The zero preference for unloaded storage is optional, so its model attempts, with or without a
+// model, do not spend the query budget that corpus seeding needs.
 #[forgetest_init]
 fn symbolic_zero_storage_preference_keeps_seed_budget(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_zero_storage_preference_keeps_seed_budget");
@@ -4371,6 +4371,18 @@ contract SymbolicSeedBudget {
         if (values[key] == 7) return;
         result = key;
     }
+
+    /// forge-config: default.symbolic.max_solver_queries = 7
+    function testSeedSum(uint256 key, uint256 amount) public {
+        uint256 sum;
+        unchecked {
+            sum = values[key] + amount;
+        }
+        if (sum == 7) return;
+        if (sum == 9) return;
+        if (sum == 11) return;
+        result = key;
+    }
 }
 "#,
     );
@@ -4385,11 +4397,15 @@ contract SymbolicSeedBudget {
     ])
     .assert_success();
 
-    // `testSeed(0)`, the input of the symbolic path that does not return early.
-    let seed = format!("0x5a6f2475{:064x}", 0);
-    let corpus_dir = prj.root().join("fuzz_corpus/SymbolicSeedBudget/testSeed/worker0/corpus");
-    let seeded = std::fs::read_dir(&corpus_dir)
-        .unwrap()
-        .any(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().contains(&seed));
-    assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
+    // The inputs of the symbolic paths that do not return early, `testSeed(0)` and
+    // `testSeedSum(0, 0)`, end their calldata with zero words.
+    for (test, args) in [("testSeed", 1), ("testSeedSum", 2)] {
+        let seed = format!("{}\"", "0".repeat(64 * args));
+        let corpus_dir =
+            prj.root().join(format!("fuzz_corpus/SymbolicSeedBudget/{test}/worker0/corpus"));
+        let seeded = std::fs::read_dir(&corpus_dir)
+            .unwrap()
+            .any(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().contains(&seed));
+        assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
+    }
 }

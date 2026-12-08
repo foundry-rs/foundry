@@ -700,7 +700,7 @@ impl SymbolicExecutor {
                 SymBoolExpr::eq(&mut self.cx, value, zero.clone())
             })
             .collect::<Vec<_>>();
-        // The zero preference is optional, so an attempt without a model costs no query budget.
+        // The zero preference is optional, so its attempt costs no query budget.
         if !unloaded_zero.is_empty() {
             let mut constraints = state.constraints.clone();
             constraints.extend(state.witness_preferences.iter().cloned());
