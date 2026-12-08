@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-08
+
+### Bug Fixes
+
+- [explorers] Support read-only export parents ([foundry-core#358](https://github.com/foundry-rs/foundry-core/issues/358))
+- [block-explorers] Validate source writes ([foundry-core#336](https://github.com/foundry-rs/foundry-core/issues/336))
+
+### Features
+
+- [explorers] Allow identical source exports ([foundry-core#357](https://github.com/foundry-rs/foundry-core/issues/357))
+- [explorers] Add create-only source exports ([foundry-core#343](https://github.com/foundry-rs/foundry-core/issues/343))
+
+### Testing
+
+- [explorers] Fix Windows path in export test ([foundry-core#363](https://github.com/foundry-rs/foundry-core/issues/363))
+
 ## [0.25.0](https://github.com/foundry-rs/foundry-core/releases/tag/block-explorers-v0.25.0) - 2026-11-11
 
 ### Bug Fixes
