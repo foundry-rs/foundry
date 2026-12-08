@@ -713,10 +713,20 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         // Optionally call the `setUp` function
         if call_setup {
             trace!("calling setUp");
+            // `setUp` runs concretely, where the `svm.*` helpers have no code. Keep a copy of the
+            // executor to explain a failure that calls one.
+            let svm_probe = (self.config.symbolic.enabled
+                && self.executor.is_empty_code(SYMBOLIC_VM_COMPAT_ADDRESS).unwrap_or(false))
+            .then(|| self.executor.clone());
             let res = self.executor.setup(None, address, Some(rd));
             let (raw, reason) = RawCallResult::from_evm_result(res)?;
+            // A call to the helper reverts without data, so other failures keep their reason.
+            let svm_probe = svm_probe.filter(|_| raw.result.is_empty());
             result.extend(raw, TraceKind::Setup, self.executor.backend().active_fork_id());
             if let Some(reason) = reason {
+                let reason = svm_probe
+                    .and_then(|probe| svm_setup_failure(probe, address, rd))
+                    .unwrap_or(reason);
                 result.outcome = SetupOutcome::Failed(reason);
             }
         }
@@ -6787,6 +6797,31 @@ fn replay_fuzz_minimize<FEN: FoundryEvmNetwork>(
         }
         Err(e) => result.single_fail(Some(e.to_string())),
     }
+}
+
+/// Returns the `setUp` failure to report when it called an `svm.*` helper, by rerunning it on
+/// `probe` with code at the helper address that reverts with that failure.
+fn svm_setup_failure<FEN: FoundryEvmNetwork>(
+    mut probe: Executor<FEN>,
+    address: Address,
+    rd: &RevertDecoder,
+) -> Option<String> {
+    const REASON: &str =
+        "svm.* symbolic helpers do not work in setUp, which runs concretely; use them in the test";
+    // `Error(string)` revert data, which the code copies to memory and reverts with.
+    let mut data = vec![0x08, 0xc3, 0x79, 0xa0];
+    data.extend(
+        DynSolValue::Tuple(vec![DynSolValue::String(REASON.to_string())]).abi_encode_params(),
+    );
+    let len = u16::try_from(data.len()).ok()?.to_be_bytes();
+    // PUSH2 len, DUP1, PUSH1 12, PUSH1 0, CODECOPY, PUSH1 0, REVERT, then the 12-byte header's
+    // data.
+    let mut code = vec![opcode::PUSH2, len[0], len[1], opcode::DUP1, opcode::PUSH1, 12];
+    code.extend([opcode::PUSH1, 0, opcode::CODECOPY, opcode::PUSH1, 0, opcode::REVERT]);
+    code.extend(data);
+    probe.set_code(SYMBOLIC_VM_COMPAT_ADDRESS, Bytecode::new_raw(code.into())).ok()?;
+    let (_, reason) = RawCallResult::from_evm_result(probe.setup(None, address, Some(rd))).ok()?;
+    (reason.as_deref() == Some(REASON)).then(|| REASON.to_string())
 }
 
 #[cfg(test)]
