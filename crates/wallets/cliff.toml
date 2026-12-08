@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 # https://keats.github.io/tera/docs/#introduction
 body = """
 {% if version %}\
-    ## [{{ version | trim_start_matches(pat="wallets-v") }}](https://github.com/foundry-rs/foundry/tree/{{ version }}) - {{ timestamp | date(format="%Y-%m-%d") }}
+    ## [{{ version | trim_start_matches(pat="wallets-v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
 {% else %}\
     ## [Unreleased]{% if previous.version is defined %}(https://github.com/foundry-rs/foundry/compare/{{ previous.version }}...HEAD){% endif %}
 {% endif %}\

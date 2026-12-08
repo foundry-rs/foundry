@@ -40,18 +40,14 @@ fi
 # Full-regen mode: if no prior release exists in the file, generate the entire
 # CHANGELOG. Run manually to bootstrap or rebuild from scratch.
 if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANGELOG.md"; then
-    # Releases made in foundry-core are not in this repository's history: the move back into
-    # foundry was squash-merged, and its changes since each group's last release were written into
-    # the `## [Unreleased]` sections. Generate entries since the group's last release tag in this
-    # history, or since the move for a group not released from here yet.
-    migration=781901af26a399510aa2dcfb361976ce3da4cc3f
-    tag_pattern=$(sed -n 's/^tag_pattern = "\(.*\)"$/\1/p' "$group_root/cliff.toml")
-    base=$(git -C "$root" tag -l --merged HEAD --sort=-v:refname | grep -E "^${tag_pattern}" | head -1 || true)
-    base=${base:-$migration}
-    if ! git -C "$root" cat-file -e "$base^{commit}" 2>/dev/null; then
-        echo "error: $base is not in this checkout; fetch the full history (git fetch --unshallow)" >&2
+    # Only `make bump-crates` changes a group's version, so the last commit that changed it is the
+    # previous release; before the first release from here, it is the squash-merge that moved the
+    # crates from foundry-core, whose pending entries were written into `## [Unreleased]`.
+    if [ "$(git -C "$root" rev-parse --is-shallow-repository)" = true ]; then
+        echo "error: changelogs need the full history; run git fetch --unshallow" >&2
         exit 1
     fi
+    base=$(git -C "$root" log -1 --format=%H -G '^version = ' -- ":(glob)${group_root#"$root/"}/**/Cargo.toml")
 
     # git-cliff renders nothing without commits, so a placeholder commit, dropped below, keeps the
     # section heading for a group that only has entries carried over in `## [Unreleased]`.

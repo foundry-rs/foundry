@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Bumps a crate group's version and writes its CHANGELOG.md section, for the Foundry release prep
-# PR. Nothing is tagged, pushed, or published: once the Foundry release is finalized,
-# .github/workflows/release-crates.yml publishes every crate version not on crates.io yet.
+# PR. Nothing is pushed or published: .github/workflows/release-crates.yml publishes every crate
+# version not on crates.io yet when the stable Foundry tag is pushed.
 #
 # Usage: bump.sh <block-explorers|compilers|fork-db|wallets> <version>
 

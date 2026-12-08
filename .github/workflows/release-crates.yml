@@ -1,18 +1,18 @@
 # Publishes the independently released crates (crates/block-explorers, crates/compilers,
-# crates/fork-db, crates/wallets) to crates.io after each stable Foundry release.
+# crates/fork-db, crates/wallets) to crates.io.
 #
-# Version bumps land in the Foundry release prep PR (`make bump-crates`). Once `finalize release`
-# publishes a stable release and marks it Latest, this workflow publishes every crate whose version
-# at that release's commit is not on crates.io yet, then tags each released group as
-# `<group>-vX.Y.Z`. Run it manually to retry; it always releases from the Latest release.
+# It runs when a stable Foundry tag is pushed, and can be run by hand from master to release crates
+# without a Foundry release. Either way it publishes every crate whose version at that commit is not
+# on crates.io yet, once a crates-release environment reviewer approves. Versions are bumped
+# beforehand with `make bump-crates`. Rerun it to retry: crates already on crates.io are skipped.
 name: Release crates
 
 permissions: {}
 
 on:
-  workflow_run: # zizmor: ignore[dangerous-triggers] finalize release is dispatch-only; this only reads the Latest release tag, never the triggering run or its artifacts, and publishing needs a reviewer.
-    workflows: [finalize release]
-    types: [completed]
+  push:
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
 
 concurrency:
@@ -21,81 +21,44 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  PACKAGES: >-
+    foundry-compilers-core
+    foundry-compilers-artifacts-solc
+    foundry-compilers-artifacts-vyper
+    foundry-compilers-artifacts
+    foundry-compilers
+    foundry-block-explorers
+    foundry-fork-db
+    foundry-wallets
 
 jobs:
-  plan:
+  # Builds every crate as crates.io will, without credentials, so no dependency build script runs in
+  # the job crates.io trusts. Release candidate tags release no crates.
+  check:
     if: >-
       github.repository == 'foundry-rs/foundry' &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       id-token: write # secure-runner only: crates.io trusts only the crates-release environment.
-    outputs:
-      sha: ${{ steps.sha.outputs.sha }}
-      packages: ${{ steps.plan.outputs.packages }}
-      tags: ${{ steps.plan.outputs.tags }}
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
-      # The Latest release is the highest stable version: finalize-release never marks release
-      # candidates as Latest. Other finalize runs leave it unchanged, so this job finds nothing new
-      # to publish.
-      - name: Resolve the Latest Foundry release
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
-          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Latest release $tag is not a stable vX.Y.Z release."
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.release.outputs.tag }}
-          fetch-depth: 0
           persist-credentials: false
-      # Crates are only released from master. A patch release cut on a release branch can still
-      # become Latest; its crate bumps ship with the next release from master that carries them.
-      # Releases from before crates were published from here have no release plan to run.
-      - name: Check the release commit
-        id: sha
-        env:
-          TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          set -euo pipefail
-          sha="$(git rev-parse "$TAG^{commit}")"
-          if ! git merge-base --is-ancestor "$sha" origin/master; then
-            echo "::notice::Foundry $TAG is not on master; no crates are released from it."
-          elif [[ ! -x .github/scripts/crates/release-plan.sh ]]; then
-            echo "::notice::Foundry $TAG predates crate releases; no crates are released from it."
-          else
-            echo "sha=$sha" >> "$GITHUB_OUTPUT"
-            echo "Releasing crates from Foundry $TAG ($sha)." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - if: steps.sha.outputs.sha != ''
-        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
           toolchain: 1.100.0
-      - name: Plan
-        id: plan
-        if: steps.sha.outputs.sha != ''
-        run: .github/scripts/crates/release-plan.sh
-      - if: steps.plan.outputs.packages != ''
-        uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
-          packages: ${{ steps.plan.outputs.packages }}
+          packages: ${{ env.PACKAGES }}
           dry-run: true
 
-  # The environment's required reviewer approves the plan above, shown in the run summary.
   publish:
-    needs: plan
-    if: needs.plan.outputs.packages != ''
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: crates-release
@@ -107,46 +70,11 @@ jobs:
         uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
           toolchain: 1.100.0
       - uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
-          packages: ${{ needs.plan.outputs.packages }}
+          packages: ${{ env.PACKAGES }}
           verify: false
-
-  # Crate releases get tags but no GitHub releases, so the Releases page and its Latest release
-  # stay Foundry's. Their notes are the groups' CHANGELOG.md files.
-  tag:
-    needs: [plan, publish]
-    # Tags only follow a publish the environment's reviewer approved.
-    if: needs.plan.outputs.tags != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Create tags
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ needs.plan.outputs.sha }}
-          TAGS: ${{ needs.plan.outputs.tags }}
-        run: |
-          set -euo pipefail
-          for tag in $TAGS; do
-            # A rerun after a partial failure finds the tags it already created.
-            # gh prints the error body of a 404 to stdout, so only a successful lookup counts.
-            existing="$(gh api "repos/$REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null)" || existing=""
-            if [[ "$existing" == "$SHA" ]]; then
-              echo "$tag already points at $SHA." >> "$GITHUB_STEP_SUMMARY"
-              continue
-            elif [[ -n "$existing" ]]; then
-              echo "::error::$tag already exists at $existing, not $SHA."
-              exit 1
-            fi
-            gh api --method POST "repos/$REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$SHA" > /dev/null
-            echo "Tagged $tag at $SHA." >> "$GITHUB_STEP_SUMMARY"
-          done

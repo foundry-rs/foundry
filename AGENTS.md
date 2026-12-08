@@ -47,13 +47,13 @@ Rust formatting uses nightly.
 
 `crates/block-explorers`, `crates/compilers`, `crates/fork-db`, and
 `crates/wallets` are published to crates.io independently of Foundry, each with
-its own version, `CHANGELOG.md`, and release tag (`<group>-vX.Y.Z`). They declare
+its own version and `CHANGELOG.md`. They declare
 their dependencies in their own manifests instead of inheriting Foundry's
 workspace dependencies, so their published requirements do not change with
 Foundry's; they must not depend on unpublished Foundry crates. They are released
 with Foundry: bump a changed group in the release prep PR with `make bump-crates`,
-and `.github/workflows/release-crates.yml` publishes it after the stable release
-is finalized.
+and `.github/workflows/release-crates.yml` publishes it when the stable tag is
+pushed.
 Compiler fixtures live in `crates/compilers/test-data/`.
 
 Foundry's EVM execution tooling is built around `evm2`; see
