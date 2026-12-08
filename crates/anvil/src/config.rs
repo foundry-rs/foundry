@@ -2316,7 +2316,11 @@ latest block number: {latest_block}"
             .hardfork
             .filter(|hardfork| hardfork.namespace() == effective_network.hardfork_namespace());
         let inferred_hardfork = endpoint_hardfork.or_else(|| {
-            effective_network.historical_hardfork(source_chain_id, block.header.timestamp())
+            let timestamp = block.header.timestamp();
+            effective_network.historical_hardfork(source_chain_id, timestamp).map(|hardfork| {
+                arbitrum::block_hardfork(source_chain_id, timestamp, block.header.mix_hash())
+                    .unwrap_or(hardfork)
+            })
         });
         let source_protocol_hardfork = fork_identity.hardfork.or_else(|| {
             source_hardfork(effective_network, source_chain_id, block.header.timestamp())
