@@ -302,9 +302,9 @@ pub enum ConversionSubcommand {
     /// Format a number from smallest unit to decimal with arbitrary decimals
     ///
     /// Examples:
-    /// - 1000000 6       (for USDC, result: 1.0)
-    /// - 2500000000000 12 (for 12 decimals, result: 2.5)
-    /// - 1230 3          (for 3 decimals, result: 1.23)
+    /// - 1000000 6       (for USDC, result: 1)
+    /// - 2500000000000 12 (for 12 decimals, result: 2.500000000000)
+    /// - 1230 3          (for 3 decimals, result: 1.230)
     #[command(verbatim_doc_comment, visible_aliases = &["--format-units", "fun"])]
     FormatUnits {
         /// The value to format.
