@@ -4386,13 +4386,9 @@ contract OverriddenPriceTest is Test {
 ...
 [FAIL: fuzzed gas price]
 	[Sequence] (original: [..], shrunk: 1)
-		{
-			uint256 gasPrice = tx.gasprice;
-			vm.txGasPrice([..]);
-			vm.prank([..]);
-			PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
-			if (tx.gasprice == [..]) vm.txGasPrice(gasPrice);
-		}
+		vm.nextCallGasPrice([..]);
+		vm.prank([..]);
+		PriceProbe(0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f).poke();
 ...
 "#]]);
     std::fs::remove_dir_all(prj.root().join("cache").join("invariant")).unwrap();
@@ -4401,6 +4397,88 @@ contract OverriddenPriceTest is Test {
 [PASS] invariant_handler_reads_configured_price() (runs: 10, calls: 100, reverts: 0)
 ...
 "#]]);
+}
+
+// The Solidity repro of a fuzzed gas price reproduces the campaign under `--optimize --via-ir`,
+// including a handler that pins the same price with `vm.txGasPrice`: the override persists after
+// the call, as in the campaign, instead of being taken for the fuzzed price and reset.
+#[forgetest]
+fn invariant_max_gas_price_solidity_repro(prj: _, cmd: _) {
+    prj.insert_utils();
+    prj.update_config(|config| {
+        config.invariant.runs = 10;
+        config.invariant.depth = 10;
+        config.invariant.max_gas_price = Some(1_000_000_000);
+        config.invariant.show_solidity = true;
+    });
+    prj.add_test(
+        "PinnedPrice.t.sol",
+        r#"
+import "./utils/Test.sol";
+
+contract Pinner {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function pin() external {
+        vm.txGasPrice(tx.gasprice);
+    }
+}
+
+contract PinnedPriceTest is Test {
+    Pinner pinner;
+
+    function setUp() public {
+        pinner = new Pinner();
+    }
+
+    function invariant_price_not_pinned() public view {
+        require(tx.gasprice == 0, "pinned");
+    }
+}
+   "#,
+    );
+
+    let stdout = cmd
+        .args(["test", "--mt", "invariant_price_not_pinned"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let repro = stdout
+        .lines()
+        .skip_while(|line| !line.contains("[Sequence]"))
+        .skip(1)
+        .take_while(|line| line.starts_with("\t\t"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(repro.contains("vm.nextCallGasPrice("), "{stdout}");
+    assert!(!repro.contains("tx.gasprice"), "{stdout}");
+
+    prj.add_test(
+        "PinnedPriceRegression.t.sol",
+        &format!(
+            r#"
+import "./PinnedPrice.t.sol";
+
+contract PinnedPriceRegression is PinnedPriceTest {{
+    function test_regression() public {{
+{repro}
+        invariant_price_not_pinned();
+    }}
+}}
+   "#
+        ),
+    );
+    for args in [&[][..], &["--optimize", "--via-ir"][..]] {
+        cmd.forge_fuse()
+            .args(["test", "--mt", "test_regression"])
+            .args(args)
+            .assert_failure()
+            .stdout_eq(str![[r#"
+...
+[FAIL: pinned] test_regression() ([GAS])
+...
+"#]]);
+    }
 }
 
 // With `gas_starvation_weight`, a handler call can run again with one of its calls to another

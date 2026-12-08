@@ -3542,6 +3542,8 @@ impl Config {
             via_ssa_cfg: Some(self.via_ssa_cfg),
             experimental: Some(self.experimental),
             // Not used.
+            solar: None,
+            // Not used.
             stop_after: None,
             // Set in project paths.
             remappings: Vec::new(),

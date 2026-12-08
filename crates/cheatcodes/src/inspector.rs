@@ -557,6 +557,17 @@ struct CreatedAccountsSnapshot {
     bindings: AddressHashMap<usize>,
 }
 
+/// The gas prices `vm.nextCallGasPrice` set, each scoped to the frame that set it.
+#[derive(Clone, Debug, Default)]
+pub struct NextCallGasPrices {
+    /// The depth and gas price of the next call or create each running frame set one for,
+    /// innermost last.
+    pending: Vec<(usize, u128)>,
+    /// The depths of the running calls and creates that a set gas price applied to, with the
+    /// [`Cheatcodes::gas_price`] each one restores when it returns, innermost last.
+    restores: Vec<(usize, Option<u128>)>,
+}
+
 /// An EVM inspector that handles calls to various cheatcodes, each with their own behavior.
 ///
 /// Cheatcodes can be called by contracts during execution to modify the VM environment, such as
@@ -603,6 +614,9 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Executions run fee-less, so the `GASPRICE` opcode reads this value instead, unless
     /// `vm.txGasPrice` overrides it.
     pub gas_price: Option<u128>,
+
+    /// The gas prices `vm.nextCallGasPrice` set for the next call or create of a frame.
+    pub next_call_gas_prices: NextCallGasPrices,
 
     /// The fee token of the executed transactions, recorded in broadcast requests.
     pub fee_token: Option<Address>,
@@ -888,6 +902,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             active_delegations: Default::default(),
             active_blob_sidecar: Default::default(),
             gas_price: Default::default(),
+            next_call_gas_prices: Default::default(),
             fee_token: Default::default(),
             origin_override: Default::default(),
             pending_origin_override: Default::default(),
@@ -1214,6 +1229,43 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.pranks.range(..=depth).last().map(|(_, prank)| prank)
     }
 
+    /// Sets the gas price `vm.nextCallGasPrice` set at `depth` for the call or create starting
+    /// there.
+    pub(crate) fn apply_next_call_gas_price(&mut self, depth: usize) {
+        let prices = &mut self.next_call_gas_prices;
+        if let Some((_, gas_price)) = prices.pending.pop_if(|(at, _)| *at == depth) {
+            prices.restores.push((depth, self.gas_price.replace(gas_price)));
+        }
+    }
+
+    /// Sets the gas price of the next call or create at `depth`, replacing one set there before.
+    ///
+    /// A price set for an enclosing frame's next call stays pending below it.
+    pub(crate) fn set_next_call_gas_price(&mut self, depth: usize, gas_price: u128) {
+        let pending = &mut self.next_call_gas_prices.pending;
+        pending.pop_if(|(at, _)| *at == depth);
+        pending.push((depth, gas_price));
+    }
+
+    /// Drops a gas price that `vm.nextCallGasPrice` set inside the call or create ending at
+    /// `depth` without making a call, so a later call at its depth does not read it.
+    ///
+    /// Runs when every frame ends, including storage hook callbacks, which skip the rest of the
+    /// end hooks.
+    fn drop_next_call_gas_price(&mut self, depth: usize) {
+        self.next_call_gas_prices.pending.retain(|(at, _)| *at <= depth);
+    }
+
+    /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
+    /// at `depth`.
+    pub(crate) fn restore_next_call_gas_price(&mut self, depth: usize) {
+        if let Some((_, gas_price)) =
+            self.next_call_gas_prices.restores.pop_if(|(at, _)| *at == depth)
+        {
+            self.gas_price = gas_price;
+        }
+    }
+
     /// Adds a delegation to the active delegations list.
     pub fn add_delegation(&mut self, authorization: SignedAuthorization) {
         self.active_delegations.push(authorization);
@@ -1511,6 +1563,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 }
             }
         }
+
+        self.apply_next_call_gas_price(curr_depth);
 
         // Handle mocked calls
         if let Some(mocks) = self.core.mocked_calls.get_mut(&call.call_target)
@@ -2505,6 +2559,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
         let curr_depth = usize::from(call.depth);
+        self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self
             .halted_frame_gas
             .take()
@@ -2549,6 +2604,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     self.pranks.remove(&curr_depth);
                 }
             }
+
+            self.restore_next_call_gas_price(curr_depth);
 
             // Clean up broadcast
             if let Some(broadcast) = self.broadcast.clone()
@@ -2842,6 +2899,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        self.apply_next_call_gas_price(curr_depth);
+
         self.apply_access_list(interp);
 
         // Apply our broadcast
@@ -2972,6 +3031,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         _backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
         let curr_depth = usize::from(call.depth);
+        self.drop_next_call_gas_price(curr_depth);
         let frame_ran = self.unrun_create_depth.take() != Some(curr_depth);
         // An expected halting create keeps consuming its gas, as on revm; drop its record so a
         // later call at this depth does not take it.
@@ -3000,6 +3060,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 self.pranks.remove(&curr_depth);
             }
         }
+
+        self.restore_next_call_gas_price(curr_depth);
 
         // Clean up broadcasts
         if let Some(broadcast) = self.broadcast.clone()

@@ -45,6 +45,14 @@ Rust formatting uses nightly.
 - `crates/script`: script execution support
 - `crates/verify`: contract verification support
 
+`crates/block-explorers`, `crates/compilers`, `crates/fork-db`, and
+`crates/wallets` are published to crates.io independently of Foundry, each with
+its own version, `CHANGELOG.md`, and release tag (`<group>-vX.Y.Z`). They declare
+their dependencies in their own manifests instead of inheriting Foundry's
+workspace dependencies, so their published requirements do not change with
+Foundry's; they must not depend on unpublished Foundry crates.
+Compiler fixtures live in `crates/compilers/test-data/`.
+
 Foundry's EVM execution tooling is built around `evm2`; see
 [`docs/dev/evm2.md`](docs/dev/evm2.md). Cheatcodes are calls to the fixed
 cheatcode address and are dispatched through the cheatcode inspector.

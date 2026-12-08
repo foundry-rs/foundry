@@ -913,6 +913,9 @@ else
   echo "skipped (custom fee token set)"
 fi
 
+echo -e "\n=== CONFIGURABLE ACCOUNT TESTS ==="
+"$SCRIPT_DIR/tempo-configurable-account.sh"
+
 echo -e "\n=== ANVIL LOCAL TESTS ==="
 
 ANVIL_PORT=8546
