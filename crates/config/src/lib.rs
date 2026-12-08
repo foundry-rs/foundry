@@ -3509,10 +3509,7 @@ impl Config {
     /// With solc, the executed code does not change, but `experimental` adds a field to the CBOR
     /// metadata, so the deployed code grows by a few bytes.
     pub fn request_ethdebug(&mut self) {
-        // Solar is configured as a local compiler binary, which foundry-compilers recognizes by
-        // its file name.
-        let solar = matches!(&self.solc, Some(SolcReq::Local(path))
-            if path.file_name().is_some_and(|name| name.to_string_lossy().contains("solar")));
+        let solar = self.is_solar();
         if !solar
             && (!self.via_ir
                 || self.optimizer == Some(true)
@@ -12079,7 +12076,7 @@ mod tests {
 
         // Solar emits ETHDebug with the optimizer and without via-IR or `experimental`.
         let mut config = Config {
-            solc: Some(SolcReq::Local("/usr/local/bin/solar".into())),
+            solc: Some(SolcReq::Solar(Version::new(0, 3, 0))),
             optimizer: Some(true),
             ..Default::default()
         };
