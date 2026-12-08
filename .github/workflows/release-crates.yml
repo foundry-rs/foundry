@@ -111,9 +111,8 @@ jobs:
   # stay Foundry's. Their notes are the groups' CHANGELOG.md files.
   tag:
     needs: [plan, publish]
-    if: >-
-      always() && needs.plan.result == 'success' && needs.plan.outputs.tags != '' &&
-      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    # Tags only follow a publish the environment's reviewer approved.
+    if: needs.plan.outputs.tags != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

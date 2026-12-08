@@ -18,6 +18,19 @@ for package in $(.github/scripts/crates/release-group.sh "$GROUP"); do
     packages+=(-p "$package")
 done
 
+# A version that is already current or already has a changelog section was bumped before; bumping
+# it again would relabel unreleased entries as that release or write its section twice.
+current="$(cargo metadata --format-version 1 --no-deps --locked |
+    jq -r --arg name "${packages[1]}" '.packages[] | select(.name == $name) | .version')"
+if [[ "$VERSION" == "$current" ]]; then
+    echo "error: $GROUP is already at $VERSION; pick the next version" >&2
+    exit 1
+fi
+if grep -qF "## [${VERSION}]" "crates/$GROUP/CHANGELOG.md"; then
+    echo "error: crates/$GROUP/CHANGELOG.md already has a section for $VERSION" >&2
+    exit 1
+fi
+
 # Advisory: shows whether the changes since the last release need a minor or a patch bump.
 if command -v cargo-semver-checks >/dev/null; then
     cargo semver-checks "${packages[@]}" ||

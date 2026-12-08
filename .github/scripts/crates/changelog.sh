@@ -68,23 +68,28 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
         "$base..HEAD")
 
     # Merge the generated section into the `## [Unreleased]` one, so entries written by hand there
-    # are kept and a rerun adds nothing twice: generated entries come first within each group, and
-    # the generated heading wins when a version is given with --tag.
-    merged=$(awk -v generated="$generated" '
+    # are kept and a rerun adds no entry twice: generated entries come first within each group, the
+    # generated heading wins when a version is given with --tag, and other lines, such as prose
+    # or code blocks, are kept as written. The generated text is read from the environment because
+    # `awk -v` would interpret backslashes in it, such as the ones in Windows paths.
+    merged=$(generated="$generated" awk '
         function add(line, src) {
-            if (line ~ /^### /) { group = line; if (!(group in seen)) { seen[group] = 1; order[++n] = group } }
-            else if (line ~ /^## /) { if (heading == "" || src == "g") heading = line }
-            else if (line == "" || line == "- __placeholder__" || (group, line) in have) return
-            else { have[group, line] = 1; if (group != "") items[group] = items[group] line "\n"; else notes = notes line "\n" }
+            if (line ~ /^### /) { group = line; fresh = 1; if (!(group in seen)) { seen[group] = 1; order[++n] = group }; return }
+            if (line ~ /^## /) { fresh = 1; if (heading == "" || src == "g") heading = line; return }
+            if (line == "- __placeholder__" || (line == "" && (src == "g" || fresh))) return
+            fresh = 0
+            if (line ~ /^- /) { if ((group, line) in have) return; have[group, line] = 1 }
+            if (group != "") items[group] = items[group] line "\n"; else notes = notes line "\n"
         }
-        BEGIN { k = split(generated, lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = "" }
+        function trim(text) { sub(/^\n+/, "", text); sub(/\n+$/, "\n", text); return text }
+        BEGIN { k = split(ENVIRON["generated"], lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = "" }
         /^## \[Unreleased\]/ { inside = 1; add($0, "f"); next }
         inside && /^## \[/ { inside = 0 }
         inside { add($0, "f"); next }
         !done && /^## \[[0-9]/ {
             if (heading != "") print heading "\n"
-            if (notes != "") print notes
-            for (i = 1; i <= n; i++) if (items[order[i]] != "") printf "%s\n\n%s\n", order[i], items[order[i]]
+            if (trim(notes) != "") print trim(notes)
+            for (i = 1; i <= n; i++) if (trim(items[order[i]]) != "") printf "%s\n\n%s\n", order[i], trim(items[order[i]])
             done = 1
         }
         { print }

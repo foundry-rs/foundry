@@ -77,10 +77,10 @@ for group in "${CRATE_GROUPS[@]}"; do
         done
     elif ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null &&
         grep -qF "## [${version}](https://github.com/foundry-rs/foundry/tree/" "crates/$group/CHANGELOG.md"; then
-        # Published by an earlier run whose tag job failed. Versions released from foundry-core,
-        # whose sections link there, have no tag in this repository and get none.
-        tags+=("$tag")
-        echo "| $group | $version | tag only: already published |" >>"$summary"
+        # Published by an earlier run whose tag job failed. Only a person knows which release's
+        # commit that was, and tagging the current one would hide the changes in between from the
+        # next changelog. Versions released from foundry-core link there and have no tag here.
+        warnings+=("$group $version is on crates.io but $tag does not exist; tag the commit it was released from.")
     else
         # The crates moved here in a squash-merge, so a group not released from here yet compares
         # against that commit.
