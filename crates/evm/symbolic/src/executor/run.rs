@@ -215,6 +215,9 @@ impl SymbolicExecutor {
         mut branch_candidates: Option<&mut Vec<SymbolicConcreteInput>>,
     ) -> SymbolicRunResult {
         self.reset_run_state(branch_candidates.is_some());
+        // A branch target search spends its caller's remaining campaign allowance, so its
+        // preference queries count against `max_solver_queries` like any other.
+        self.solver.set_preference_budget_exempt(branch_candidates.is_none());
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
         if let Err(err) = self.solver.check_available() {
@@ -700,7 +703,8 @@ impl SymbolicExecutor {
                 SymBoolExpr::eq(&mut self.cx, value, zero.clone())
             })
             .collect::<Vec<_>>();
-        // The zero preference is optional, so its attempt costs no query budget.
+        // The zero preference is optional, so outside branch target searches its attempt costs no
+        // query budget.
         if !unloaded_zero.is_empty() {
             let mut constraints = state.constraints.clone();
             constraints.extend(state.witness_preferences.iter().cloned());

@@ -345,3 +345,59 @@ fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
         "{result}"
     );
 }
+
+// The frontier's model reads an unloaded mapping slot, so the solver also tries the zero storage
+// preference, whose queries must count against the campaign-wide query cap.
+#[forgetest_init]
+fn symbolic_live_query_cap_counts_storage_preference(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_live_query_cap_counts_storage_preference");
+
+    prj.add_test(
+        "LiveStoragePreference.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract LiveStorageTarget {
+    mapping(uint256 => uint256) values;
+    uint256 public stage;
+
+    function step(uint256 key, uint256 x, uint256 y) external {
+        unchecked {
+            if (stage == 0 && values[key] + 3 * x + 5 * y == 0xdeadbeef123456789abcdef01234567890) {
+                if (y == 0) stage = 1;
+                else if (y == 1) stage = 2;
+                else if (y == 2) stage = 3;
+                else stage = 4;
+            }
+        }
+    }
+}
+
+contract LiveStoragePreference is Test {
+    LiveStorageTarget target;
+
+    function setUp() public {
+        target = new LiveStorageTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    function invariant_stage() public view { }
+}
+"#,
+    );
+    prj.update_config(|config| {
+        config.invariant.depth = 2;
+        config.symbolic.max_solver_queries = 18;
+    });
+
+    let output = cmd
+        .args(["test", "--symbolic-live", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_stage()");
+    let queries = result["symbolic_live"]["solver_queries"].as_u64().unwrap();
+    assert!(queries <= 18, "{result}");
+}
