@@ -331,6 +331,22 @@ impl SmtLibSubprocessSolver {
         self.with_replayable_storage(replayable_storage, |solver| solver.model(cx, constraints))
     }
 
+    /// Returns a model like [`Self::model_with_replayable_storage`] for an optional preference, so
+    /// the queries of an attempt without a model do not count against the query budget.
+    pub(crate) fn preferred_model_with_replayable_storage(
+        &mut self,
+        cx: &mut SymCx,
+        constraints: &[SymBoolExpr],
+        replayable_storage: &SymbolicVars,
+    ) -> Result<SymbolicModel, SymbolicError> {
+        let queries = self.queries;
+        let model = self.model_with_replayable_storage(cx, constraints, replayable_storage);
+        if model.is_err() {
+            self.queries = queries;
+        }
+        model
+    }
+
     fn with_replayable_storage<T>(
         &mut self,
         replayable_storage: &SymbolicVars,

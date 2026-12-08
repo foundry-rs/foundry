@@ -4352,3 +4352,44 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// The zero preference for unloaded storage is optional, so a path that needs a nonzero slot does
+// not spend the query budget that corpus seeding needs.
+#[forgetest_init]
+fn symbolic_zero_storage_preference_keeps_seed_budget(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_zero_storage_preference_keeps_seed_budget");
+
+    prj.add_test(
+        "SymbolicSeedBudget.t.sol",
+        r#"
+contract SymbolicSeedBudget {
+    mapping(uint256 => uint256) values;
+    uint256 result;
+
+    /// forge-config: default.symbolic.max_solver_queries = 3
+    function testSeed(uint256 key) public {
+        if (values[key] == 7) return;
+        result = key;
+    }
+}
+"#,
+    );
+
+    cmd.args([
+        "test",
+        "--match-test",
+        "testSeed",
+        "--symbolic-seed-corpus",
+        "--fuzz-corpus-dir",
+        "fuzz_corpus",
+    ])
+    .assert_success();
+
+    // `testSeed(0)`, the input of the symbolic path that does not return early.
+    let seed = format!("0x5a6f2475{:064x}", 0);
+    let corpus_dir = prj.root().join("fuzz_corpus/SymbolicSeedBudget/testSeed/worker0/corpus");
+    let seeded = std::fs::read_dir(&corpus_dir)
+        .unwrap()
+        .any(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().contains(&seed));
+    assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
+}

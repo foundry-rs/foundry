@@ -700,13 +700,22 @@ impl SymbolicExecutor {
                 SymBoolExpr::eq(&mut self.cx, value, zero.clone())
             })
             .collect::<Vec<_>>();
-        let mut attempts = vec![[state.witness_preferences.as_slice(), &unloaded_zero].concat()];
+        // The zero preference is optional, so an attempt without a model costs no query budget.
         if !unloaded_zero.is_empty() {
-            attempts.push(state.witness_preferences.clone());
-        }
-        for preferences in attempts.into_iter().filter(|preferences| !preferences.is_empty()) {
             let mut constraints = state.constraints.clone();
-            constraints.extend(preferences);
+            constraints.extend(state.witness_preferences.iter().cloned());
+            constraints.extend(unloaded_zero);
+            if let Ok(model) = self.solver.preferred_model_with_replayable_storage(
+                &mut self.cx,
+                &constraints,
+                &replayable_storage,
+            ) {
+                return Ok(model);
+            }
+        }
+        if !state.witness_preferences.is_empty() {
+            let mut constraints = state.constraints.clone();
+            constraints.extend(state.witness_preferences.iter().cloned());
             if let Ok(model) = self.solver.model_with_replayable_storage(
                 &mut self.cx,
                 &constraints,
