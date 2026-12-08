@@ -73,7 +73,10 @@ use foundry_evm::{
         },
         strategies::EvmFuzzState,
     },
-    inspectors::{CmpOperands, EdgeCovConfig, EdgeCovKind, cheatcodes::Vm::AccountAccess},
+    inspectors::{
+        CmpOperands, EdgeCovConfig, EdgeCovKind,
+        cheatcodes::{Error as CheatcodeError, Vm::AccountAccess},
+    },
     traces::{TraceKind, TraceRequirements, load_contracts},
 };
 use foundry_evm_networks::NetworkVariant;
@@ -713,7 +716,22 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         // Optionally call the `setUp` function
         if call_setup {
             trace!("calling setUp");
+            // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
+            // reverts with an explanation.
+            let svm_revert = self.config.symbolic.enabled.then(|| {
+                let data = CheatcodeError::encode(
+                    "svm.* symbolic helpers do not work in setUp, which runs concretely; \
+                     call them in a check* or prove* test instead",
+                );
+                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
+            });
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = svm_revert;
+            }
             let res = self.executor.setup(None, address, Some(rd));
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = None;
+            }
             let (raw, reason) = RawCallResult::from_evm_result(res)?;
             result.extend(raw, TraceKind::Setup, self.executor.backend().active_fork_id());
             if let Some(reason) = reason {
