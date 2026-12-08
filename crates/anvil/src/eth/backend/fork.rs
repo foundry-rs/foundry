@@ -1172,6 +1172,8 @@ pub struct ClientForkConfig<N: Network = AnyNetwork> {
     pub(crate) tempo_epoch_length: Option<NonZeroU64>,
     /// The timestamp for the forked block
     pub timestamp: u64,
+    /// The millisecond part of the forked block's Tempo timestamp, zero on other networks.
+    pub timestamp_millis_part: u64,
     /// The basefee of the forked block
     pub base_fee: Option<u128>,
     /// Blob gas used of the forked block

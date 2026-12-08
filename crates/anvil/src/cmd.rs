@@ -144,8 +144,8 @@ pub struct NodeArgs {
     pub mixed_mining: bool,
 
     /// Allow blocks without an explicit timestamp to share their parent's timestamp when the wall
-    /// clock has not advanced past it, as on sub-second chains. By default each block advances at
-    /// least one second.
+    /// clock has not advanced past it, as on sub-second chains. Always enabled on Tempo. By
+    /// default each block advances at least one second.
     #[arg(long)]
     pub allow_equal_timestamps: bool,
 

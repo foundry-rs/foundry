@@ -80,7 +80,7 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU64,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderResponse};
 use tempo_contracts::{
@@ -215,7 +215,7 @@ fn assert_tempo_header_fields(header: &TempoHeaderResponse) {
     // From T1, Tempo's general lane is fixed below the block gas limit.
     assert_eq!(inner.general_gas_limit, 30_000_000);
     assert_eq!(inner.shared_gas_limit, 0);
-    assert_eq!(inner.timestamp_millis_part, 0);
+    assert!(inner.timestamp_millis_part < 1000);
 }
 
 #[cfg(feature = "cli")]
@@ -6484,6 +6484,99 @@ async fn test_block_timestamps_are_monotonic() {
     assert_eq!(timestamp2, future_timestamp, "Block timestamp should match the set value");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_block_burst_tracks_wall_clock() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+
+    for _ in 0..10 {
+        api.mine_one().await.unwrap();
+    }
+
+    // Blocks mined within the same second share its timestamp instead of each adding a second.
+    let latest = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!(latest.header.timestamp <= now + 1, "{} ran ahead of {now}", latest.header.timestamp);
+}
+
+/// Blocks that share a second still order by their millisecond timestamp, including the first
+/// block of a fork, a replayed fork block, and the pending block.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_same_second_blocks_advance_millisecond_timestamp() {
+    async fn timestamp(handle: &anvil::NodeHandle, block: BlockNumberOrTag) -> (u64, u64) {
+        let block = handle
+            .http_provider()
+            .raw_request::<_, serde_json::Value>("eth_getBlockByNumber".into(), (block, false))
+            .await
+            .unwrap();
+        let field = |key: &str| u64::from_str_radix(&block[key].as_str().unwrap()[2..], 16);
+        (field("timestamp").unwrap(), field("timestampMillisPart").unwrap())
+    }
+
+    let (source_api, source) = spawn(NodeConfig::test_tempo()).await;
+    let second = source.http_provider().get_block(BlockId::latest()).await.unwrap().unwrap();
+    let second = second.header.timestamp + 10;
+    for _ in 0..3 {
+        source_api.evm_set_next_block_timestamp(second).unwrap();
+        source_api.mine_one().await.unwrap();
+    }
+    let mut timestamps = Vec::new();
+    for number in 1..=3 {
+        timestamps.push(timestamp(&source, BlockNumberOrTag::Number(number)).await);
+    }
+    assert_eq!(timestamps, [(second, 0), (second, 1), (second, 2)]);
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Pending).await, (second, 3));
+
+    // The first local block continues after the fork block's millisecond timestamp.
+    let (fork_api, fork) =
+        spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(source.http_endpoint()))).await;
+    fork_api.evm_set_next_block_timestamp(second).unwrap();
+    fork_api.mine_one().await.unwrap();
+    assert_eq!(timestamp(&fork, BlockNumberOrTag::Latest).await, (second, 3));
+
+    // A replayed block keeps the source block's millisecond timestamp.
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    let tx = TransactionRequest::default()
+        .from(source.dev_accounts().next().unwrap())
+        .to(Address::random());
+    let receipt = source
+        .http_provider()
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let (_replay_api, replay) = spawn(
+        NodeConfig::test_tempo()
+            .with_eth_rpc_url(Some(source.http_endpoint()))
+            .with_fork_transaction_hash(Some(receipt.transaction_hash)),
+    )
+    .await;
+    assert_eq!(timestamp(&replay, BlockNumberOrTag::Number(4)).await, (second, 3));
+
+    // Once the second is used up, the pending block and calls move to the next one, as mining does.
+    for _ in 4..1000 {
+        source_api.evm_set_next_block_timestamp(second).unwrap();
+        source_api.mine_one().await.unwrap();
+    }
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second, 999));
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Pending).await, (second + 1, 0));
+    // Init code returning TIMESTAMP.
+    let call = TransactionRequest::default().input(bytes!("4260005260206000f3").into());
+    let pending_timestamp = source
+        .http_provider()
+        .call(WithOtherFields::new(call))
+        .block(BlockId::pending())
+        .await
+        .unwrap();
+    assert_eq!(U256::from_be_slice(&pending_timestamp), U256::from(second + 1));
+    source_api.mine_one().await.unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second + 1, 0));
+}
+
 // ============================================================================
 // Block & Chain: Block Gas Limit
 // ============================================================================
@@ -8719,7 +8812,8 @@ async fn test_tempo_fork_startup_rejects_invalid_root() {
     source_api.mine_one().await.unwrap();
     let url = spawn_rpc_proxy_mapping_method(source.http_endpoint(), "eth_getBlockByHash", {
         move |_, mut result| {
-            result["timestampMillisPart"] = serde_json::json!("0x1");
+            // Block 1 never reaches 999 ms, so this always changes the header hash.
+            result["timestampMillisPart"] = serde_json::json!("0x3e7");
             result
         }
     })
