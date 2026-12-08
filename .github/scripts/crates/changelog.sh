@@ -73,10 +73,22 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
     # or fenced code, are kept as written. The generated text is read from the environment because
     # `awk -v` would interpret backslashes in it, such as the ones in Windows paths.
     merged=$(generated="$generated" awk '
-        function add(line, src) {
-            # Fenced code is kept verbatim, so headings and bullets inside it are not parsed.
-            if (line ~ /^ *(```|~~~)/) fence = !fence
-            else if (!fence) {
+        # The run of three or more backticks or tildes that starts a fence line, if any.
+        function delim(line,   s, c, k) {
+            s = line; sub(/^ */, "", s); c = substr(s, 1, 1)
+            if (c != "`" && c != "~") return ""
+            for (k = 1; substr(s, k + 1, 1) == c; k++);
+            return k >= 3 ? substr(s, 1, k) : ""
+        }
+        function add(line, src,   d) {
+            # Fenced code is kept verbatim, so headings and bullets inside it are not parsed. A fence
+            # only closes on a bare run of its own character at least as long as its opener, so a
+            # shorter fence nested inside a longer one stays code.
+            d = delim(line)
+            if (fence == "" && d != "") fence = d
+            else if (fence != "" && d != "" && substr(d, 1, 1) == substr(fence, 1, 1) &&
+                length(d) >= length(fence) && line ~ /^ *[`~]+[ \t]*$/) fence = ""
+            else if (fence == "") {
                 if (line ~ /^### /) { group = line; fresh = 1; if (!(group in seen)) { seen[group] = 1; order[++n] = group }; return }
                 if (line ~ /^## /) { fresh = 1; if (heading == "" || src == "g") heading = line; return }
                 if (line == "- __placeholder__" || (line == "" && (src == "g" || fresh))) return
@@ -86,9 +98,9 @@ if [ -f "$group_root/CHANGELOG.md" ] && grep -q '^## \[[0-9]' "$group_root/CHANG
             if (group != "") items[group] = items[group] line "\n"; else notes = notes line "\n"
         }
         function trim(text) { sub(/^\n+/, "", text); sub(/\n+$/, "\n", text); return text }
-        BEGIN { k = split(ENVIRON["generated"], lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = ""; fence = 0 }
+        BEGIN { k = split(ENVIRON["generated"], lines, "\n"); for (i = 1; i <= k; i++) add(lines[i], "g"); group = ""; fence = "" }
         /^## \[Unreleased\]/ { inside = 1; add($0, "f"); next }
-        inside && !fence && /^## \[/ { inside = 0 }
+        inside && fence == "" && /^## \[/ { inside = 0 }
         inside { add($0, "f"); next }
         !done && /^## \[[0-9]/ {
             if (heading != "") print heading "\n"

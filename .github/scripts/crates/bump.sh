@@ -40,11 +40,11 @@ else
 fi
 
 # Write the changelog first: it is the step that needs the full history, so a failure there changes
-# no manifest. If the version bump fails after it, restore the changelog so a retry starts over.
-changelog="crates/$GROUP/CHANGELOG.md"
+# no manifest. If a later step fails, restore the changelog, every manifest, and the lockfile, since
+# `cargo release version` can write some of them before failing, so a retry starts over.
 backup="$(mktemp)"
-cp "$changelog" "$backup"
-trap 'cp "$backup" "$changelog"; rm -f "$backup"' ERR
+git ls-files -z '*Cargo.toml' Cargo.lock "crates/$GROUP/CHANGELOG.md" | tar --null -T - -cf "$backup"
+trap 'tar -xf "$backup"; rm -f "$backup"' ERR
 WORKSPACE_ROOT="$root" CRATE_ROOT="$root/crates/$GROUP" \
     .github/scripts/crates/changelog.sh --tag "${GROUP}-v${VERSION}"
 
