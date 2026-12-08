@@ -67,7 +67,6 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
         with:
           toolchain: 1.100.0
-      # Most Foundry releases bump no crate; then nothing is built and no reviewer is asked.
       - name: Find crate versions not on crates.io yet
         id: unpublished
         run: |
