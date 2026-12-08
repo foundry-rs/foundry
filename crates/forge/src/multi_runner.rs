@@ -1044,10 +1044,9 @@ impl<'a> TestFunctionMatcher<'a> {
     /// under the root, is a test file or in the test directory. Production contracts
     /// often have `check*` functions that are not tests.
     fn is_test_source(&self, contract_id: &str) -> bool {
-        let test_dir =
-            self.config.test.strip_prefix(&self.config.root).unwrap_or(&self.config.test);
         let path = Path::new(contract_id.rsplit_once(':').map_or(contract_id, |(path, _)| path));
-        path.is_sol_test() || path.starts_with(test_dir)
+        path.is_sol_test()
+            || self.config.root.join(path).starts_with(self.config.root.join(&self.config.test))
     }
 
     pub(crate) fn test_function_kind(
@@ -1171,6 +1170,24 @@ mod tests {
         let generated_abi =
             abi_with_functions(&[&format!("{SYMBOLIC_REGRESSION_MARKER}()"), "test_fails()"]);
         assert!(is_generated_symbolic_regression_contract(&generated_abi));
+    }
+
+    #[test]
+    fn symbolic_tests_only_in_test_sources() {
+        let enabled = |test: &str, contract_id: &str| {
+            let mut config = Config { root: "/work/project".into(), ..Default::default() };
+            config.test = test.into();
+            config.symbolic.enabled = true;
+            let inline_config = InlineConfig::new();
+            TestFunctionMatcher::new(&config, &inline_config, None)
+                .symbolic_tests_enabled(contract_id)
+        };
+        assert!(!enabled("/work/project/test", "src/Vault.sol:Vault"));
+        assert!(enabled("/work/project/test", "test/utils/Checks.sol:Checks"));
+        assert!(enabled("/work/project/test", "src/Vault.t.sol:VaultTest"));
+        // A test directory above the root holds the root-relative sources.
+        assert!(enabled("/work", "src/LocalChecks.sol:LocalChecks"));
+        assert!(!enabled("/work/other", "src/LocalChecks.sol:LocalChecks"));
     }
 
     #[test]
