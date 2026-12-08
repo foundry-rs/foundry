@@ -3,7 +3,9 @@
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::Remapping;
-use foundry_test_utils::{rpc::spawn_rpc_proxy_recording_method, str, util::OutputExt};
+use foundry_test_utils::{
+    TestProject, rpc::spawn_rpc_proxy_recording_method, str, util::OutputExt,
+};
 use std::{fs, str::FromStr};
 
 #[cfg(unix)]
@@ -680,10 +682,7 @@ contract CounterTest is Test {
     );
 }
 
-#[forgetest_init]
-fn mutation_testing_validates_mutation_compiler_profile(prj: _, cmd: _) {
-    fs::write(prj.root().join("foundry.toml"), "[profile.default]\nvia_ir = true\n").unwrap();
-
+fn add_stack_depth_fixture(prj: &TestProject) {
     prj.add_source(
         "StackTooDeep.sol",
         r#"
@@ -691,29 +690,12 @@ fn mutation_testing_validates_mutation_compiler_profile(prj: _, cmd: _) {
 pragma solidity ^0.8.20;
 
 contract StackTooDeep {
-    function manyLocals(uint256 x) public pure returns (uint256) {
-        uint256 a00 = x + 0;
-        uint256 a01 = x + 1;
-        uint256 a02 = x + 2;
-        uint256 a03 = x + 3;
-        uint256 a04 = x + 4;
-        uint256 a05 = x + 5;
-        uint256 a06 = x + 6;
-        uint256 a07 = x + 7;
-        uint256 a08 = x + 8;
-        uint256 a09 = x + 9;
-        uint256 a10 = x + 10;
-        uint256 a11 = x + 11;
-        uint256 a12 = x + 12;
-        uint256 a13 = x + 13;
-        uint256 a14 = x + 14;
-        uint256 a15 = x + 15;
-        uint256 a16 = x + 16;
-        uint256 a17 = x + 17;
-        uint256 a18 = x + 18;
-        uint256 a19 = x + 19;
-        return a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
-            + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19;
+    // The argument list exhausts the legacy compiler's stack, leaving just the assertion to mutate.
+    function check(
+        bool ok, uint256, uint256, uint256, uint256, uint256, uint256, uint256,
+        uint256, uint256, uint256, uint256, uint256, uint256, uint256
+    ) public pure {
+        assert(ok);
     }
 }
 "#,
@@ -728,13 +710,18 @@ pragma solidity ^0.8.20;
 import "../src/StackTooDeep.sol";
 
 contract StackTooDeepTest {
-    function test_manyLocals() public {
-        StackTooDeep target = new StackTooDeep();
-        assert(target.manyLocals(1) == 210);
+    function test_check() public {
+        new StackTooDeep().check(true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
 }
 "#,
     );
+}
+
+#[forgetest]
+fn mutation_testing_validates_mutation_compiler_profile(prj: _, cmd: _) {
+    fs::write(prj.root().join("foundry.toml"), "[profile.default]\nvia_ir = true\n").unwrap();
+    add_stack_depth_fixture(&prj);
 
     let output = cmd
         .args(["test", "--mutate", "src/StackTooDeep.sol", "--mutation-via-ir", "false", "--json"])
@@ -752,77 +739,25 @@ contract StackTooDeepTest {
     );
 }
 
-#[forgetest_init]
+#[forgetest]
 fn mutation_testing_uses_mutation_profile_for_initial_compile(prj: _, cmd: _) {
-    // Only the assertion needs mutating to exercise the compiler profile. Mutating every
-    // arithmetic expression or the whole body of the stack-depth fixture needlessly repeats the
-    // expensive IR build.
     fs::write(
         prj.root().join("foundry.toml"),
         r#"[profile.default]
 via_ir = false
 
 [mutation]
-exclude_operators = ["binary-op", "function-body"]
+exclude_operators = ["function-body"]
 "#,
     )
     .unwrap();
+    add_stack_depth_fixture(&prj);
 
-    prj.add_source(
-        "StackTooDeep.sol",
-        r#"
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
-
-contract StackTooDeep {
-    function manyLocals(uint256 x) public pure returns (uint256) {
-        assert(x != 0);
-        uint256 a00 = x + 0;
-        uint256 a01 = x + 1;
-        uint256 a02 = x + 2;
-        uint256 a03 = x + 3;
-        uint256 a04 = x + 4;
-        uint256 a05 = x + 5;
-        uint256 a06 = x + 6;
-        uint256 a07 = x + 7;
-        uint256 a08 = x + 8;
-        uint256 a09 = x + 9;
-        uint256 a10 = x + 10;
-        uint256 a11 = x + 11;
-        uint256 a12 = x + 12;
-        uint256 a13 = x + 13;
-        uint256 a14 = x + 14;
-        uint256 a15 = x + 15;
-        uint256 a16 = x + 16;
-        uint256 a17 = x + 17;
-        uint256 a18 = x + 18;
-        uint256 a19 = x + 19;
-        return a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
-            + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19;
-    }
-}
-"#,
-    );
-
-    prj.add_test(
-        "StackTooDeep.t.sol",
-        r#"
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
-
-import "../src/StackTooDeep.sol";
-
-contract StackTooDeepTest {
-    function test_manyLocals() public {
-        StackTooDeep target = new StackTooDeep();
-        assert(target.manyLocals(1) == 210);
-    }
-}
-"#,
-    );
-
-    // The ordinary profile must still fail, or the mutation profile override is not being tested.
-    cmd.arg("build").assert_failure();
+    cmd.args(["build", "src/StackTooDeep.sol"]).assert_failure().stderr_eq(str![[r#"
+...
+[..]Stack too deep[..]
+...
+"#]]);
 
     let output = cmd
         .forge_fuse()
