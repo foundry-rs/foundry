@@ -205,6 +205,26 @@ contract Vault {
         assert(assets != 42);
     }
 }
+
+/// forge-config: default.symbolic.enabled = true
+contract OptedIn {
+    function checkOptedIn(uint256 x) public pure {
+        assert(x != 7);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "utils/Checks.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+contract Checks {
+    function checkInTestDir(uint256 x) public pure {
+        assert(x != 9);
+    }
+}
 "#,
     );
     prj.add_test(
@@ -225,7 +245,7 @@ contract VaultCheck {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check"]))
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkSolv"]))
         .success()
         .stdout_eq(str![[r#"
 ...
@@ -236,6 +256,18 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
+
+    // A source contract that opts in and a non-`.t.sol` file under the test directory run.
+    for (path, test) in [
+        ("src/Vault.sol:OptedIn", "checkOptedIn"),
+        ("test/utils/Checks.sol:Checks", "checkInTestDir"),
+    ] {
+        assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--match-test", test]))
+            .failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for {path}\n[FAIL: panic: assertion failed (0x01); counterexample: \t\t[SENDER] [SENDER] [CALLDATA] [ARGS]] {test}(uint256) ([METRICS])\n..."
+            ));
+    }
 }
 
 #[forgetest_init]

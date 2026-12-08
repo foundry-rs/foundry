@@ -1148,10 +1148,10 @@ start with test`, check the following:
 1. The binary was built from a revision that includes native symbolic test
    discovery. `forge test --help` should list `--symbolic` options, and the
    source should include the `check*` / `prove*` symbolic entrypoint path.
-2. The file is under the current project's configured test or source paths and
-   is compiled by this `forge test` invocation. A file outside the project, or
-   outside the active profile's `src` / `test` paths, can compile in another
-   project but will not be discovered here.
+2. The contract is in a `.t.sol` file or under the active profile's `test`
+   path, and is compiled by this `forge test` invocation. Contracts elsewhere,
+   such as production code under `src`, are only discovered when they set
+   `symbolic.enabled = true` in contract-level inline config.
 3. `--match-test` filters function names/signatures. Use `--match-contract` for
    contract names:
 
