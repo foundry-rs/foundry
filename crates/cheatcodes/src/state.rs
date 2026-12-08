@@ -53,6 +53,9 @@ pub struct CheatcodesCore {
     pub mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
     /// Mocked functions. Maps target address to be mocked to pair of (calldata, mock address).
     pub mocked_functions: HashMap<Address, HashMap<Bytes, Address>>,
+    /// The address of the symbolic `svm.*` helpers and the data its calls revert with while it has
+    /// no code, unless a mock answers them. Only calls that carry a helper selector revert.
+    pub symbolic_helper_revert: Option<(Address, Bytes)>,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
@@ -91,6 +94,7 @@ impl CheatcodesCore {
             private_key_signers: Default::default(),
             mocked_calls: Default::default(),
             mocked_functions: Default::default(),
+            symbolic_helper_revert: Default::default(),
             expected_calls: Default::default(),
             mapping_slots: Default::default(),
             recorded_logs: Default::default(),
@@ -165,34 +169,6 @@ impl CheatcodesCore {
             .entry(callee)
             .or_default()
             .insert(MockCallDataContext { calldata, value: None }, queue);
-    }
-
-    /// Makes every call to `callee` that no other mock answers revert with `data`, unless such a
-    /// mock exists. Returns whether it added the mock.
-    pub fn mock_all_calls_revert(&mut self, callee: Address, data: Bytes) -> bool {
-        let key = MockCallDataContext { calldata: Bytes::new(), value: None };
-        let mocks = self.mocked_calls.entry(callee).or_default();
-        if mocks.contains_key(&key) {
-            return false;
-        }
-        mocks.insert(key, VecDeque::from([MockCallReturnData { reverts: true, data }]));
-        true
-    }
-
-    /// Removes the mock that [`Self::mock_all_calls_revert`] added for `callee` with `data`, unless
-    /// another mock of every call replaced it.
-    pub fn clear_mock_all_calls_revert(&mut self, callee: Address, data: &Bytes) {
-        let key = MockCallDataContext { calldata: Bytes::new(), value: None };
-        if let Some(mocks) = self.mocked_calls.get_mut(&callee)
-            && mocks
-                .get(&key)
-                .is_some_and(|queue| queue.len() == 1 && queue[0].reverts && queue[0].data == *data)
-        {
-            mocks.remove(&key);
-            if mocks.is_empty() {
-                self.mocked_calls.remove(&callee);
-            }
-        }
     }
 
     /// Returns whether a call to `callee` ran past the returns of a

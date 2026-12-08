@@ -1607,6 +1607,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return Some(message_result(call, stop, return_data.data));
         }
 
+        if let Some((address, data)) = &self.core.symbolic_helper_revert
+            && call.call_target == *address
+            && call
+                .input
+                .to_bytes(interp.memory())
+                .get(..4)
+                .and_then(|selector| selector.try_into().ok())
+                .is_some_and(spec::SymbolicVm::SymbolicVmCalls::valid_selector)
+            && interp
+                .host()
+                .state_mut()
+                .account(address)
+                .and_then(|mut account| account.load_code())
+                .is_ok_and(|code| code.original_bytes().is_empty())
+        {
+            return Some(message_result(call, InstrStop::Revert, data.clone()));
+        }
+
         self.apply_access_list(interp);
 
         // Apply our broadcast

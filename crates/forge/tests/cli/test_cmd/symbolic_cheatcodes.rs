@@ -10753,6 +10753,7 @@ interface SVM {
 }
 
 interface Vm {
+    function etch(address target, bytes calldata code) external;
     function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
 }
 
@@ -10794,6 +10795,33 @@ contract SvmSetUpUserMock {
     }
 }
 
+contract SvmSetUpEtch {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 value;
+
+    function setUp() public {
+        // Returns 5 for every call.
+        vm.etch(address(svm), hex"600560005260206000f3");
+        value = svm.createUint256("x");
+    }
+
+    function testEtchedHelperAnswersSetUp() public view {
+        require(value == 5, "shim not called");
+    }
+}
+
+contract SvmSetUpPlainCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) = address(svm).call("");
+        require(ok, "plain call failed");
+    }
+
+    function testPlainCallInSetUp() public pure {}
+}
+
 contract SvmSetUpRevert {
     SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
 
@@ -10826,8 +10854,11 @@ contract SvmSetUpRevert {
             ));
     }
 
-    // A user's mock of every helper call made in `setUp` stays in place for the tests.
-    cmd.forge_fuse()
-        .args(["test", "--symbolic", "--match-contract", "SvmSetUpUserMock"])
-        .assert_success();
+    // A user's mock of the helper, or code etched at it, answers the calls made in `setUp`, and
+    // calls without a helper selector behave as before.
+    for contract in ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall"] {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_success();
+    }
 }

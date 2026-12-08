@@ -718,22 +718,19 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             trace!("calling setUp");
             // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
             // reverts with an explanation.
-            let svm_revert = CheatcodeError::encode(
-                "svm.* symbolic helpers do not work in setUp, which runs concretely; \
-                 use them in the test",
-            );
-            let svm_mock = self.config.symbolic.enabled
-                && self.executor.is_empty_code(SYMBOLIC_VM_COMPAT_ADDRESS).unwrap_or(false)
-                && self.executor.inspector_mut().cheatcodes.as_deref_mut().is_some_and(|cheats| {
-                    cheats
-                        .core
-                        .mock_all_calls_revert(SYMBOLIC_VM_COMPAT_ADDRESS, svm_revert.clone())
-                });
+            let svm_revert = self.config.symbolic.enabled.then(|| {
+                let data = CheatcodeError::encode(
+                    "svm.* symbolic helpers do not work in setUp, which runs concretely; \
+                     use them in the test",
+                );
+                (SYMBOLIC_VM_COMPAT_ADDRESS, data)
+            });
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = svm_revert;
+            }
             let res = self.executor.setup(None, address, Some(rd));
-            if svm_mock
-                && let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut()
-            {
-                cheats.core.clear_mock_all_calls_revert(SYMBOLIC_VM_COMPAT_ADDRESS, &svm_revert);
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = None;
             }
             let (raw, reason) = RawCallResult::from_evm_result(res)?;
             result.extend(raw, TraceKind::Setup, self.executor.backend().active_fork_id());
