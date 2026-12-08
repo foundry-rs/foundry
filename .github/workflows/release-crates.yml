@@ -10,7 +10,7 @@ name: Release crates
 permissions: {}
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] finalize release is dispatch-only; this only reads the Latest release tag, never the triggering run or its artifacts, and publishing needs a reviewer.
     workflows: [finalize release]
     types: [completed]
   workflow_dispatch:
