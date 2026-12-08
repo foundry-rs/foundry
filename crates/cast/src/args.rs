@@ -313,7 +313,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             if s.len() > 64 {
                 eyre::bail!("string >32 bytes");
             }
-            if s.len() % 2 != 0 {
+            if !s.len().is_multiple_of(2) {
                 eyre::bail!("odd number of digits");
             }
 

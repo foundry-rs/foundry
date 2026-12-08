@@ -637,7 +637,8 @@ fn to_bytes32_rejects_odd_length_hex(cmd: _) {
     for value in ["0x123", "123"] {
         cmd.cast_fuse()
             .args(["to-bytes32", value])
-            .assert_failure();
+            .assert_failure()
+            .stderr_eq("Error: odd number of digits\n");
     }
 }
 
