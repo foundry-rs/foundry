@@ -11,7 +11,7 @@ use foundry_compilers::{
 use foundry_config::{
     CompilationRestrictions, Config, Eip1559FeeEstimatePreset, FsPermissions, FuzzConfig,
     FuzzCorpusConfig, InvariantConfig, SettingsOverrides, SolcReq, SymbolicConfig,
-    SymbolicExplorationOrder, SymbolicStorageLayout, TracingConfig,
+    SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout, TracingConfig,
     cache::{CachedChains, CachedEndpoints, StorageCachingConfig},
     filter::GlobMatcher,
     fs_permissions::{FsAccessPermission, PathPermission},
@@ -272,6 +272,7 @@ failure_persist_dir = "cache/invariant"
 show_metrics = true
 show_solidity = false
 check_interval = 1
+gas_starvation_weight = 0
 
 [symbolic]
 enabled = false
@@ -283,6 +284,7 @@ check_invariant_frontiers = false
 live = false
 frontier_limit = 256
 solver = "z3"
+integer_encoding = "auto"
 timeout = 30
 max_depth = 10000
 max_paths = 1024
@@ -414,6 +416,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
             solver: "custom-z3".to_string(),
             solver_command: None,
             solver_portfolio: Vec::new(),
+            integer_encoding: SymbolicIntegerEncoding::Off,
             timeout: Some(7),
             loop_bound: Some(64),
             depth: Some(222),
@@ -2484,7 +2487,9 @@ fn test_default_config(prj: _, cmd: _) {
     "max_time_delay": null,
     "max_block_delay": null,
     "check_interval": 1,
-    "call_gas_limit": null
+    "call_gas_limit": null,
+    "max_gas_price": null,
+    "gas_starvation_weight": 0
   },
   "symbolic": {
     "enabled": false,
@@ -2496,6 +2501,7 @@ fn test_default_config(prj: _, cmd: _) {
     "live": false,
     "frontier_limit": 256,
     "solver": "z3",
+    "integer_encoding": "auto",
     "timeout": 30,
     "max_depth": 10000,
     "max_paths": 1024,

@@ -22,6 +22,7 @@ use evm2::evm::{
 };
 use foundry_common::errors::FsPathError;
 use foundry_evm_core::evm::{FoundryDatabase, existing_account};
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -65,6 +66,31 @@ pub struct MonadBlockReplayProfile {
     /// Monad hardfork active when the block was executed.
     #[serde(with = "alloy_serde::displayfromstr")]
     pub hardfork: foundry_evm_hardforks::MonadHardfork,
+}
+
+/// Execution inputs of a block mined by a transaction-hash fork replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ForkReplayedBlock {
+    /// Local block gas limit to restore after the replayed block.
+    pub local_gas_limit: u64,
+    /// Hardfork the replay executed with. Dumps from older versions do not have it.
+    pub hardfork: Option<FoundryHardfork>,
+}
+
+impl<'de> Deserialize<'de> for ForkReplayedBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Older dumps store only the local gas limit.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            LocalGasLimit(u64),
+            Block { local_gas_limit: u64, hardfork: Option<FoundryHardfork> },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::LocalGasLimit(local_gas_limit) => Self { local_gas_limit, hardfork: None },
+            Repr::Block { local_gas_limit, hardfork } => Self { local_gas_limit, hardfork },
+        })
+    }
 }
 
 /// Inserts a block hash, discards entries outside the EVM-visible cache, and returns its head.
@@ -294,7 +320,8 @@ pub trait DatabaseRef: Debug {
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256>;
 }
 
-/// The empty backing database of local state: every account exists and is empty.
+/// The empty backing database of local state: every account exists and is empty, and no block
+/// hash is known.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmptyDb;
 
@@ -311,8 +338,8 @@ impl DatabaseRef for EmptyDb {
         Ok(U256::ZERO)
     }
 
-    fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256> {
-        Ok(keccak256(number.to_string().as_bytes()))
+    fn block_hash_ref(&self, _number: u64) -> DatabaseResult<B256> {
+        Ok(B256::ZERO)
     }
 }
 
@@ -1408,9 +1435,9 @@ pub struct SerializableState {
     /// Note: This is an Option for backwards compatibility.
     #[serde(default)]
     pub historical_states: Option<SerializableHistoricalStates>,
-    /// Local gas limits that transaction-hash fork replays executed with, by replayed block hash.
+    /// Blocks mined by transaction-hash fork replays, by block hash.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fork_replayed_blocks: BTreeMap<B256, u64>,
+    pub fork_replayed_blocks: BTreeMap<B256, ForkReplayedBlock>,
 }
 
 impl SerializableState {
@@ -1869,5 +1896,32 @@ mod test {
         };
         assert_eq!(code(1), Bytecode::new_eip7702(delegate).original_bytes());
         assert_eq!(code(2), Bytecode::new_eip7702(delegate).original_bytes());
+    }
+
+    #[test]
+    fn fork_replayed_blocks_load_legacy_gas_limits() {
+        let legacy = B256::with_last_byte(1);
+        let current = B256::with_last_byte(2);
+        let mut state = serde_json::to_value(SerializableState::default()).unwrap();
+        state["fork_replayed_blocks"] = serde_json::json!({
+            legacy.to_string(): 30_000_000,
+            current.to_string(): {"local_gas_limit": 40_000_000, "hardfork": "shanghai"}
+        });
+        let state = serde_json::from_value::<SerializableState>(state).unwrap();
+
+        assert_eq!(
+            state.fork_replayed_blocks[&legacy],
+            ForkReplayedBlock { local_gas_limit: 30_000_000, hardfork: None }
+        );
+        let block = ForkReplayedBlock {
+            local_gas_limit: 40_000_000,
+            hardfork: Some(foundry_evm_hardforks::EthereumHardfork::Shanghai.into()),
+        };
+        assert_eq!(state.fork_replayed_blocks[&current], block);
+        assert_eq!(
+            serde_json::from_value::<ForkReplayedBlock>(serde_json::to_value(block).unwrap())
+                .unwrap(),
+            block
+        );
     }
 }

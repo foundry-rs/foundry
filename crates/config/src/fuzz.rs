@@ -46,6 +46,7 @@ pub struct FuzzConfig {
     /// unchanged. In fuzz tests the seed also drives cheatcode randomness, such as
     /// `vm.randomUint`. Invariant tests read this value too: there is no `invariant.seed`. When
     /// unset, every campaign uses a fresh random seed.
+    #[serde(default, deserialize_with = "crate::deserialize_u256_opt")]
     pub seed: Option<U256>,
     /// Fuzz dictionary settings, flattened into this section.
     #[serde(flatten)]

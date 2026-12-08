@@ -2,8 +2,12 @@ use crate::result::SymbolicCounterexampleCall;
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_json_abi::Function;
 use alloy_primitives::{Address, B256, Bytes, Function as SolFunction, I256, U256};
-use foundry_evm::executors::invariant::{
-    SequenceShrink, ShrinkCandidateKeys, ShrinkRun, deadline_passed, shrink_sequence_by_removing,
+use foundry_evm::{
+    executors::invariant::{
+        SequenceShrink, ShrinkCandidateKeys, ShrinkRun, deadline_passed,
+        shrink_sequence_by_removing,
+    },
+    fuzz::GasStarvation,
 };
 use itertools::Itertools;
 use std::time::Instant;
@@ -18,6 +22,8 @@ struct ReplayCallKey {
     target: Address,
     calldata: Bytes,
     value: Option<U256>,
+    gas_price: Option<u64>,
+    gas_starvation: Option<GasStarvation>,
 }
 
 fn replay_call_key(call: &SymbolicCounterexampleCall) -> ReplayCallKey {
@@ -28,6 +34,8 @@ fn replay_call_key(call: &SymbolicCounterexampleCall) -> ReplayCallKey {
         target: call.target,
         calldata: call.calldata.clone(),
         value: call.value.filter(|value| !value.is_zero()),
+        gas_price: call.gas_price,
+        gas_starvation: call.gas_starvation,
     }
 }
 
@@ -1414,6 +1422,8 @@ mod tests {
             target: Address::repeat_byte(0x11),
             calldata: Bytes::from(function.abi_encode_input(&args).unwrap()),
             value: Some(U256::ZERO),
+            gas_price: None,
+            gas_starvation: None,
             contract_name: Some("Target".to_string()),
             function_name: Some(function.name.clone()),
             signature: Some(function.signature()),
@@ -2045,6 +2055,27 @@ mod tests {
         assert_eq!(minimized.accepted, 0);
         assert_eq!(minimized.attempts, 2);
         assert_eq!(replays, minimized.attempts);
+    }
+
+    #[test]
+    fn sequence_candidates_differing_in_gas_price_are_distinct() {
+        let abi = JsonAbi::parse(["function noop() external"]).unwrap();
+        let function = abi.functions().next().unwrap();
+        let calls = [96, 73, 14].map(|price| SymbolicCounterexampleCall {
+            gas_price: Some(price),
+            ..call(function, Vec::new())
+        });
+
+        let minimized = minimize_sequence_counterexample(
+            &calls,
+            &[],
+            TEST_MAX_MINIMIZATION_ATTEMPTS,
+            None,
+            |calls| calls.iter().any(|call| call.gas_price >= Some(90)),
+        )
+        .unwrap();
+
+        assert_eq!(minimized.minimized_calls, [calls[0].clone()]);
     }
 
     #[test]

@@ -1709,6 +1709,28 @@
       "description": "Gas limit for every call the invariant campaign makes after `setUp` and target selection.\n\nIt applies to handler calls, invariant checks, `afterInvariant`, and their replays and\nshrinks. When unset, the campaign uses the project `gas_limit`. The setting never raises\nthe limit above `gas_limit`, and `setUp` always runs under `gas_limit`. A handler call\nwhose minimum gas is above the limit runs with that minimum instead: at the intrinsic\ncharge, network charges included, it has no gas left and reverts; at an EIP-7623 calldata\nfloor above the intrinsic charge, it keeps the difference and can still run, so large\nfuzzed arrays do not stop the campaign.\n\nSet it when a handler loops over a fuzzed bound: under a very large `gas_limit`, one such\ncall can run until the campaign timeout and the whole budget is lost. Echidna and Medusa\ndefault to 12,500,000 gas per transaction.\n\n```toml\n[invariant]\ncall_gas_limit = 30_000_000\n```"
     },
     {
+      "key": "invariant.max_gas_price",
+      "section": "invariant",
+      "type": "integer",
+      "table": false,
+      "default": null,
+      "env": [
+        "FOUNDRY_INVARIANT_MAX_GAS_PRICE"
+      ],
+      "description": "Maximum `tx.gasprice`, in wei, of generated handler calls.\n\nWhen set above 0, each generated call reads a random gas price, up to this value, through\nthe `GASPRICE` opcode, like Echidna's `maxGasprice`. Calls still run without fees, so\nsenders need no balance for gas. The price applies only to that call: invariant checks\nand later calls read the configured `gas_price`. A price set with `vm.txGasPrice` takes\nprecedence. Counterexamples, persisted failures, and the corpus record each call's price\nand replay it, even after this setting is removed.\n\n```toml\n[invariant]\nmax_gas_price = 1_000_000_000_000\n```"
+    },
+    {
+      "key": "invariant.gas_starvation_weight",
+      "section": "invariant",
+      "type": "integer",
+      "table": false,
+      "default": "0",
+      "env": [
+        "FOUNDRY_INVARIANT_GAS_STARVATION_WEIGHT"
+      ],
+      "description": "Percentage of generated handler calls that run with one of their calls short of gas.\n\nIt finds bugs where a contract ignores that a call it made ran out of gas, such as a\n`try`/`catch` around the call or an unchecked low-level call, and then continues with\ninconsistent state. The campaign first runs such a handler call normally. It then picks one\nof the calls the handler made to another contract and runs the handler call again with\nthat call limited to less gas than it used. The second run counts only when the limited\ncall still succeeds although a call below it ran out of gas, which means a contract\nabsorbed the failure. Otherwise the normal run counts, so a call that only reverts for\nlack of gas never fails the test.\n\nOnly the direct calls of the handler are limited, not the handler itself, cheatcodes,\nstatic calls or contract creations, and not the calls of a contract that the handler\ncreates. A call that transfers value keeps the stipend that the network adds to it. A\nhelper between the handler and the contracts under test, such as an actor proxy that\nreturns the result of a failed call, counts as a contract that absorbed the failure. When\nthe fuzzed contract is not a handler, the calls that it makes itself are the ones limited.\n\nCounterexamples, persisted failures, and the corpus record the limited call and its gas\nlimit, and a replay applies that limit as it is. Each such handler call executes twice, so\nhigher values lower the campaign throughput. A handler call that uses a cheatcode with\neffects outside the EVM, such as `vm.writeLine`, `vm.ffi` or `vm.setEnv`, runs once and\nis not limited. `0` disables the feature, values above 100 are treated as 100, and\ncampaigns with `call_override` ignore it.\n\n```toml\n[invariant]\ngas_starvation_weight = 10\n```"
+    },
+    {
       "key": "symbolic",
       "section": "symbolic",
       "type": "table",
@@ -1871,6 +1893,21 @@
       "description": "Solver names or commands to race in parallel.\n\nSolvers start in the listed order with staged starts: the first immediately, the second\nshortly after if the query is still unresolved, and later ones as rescue solvers. The first\nvalidated `sat` result wins; `unsat` is used only once every solver needed to rule out\n`sat` has finished. A nonempty portfolio overrides `solver` and is ignored when\n`solver_command` is set. Entries without whitespace, quotes or backslashes are resolved\nlike `solver`; others are split into arguments like `solver_command`, never run through a\nshell.\n\nStart with a small portfolio such as `[\"yices\", \"z3\"]`: broader ones can use more CPU and\nbe slower when one solver already handles most queries. `dump_smt` prints each solver's\norder, launch delay and per-query outcome for comparison."
     },
     {
+      "key": "symbolic.integer_encoding",
+      "section": "symbolic",
+      "type": "string",
+      "table": false,
+      "default": "\"auto\"",
+      "values": [
+        "off",
+        "auto"
+      ],
+      "env": [
+        "FOUNDRY_SYMBOLIC_INTEGER_ENCODING"
+      ],
+      "description": "Whether to race an integer encoding of queries with nonlinear arithmetic against the\nconfigured solver.\n\n- `off`: queries go only to the configured solver.\n- `auto`: a query that multiplies, divides or takes a remainder between symbolic values or\n  uses `addmod` or `mulmod`, and that the integer encoding covers, also goes to z3 on that\n  encoding, which starts first. The first `sat` or `unsat` answer wins and cancels the\n  other solver, after validating any model it returns; when an integer model fails\n  validation and the bit-vector query is `unsat`, the query fails instead. Other queries go\n  only to the configured solver.\n\nThe integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping\noperators reduce modulo `2^256`, so both queries have the same answers and models. Integer\nsolving decides many products and quotients that bit-vector solving times out on. The race\nruns `z3` from `PATH`, is skipped when `z3` is not installed, and is ignored when\n`solver_command` or `solver_portfolio` is set. The `int_encoding_races` and\n`int_encoding_unsat` result counters record how often it ran and decided `unsat`."
+    },
+    {
       "key": "symbolic.timeout",
       "section": "symbolic",
       "type": "integer",
@@ -1879,7 +1916,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_TIMEOUT"
       ],
-      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. A timeout makes the result incomplete. `0` removes these\nlimits, except for `live`, where it disables assistance."
+      "description": "Solver timeout in seconds.\n\nIt bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless\ntests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test\nbefore it falls back to fuzzing. Once the solver leaves a branch of a stateless test\nundecided, which makes the test incomplete, it also bounds the rest of that test, starting\nfrom the first undecided query. When a stateless test reaches `max_paths` and is rerun with\nmerged loop exits, the rerun takes one more timeout, or what is left of the running one. A\ntimeout makes the result incomplete. `0` removes these limits, except for `live`, where it\ndisables assistance."
     },
     {
       "key": "symbolic.loop",
@@ -1890,7 +1927,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_LOOP"
       ],
-      "description": "Halmos-compatible bound on loop iterations per path.\n\nEach backward jump, counted per loop and calling context, is taken at most this many times\non a path; paths that would iterate further are dropped. A `PASS` then covers only the\nexplored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`."
+      "description": "Halmos-compatible bound on loop iterations per path.\n\nEach backward jump, counted per loop and calling context, is taken at most this many times\non a path; paths that would iterate further are dropped. A `PASS` then covers only the\nexplored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit\nrerun described under `max_paths`."
     },
     {
       "key": "symbolic.depth",
@@ -1934,7 +1971,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_PATHS"
       ],
-      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete. `width` overrides it when set."
+      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete, except that a stateless test that reached a symbolic branch of a\nstack-only loop is rerun once with the paths that leave such loops through their exit\nmerged into one path per loop entry; the rerun's result is reported only when it passes or\nfinds a counterexample. `width` overrides it when set."
     },
     {
       "key": "symbolic.invariant_depth",

@@ -1,7 +1,7 @@
 use crate::eth::{
     EthApi,
     error::{BlockchainError, Result},
-    macros::node_info,
+    macros::rpc_info,
 };
 use alloy_consensus::{BlockHeader, Transaction as TransactionTrait};
 use alloy_network::{
@@ -13,12 +13,14 @@ use alloy_rpc_types::{
     Block, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
     trace::{
         otterscan::{
-            BlockDetails, ContractCreator, InternalOperation, OtsBlock, OtsBlockTransactions,
-            OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry, TransactionsWithReceipts,
+            BlockDetails, ContractCreator, InternalOperation, OperationType, OtsBlock,
+            OtsBlockTransactions, OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry,
+            TransactionsWithReceipts,
         },
-        parity::{Action, CreateAction, CreateOutput, TraceOutput},
+        parity::{Action, CallType, CreateAction, CreateOutput, CreationMethod, TraceOutput},
     },
 };
+use evm2_inspectors::tracing::types::{CallKind, CallTraceNode};
 use foundry_primitives::FoundryNetwork;
 use futures::future::join_all;
 use itertools::Itertools;
@@ -33,7 +35,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         number: BlockNumber,
     ) -> Result<Option<AnyRpcBlock>> {
-        node_info!("erigon_getHeaderByNumber");
+        rpc_info!("erigon_getHeaderByNumber");
 
         self.backend.block_by_number(number).await
     }
@@ -41,7 +43,7 @@ impl EthApi<FoundryNetwork> {
     /// As per the latest Otterscan source code, at least version 8 is needed.
     /// Ref: <https://github.com/otterscan/otterscan/blob/071d8c55202badf01804f6f8d53ef9311d4a9e47/src/params.ts#L1C2-L1C2>
     pub async fn ots_get_api_level(&self) -> Result<u64> {
-        node_info!("ots_getApiLevel");
+        rpc_info!("ots_getApiLevel");
 
         // as required by current otterscan's source code
         Ok(8)
@@ -50,17 +52,16 @@ impl EthApi<FoundryNetwork> {
     /// Trace internal ETH transfers, contracts creation (CREATE/CREATE2) and self-destructs for a
     /// certain transaction.
     pub async fn ots_get_internal_operations(&self, hash: B256) -> Result<Vec<InternalOperation>> {
-        node_info!("ots_getInternalOperations");
+        rpc_info!("ots_getInternalOperations");
 
         self.backend
-            .mined_transaction(hash)
-            .map(|tx| tx.ots_internal_operations())
-            .ok_or_else(|| BlockchainError::DataUnavailable)
+            .trace_mined_transaction(hash, |_, traces| ots_internal_operations(traces))?
+            .ok_or(BlockchainError::DataUnavailable)
     }
 
     /// Check if an ETH address contains code at a certain block number.
     pub async fn ots_has_code(&self, address: Address, block_number: BlockNumber) -> Result<bool> {
-        node_info!("ots_hasCode");
+        rpc_info!("ots_hasCode");
         let block_id = Some(BlockId::Number(block_number));
         Ok(!self.get_code(address, block_id).await?.is_empty())
     }
@@ -70,21 +71,77 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Follows format specified in the [`ots_traceTransaction`](https://docs.otterscan.io/api-docs/ots-api#ots_tracetransaction) spec.
     pub async fn ots_trace_transaction(&self, hash: B256) -> Result<Vec<TraceEntry>> {
-        node_info!("ots_traceTransaction");
+        rpc_info!("ots_traceTransaction");
+        if let Some(entries) =
+            self.backend.trace_mined_transaction(hash, |_, traces| ots_trace_entries(traces))?
+        {
+            return Ok(entries);
+        }
+
+        // Transactions before the fork only have the fork's parity traces.
         let traces = self
             .backend
             .trace_transaction(hash)
             .await?
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|trace| TraceEntry::from_transaction_trace(&trace.trace))
+            .filter_map(|trace| {
+                let trace = trace.trace;
+                let depth = trace.trace_address.len() as u32;
+                let output = trace.result.as_ref().map(|out| out.output().clone());
+                let entry = match trace.action {
+                    Action::Call(call) => TraceEntry {
+                        r#type: call.call_type.to_string(),
+                        depth,
+                        from: call.from,
+                        to: call.to,
+                        value: (!matches!(
+                            call.call_type,
+                            CallType::StaticCall | CallType::DelegateCall
+                        ))
+                        .then_some(call.value),
+                        input: call.input,
+                        output: output.unwrap_or_default(),
+                    },
+                    Action::Create(create) => TraceEntry {
+                        r#type: if create.creation_method == CreationMethod::Create2 {
+                            "CREATE2"
+                        } else {
+                            "CREATE"
+                        }
+                        .to_string(),
+                        depth,
+                        from: create.from,
+                        // Parity results of failed creates carry no address.
+                        to: trace
+                            .result
+                            .as_ref()
+                            .and_then(TraceOutput::created_contract)
+                            .unwrap_or_default(),
+                        value: Some(create.value),
+                        input: create.init,
+                        output: output.unwrap_or_default(),
+                    },
+                    Action::Selfdestruct(selfdestruct) => TraceEntry {
+                        r#type: "SELFDESTRUCT".to_string(),
+                        depth,
+                        from: selfdestruct.address,
+                        to: selfdestruct.refund_address,
+                        value: Some(selfdestruct.balance),
+                        input: Bytes::new(),
+                        output: Bytes::new(),
+                    },
+                    Action::Reward(_) => return None,
+                };
+                Some(entry)
+            })
             .collect();
         Ok(traces)
     }
 
     /// Given a transaction hash, returns its raw revert reason.
     pub async fn ots_get_transaction_error(&self, hash: B256) -> Result<Bytes> {
-        node_info!("ots_getTransactionError");
+        rpc_info!("ots_getTransactionError");
 
         if let Some(receipt) = self.backend.mined_transaction_receipt(hash)
             && !receipt.inner.as_ref().status()
@@ -102,7 +159,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         number: BlockNumber,
     ) -> Result<BlockDetails<AnyRpcHeader>> {
-        node_info!("ots_getBlockDetails");
+        rpc_info!("ots_getBlockDetails");
 
         if let Some(block) = self.backend.block_by_number(number).await? {
             let ots_block = self.build_ots_block_details(block).await?;
@@ -119,7 +176,7 @@ impl EthApi<FoundryNetwork> {
         &self,
         hash: B256,
     ) -> Result<BlockDetails<AnyRpcHeader>> {
-        node_info!("ots_getBlockDetailsByHash");
+        rpc_info!("ots_getBlockDetailsByHash");
 
         if let Some(block) = self.backend.block_by_hash(hash).await? {
             let ots_block = self.build_ots_block_details(block).await?;
@@ -137,7 +194,7 @@ impl EthApi<FoundryNetwork> {
         page: usize,
         page_size: usize,
     ) -> Result<OtsBlockTransactions<AnyRpcTransaction, AnyRpcHeader>> {
-        node_info!("ots_getBlockTransactions");
+        rpc_info!("ots_getBlockTransactions");
 
         match self.backend.block_by_number_full(number.into()).await? {
             Some(block) => self.build_ots_block_tx(block, page, page_size).await,
@@ -152,7 +209,7 @@ impl EthApi<FoundryNetwork> {
         block_number: u64,
         page_size: usize,
     ) -> Result<TransactionsWithReceipts<alloy_rpc_types::Transaction<AnyTxEnvelope>>> {
-        node_info!("ots_searchTransactionsBefore");
+        rpc_info!("ots_searchTransactionsBefore");
 
         let best = self.backend.best_number();
         // we go from given block (defaulting to best) down to first block
@@ -169,19 +226,24 @@ impl EthApi<FoundryNetwork> {
         let mut res: Vec<_> = vec![];
 
         for n in (to..=from).rev() {
-            if let Some(traces) = self.backend.mined_parity_trace_block(n) {
-                let hashes = traces
-                    .into_iter()
-                    .rev()
-                    .filter(|trace| trace.contains_address(address))
-                    .filter_map(|trace| trace.transaction_hash)
-                    .unique();
+            if res.len() >= page_size {
+                break;
+            }
 
-                if res.len() >= page_size {
-                    break;
+            match self.backend.mined_parity_trace_block(n) {
+                Ok(Some(traces)) => {
+                    let hashes = traces
+                        .into_iter()
+                        .rev()
+                        .filter(|trace| trace.contains_address(address))
+                        .filter_map(|trace| trace.transaction_hash)
+                        .unique();
+                    res.extend(hashes);
                 }
-
-                res.extend(hashes);
+                // A block without saved traces or a parent state cannot be traced. Older blocks
+                // can still have saved traces, so the search goes on.
+                Ok(None) | Err(BlockchainError::HistoricalStateUnavailable(_)) => {}
+                Err(err) => return Err(err),
             }
 
             if n == to {
@@ -199,7 +261,7 @@ impl EthApi<FoundryNetwork> {
         block_number: u64,
         page_size: usize,
     ) -> Result<TransactionsWithReceipts<alloy_rpc_types::Transaction<AnyTxEnvelope>>> {
-        node_info!("ots_searchTransactionsAfter");
+        rpc_info!("ots_searchTransactionsAfter");
 
         let best = self.backend.best_number();
         // we go from the first post-fork (or post-genesis) block, up to the tip
@@ -220,18 +282,22 @@ impl EthApi<FoundryNetwork> {
                 last_page = true;
             }
 
-            if let Some(traces) = self.backend.mined_parity_trace_block(n) {
-                let hashes = traces
-                    .into_iter()
-                    .filter(|trace| trace.contains_address(address))
-                    .filter_map(|trace| trace.transaction_hash)
-                    .unique();
+            if res.len() >= page_size {
+                break;
+            }
 
-                if res.len() >= page_size {
-                    break;
+            match self.backend.mined_parity_trace_block(n) {
+                Ok(Some(traces)) => {
+                    let hashes = traces
+                        .into_iter()
+                        .filter(|trace| trace.contains_address(address))
+                        .filter_map(|trace| trace.transaction_hash)
+                        .unique();
+                    res.extend(hashes);
                 }
-
-                res.extend(hashes);
+                // Skip the blocks that the search before skips.
+                Ok(None) | Err(BlockchainError::HistoricalStateUnavailable(_)) => {}
+                Err(err) => return Err(err),
             }
 
             if n == to {
@@ -252,7 +318,7 @@ impl EthApi<FoundryNetwork> {
         address: Address,
         nonce: U256,
     ) -> Result<Option<B256>> {
-        node_info!("ots_getTransactionBySenderAndNonce");
+        rpc_info!("ots_getTransactionBySenderAndNonce");
 
         let from = self
             .get_fork()
@@ -276,7 +342,7 @@ impl EthApi<FoundryNetwork> {
     /// Given an ETH contract address, returns the tx hash and the direct address who created the
     /// contract.
     pub async fn ots_get_contract_creator(&self, addr: Address) -> Result<Option<ContractCreator>> {
-        node_info!("ots_getContractCreator");
+        rpc_info!("ots_getContractCreator");
 
         let from = self
             .get_fork()
@@ -286,7 +352,9 @@ impl EthApi<FoundryNetwork> {
 
         // loop in reverse, since we want the latest deploy to the address
         for n in (from..=to).rev() {
-            if let Some(traces) = self.backend.mined_parity_trace_block(n) {
+            // A block without saved traces or a parent state may hold a newer deployment than any
+            // older match, so return its error.
+            if let Some(traces) = self.backend.mined_parity_trace_block(n)? {
                 for trace in traces.into_iter().rev() {
                     match (trace.trace.action, trace.trace.result) {
                         (
@@ -452,4 +520,76 @@ impl EthApi<FoundryNetwork> {
 
         Ok(TransactionsWithReceipts { txs, receipts, first_page, last_page })
     }
+}
+
+/// Returns the internal ETH transfers, contract creations, and self-destructs of a traced
+/// transaction.
+fn ots_internal_operations(traces: Vec<CallTraceNode>) -> Vec<InternalOperation> {
+    traces
+        .into_iter()
+        .filter_map(|node| {
+            let r#type = match node.trace.kind {
+                _ if node.is_selfdestruct() => OperationType::OpSelfDestruct,
+                CallKind::Call if !node.trace.value.is_zero() => OperationType::OpTransfer,
+                CallKind::Create => OperationType::OpCreate,
+                CallKind::Create2 => OperationType::OpCreate2,
+                _ => return None,
+            };
+            let (from, to, value) = if node.is_selfdestruct() {
+                (
+                    node.trace.address,
+                    node.trace.selfdestruct_refund_target().unwrap_or_default(),
+                    node.trace.selfdestruct_transferred_value().unwrap_or_default(),
+                )
+            } else {
+                (node.trace.caller, node.trace.address, node.trace.value)
+            };
+            Some(InternalOperation { r#type, from, to, value })
+        })
+        .collect()
+}
+
+/// Returns the `ots_traceTransaction` entries of a traced transaction.
+///
+/// Like parity traces, these omit nested zero-value precompile calls. A selfdestruct is a child of
+/// the call that ran it, after that call's own children.
+fn ots_trace_entries(traces: Vec<CallTraceNode>) -> Vec<TraceEntry> {
+    let mut entries = Vec::with_capacity(traces.len());
+    let mut selfdestructs = Vec::<TraceEntry>::new();
+    for node in traces {
+        // The precompiles the inspector marks run no calls, so this leaves out no other frames.
+        if node.parent.is_some() && node.is_precompile() && node.trace.value.is_zero() {
+            continue;
+        }
+        let trace = node.trace;
+        let depth = trace.depth as u32;
+        // The nodes are in call order, so a pending selfdestruct deeper than this call belongs to
+        // a call that has returned.
+        while let Some(entry) = selfdestructs.pop_if(|entry| entry.depth > depth) {
+            entries.push(entry);
+        }
+        if let Some(to) = trace.selfdestruct_refund_target() {
+            selfdestructs.push(TraceEntry {
+                r#type: "SELFDESTRUCT".to_string(),
+                depth: depth + 1,
+                from: trace.selfdestruct_address().unwrap_or(trace.address),
+                to,
+                value: trace.selfdestruct_transferred_value(),
+                input: Bytes::new(),
+                output: Bytes::new(),
+            });
+        }
+        entries.push(TraceEntry {
+            r#type: trace.kind.to_string(),
+            depth,
+            from: trace.caller,
+            to: trace.address,
+            value: (!matches!(trace.kind, CallKind::StaticCall | CallKind::DelegateCall))
+                .then_some(trace.value),
+            input: trace.data,
+            output: trace.output,
+        });
+    }
+    entries.extend(selfdestructs.into_iter().rev());
+    entries
 }

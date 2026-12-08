@@ -596,9 +596,8 @@ mod tests {
                 tx.try_send(TxHash::ZERO).unwrap();
                 let mut cx = Context::from_waker(futures::task::noop_waker_ref());
                 assert!(mode.poll(&pool, &mut cx).is_pending());
-                let auto = match &mode {
-                    MiningMode::Auto(auto) | MiningMode::Mixed(auto, _) => auto,
-                    _ => unreachable!(),
+                let (MiningMode::Auto(auto) | MiningMode::Mixed(auto, _)) = &mode else {
+                    unreachable!()
                 };
                 if window.is_none_or(|window| window.is_zero()) {
                     assert!(matches!(auto.readiness, Readiness::Idle));

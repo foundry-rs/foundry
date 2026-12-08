@@ -44,6 +44,7 @@ use foundry_cli::opts::{EtherscanOpts, GlobalArgs, RpcOpts};
 use foundry_common::version::{LONG_VERSION, SHORT_VERSION};
 use foundry_evm_networks::NetworkVariant;
 use std::{path::PathBuf, str::FromStr};
+use tempo_alloy::chainspec::hardfork::TempoHardfork;
 
 #[cfg(any(feature = "base", feature = "optimism"))]
 use crate::cmd::da_estimate::DAEstimateArgs;
@@ -438,10 +439,16 @@ pub enum TransactionSubcommand {
     #[command(verbatim_doc_comment, name = "mktx", visible_alias = "m")]
     MakeTx(MakeTxArgs),
 
-    /// Classify a raw transaction as Tempo T5 payment/general lane.
+    /// Classify a raw transaction into the Tempo payment or general lane.
     Classify {
         /// The raw signed transaction.
         raw_tx: Option<String>,
+
+        /// The Tempo hardfork whose payment-lane rules apply, e.g. `t15`.
+        ///
+        /// Defaults to the latest hardfork active on Tempo mainnet.
+        #[arg(long, value_name = "HARDFORK")]
+        hardfork: Option<TempoHardfork>,
     },
 
     /// Get information about a transaction
@@ -471,7 +478,8 @@ pub enum TransactionSubcommand {
         #[arg(long, conflicts_with = "field")]
         raw: bool,
 
-        /// Classify the transaction as Tempo T5 payment/general lane.
+        /// Classify the transaction into the Tempo payment or general lane, with the rules of
+        /// the hardfork active at the chain head.
         #[arg(long, conflicts_with_all = ["field", "raw", "to_request"])]
         lane: bool,
 

@@ -214,6 +214,26 @@ Context:
 "#]]);
 }
 
+// Test classify applies the payment-lane rules of `--hardfork`: from T15 a TIP-20 transfer may
+// carry up to 32 bytes after its arguments, such as an attribution tag.
+#[casttest]
+fn cast_classify_applies_hardfork_rules(cmd: _) {
+    // A `transfer(0x01, 1)` call to AlphaUSD followed by 32 `0xab` bytes.
+    let tx = "0x02f8cd0180808504a817c800830186a09420c000000000000000000000000000000000000180b864a9059cbb00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001ababababababababababababababababababababababababababababababababc001a0050bb5eb9c94ff59c5fb2c053a1ff0b1cebe5d8f7344579ecabf904a458886baa0713f0766d8ba252c76adff7e01f09a19d9f1f1d62b4590632fa580ab6a8675e4";
+
+    cmd.args(["classify", "--hardfork", "t14", tx]).assert_success().stdout_eq(str![[r#"
+{"lane":"general","payment":false,"reason":"not_payment_lane"}
+
+"#]]);
+
+    cmd.cast_fuse().args(["classify", "--hardfork", "t15", tx]).assert_success().stdout_eq(str![[
+        r#"
+{"lane":"payment","payment":true}
+
+"#
+    ]]);
+}
+
 // Test decode-tx auto-detects the Tempo network from the `0x76` type byte without `--network`,
 // producing the same output as passing `--network tempo` explicitly.
 #[casttest]
