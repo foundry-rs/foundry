@@ -517,6 +517,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         };
         let retained = |pool: &StateSnapshots<EthEvmNetwork>| {

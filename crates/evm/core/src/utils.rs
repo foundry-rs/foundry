@@ -49,6 +49,9 @@ pub fn apply_chain_specific_tx_replay_env_changes_for_chain<T: EvmTypesHost>(
     if chain.is_ok_and(|chain| chain.is_arbitrum()) {
         // Arbitrum does not enforce the EIP-1559 priority fee ordering constraint.
         evm_env.set_feature(EvmFeatures::PRIORITY_FEE_CHECK, false);
+        // Arbitrum caps L2 execution gas, which excludes the L1 gas a transaction's gas limit
+        // includes, so EIP-7825's cap on the gas limit would reject transactions it accepted.
+        evm_env.version.tx_gas_limit_cap = u64::MAX;
     }
     if matches!(chain, Ok(NamedChain::Celo | NamedChain::CeloSepolia)) {
         // CIP-64 fee caps are denominated in the fee currency, not in the native base fee.
@@ -511,6 +514,19 @@ mod tests {
             (EthereumHardfork::Amsterdam, BlobParams::bpo2()),
         ] {
             assert_eq!(get_blob_params_by_hardfork(hardfork.into()), expected);
+        }
+    }
+
+    #[test]
+    fn arbitrum_replay_lifts_tx_gas_limit_cap() {
+        for (chain, cap) in [(NamedChain::Arbitrum, u64::MAX), (NamedChain::Mainnet, 1 << 24)] {
+            let mut evm_env = EvmEnv::<BaseEvmTypes>::new(
+                SpecId::OSAKA,
+                Version::new(SpecId::OSAKA),
+                Default::default(),
+            );
+            apply_chain_specific_tx_replay_env_changes_for_chain(&mut evm_env, chain as u64);
+            assert_eq!(evm_env.version.tx_gas_limit_cap, cap, "{chain}");
         }
     }
 }

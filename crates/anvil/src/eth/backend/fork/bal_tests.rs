@@ -66,6 +66,7 @@ fn fork_config(asserter: Asserter, block_hash: B256) -> ClientForkConfig {
         state_is_mutable: false,
         tempo_epoch_length: None,
         timestamp: 1_800_000_000,
+        timestamp_millis_part: 0,
         base_fee: None,
         blob_gas_used: None,
         blob_excess_gas_and_price: None,

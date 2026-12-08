@@ -2,8 +2,12 @@ use crate::result::SymbolicCounterexampleCall;
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_json_abi::Function;
 use alloy_primitives::{Address, B256, Bytes, Function as SolFunction, I256, U256};
-use foundry_evm::executors::invariant::{
-    SequenceShrink, ShrinkCandidateKeys, ShrinkRun, deadline_passed, shrink_sequence_by_removing,
+use foundry_evm::{
+    executors::invariant::{
+        SequenceShrink, ShrinkCandidateKeys, ShrinkRun, deadline_passed,
+        shrink_sequence_by_removing,
+    },
+    fuzz::GasStarvation,
 };
 use itertools::Itertools;
 use std::time::Instant;
@@ -19,6 +23,7 @@ struct ReplayCallKey {
     calldata: Bytes,
     value: Option<U256>,
     gas_price: Option<u64>,
+    gas_starvation: Option<GasStarvation>,
 }
 
 fn replay_call_key(call: &SymbolicCounterexampleCall) -> ReplayCallKey {
@@ -30,6 +35,7 @@ fn replay_call_key(call: &SymbolicCounterexampleCall) -> ReplayCallKey {
         calldata: call.calldata.clone(),
         value: call.value.filter(|value| !value.is_zero()),
         gas_price: call.gas_price,
+        gas_starvation: call.gas_starvation,
     }
 }
 
@@ -1417,6 +1423,7 @@ mod tests {
             calldata: Bytes::from(function.abi_encode_input(&args).unwrap()),
             value: Some(U256::ZERO),
             gas_price: None,
+            gas_starvation: None,
             contract_name: Some("Target".to_string()),
             function_name: Some(function.name.clone()),
             signature: Some(function.signature()),

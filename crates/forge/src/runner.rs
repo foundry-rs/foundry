@@ -73,7 +73,10 @@ use foundry_evm::{
         },
         strategies::EvmFuzzState,
     },
-    inspectors::{CmpOperands, EdgeCovConfig, EdgeCovKind, cheatcodes::Vm::AccountAccess},
+    inspectors::{
+        CmpOperands, EdgeCovConfig, EdgeCovKind,
+        cheatcodes::{Error as CheatcodeError, Vm::AccountAccess},
+    },
     traces::{TraceKind, TraceRequirements, load_contracts},
 };
 use foundry_evm_networks::NetworkVariant;
@@ -82,7 +85,8 @@ use foundry_evm_symbolic::{
     SymbolicExecutor, SymbolicInvariantCandidateInput, SymbolicInvariantCounterexampleKind,
     SymbolicInvariantRunInput, SymbolicInvariantRunResult, SymbolicInvariantStep,
     SymbolicInvariantTarget, SymbolicRunInput, SymbolicRunResult, SymbolicStats,
-    SymbolicStopReason, SymbolicStorageAssignment, symbolic_vm_selectors,
+    SymbolicStopReason, SymbolicStorageAssignment, is_symbolic_failure_revert,
+    symbolic_vm_selectors,
 };
 use itertools::Itertools;
 use proptest::test_runner::{RngAlgorithm, TestError, TestRng, TestRunner};
@@ -712,7 +716,22 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         // Optionally call the `setUp` function
         if call_setup {
             trace!("calling setUp");
+            // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
+            // reverts with an explanation.
+            let svm_revert = self.config.symbolic.enabled.then(|| {
+                let data = CheatcodeError::encode(
+                    "svm.* symbolic helpers do not work in setUp, which runs concretely; \
+                     call them in a check* or prove* test instead",
+                );
+                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
+            });
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = svm_revert;
+            }
             let res = self.executor.setup(None, address, Some(rd));
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = None;
+            }
             let (raw, reason) = RawCallResult::from_evm_result(res)?;
             result.extend(raw, TraceKind::Setup, self.executor.backend().active_fork_id());
             if let Some(reason) = reason {
@@ -2742,6 +2761,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 svm_returns,
                 memory_halt_pc,
                 storage,
+                test_frame_failure,
                 stats,
             } => self.replay_symbolic_counterexample(
                 func,
@@ -2750,6 +2770,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 svm_returns,
                 memory_halt_pc,
                 storage,
+                test_frame_failure,
                 stats,
                 &symbolic_config,
             ),
@@ -2773,6 +2794,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         svm_returns: Vec<Bytes>,
         memory_halt_pc: Option<usize>,
         mut storage: Vec<SymbolicStorageAssignment>,
+        test_frame_failure: bool,
         stats: SymbolicStats,
         symbolic_config: &SymbolicConfig,
     ) -> (TestStatus, Option<String>, Option<CounterExample>, SymbolicResult) {
@@ -2863,9 +2885,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             && memory_halt_pc.is_none_or(|pc| {
                 !self.replays_memory_halt(&base_counterexample.calldata, &svm_returns, &storage, pc)
             });
+        // A path the test frame itself failed must not replay into a revert the engine prunes. A
+        // failure the engine reports inside a call, which Forge returns to the test as a
+        // catchable revert, can replay into any later revert.
+        let pruned_revert = test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
         if rejected_by_assume
             || svm_exhausted
             || out_of_gas
+            || pruned_revert
             || self.executor.is_raw_call_success(
                 self.address,
                 Cow::Borrowed(&raw.state_changeset),
@@ -2882,6 +2909,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 "symbolic counterexample did not replay: ran out of `svm` values"
             } else if out_of_gas {
                 "symbolic counterexample did not replay: ran out of gas"
+            } else if pruned_revert {
+                "symbolic counterexample did not replay: reverted outside the modeled failure"
             } else {
                 "symbolic counterexample did not replay"
             }
@@ -3644,6 +3673,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         calldata: candidate.step.calldata,
                         value: None,
                         gas_price: None,
+                        gas_starvation: None,
                     },
                 };
                 let mut sequence = Vec::with_capacity(prefix.len() + 1);
@@ -4061,6 +4091,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     calldata,
                     value: Some(U256::ZERO),
                     gas_price: None,
+                    gas_starvation: None,
                 },
             }],
         )
@@ -6174,6 +6205,7 @@ fn base_counterexample_to_tx(seq: &BaseCounterExample) -> BasicTxDetails {
             calldata: seq.calldata.clone(),
             value: seq.value,
             gas_price: seq.gas_price,
+            gas_starvation: seq.gas_starvation,
         },
     }
 }
@@ -6195,6 +6227,7 @@ fn symbolic_invariant_counterexample_calls(
                     calldata: step.calldata.clone(),
                     value: None,
                     gas_price: None,
+                    gas_starvation: None,
                 },
             };
             let counterexample = BaseCounterExample::from_invariant_call(
@@ -6235,6 +6268,17 @@ fn replay_ran_out_of_gas<FEN: FoundryEvmNetwork>(raw: &RawCallResult<FEN>) -> bo
             reason.is_out_of_gas()
                 && !matches!(reason, InstrStop::MemoryLimitOOG | InstrStop::InvalidOperandOOG)
         })
+}
+
+/// Returns whether a replay reverted in a way symbolic execution prunes, such as a `require` the
+/// concrete inputs fail before the modeled failure, so it does not confirm the counterexample. A
+/// failed `vm.assert*` still fails the test when the call reverts afterwards.
+fn replay_reverted_without_symbolic_failure<FEN: FoundryEvmNetwork>(
+    raw: &RawCallResult<FEN>,
+) -> bool {
+    raw.failed_assertion.is_none()
+        && raw.exit_reason == Some(InstrStop::Revert)
+        && !is_symbolic_failure_revert(&raw.result)
 }
 
 /// Returns whether a replay ran out of gas at `pc` on a memory access that ends beyond
@@ -6597,6 +6641,9 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.max_gas_price.is_some_and(|max| max > 0) {
         return Some("symbolic invariant execution does not model fuzzed gas prices");
+    }
+    if invariant_config.gas_starvation_weight > 0 {
+        return Some("symbolic invariant execution does not model gas starvation");
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");

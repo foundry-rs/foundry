@@ -1809,3 +1809,26 @@ Error: --focus can be given at most --agents times
 
 "#]]);
 }
+
+// `--no-keep` writes nothing to the test directory, which can be read-only: the report lists the
+// passing file, and its copy stays in the cache.
+#[forgetest_init]
+fn properties_no_keep_adds_no_test_to_the_project(prj: _, cmd: _) {
+    prj.add_source("Fee.sol", FEE);
+    let args = properties_args(&prj, FEE_SPEC);
+    let test = prj.root().join("test");
+    fs::set_permissions(&test, fs::Permissions::from_mode(0o555)).unwrap();
+    cmd.args(&args).args(["--agents", "1", "--no-keep"]).assert_success().stdout_eq(str![[r#"
+did not add 1 passing generated test file(s) to the project: see cache/properties/run-1
+
+"#]]);
+    fs::set_permissions(&test, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!test.join("generated").exists());
+    assert_data_eq!(
+        report(&prj)["kept"].to_string(),
+        str![[r#"["test/generated/run-1-agent-1/FeeSpec.t.sol"]"#]]
+    );
+    assert_eq!(report(&prj)["no_keep"], true);
+    assert!(prj.root().join("cache/properties/run-1/agent-1/tests/FeeSpec.t.sol").exists());
+}
