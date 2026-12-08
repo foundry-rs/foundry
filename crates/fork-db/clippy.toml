@@ -1,0 +1,2 @@
+# Independently published crate: it does not depend on `foundry_common`, so it keeps Clippy's
+# defaults instead of the workspace `clippy.toml`, which requires its `sh_*` output macros.

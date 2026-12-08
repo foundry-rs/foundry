@@ -1479,6 +1479,7 @@ mod tests {
                     object: BytecodeObject::Bytecode(bytecode),
                     source_map: None,
                     link_references: Default::default(),
+                    coverage_aliases: Vec::new(),
                 }),
                 deployed_bytecode: None,
             },
