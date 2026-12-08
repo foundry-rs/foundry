@@ -7,9 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- [compilers] Split only svm-installed solc ([foundry-core#368](https://github.com/foundry-rs/foundry-core/issues/368))
+- [compilers] Remap files in relative imports ([foundry-core#349](https://github.com/foundry-rs/foundry-core/issues/349))
+- [compilers] Invalidate solc cache on extra_args change ([foundry-core#355](https://github.com/foundry-rs/foundry-core/issues/355))
+- [compilers] Compile the whole input when a split part fails ([foundry-core#321](https://github.com/foundry-rs/foundry-core/issues/321))
+- [compilers] Slash remapping contexts on Windows ([foundry-core#306](https://github.com/foundry-rs/foundry-core/issues/306))
+- [compilers] Match solc remapping priority ([foundry-core#304](https://github.com/foundry-rs/foundry-core/issues/304))
+- [compilers] Detect Solar under any binary name ([foundry-core#280](https://github.com/foundry-rs/foundry-core/issues/280))
+- [compilers] Resolve mixed 0.8 pragmas with Solar ([foundry-core#291](https://github.com/foundry-rs/foundry-core/issues/291))
+- [compilers] Preserve cached context slashes ([foundry-core#288](https://github.com/foundry-rs/foundry-core/issues/288))
+- [artifacts] Keep a context's trailing slash when displaying remappings on Windows ([foundry-core#279](https://github.com/foundry-rs/foundry-core/issues/279))
+- [compilers] Match the full 40-char library placeholder when stripping ([foundry-core#266](https://github.com/foundry-rs/foundry-core/issues/266))
+- [compilers] Store cached remappings root-relative ([foundry-core#274](https://github.com/foundry-rs/foundry-core/issues/274))
+- [compilers] Use deployed bytecode in hardhat conversion ([foundry-core#263](https://github.com/foundry-rs/foundry-core/issues/263))
+- Remove empty source file paths ([foundry-core#251](https://github.com/foundry-rs/foundry-core/issues/251))
+- [compilers] Prune invalidated build info ([foundry-core#255](https://github.com/foundry-rs/foundry-core/issues/255))
+- [compilers] Parse eld model checker solver ([foundry-core#250](https://github.com/foundry-rs/foundry-core/issues/250))
+- [compilers] Default source map jump to regular ([foundry-core#247](https://github.com/foundry-rs/foundry-core/issues/247))
+- [compilers] Only flatten file-level SPDX comments ([foundry-core#235](https://github.com/foundry-rs/foundry-core/issues/235))
+- [compilers] Preserve remapping separators ([foundry-core#231](https://github.com/foundry-rs/foundry-core/issues/231))
+- [compilers] Isolate ABI output contexts ([foundry-core#224](https://github.com/foundry-rs/foundry-core/issues/224))
+- [compilers] Align windows cache test paths ([foundry-core#216](https://github.com/foundry-rs/foundry-core/issues/216))
+- [compilers] Fix flattener name resolution ([foundry-core#209](https://github.com/foundry-rs/foundry-core/issues/209))
+- [compilers] Preserve Windows cache reuse ([foundry-core#207](https://github.com/foundry-rs/foundry-core/issues/207))
+- [compilers] Track native preprocessing dependencies ([foundry-core#202](https://github.com/foundry-rs/foundry-core/issues/202))
+- [compilers] Invalidate changed imports ([foundry-core#201](https://github.com/foundry-rs/foundry-core/issues/201))
+- [compilers] Retry busy solc spawns ([foundry-core#179](https://github.com/foundry-rs/foundry-core/issues/179))
+- [compilers] Remove redundant clones ([foundry-core#178](https://github.com/foundry-rs/foundry-core/issues/178))
+- [compilers] Identify reported settings profiles ([foundry-core#171](https://github.com/foundry-rs/foundry-core/issues/171))
+- [compilers] Match Windows contexts ([foundry-core#161](https://github.com/foundry-rs/foundry-core/issues/161))
+- [compilers] Support Solar version probing ([foundry-core#158](https://github.com/foundry-rs/foundry-core/issues/158))
+- [compilers] Use native paths in remapping tests ([foundry-core#155](https://github.com/foundry-rs/foundry-core/issues/155))
+- [compilers] Resolve external contexts ([foundry-core#149](https://github.com/foundry-rs/foundry-core/issues/149))
+- [compilers] Preserve source unit names ([foundry-core#137](https://github.com/foundry-rs/foundry-core/issues/137))
+- [compilers] Request flatten ASTs for all profiles ([foundry-core#127](https://github.com/foundry-rs/foundry-core/issues/127))
+- [compilers] Exclude unrelated re-export imports ([foundry-core#125](https://github.com/foundry-rs/foundry-core/issues/125))
+- [compilers] Print unicode-styled messages as-is ([foundry-core#114](https://github.com/foundry-rs/foundry-core/issues/114))
+- [compilers] Preserve ANSI diagnostics ([foundry-core#113](https://github.com/foundry-rs/foundry-core/issues/113))
+- [compilers] Reuse Solar ASTs for interface hashes ([foundry-core#98](https://github.com/foundry-rs/foundry-core/issues/98))
+- [changelog] Proper grouping, URLs, and per-crate PR routing ([foundry-core#68](https://github.com/foundry-rs/foundry-core/issues/68))
+- [release] Use full tag name in changelog URLs ([foundry-core#65](https://github.com/foundry-rs/foundry-core/issues/65))
+
+### Dependencies
+
+- [deps] Bump the ci-weekly group with 4 updates ([foundry-core#115](https://github.com/foundry-rs/foundry-core/issues/115))
+- Bump solar ([foundry-core#108](https://github.com/foundry-rs/foundry-core/issues/108))
+- [deps] Bump the cargo-weekly group with 4 updates ([foundry-core#103](https://github.com/foundry-rs/foundry-core/issues/103))
+
+### Documentation
+
+- [compilers] Clarify context cache policy ([foundry-core#278](https://github.com/foundry-rs/foundry-core/issues/278))
+
 ### Features
 
+- [compilers] Coverage maps in standard JSON and build info ([foundry-core#338](https://github.com/foundry-rs/foundry-core/issues/338))
+- [compilers] Pin Solar release checksums ([foundry-core#351](https://github.com/foundry-rs/foundry-core/issues/351))
+- [compilers] Keep deployed bytecode functionDebugData ([foundry-core#353](https://github.com/foundry-rs/foundry-core/issues/353))
+- [compilers] Add opt-in no_compile mode ([foundry-core#352](https://github.com/foundry-rs/foundry-core/issues/352))
+- [fork-db] Drop prefetched state on request ([foundry-core#330](https://github.com/foundry-rs/foundry-core/issues/330))
+- [compilers] Install pinned Solar releases ([foundry-core#303](https://github.com/foundry-rs/foundry-core/issues/303))
+- [compilers] Let preprocessors scope context changes ([foundry-core#297](https://github.com/foundry-rs/foundry-core/issues/297))
+- [compilers] Record preprocessor source edits ([foundry-core#292](https://github.com/foundry-rs/foundry-core/issues/292))
+- [compilers] Scope context invalidation ([foundry-core#277](https://github.com/foundry-rs/foundry-core/issues/277))
+- [ast] Walk inline assembly Yul trees ([foundry-core#210](https://github.com/foundry-rs/foundry-core/issues/210))
+- [compilers] Add ProjectPathsConfigBuilder::no_remappings ([foundry-core#169](https://github.com/foundry-rs/foundry-core/issues/169))
+- [compilers] Report resolved settings ([foundry-core#167](https://github.com/foundry-rs/foundry-core/issues/167))
+- [compilers] Approve resolved executable paths ([foundry-core#154](https://github.com/foundry-rs/foundry-core/issues/154))
+- [compilers] Preserve remapping ownership ([foundry-core#148](https://github.com/foundry-rs/foundry-core/issues/148))
+- [output-selection] Add `OutputSelection::empty()` and `insert` builder method ([foundry-core#128](https://github.com/foundry-rs/foundry-core/issues/128))
+- Support solc Amsterdam ([foundry-core#112](https://github.com/foundry-rs/foundry-core/issues/112))
+- [compilers] Support solc viaSSACFG setting ([foundry-core#104](https://github.com/foundry-rs/foundry-core/issues/104))
+- [compilers] Support solc experimental setting ([foundry-core#94](https://github.com/foundry-rs/foundry-core/issues/94))
 - Reuse validated ABI artifacts through a separate cache without replacing normal build artifacts. Publish refreshes atomically and prune retired generations and invalid contexts.
+
+### Performance
+
+- [compilers] Size the parser pool to its input ([foundry-core#372](https://github.com/foundry-rs/foundry-core/issues/372))
+- [compilers] Cut cached build overhead ([foundry-core#371](https://github.com/foundry-rs/foundry-core/issues/371))
+- [compilers] Compile a large solc input in parallel parts ([foundry-core#310](https://github.com/foundry-rs/foundry-core/issues/310))
+- Reduce cached compilation overhead ([foundry-core#217](https://github.com/foundry-rs/foundry-core/issues/217))
+- [compilers] Streamline import cache checks ([foundry-core#215](https://github.com/foundry-rs/foundry-core/issues/215))
+- [compilers] Reuse cached ABI output ([foundry-core#180](https://github.com/foundry-rs/foundry-core/issues/180))
+- [compilers] Skip out-of-scope artifact reads ([foundry-core#118](https://github.com/foundry-rs/foundry-core/issues/118))
+
+### Refactor
+
+- Make implicit state machines explicit ([foundry-core#320](https://github.com/foundry-rs/foundry-core/issues/320))
+- [compilers] Remove compiler approval hooks ([foundry-core#168](https://github.com/foundry-rs/foundry-core/issues/168))
+
+### Testing
+
+- [compilers] Use real paths for Windows context test ([foundry-core#175](https://github.com/foundry-rs/foundry-core/issues/175))
+- [compilers] Cover renamed re-export flattening ([foundry-core#126](https://github.com/foundry-rs/foundry-core/issues/126))
 
 ## [0.21.0](https://github.com/foundry-rs/foundry-core/releases/tag/compilers-v0.21.0) - 2026-05-13
 
