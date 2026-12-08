@@ -543,10 +543,11 @@ fn publish_bindings(destination: &Path, contents: &str) -> Result<()> {
 
 /// Returns the pragma lines of the generated bindings file for the given solc version.
 ///
-/// Solidity 0.9 removed `pragma experimental ABIEncoderV2`, which solc before 0.8 needs to encode
-/// the structs, so solc 0.9 and later get a header without it.
+/// Only solc before 0.8 needs `pragma experimental ABIEncoderV2` to encode the structs. Solc 0.8.37
+/// deprecates the pragma with a warning and 0.9 rejects it, so solc 0.8 and later get a header
+/// without it.
 fn bindings_pragma(version: &Version) -> &'static str {
-    if (version.major, version.minor) >= (0, 9) {
+    if (version.major, version.minor) >= (0, 8) {
         "pragma solidity >=0.8.0 <0.10.0;\n"
     } else {
         "pragma solidity >=0.6.2 <0.9.0;\npragma experimental ABIEncoderV2;\n"
@@ -676,13 +677,15 @@ mod tests {
     #[test]
     fn bindings_pragma_by_solc_version() {
         let legacy = "pragma solidity >=0.6.2 <0.9.0;\npragma experimental ABIEncoderV2;\n";
-        let v0_9 = "pragma solidity >=0.8.0 <0.10.0;\n";
+        let modern = "pragma solidity >=0.8.0 <0.10.0;\n";
         for (version, expected) in [
             ("0.6.2", legacy),
-            ("0.8.35", legacy),
-            ("0.9.0-pre.1", v0_9),
-            ("0.9.0", v0_9),
-            ("0.9.3", v0_9),
+            ("0.7.6", legacy),
+            ("0.8.0", modern),
+            ("0.8.38", modern),
+            ("0.9.0-pre.1", modern),
+            ("0.9.0", modern),
+            ("0.9.3", modern),
         ] {
             assert_eq!(bindings_pragma(&Version::parse(version).unwrap()), expected, "{version}");
         }
