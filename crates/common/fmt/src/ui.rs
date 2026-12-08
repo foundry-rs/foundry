@@ -11,7 +11,9 @@ use alloy_network::{
     AnyRpcBlock, AnyRpcHeader, AnyRpcTransaction, AnyTransactionReceipt, AnyTxEnvelope,
     BlockResponse, Network, ReceiptResponse, primitives::HeaderResponse,
 };
-use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, I256, Signature, U64, U256, Uint, hex};
+use alloy_primitives::{
+    Address, B256, Bloom, Bytes, FixedBytes, I256, Signature, U64, U256, Uint, hex,
+};
 use alloy_rpc_types::{
     AccessListItem, Block, BlockTransactions, Header, Log, Transaction, TransactionReceipt,
 };
@@ -862,11 +864,13 @@ impl<T: UIfmt> UIfmt for WithOtherFields<T> {
     }
 }
 
-/// Various numerical ethereum types used for pretty printing
+/// Various ethereum value types used for pretty printing.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 #[expect(missing_docs)]
 pub enum EthValue {
+    // Must stay first: `U64` and `U256` also accept 64-digit hex strings.
+    B256(B256),
     U64(U64),
     Address(Address),
     U256(U256),
@@ -887,6 +891,7 @@ impl UIfmt for EthValue {
             Self::U64(num) => num.pretty(),
             Self::U256(num) => num.pretty(),
             Self::Address(addr) => addr.pretty(),
+            Self::B256(hash) => hash.pretty(),
             Self::U64Array(arr) => arr.pretty(),
             Self::U256Array(arr) => arr.pretty(),
             Self::Other(val) => val.to_string().trim_matches('"').to_string(),
@@ -1010,6 +1015,11 @@ pub trait UIfmtReceiptExt {
     fn logs_pretty(&self) -> String;
     fn logs_bloom_pretty(&self) -> String;
     fn tx_type_pretty(&self) -> String;
+
+    /// Returns a network-specific field that is not part of the standard receipt.
+    fn other_field_pretty(&self, _key: &str) -> Option<String> {
+        None
+    }
 }
 
 fn receipt_logs_pretty<T: TxReceipt>(receipt: &TransactionReceipt<T>) -> String
@@ -1063,6 +1073,10 @@ impl UIfmtReceiptExt for AnyTransactionReceipt {
 
     fn tx_type_pretty(&self) -> String {
         self.inner.inner.r#type.to_string()
+    }
+
+    fn other_field_pretty(&self, key: &str) -> Option<String> {
+        self.other.get(key).map(|value| EthValue::from(value.clone()).pretty())
     }
 }
 
@@ -1200,6 +1214,10 @@ where
         "blobGasUsed" | "blob_gas_used" => Some(block.header().blob_gas_used().pretty()),
         "excessBlobGas" | "excess_blob_gas" => Some(block.header().excess_blob_gas().pretty()),
         "requestsHash" | "requests_hash" => Some(block.header().requests_hash().pretty()),
+        "withdrawalsRoot" | "withdrawals_root" => Some(block.header().withdrawals_root().pretty()),
+        "parentBeaconBlockRoot" | "parent_beacon_block_root" | "parentBeaconRoot" => {
+            Some(block.header().parent_beacon_block_root().pretty())
+        }
         other => {
             if let Some(value) = block.other_fields().and_then(|fields| fields.get(other)) {
                 let val = EthValue::from(value.clone());
@@ -1233,7 +1251,7 @@ where
         "type" | "transaction_type" => Some(receipt.tx_type_pretty()),
         "blobGasPrice" | "blob_gas_price" => Some(receipt.blob_gas_price().pretty()),
         "blobGasUsed" | "blob_gas_used" => Some(receipt.blob_gas_used().pretty()),
-        _ => None,
+        other => receipt.other_field_pretty(other),
     }
 }
 
@@ -1315,7 +1333,7 @@ mod tests {
 
     use super::*;
     use alloy_network::{AnyNetwork, Ethereum};
-    use alloy_primitives::{B256, address, bytes};
+    use alloy_primitives::{address, bytes};
     use alloy_rpc_types::Authorization;
     use similar_asserts::assert_eq;
 
@@ -1766,9 +1784,8 @@ r                    0x19f2694eb9113656dbea0b925e2e7ceb43df83e601c4116aee9c0dd99
 s                    0x73e5764b324a4f7679d890a198ba658ba1c8cd36983ff9797e10b1b89dbb448e
 yParity              0"
             .to_string();
-        let txs = match block.transactions() {
-            BlockTransactions::Full(txs) => txs,
-            _ => panic!("not full transactions"),
+        let BlockTransactions::Full(txs) = block.transactions() else {
+            panic!("not full transactions")
         };
         let generated = txs[0].pretty();
         assert_eq!(generated.as_str(), output.as_str());
@@ -1812,9 +1829,8 @@ yParity              0"
     fn test_pretty_tx_attr() {
         let block = r#"{"number":"0x3","hash":"0xda53da08ef6a3cbde84c33e51c04f68c3853b6a3731f10baa2324968eee63972","parentHash":"0x689c70c080ca22bc0e681694fa803c1aba16a69c8b6368fed5311d279eb9de90","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","nonce":"0x0000000000000000","sha3Uncles":"0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","transactionsRoot":"0x7270c1c4440180f2bd5215809ee3d545df042b67329499e1ab97eb759d31610d","stateRoot":"0x29f32984517a7d25607da485b23cefabfd443751422ca7e603395e1de9bc8a4b","receiptsRoot":"0x056b23fbba480696b65fe5a59b8f2148a1299103c4f57df839233af2cf4ca2d2","miner":"0x0000000000000000000000000000000000000000","difficulty":"0x0","totalDifficulty":"0x0","extraData":"0x","size":"0x3e8","gasLimit":"0x6691b7","gasUsed":"0x5208","timestamp":"0x5ecedbb9","transactions":[{"hash":"0xc3c5f700243de37ae986082fd2af88d2a7c2752a0c0f7b9d6ac47c729d45e067","nonce":"0x2","blockHash":"0xda53da08ef6a3cbde84c33e51c04f68c3853b6a3731f10baa2324968eee63972","blockNumber":"0x3","transactionIndex":"0x0","from":"0xfdcedc3bfca10ecb0890337fbdd1977aba84807a","to":"0xdca8ce283150ab773bcbeb8d38289bdb5661de1e","value":"0x0","gas":"0x15f90","gasPrice":"0x4a817c800","input":"0x","v":"0x25","r":"0x19f2694eb9113656dbea0b925e2e7ceb43df83e601c4116aee9c0dd99130be88","s":"0x73e5764b324a4f7679d890a198ba658ba1c8cd36983ff9797e10b1b89dbb448e"}],"uncles":[]}"#;
         let block: Block = serde_json::from_str(block).unwrap();
-        let txs = match block.transactions() {
-            BlockTransactions::Full(txes) => txes,
-            _ => panic!("not full transactions"),
+        let BlockTransactions::Full(txs) = block.transactions() else {
+            panic!("not full transactions")
         };
 
         assert_eq!(None, get_pretty_tx_attr::<Ethereum>(&txs[0], ""));
@@ -1885,6 +1901,38 @@ yParity              0"
     }
 
     #[test]
+    fn test_pretty_other_fields_hash() {
+        // Arbitrum One block 0x1f522371 and OP Mainnet deposit
+        // 0xda2d64c8acafb7f8f8d21da48d2791bce2191279525563d7e6808d335790c6be.
+        let fields: OtherFields = serde_json::from_value(serde_json::json!({
+            "sendCount": "0x29027",
+            "sendRoot": "0x01792d292f41d0057682f0b7179026f90a3a43639781e466e63158c6264e94a7",
+            "sourceHash": "0x81eb2a6760bd5a843c3a3e8c02bc5643c95b778d6923e05acb504ae8ed426816",
+        }))
+        .unwrap();
+        assert_eq!(
+            fields.pretty(),
+            "
+sendCount            167975
+sendRoot             0x01792d292f41d0057682f0b7179026f90a3a43639781e466e63158c6264e94a7
+sourceHash           0x81eb2a6760bd5a843c3a3e8c02bc5643c95b778d6923e05acb504ae8ed426816
+"
+        );
+
+        // Arbitrum Sepolia block 0x1, before the first L2 to L1 send.
+        let fields: OtherFields = serde_json::from_value(serde_json::json!({
+            "sendRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .unwrap();
+        assert_eq!(
+            fields.pretty(),
+            "
+sendRoot             0x0000000000000000000000000000000000000000000000000000000000000000
+"
+        );
+    }
+
+    #[test]
     fn test_pretty_block_attr() {
         let json = serde_json::json!(
         {
@@ -1914,6 +1962,8 @@ yParity              0"
             "timestamp": "0x54e34e8e",
             "transactions": [],
             "uncles": [],
+            "withdrawalsRoot": "0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd",
+            "parentBeaconBlockRoot": "0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4",
           }
         );
 
@@ -1985,6 +2035,15 @@ yParity              0"
             get_pretty_block_attr::<Ethereum>(&block, "totalDifficulty")
         );
 
+        assert_eq!(
+            Some("0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "withdrawalsRoot")
+        );
+        assert_eq!(
+            Some("0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "parentBeaconBlockRoot")
+        );
+
         let pretty = pretty_generic_header_response(block.header());
         assert!(pretty.contains("difficulty           1"), "{pretty}");
         assert!(pretty.contains("totalDifficulty      163591"), "{pretty}");
@@ -2046,6 +2105,12 @@ l1GasUsed            1600
 "#;
 
         assert_eq!(formatted.trim(), expected.trim());
+
+        assert_eq!(
+            Some("350739202003".to_string()),
+            get_pretty_receipt_attr::<AnyNetwork>(&receipt, "l1Fee")
+        );
+        assert_eq!(None, get_pretty_receipt_attr::<AnyNetwork>(&receipt, "l2Fee"));
     }
 
     #[test]

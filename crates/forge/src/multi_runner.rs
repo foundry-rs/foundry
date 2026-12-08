@@ -13,7 +13,7 @@ use crate::{
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::{Address, Bytes, ChainId, U256};
 use eyre::Result;
-use foundry_cli::opts::configure_pcx_from_compile_output;
+use foundry_cli::{opts::configure_pcx_from_compile_output, utils::FoundryPathExt};
 use foundry_common::{
     ContractsByArtifact, ContractsByArtifactBuilder, EmptyTestFilter, LIBRARY_DEPLOYER,
     TestFunctionKind, external_compiler::external_artifact_is_test_eligible, get_contract_name,
@@ -45,7 +45,7 @@ use std::{
     borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Deref, DerefMut},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
@@ -1031,13 +1031,22 @@ impl<'a> TestFunctionMatcher<'a> {
     }
 
     fn symbolic_tests_enabled(&self, contract_id: &str) -> bool {
+        let inline = |default| {
+            self.inline_config.contract_symbolic_enabled(&self.config.profile, contract_id, default)
+        };
         self.symbolic_artifact_replay.is_some_and(|artifact| {
             artifact.artifact.kind == SymbolicCounterexampleArtifactKind::SingleCall
-        }) || self.inline_config.contract_symbolic_enabled(
-            &self.config.profile,
-            contract_id,
-            self.config.symbolic.enabled,
-        )
+        }) || inline(false)
+            || (self.is_test_source(contract_id) && inline(self.config.symbolic.enabled))
+    }
+
+    /// Returns whether the source of `contract_id`, a `path:Name` whose path is root-relative when
+    /// under the root, is a test file or in the test directory. Production contracts
+    /// often have `check*` functions that are not tests.
+    fn is_test_source(&self, contract_id: &str) -> bool {
+        let path = Path::new(contract_id.rsplit_once(':').map_or(contract_id, |(path, _)| path));
+        path.is_sol_test()
+            || self.config.root.join(path).starts_with(self.config.root.join(&self.config.test))
     }
 
     pub(crate) fn test_function_kind(
@@ -1161,6 +1170,24 @@ mod tests {
         let generated_abi =
             abi_with_functions(&[&format!("{SYMBOLIC_REGRESSION_MARKER}()"), "test_fails()"]);
         assert!(is_generated_symbolic_regression_contract(&generated_abi));
+    }
+
+    #[test]
+    fn symbolic_tests_only_in_test_sources() {
+        let enabled = |test: &str, contract_id: &str| {
+            let mut config = Config { root: "/work/project".into(), ..Default::default() };
+            config.test = test.into();
+            config.symbolic.enabled = true;
+            let inline_config = InlineConfig::new();
+            TestFunctionMatcher::new(&config, &inline_config, None)
+                .symbolic_tests_enabled(contract_id)
+        };
+        assert!(!enabled("/work/project/test", "src/Vault.sol:Vault"));
+        assert!(enabled("/work/project/test", "test/utils/Checks.sol:Checks"));
+        assert!(enabled("/work/project/test", "src/Vault.t.sol:VaultTest"));
+        // A test directory above the root holds the root-relative sources.
+        assert!(enabled("/work", "src/LocalChecks.sol:LocalChecks"));
+        assert!(!enabled("/work/other", "src/LocalChecks.sol:LocalChecks"));
     }
 
     #[test]

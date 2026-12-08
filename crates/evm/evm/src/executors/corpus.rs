@@ -1419,10 +1419,9 @@ impl WorkerCorpus {
 
             let exec = executor.clone();
 
-            let raw = match exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
-            {
-                Ok(raw) => raw,
-                Err(_) => continue,
+            let Ok(raw) = exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
+            else {
+                continue;
             };
             if raw.reverted {
                 continue;
@@ -1985,6 +1984,7 @@ fn sequence_from_observed(
                     calldata: call.calldata.clone(),
                     value: call.value,
                     gas_price: None,
+                    gas_starvation: None,
                 },
             };
             (targets.can_replay(&tx) && senders.allows(tx.sender)).then(|| {
@@ -2057,6 +2057,7 @@ fn sequence_from_test_trace(
                 calldata: call.calldata.clone(),
                 value: call.value,
                 gas_price: None,
+                gas_starvation: None,
             },
         };
         if targets.can_replay(&tx) && senders.allows(tx.sender) {
@@ -2135,6 +2136,7 @@ mod tests {
     };
     use alloy_dyn_abi::DynSolValue;
     use alloy_json_abi::JsonAbi;
+    use alloy_primitives::B256;
     use evm2::{EvmFeatures, bytecode::Bytecode, evm::InMemoryDB};
     use foundry_cheatcodes::{Cheatcodes, CheatsConfig};
     use foundry_config::FuzzDictionaryConfig;
@@ -2156,6 +2158,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -2180,6 +2183,7 @@ mod tests {
                 calldata: Bytes::from(function.abi_encode_input(args).unwrap()),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -2792,8 +2796,7 @@ mod tests {
         assert!(manager.time_since_new_edge().is_none());
         assert_eq!(manager.metrics.cumulative_edges_seen, 0);
 
-        let edge =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+        let edge = EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
 
         // First-time edge starts the timer.
         assert!(manager.merge_edge_coverage(&mut edge_call(edge, 1)));
@@ -2808,7 +2811,7 @@ mod tests {
 
         // A distinct edge advances the timer.
         let other =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
         assert!(manager.merge_edge_coverage(&mut edge_call(other, 1)));
         let second = manager.last_new_edge_at.expect("timer present");
         assert!(second >= first);
@@ -3183,6 +3186,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         };
         let mut manager = empty_worker_corpus(0, temp_corpus_dir());

@@ -15,9 +15,9 @@ CARGO_TARGET_DIR ?= target
 # List of features to use when building. Can be overridden via the environment.
 # No jemalloc on Windows
 ifeq ($(OS),Windows_NT)
-    FEATURES ?= aws-kms gcp-kms turnkey cli asm-keccak base monad optimism
+    FEATURES ?= aws-kms gcp-kms turnkey cli asm-keccak js-tracer base monad optimism
 else
-    FEATURES ?= jemalloc aws-kms gcp-kms turnkey cli asm-keccak base monad optimism
+    FEATURES ?= jemalloc aws-kms gcp-kms turnkey cli asm-keccak js-tracer base monad optimism
 endif
 
 ##@ Help
@@ -117,6 +117,13 @@ doc: ## Build the documentation.
 	--document-private-items \
 	--no-deps \
 	--locked
+
+##@ Crates
+
+.PHONY: bump-crates
+bump-crates: ## Bump a crate group for the next Foundry release. Usage: make bump-crates group=<block-explorers|compilers|fork-db|wallets> version=X.Y.Z
+	@test -n "$(group)" -a -n "$(version)" || (echo "usage: make bump-crates group=<block-explorers|compilers|fork-db|wallets> version=X.Y.Z" && exit 1)
+	.github/scripts/crates/bump.sh "$(group)" "$(version)"
 
 ##@ Other
 

@@ -11,8 +11,11 @@ mod constraints;
 mod create;
 mod equivalence;
 mod invariant;
+mod loop_merge;
 mod opcodes;
 mod run;
+
+pub(crate) use loop_merge::LoopMerge;
 
 #[derive(Debug)]
 struct CallOutcome {
@@ -80,7 +83,7 @@ impl CallPathBudget<'_> {
         path_limit: usize,
     ) -> Result<(), SymbolicError> {
         if self.used_paths(outcomes_len) >= path_limit {
-            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+            return Err(SymbolicError::CallPathLimit);
         }
         if let Self::Sequence(completed_paths) = self {
             **completed_paths += 1;
@@ -181,6 +184,7 @@ impl SymbolicExecutor {
                     .timeout
                     .filter(|seconds| *seconds > 0)
                     .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+                self.solver.set_deadline(self.deadline);
             }
             self.check_timeout()?;
             trace!("escalating deferred hard arithmetic branch to SMT solver");
@@ -335,7 +339,6 @@ impl SymbolicExecutor {
             // The path keeps the failed call's constraints, so keep its replay metadata too,
             // including the symbolic address aliases the replayed writes resolve through.
             parent.world.merge_replay_metadata_from(&outcome.state.world);
-            parent.world.keep_copy_source_draws_from(&outcome.state.world);
             parent.replay_persistent_writes(
                 &mut self.cx,
                 executor,
@@ -375,6 +378,11 @@ impl SymbolicExecutor {
             )? {
                 outcome.state.frame.return_data =
                     SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
+            }
+            // The call still ran deeper, which passes Forge's depth check for a revert the
+            // pending expectation catches later.
+            if let Some(expected) = &mut parent.expected_revert {
+                expected.mark_deeper_frame_ran();
             }
             return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
         }
@@ -495,7 +503,7 @@ impl SymbolicExecutor {
             }
             let mut state = next.state;
             if budget.used_paths(outcomes.len()) >= path_limit {
-                return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                return Err(SymbolicError::CallPathLimit);
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;

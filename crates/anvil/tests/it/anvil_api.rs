@@ -175,10 +175,7 @@ async fn can_set_storage() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
     let s = r#"{"jsonrpc": "2.0", "method": "hardhat_setStorageAt", "id": 1, "params": ["0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", "0xa6eef7e35abe7026729641147f7915573c7e97b47efa546f5f6e3230263bcb49", "0x0000000000000000000000000000000000000000000000000000000000003039"]}"#;
     let req = serde_json::from_str::<EthRequest>(s).unwrap();
-    let (addr, slot, val) = match req.clone() {
-        EthRequest::SetStorageAt(addr, slot, val) => (addr, slot, val),
-        _ => unreachable!(),
-    };
+    let EthRequest::SetStorageAt(addr, slot, val) = req.clone() else { unreachable!() };
 
     api.execute(req).await;
 

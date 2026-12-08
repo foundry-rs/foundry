@@ -1918,6 +1918,18 @@ async fn test_simulate_finalizes_call_and_transaction_metadata_rpc() {
                         "from": sender,
                         "to": "0xc200000000000000000000000000000000000000",
                         "gasPrice": gas_price
+                    },
+                    {
+                        "from": sender,
+                        "to": "0xc100000000000000000000000000000000000000",
+                        "maxFeePerGas": gas_price,
+                        "maxPriorityFeePerGas": gas_price
+                    },
+                    {
+                        "from": sender,
+                        "to": "0xc100000000000000000000000000000000000000",
+                        "gasPrice": gas_price,
+                        "accessList": []
                     }
                 ]
             }],
@@ -1930,8 +1942,21 @@ async fn test_simulate_finalizes_call_and_transaction_metadata_rpc() {
     let block = &response["result"][0];
     let calls = block["calls"].as_array().unwrap();
     let transactions = block["transactions"].as_array().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(transactions.len(), 2);
+    assert_eq!(calls.len(), 4);
+    assert_eq!(transactions.len(), 4);
+    // Typed transactions take the node's chain id; legacy ones stay unprotected.
+    assert_eq!(
+        transactions
+            .iter()
+            .map(|tx| json!({"type": tx["type"], "chainId": tx["chainId"]}))
+            .collect::<Vec<_>>(),
+        [
+            json!({"type": "0x0", "chainId": null}),
+            json!({"type": "0x0", "chainId": null}),
+            json!({"type": "0x2", "chainId": "0x7a69"}),
+            json!({"type": "0x1", "chainId": "0x7a69"}),
+        ]
+    );
     for (index, (call, transaction)) in calls.iter().zip(transactions).enumerate() {
         assert!(quantity(&call["maxUsedGas"]) >= quantity(&call["gasUsed"]));
         assert_eq!(transaction["blockHash"], block["hash"]);
@@ -2362,7 +2387,7 @@ async fn test_simulate_trace_transfer_create_nonce_overflow_rpc() {
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0]["address"], "0xc100000000000000000000000000000000000000");
-    assert_eq!(logs[0]["logIndex"], "0x1");
+    assert_eq!(logs[0]["logIndex"], "0x0");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2486,17 +2511,25 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
         ]
     );
 
+    let sender = "0xc000000000000000000000000000000000000000";
+    // c3 logs and reverts, c4 logs, calls c3 and logs again, c5 logs.
     let reverted_log_payload = json!({
         "blockStateCalls": [{
             "stateOverrides": {
+                (sender): {"balance": "0x2"},
                 "0xc300000000000000000000000000000000000000": {
                     "code": "0x5f5fa05f5ffd"
                 },
                 "0xc400000000000000000000000000000000000000": {
                     "code": "0x5f5fa05f5f5f5f5f73c3000000000000000000000000000000000000005af1505f5fa000"
-                }
+                },
+                "0xc500000000000000000000000000000000000000": {"code": "0x5f5fa000"}
             },
-            "calls": [{"to": "0xc400000000000000000000000000000000000000"}]
+            "calls": [
+                {"from": sender, "to": "0xc400000000000000000000000000000000000000"},
+                {"from": sender, "to": "0xc300000000000000000000000000000000000000", "value": "0x1"},
+                {"from": sender, "to": "0xc500000000000000000000000000000000000000", "value": "0x1"}
+            ]
         }],
         "traceTransfers": true
     });
@@ -2516,19 +2549,52 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
             }),
             json!({
                 "address": "0xc400000000000000000000000000000000000000",
-                "logIndex": "0x2"
+                "logIndex": "0x1"
             }),
         ]
+    );
+
+    let calls = response["result"][0]["calls"].as_array().unwrap();
+    assert_eq!(
+        calls.iter().map(|call| call["status"].clone()).collect::<Vec<_>>(),
+        [json!("0x1"), json!("0x0"), json!("0x1")]
+    );
+    assert_eq!(calls[1]["logs"], json!([]));
+    assert_eq!(
+        calls[2]["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| log["logIndex"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("0x2"), json!("0x3")]
     );
 
     let mut reverted_log_payload = reverted_log_payload;
     reverted_log_payload["traceTransfers"] = json!(false);
     let response =
         rpc_request(&endpoint, "eth_simulateV1", json!([reverted_log_payload, "latest"])).await;
+    assert!(response.get("error").is_none(), "{response}");
     let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
     assert_eq!(
         logs.iter().map(|log| log["logIndex"].clone()).collect::<Vec<_>>(),
-        vec![json!("0x0"), json!("0x2")]
+        vec![json!("0x0"), json!("0x1")]
+    );
+
+    let calls = response["result"][0]["calls"].as_array().unwrap();
+    assert_eq!(
+        calls.iter().map(|call| call["status"].clone()).collect::<Vec<_>>(),
+        [json!("0x1"), json!("0x0"), json!("0x1")]
+    );
+    assert_eq!(calls[1]["logs"], json!([]));
+    assert_eq!(
+        calls[2]["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|log| log["logIndex"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("0x2")]
     );
 
     let response = rpc_request(
@@ -2561,7 +2627,7 @@ async fn test_simulate_trace_transfer_reverts_and_log_order_rpc() {
     let calls = response["result"][0]["calls"].as_array().unwrap();
     assert_eq!(calls[0]["status"], "0x0");
     assert_eq!(calls[0]["logs"], json!([]));
-    assert_eq!(calls[1]["logs"][0]["logIndex"], "0x1");
+    assert_eq!(calls[1]["logs"][0]["logIndex"], "0x0");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2682,11 +2748,13 @@ async fn test_simulate_resolves_nonces_from_state() {
     assert_eq!(response["result"][0]["transactions"][0]["nonce"], "0x7");
     assert_eq!(response["result"][0]["transactions"][1]["nonce"], "0x8");
 
+    // A call at nonce 2^64 - 1 fails with the geth error, whose wording the guard sets.
     let response = rpc_request(
         &endpoint,
         "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
+                "blockOverrides": {"baseFeePerGas": "0x0"},
                 "stateOverrides": {(sender): {"nonce": "0xfffffffffffffffe"}},
                 "calls": [
                     {"from": sender, "to": receiver},
@@ -2694,31 +2762,41 @@ async fn test_simulate_resolves_nonces_from_state() {
                     {"from": sender, "to": receiver}
                 ]
             }],
-            "returnFullTransactions": true
+            "validation": true
         }, "latest"]),
     )
     .await;
+    let error = json!({
+        "code": -32603,
+        "message": "nonce has max value: address 0xC000000000000000000000000000000000000000, nonce: 18446744073709551615"
+    });
+    assert_eq!(response["error"], error, "{response}");
 
-    assert!(response.get("error").is_none(), "{response}");
-    assert!(
-        response["result"][0]["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|call| call["status"] == "0x1")
-    );
-    assert_eq!(response["result"][0]["transactions"][0]["nonce"], "0xfffffffffffffffe");
-    assert_eq!(response["result"][0]["transactions"][1]["nonce"], "0xffffffffffffffff");
-    assert_eq!(response["result"][0]["transactions"][2]["nonce"], "0x0");
+    // The cap also holds without validation, for creations and calls alike.
+    for call in [json!({"from": sender}), json!({"from": sender, "to": receiver, "nonce": "0x5"})] {
+        let response = rpc_request(
+            &endpoint,
+            "eth_simulateV1",
+            json!([{
+                "blockStateCalls": [{
+                    "stateOverrides": {(sender): {"nonce": "0xffffffffffffffff"}},
+                    "calls": [call]
+                }]
+            }, "latest"]),
+        )
+        .await;
+        assert_eq!(response["error"], error, "{response}");
+    }
 
+    // Without validation an explicit transaction nonce of 2^64 - 1 is still accepted.
     let response = rpc_request(
         &endpoint,
         "eth_simulateV1",
         json!([{
             "blockStateCalls": [{
-                "stateOverrides": {(sender): {"nonce": "0xffffffffffffffff"}},
+                "stateOverrides": {(sender): {"nonce": "0x7"}},
                 "calls": [
-                    {"from": sender},
+                    {"from": sender, "to": receiver, "nonce": "0xffffffffffffffff"},
                     {"from": sender, "to": receiver}
                 ]
             }],
@@ -2726,10 +2804,9 @@ async fn test_simulate_resolves_nonces_from_state() {
         }, "latest"]),
     )
     .await;
-
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"][0]["transactions"][0]["nonce"], "0xffffffffffffffff");
-    assert_eq!(response["result"][0]["transactions"][1]["nonce"], "0xffffffffffffffff");
+    assert_eq!(response["result"][0]["transactions"][1]["nonce"], "0x8");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2760,6 +2837,17 @@ async fn test_simulate_maps_validation_errors() {
                 "validation": true
             }, "latest"]),
             -38011,
+        ),
+        (
+            json!([{
+                "blockStateCalls": [{
+                    "blockOverrides": {"baseFeePerGas": "0x0"},
+                    "stateOverrides": {(sender): {"nonce": "0xffffffffffffffff"}},
+                    "calls": [{"from": sender, "to": receiver, "nonce": "0x5"}]
+                }],
+                "validation": true
+            }, "latest"]),
+            -38010,
         ),
         (
             json!([{
