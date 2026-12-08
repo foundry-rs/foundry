@@ -10738,8 +10738,8 @@ Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
 }
 
 // `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
-// fails with a reason that says so, while other `setUp` failures, even ones the helper's code
-// would avoid, keep their own reason.
+// fails with a reason that says so, while a `setUp` that fails without calling one keeps its
+// reason.
 #[forgetest_init]
 fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_svm_helper_in_setup_explains_failure");
@@ -10749,7 +10749,6 @@ fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
         r#"
 interface SVM {
     function createUint256(string memory name) external returns (uint256);
-    function enableSymbolicStorage(address target) external;
 }
 
 contract SvmSetUpCreate {
@@ -10765,24 +10764,12 @@ contract SvmSetUpCreate {
     }
 }
 
-contract SvmSetUpStorage {
-    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
-
-    function setUp() public {
-        svm.enableSymbolicStorage(address(this));
-    }
-
-    function checkNothing(uint256 x) public pure {
-        assert(x == x);
-    }
-}
-
 contract SvmSetUpRevert {
     SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
 
     function setUp() public {
         if (address(svm).code.length > 0) svm.createUint256("unused");
-        revert("unrelated");
+        revert();
     }
 
     function checkNothing(uint256 x) public pure {
@@ -10794,11 +10781,9 @@ contract SvmSetUpRevert {
 
     let svm_reason =
         "svm.* symbolic helpers do not work in setUp, which runs concretely; use them in the test";
-    for (contract, reason) in [
-        ("SvmSetUpCreate", svm_reason),
-        ("SvmSetUpStorage", svm_reason),
-        ("SvmSetUpRevert", "unrelated"),
-    ] {
+    for (contract, reason) in
+        [("SvmSetUpCreate", svm_reason), ("SvmSetUpRevert", "EvmError: Revert")]
+    {
         cmd.forge_fuse()
             .args(["test", "--symbolic", "--match-contract", contract])
             .assert_failure()

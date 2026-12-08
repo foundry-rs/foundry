@@ -167,6 +167,28 @@ impl CheatcodesCore {
             .insert(MockCallDataContext { calldata, value: None }, queue);
     }
 
+    /// Makes every call to `callee` that no other mock answers revert with `data`, unless such a
+    /// mock exists. Returns whether it added the mock.
+    pub fn mock_all_calls_revert(&mut self, callee: Address, data: Bytes) -> bool {
+        let key = MockCallDataContext { calldata: Bytes::new(), value: None };
+        let mocks = self.mocked_calls.entry(callee).or_default();
+        if mocks.contains_key(&key) {
+            return false;
+        }
+        mocks.insert(key, VecDeque::from([MockCallReturnData { reverts: true, data }]));
+        true
+    }
+
+    /// Removes the mock of every call to `callee` that [`Self::mock_all_calls_revert`] added.
+    pub fn clear_mock_all_calls(&mut self, callee: Address) {
+        if let Some(mocks) = self.mocked_calls.get_mut(&callee) {
+            mocks.remove(&MockCallDataContext { calldata: Bytes::new(), value: None });
+            if mocks.is_empty() {
+                self.mocked_calls.remove(&callee);
+            }
+        }
+    }
+
     /// Returns whether a call to `callee` ran past the returns of a
     /// [`Self::mock_call_sequence`] or of any other mock of `callee` with a single return, or
     /// `None` when the mocks were cleared.
