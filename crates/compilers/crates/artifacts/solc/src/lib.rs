@@ -468,16 +468,24 @@ impl Settings {
             self.via_ssa_cfg = None;
         }
 
+        if *version >= Version::new(0, 8, 27)
+            && let Some(model_checker) = &mut self.model_checker
+            && let Some(solvers) = &mut model_checker.solvers
+        {
+            // renamed to `cvc5` in 0.8.27 <https://github.com/ethereum/solidity/releases/tag/v0.8.27>
+            solvers.retain(|solver| *solver != ModelCheckerSolver::Cvc4);
+        }
+
         // Compare the minor version so that 0.9 pre-releases are included.
         if (version.major, version.minor) >= (0, 9)
             && let Some(model_checker) = &mut self.model_checker
+            && let Some(targets) = &mut model_checker.targets
         {
             // removed in 0.9.0 <https://github.com/argotorg/solidity/releases/tag/v0.9.0>
-            if let Some(targets) = &mut model_checker.targets {
-                targets.retain(|target| *target != ModelCheckerTarget::ConstantCondition);
-            }
-            if let Some(solvers) = &mut model_checker.solvers {
-                solvers.retain(|solver| *solver != ModelCheckerSolver::Cvc4);
+            targets.retain(|target| *target != ModelCheckerTarget::ConstantCondition);
+            // solc rejects an empty list, so fall back to Forge's default target.
+            if targets.is_empty() {
+                targets.push(ModelCheckerTarget::Assert);
             }
         }
 
@@ -2346,27 +2354,57 @@ mod tests {
     }
 
     #[test]
-    fn can_sanitize_model_checker_0_9() {
-        let settings = Settings {
-            model_checker: Some(ModelCheckerSettings {
-                targets: Some(vec![
-                    ModelCheckerTarget::Assert,
-                    ModelCheckerTarget::ConstantCondition,
-                ]),
-                solvers: Some(vec![ModelCheckerSolver::Cvc4, ModelCheckerSolver::Z3]),
+    fn can_sanitize_model_checker() {
+        let sanitize = |targets: Vec<ModelCheckerTarget>, version: &str| {
+            let settings = Settings {
+                model_checker: Some(ModelCheckerSettings {
+                    targets: Some(targets),
+                    solvers: Some(vec![ModelCheckerSolver::Cvc4, ModelCheckerSolver::Z3]),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            };
+            let model_checker = settings
+                .sanitized(&version.parse().unwrap(), SolcLanguage::Solidity)
+                .model_checker
+                .unwrap();
+            (model_checker.targets.unwrap(), model_checker.solvers.unwrap())
         };
 
-        let i = settings.clone().sanitized(&Version::new(0, 8, 38), SolcLanguage::Solidity);
-        assert_eq!(i.model_checker, settings.model_checker);
-
-        for version in ["0.9.0-pre.1", "0.9.0"] {
-            let i = settings.clone().sanitized(&version.parse().unwrap(), SolcLanguage::Solidity);
-            let model_checker = i.model_checker.unwrap();
-            assert_eq!(model_checker.targets, Some(vec![ModelCheckerTarget::Assert]), "{version}");
-            assert_eq!(model_checker.solvers, Some(vec![ModelCheckerSolver::Z3]), "{version}");
+        for (version, targets, expected) in [
+            (
+                "0.8.26",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (
+                    vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                    vec![ModelCheckerSolver::Cvc4, ModelCheckerSolver::Z3],
+                ),
+            ),
+            (
+                "0.8.27",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (
+                    vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                    vec![ModelCheckerSolver::Z3],
+                ),
+            ),
+            (
+                "0.9.0-pre.1",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (vec![ModelCheckerTarget::Assert], vec![ModelCheckerSolver::Z3]),
+            ),
+            (
+                "0.9.0",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (vec![ModelCheckerTarget::Assert], vec![ModelCheckerSolver::Z3]),
+            ),
+            (
+                "0.9.0",
+                vec![ModelCheckerTarget::ConstantCondition],
+                (vec![ModelCheckerTarget::Assert], vec![ModelCheckerSolver::Z3]),
+            ),
+        ] {
+            assert_eq!(sanitize(targets, version), expected, "{version}");
         }
     }
 

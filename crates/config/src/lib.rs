@@ -682,10 +682,11 @@ pub struct Config {
     /// - `targets`: what to check: `assert`, `underflow`, `overflow`, `divByZero`,
     ///   `constantCondition`, `popEmptyArray`, `outOfBounds` and `balance`. When omitted, Forge
     ///   checks only `assert`, unlike solc, which checks all targets. Forge drops
-    ///   `constantCondition` for solc 0.9 and later, which removed it.
+    ///   `constantCondition` for solc 0.9 and later, which removed it, and checks `assert` if no
+    ///   other target is left.
     /// - `invariants`: invariants to report: `contract` and `reentrancy` (solc 0.8.10 or later).
-    /// - `solvers`: `cvc4`, `eld` (solc 0.8.18 or later), `smtlib2` and `z3`. Forge drops `cvc4`
-    ///   for solc 0.9 and later, which removed CVC support.
+    /// - `solvers`: `cvc4` (solc 0.8.26 or earlier), `eld` (solc 0.8.18 or later), `smtlib2` and
+    ///   `z3`. Forge drops `cvc4` for solc 0.8.27 and later, which renamed it to `cvc5`.
     /// - `showUnproved`, `showUnsupported` and `showProvedSafe`: whether to report unproved
     ///   targets, unsupported language features and targets proved safe (the last two need solc
     ///   0.8.20).
