@@ -998,3 +998,119 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// ML-DSA-87 signatures made by the cheatcodes verify in the T15 precompiles.
+#[forgetest_init]
+fn tempo_t15_ml_dsa_87_signatures_verify(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tempo();
+        config.hardfork = Some("tempo:T15".parse::<foundry_config::FoundryHardfork>().unwrap());
+    });
+
+    prj.add_test(
+        "TempoT15MlDsa87.t.sol",
+        r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+interface TempoVm {
+    struct ConfigurableAccountOwner { address owner; uint8 weight; }
+    struct ConfigurableAccountConfig { bytes32 salt; uint64 version; uint8 threshold; ConfigurableAccountOwner[] owners; }
+    enum OwnerKeyType { Secp256k1, P256, WebAuthn, MlDsa87 }
+    struct OwnerKey { OwnerKeyType keyType; uint256 privateKey; }
+
+    function deriveConfigurableAccount(ConfigurableAccountConfig calldata config) external pure returns (address account);
+    function signConfigurableAccount(OwnerKey[] calldata ownerKeys, address account, ConfigurableAccountConfig calldata config, bytes32 digest) external pure returns (bytes memory signature);
+    function signKeychainConfigurableAccount(OwnerKey[] calldata ownerKeys, address configurableAccount, ConfigurableAccountConfig calldata config, address account, bytes32 digest) external pure returns (bytes memory signature);
+    function signMlDsa87(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);
+    function publicKeyMlDsa87(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddress);
+    function _expectCheatcodeRevert(bytes calldata revertData) external;
+}
+
+interface ISignatureVerifier {
+    function recover(bytes32 hash, bytes calldata signature) external view returns (address signer);
+    function verify(address signer, bytes32 hash, bytes calldata signature) external view returns (bool);
+    function verifyConfigurableAccount(address account, bytes32 hash, bytes calldata signature) external view returns (bool);
+}
+
+contract TempoT15MlDsa87Test is Test {
+    TempoVm constant tempoVm = TempoVm(address(bytes20(uint160(uint256(keccak256("hevm cheat code"))))));
+    ISignatureVerifier constant verifier = ISignatureVerifier(address(bytes20(hex"5165300000000000000000000000000000000000")));
+
+    uint256 constant ML_DSA_PK = 0x4d4c2d4453412d3837;
+    uint256 constant ALICE_PK = 0xA11CE;
+
+    bytes32 digest = keccak256("tempo t15 ml-dsa-87");
+
+    function test_public_key_is_embedded_in_signature() public view {
+        (bytes memory publicKey,) = tempoVm.publicKeyMlDsa87(ML_DSA_PK);
+        bytes memory signature = tempoVm.signMlDsa87(ML_DSA_PK, digest);
+        assertEq(publicKey.length, 2592);
+        assertEq(signature.length, 1 + 2592 + 4627);
+        assertEq(uint8(signature[0]), 0x0a);
+        for (uint256 i = 0; i < publicKey.length; i++) {
+            assertEq(signature[1 + i], publicKey[i]);
+        }
+        // Signing is deterministic.
+        assertEq(keccak256(tempoVm.signMlDsa87(ML_DSA_PK, digest)), keccak256(signature));
+    }
+
+    function test_standalone_signature_recovers() public view {
+        (, address signer) = tempoVm.publicKeyMlDsa87(ML_DSA_PK);
+        bytes memory signature = tempoVm.signMlDsa87(ML_DSA_PK, digest);
+        assertEq(verifier.recover(digest, signature), signer);
+        assertTrue(verifier.verify(signer, digest, signature));
+        assertFalse(verifier.verify(vm.addr(ALICE_PK), digest, signature));
+    }
+
+    function test_configurable_account_owner_approval_verifies() public {
+        (, address owner) = tempoVm.publicKeyMlDsa87(ML_DSA_PK);
+        TempoVm.ConfigurableAccountConfig memory config;
+        config.threshold = 1;
+        config.owners = new TempoVm.ConfigurableAccountOwner[](2);
+        address alice = vm.addr(ALICE_PK);
+        (address low, address high) = owner < alice ? (owner, alice) : (alice, owner);
+        config.owners[0] = TempoVm.ConfigurableAccountOwner(low, 1);
+        config.owners[1] = TempoVm.ConfigurableAccountOwner(high, 1);
+        address account = tempoVm.deriveConfigurableAccount(config);
+
+        TempoVm.OwnerKey[] memory keys = new TempoVm.OwnerKey[](1);
+        keys[0] = TempoVm.OwnerKey(TempoVm.OwnerKeyType.MlDsa87, ML_DSA_PK);
+        bytes memory signature = tempoVm.signConfigurableAccount(keys, account, config, digest);
+        assertTrue(verifier.verifyConfigurableAccount(account, digest, signature));
+
+        vm.expectRevert(abi.encodeWithSignature("InvalidSignature()"));
+        verifier.verifyConfigurableAccount(account, keccak256("other"), signature);
+    }
+
+    function test_keychain_rejects_ml_dsa_87_owner() public {
+        (, address owner) = tempoVm.publicKeyMlDsa87(ML_DSA_PK);
+        TempoVm.ConfigurableAccountConfig memory config;
+        config.threshold = 1;
+        config.owners = new TempoVm.ConfigurableAccountOwner[](1);
+        config.owners[0] = TempoVm.ConfigurableAccountOwner(owner, 1);
+        address account = tempoVm.deriveConfigurableAccount(config);
+
+        TempoVm.OwnerKey[] memory keys = new TempoVm.OwnerKey[](1);
+        keys[0] = TempoVm.OwnerKey(TempoVm.OwnerKeyType.MlDsa87, ML_DSA_PK);
+        address root = vm.addr(ALICE_PK);
+        tempoVm._expectCheatcodeRevert("vm.signKeychainConfigurableAccount: ML-DSA-87 owners cannot approve keychain signatures");
+        tempoVm.signKeychainConfigurableAccount(keys, account, config, root, digest);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "TempoT15MlDsa87Test"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 4 tests for test/TempoT15MlDsa87.t.sol:TempoT15MlDsa87Test
+[PASS] test_configurable_account_owner_approval_verifies() ([GAS])
+[PASS] test_keychain_rejects_ml_dsa_87_owner() ([GAS])
+[PASS] test_public_key_is_embedded_in_signature() ([GAS])
+[PASS] test_standalone_signature_recovers() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

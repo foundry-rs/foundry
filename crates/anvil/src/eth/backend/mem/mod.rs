@@ -201,10 +201,13 @@ use tempo_precompiles::{
 };
 use tempo_primitives::{
     AASigned, SignatureType, TEMPO_TX_TYPE_ID, TempoHeader, TempoSignature,
+    crypto::{
+        ML_DSA_87_PUBLIC_KEY_LENGTH, ML_DSA_87_SIGNATURE_LENGTH, SLH_DSA_128S_SIGNATURE_LENGTH,
+    },
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        MlDsa87Signature, PrimitiveSignature, SlhDsa128sSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -921,7 +924,7 @@ const MAX_OWNER_WEBAUTHN_DATA_LEN: usize = MAX_WEBAUTHN_SIGNATURE_LENGTH - 4 * s
 /// Creates the mock signature a Tempo node simulates a request with, from its key type hints.
 ///
 /// Returns `None` for a configurable account, whose owner quorum a primitive placeholder cannot
-/// stand in for.
+/// stand in for, and for a post-quantum key behind a keychain, which the keychain rejects.
 fn mock_tempo_signature(
     key_type: SignatureType,
     key_data: Option<&Bytes>,
@@ -931,9 +934,13 @@ fn mock_tempo_signature(
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
         SignatureType::ConfigurableAccount => return None,
+        // Post-quantum keys sign as standalone senders, never as keychain access keys.
+        SignatureType::SlhDsa128s | SignatureType::MlDsa87 if key_id.is_some() => return None,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
+        SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa87 => PrimitiveSignatureType::MlDsa87,
     };
     let signature = mock_primitive_signature(key_type, key_data, MAX_MOCK_WEBAUTHN_DATA_LEN);
     Some(if key_id.is_some() {
@@ -978,6 +985,16 @@ fn mock_primitive_signature(
                 .unwrap_or(DEFAULT_SIZE);
             mock_webauthn_signature(size.min(max_webauthn_data_len))
         }
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::SlhDsa128 => PrimitiveSignature::SlhDsa128s(SlhDsa128sSignature {
+            public_key: B256::repeat_byte(0xff),
+            signature: Bytes::from(vec![0xff; SLH_DSA_128S_SIGNATURE_LENGTH]),
+        }),
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::MlDsa87 => PrimitiveSignature::MlDsa87(MlDsa87Signature {
+            public_key: Bytes::from(vec![0xff; ML_DSA_87_PUBLIC_KEY_LENGTH]),
+            signature: Bytes::from(vec![0xff; ML_DSA_87_SIGNATURE_LENGTH]),
+        }),
     }
 }
 

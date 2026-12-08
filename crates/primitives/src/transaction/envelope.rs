@@ -215,7 +215,8 @@ impl FoundryTxEnvelope {
             Self::PostExec(tx) => tx.inner().signer_address(),
             #[cfg(feature = "base")]
             Self::Eip8130(tx) => tx.recover_sender()?,
-            Self::Tempo(tx) => tx.signature().recover_signer(&tx.signature_hash())?,
+            // Tempo's own recovery: post-quantum approvals sign the signing bytes, not the hash.
+            Self::Tempo(tx) => tx.recover_signer()?,
         })
     }
 

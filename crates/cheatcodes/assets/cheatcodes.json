@@ -177,6 +177,10 @@
         {
           "name": "WebAuthn",
           "description": "A P-256 passkey, signing a WebAuthn assertion (`0x02` signature) with the RP ID\n `localhost` and the origin `http://localhost`."
+        },
+        {
+          "name": "MlDsa87",
+          "description": "An ML-DSA-87 key (`0x0a` signature), signing the `verifyConfigurableAccount` role payload\n `digest || account || configVersion` under the context\n `tempo:configurable-account:message:v1`."
         }
       ]
     }
@@ -835,7 +839,7 @@
         {
           "name": "privateKey",
           "ty": "uint256",
-          "description": "The private key, on secp256k1 or P-256 depending on `keyType`."
+          "description": "The private key, on secp256k1 or P-256 depending on `keyType`, or the 32-byte FIPS 204 key\n generation seed of an ML-DSA-87 key."
         }
       ]
     }
@@ -9873,6 +9877,26 @@
     },
     {
       "func": {
+        "id": "publicKeyMlDsa87",
+        "description": "Derives the ML-DSA-87 public key, and the Tempo address derived from it, of the key whose\n32-byte FIPS 204 key generation seed is `privateKey`.",
+        "declaration": "function publicKeyMlDsa87(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddress);",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "publicKeyMlDsa87(uint256)",
+        "selector": "0x469d136b",
+        "selectorBytes": [
+          70,
+          157,
+          19,
+          107
+        ]
+      },
+      "group": "crypto",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
         "id": "publicKeyP256",
         "description": "Derives secp256r1 public key from the provided `privateKey`.",
         "declaration": "function publicKeyP256(uint256 privateKey) external pure returns (uint256 publicKeyX, uint256 publicKeyY);",
@@ -11718,7 +11742,7 @@
     {
       "func": {
         "id": "signConfigurableAccount_1",
-        "description": "Signs `digest` as the configurable account `account` with its current configuration `config`,\nusing secp256k1, P-256 or WebAuthn owner keys.\nSigns with the fewest keys that form a quorum the node accepts: at most 8 approvals, sorted\nby owner address, the last of which reaches the threshold. Reverts if `config` is invalid,\nhas version 0 but does not derive `account`, a key is not an owner, or no such quorum exists\namong the keys. Returns the `0x05` signature accepted by\n`SignatureVerifier.verifyConfigurableAccount`.",
+        "description": "Signs `digest` as the configurable account `account` with its current configuration `config`,\nusing secp256k1, P-256, WebAuthn or ML-DSA-87 owner keys.\nSigns with the fewest keys that form a quorum the node accepts: at most 8 approvals, sorted\nby owner address, the last of which reaches the threshold. Reverts if `config` is invalid,\nhas version 0 but does not derive `account`, a key is not an owner, or no such quorum exists\namong the keys. Returns the `0x05` signature accepted by\n`SignatureVerifier.verifyConfigurableAccount`.",
         "declaration": "function signConfigurableAccount(OwnerKey[] calldata ownerKeys, address account, ConfigurableAccountConfig calldata config, bytes32 digest) external pure returns (bytes memory signature);",
         "visibility": "external",
         "mutability": "pure",
@@ -11871,6 +11895,26 @@
           70,
           137,
           2
+        ]
+      },
+      "group": "crypto",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
+        "id": "signMlDsa87",
+        "description": "Signs `digest` with the ML-DSA-87 key whose 32-byte FIPS 204 key generation seed is\n`privateKey`, deterministically under the context `tempo:message:v1`.\nReturns the Tempo signature (`0x0a || publicKey || signature`) accepted by\n`SignatureVerifier.recover` and `verify`.",
+        "declaration": "function signMlDsa87(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "signMlDsa87(uint256,bytes32)",
+        "selector": "0x70e1ef1f",
+        "selectorBytes": [
+          112,
+          225,
+          239,
+          31
         ]
       },
       "group": "crypto",

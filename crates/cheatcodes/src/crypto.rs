@@ -13,7 +13,10 @@ use alloy_signer_local::{
 };
 use alloy_sol_types::SolValue;
 use foundry_common::{
-    tempo::configurable_account::{self, p256_public_key, select_owners, sign_p256_low_s},
+    tempo::{
+        configurable_account::{self, p256_public_key, select_owners, sign_p256_low_s},
+        pq::PqSigningKey,
+    },
     wallet::{derive_private_key, derive_private_key_with_language},
 };
 use foundry_wallets::WalletSigner;
@@ -143,7 +146,7 @@ impl Cheatcode for signConfigurableAccount_0Call {
             .iter()
             .map(|&key| OwnerKey { keyType: OwnerKeyType::Secp256k1, privateKey: key })
             .collect::<Vec<_>>();
-        let signature = sign_configurable_account(&keys, *account, config, *digest)?;
+        let signature = sign_configurable_account(&keys, *account, config, *digest, true)?;
         Ok(TempoSignature::ConfigurableAccount(signature).to_bytes().abi_encode())
     }
 }
@@ -151,7 +154,7 @@ impl Cheatcode for signConfigurableAccount_0Call {
 impl Cheatcode for signConfigurableAccount_1Call {
     fn apply_context_free(&self) -> Result {
         let Self { ownerKeys, account, config, digest } = self;
-        let signature = sign_configurable_account(ownerKeys, *account, config, *digest)?;
+        let signature = sign_configurable_account(ownerKeys, *account, config, *digest, true)?;
         Ok(TempoSignature::ConfigurableAccount(signature).to_bytes().abi_encode())
     }
 }
@@ -161,8 +164,14 @@ impl Cheatcode for signKeychainConfigurableAccountCall {
         let Self { ownerKeys, configurableAccount, config, account, digest } = self;
         // A configurable access key's owners approve the keychain V2 hash (TIP-1111).
         let signing_hash = KeychainSignature::signing_hash(*digest, *account);
-        let inner =
-            sign_configurable_account(ownerKeys, *configurableAccount, config, signing_hash)?;
+        // Keychain envelopes reject post-quantum approvals.
+        let inner = sign_configurable_account(
+            ownerKeys,
+            *configurableAccount,
+            config,
+            signing_hash,
+            false,
+        )?;
         let signature = TempoSignature::Keychain(KeychainSignature::new(*account, inner));
         Ok(signature.to_bytes().abi_encode())
     }
@@ -339,6 +348,21 @@ impl Cheatcode for publicKeyP256Call {
     }
 }
 
+impl Cheatcode for signMlDsa87Call {
+    fn apply_context_free(&self) -> Result {
+        let Self { privateKey, digest } = self;
+        Ok(ml_dsa_87_key(privateKey).sign_message(*digest).to_bytes().abi_encode())
+    }
+}
+
+impl Cheatcode for publicKeyMlDsa87Call {
+    fn apply_context_free(&self) -> Result {
+        let Self { privateKey } = self;
+        let key = ml_dsa_87_key(privateKey);
+        Ok((key.public_key(), key.address()).abi_encode_params())
+    }
+}
+
 impl Cheatcode for ecAffineToProjectiveCall {
     fn apply_context_free(&self) -> Result {
         let Self { pointX, pointY } = self;
@@ -508,11 +532,15 @@ fn tempo_account_config(config: &ConfigurableAccountConfig) -> TempoAccountConfi
 /// Signs `inner` as the configurable account `account` with the fewest of `keys` that form a
 /// quorum the node accepts: at most 8 approvals, sorted by owner, the last of which reaches the
 /// threshold.
+///
+/// Post-quantum owners approve the `verifyConfigurableAccount` role payload of `inner`, and only
+/// when `post_quantum` allows them.
 fn sign_configurable_account(
     keys: &[OwnerKey],
     account: Address,
     config: &ConfigurableAccountConfig,
     inner: B256,
+    post_quantum: bool,
 ) -> Result<ConfigurableAccountSignature> {
     let config = tempo_account_config(config);
     // Owner lookups below assume a valid, sorted owner list.
@@ -532,6 +560,10 @@ fn sign_configurable_account(
             config.owner_weight(owner).is_some(),
             "{owner} is not an owner of configurable account {account}"
         );
+        // Keychain signatures reject ML-DSA-87 approvals, so quorum selection skips those keys.
+        if !post_quantum && matches!(key.keyType, OwnerKeyType::MlDsa87) {
+            continue;
+        }
         by_owner.entry(owner).or_insert(key);
     }
 
@@ -554,7 +586,18 @@ fn sign_configurable_account(
     let digest = configurable_account_digest(inner, account, config.version);
     let approvals = selected
         .iter()
-        .map(|owner| sign_owner_approval(by_owner[owner], &digest))
+        .map(|owner| {
+            let key = by_owner[owner];
+            if matches!(key.keyType, OwnerKeyType::MlDsa87) {
+                ensure!(post_quantum, "ML-DSA-87 owners cannot approve keychain signatures");
+                return Ok(ml_dsa_87_key(&key.privateKey).sign_configurable_message(
+                    inner,
+                    account,
+                    config.version,
+                ));
+            }
+            sign_owner_approval(key, &digest)
+        })
         .collect::<Result<Vec<_>>>()?;
     ConfigurableAccountSignature::try_new(account, config, approvals).map_err(Error::display)
 }
@@ -567,8 +610,14 @@ fn owner_key_address(key: &OwnerKey) -> Result<Address> {
             let (x, y) = p256_public_key(&parse_private_key_p256(&key.privateKey)?);
             Ok(derive_p256_address(&x, &y))
         }
+        OwnerKeyType::MlDsa87 => Ok(ml_dsa_87_key(&key.privateKey).address()),
         _ => bail!("invalid owner key type"),
     }
+}
+
+/// The ML-DSA-87 key whose 32-byte FIPS 204 key generation seed is `private_key`.
+fn ml_dsa_87_key(private_key: &U256) -> PqSigningKey {
+    PqSigningKey::from_ml_dsa_87_seed(B256::from(*private_key))
 }
 
 /// Signs `digest` with an owner key as a Tempo primitive signature.
