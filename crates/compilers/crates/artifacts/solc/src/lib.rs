@@ -468,6 +468,19 @@ impl Settings {
             self.via_ssa_cfg = None;
         }
 
+        // Compare the minor version so that 0.9 pre-releases are included.
+        if (version.major, version.minor) >= (0, 9)
+            && let Some(model_checker) = &mut self.model_checker
+        {
+            // removed in 0.9.0 <https://github.com/argotorg/solidity/releases/tag/v0.9.0>
+            if let Some(targets) = &mut model_checker.targets {
+                targets.retain(|target| *target != ModelCheckerTarget::ConstantCondition);
+            }
+            if let Some(solvers) = &mut model_checker.solvers {
+                solvers.retain(|solver| *solver != ModelCheckerSolver::Cvc4);
+            }
+        }
+
         if let Some(evm_version) = self.evm_version {
             self.evm_version = evm_version.normalize_version_solc(version);
         }
@@ -2330,6 +2343,31 @@ mod tests {
 
         let i = input.sanitized(&Version::new(0, 8, 34));
         assert!(i.settings.via_ssa_cfg.is_none());
+    }
+
+    #[test]
+    fn can_sanitize_model_checker_0_9() {
+        let settings = Settings {
+            model_checker: Some(ModelCheckerSettings {
+                targets: Some(vec![
+                    ModelCheckerTarget::Assert,
+                    ModelCheckerTarget::ConstantCondition,
+                ]),
+                solvers: Some(vec![ModelCheckerSolver::Cvc4, ModelCheckerSolver::Z3]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let i = settings.clone().sanitized(&Version::new(0, 8, 38), SolcLanguage::Solidity);
+        assert_eq!(i.model_checker, settings.model_checker);
+
+        for version in ["0.9.0-pre.1", "0.9.0"] {
+            let i = settings.clone().sanitized(&version.parse().unwrap(), SolcLanguage::Solidity);
+            let model_checker = i.model_checker.unwrap();
+            assert_eq!(model_checker.targets, Some(vec![ModelCheckerTarget::Assert]), "{version}");
+            assert_eq!(model_checker.solvers, Some(vec![ModelCheckerSolver::Z3]), "{version}");
+        }
     }
 
     #[test]
