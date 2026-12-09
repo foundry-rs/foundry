@@ -49,6 +49,11 @@ jobs:
   deploy-docs:
     if: github.ref_name == 'master' && github.event_name == 'push'
     needs: [docs]
+    # GitHub Pages rejects a deployment while another one is in progress, so deployments from
+    # consecutive master pushes wait for each other.
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
     runs-on: depot-ubuntu-latest
     timeout-minutes: 30
     permissions:
