@@ -1,5 +1,6 @@
 //! Commonly used constants.
 
+use alloy_chains::NamedChain;
 use alloy_primitives::{Address, B256, address, b256};
 use std::time::Duration;
 
@@ -54,8 +55,16 @@ pub const HYPERLIQUID_SYSTEM_ADDRESS: Address = Address::repeat_byte(0x22);
 /// See: <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/hypercore-less-than-greater-than-hyperevm-transfers>
 pub const HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX: u8 = 0x20;
 
+/// Returns whether `chain_id` is HyperEVM (Hyperliquid mainnet or testnet).
+pub fn is_hyperliquid_chain(chain_id: u64) -> bool {
+    chain_id == NamedChain::Hyperliquid as u64 || chain_id == NamedChain::HyperliquidTestnet as u64
+}
+
 /// Returns whether `address` is the HyperEVM system address of a linked HyperCore spot token,
 /// see [HYPERLIQUID_TOKEN_SYSTEM_ADDRESS_PREFIX].
+///
+/// This only looks at the address: on other chains these addresses are ordinary accounts, so
+/// callers should also check [is_hyperliquid_chain].
 pub fn is_hyperliquid_token_system_address(address: Address) -> bool {
     // Token indices are `uint64` (as in the CoreWriter actions), so only the last 8 bytes may be
     // non-zero.
@@ -98,9 +107,12 @@ pub const TYPE_BINDING_PREFIX: &str = "string constant schema_";
 /// Transactions from these senders usually don't have a any fee information OR set absurdly high fees that exceed the gas limit (See: <https://github.com/foundry-rs/foundry/pull/10608>)
 ///
 /// See: [ARBITRUM_SENDER], [OPTIMISM_SYSTEM_ADDRESS], [MONAD_SYSTEM_ADDRESS],
-/// [MEGA_SYSTEM_ADDRESS], [HYPERLIQUID_SYSTEM_ADDRESS], the HyperEVM token system addresses (see
-/// [is_hyperliquid_token_system_address]), [HYPERLIQUID_USDC_SYSTEM_SENDERS] and [Address::ZERO]
-pub fn is_known_system_sender(sender: Address) -> bool {
+/// [MEGA_SYSTEM_ADDRESS], [HYPERLIQUID_SYSTEM_ADDRESS] and [Address::ZERO]. On HyperEVM
+/// (`chain_id` is Hyperliquid mainnet or testnet, see [is_hyperliquid_chain]), the token system
+/// addresses (see [is_hyperliquid_token_system_address]) and [HYPERLIQUID_USDC_SYSTEM_SENDERS]
+/// are system senders too; elsewhere they are ordinary accounts. Pass `None` when the chain is
+/// unknown.
+pub fn is_known_system_sender(sender: Address, chain_id: Option<u64>) -> bool {
     [
         ARBITRUM_SENDER,
         OPTIMISM_SYSTEM_ADDRESS,
@@ -110,8 +122,9 @@ pub fn is_known_system_sender(sender: Address) -> bool {
         Address::ZERO,
     ]
     .contains(&sender)
-        || is_hyperliquid_token_system_address(sender)
-        || HYPERLIQUID_USDC_SYSTEM_SENDERS.contains(&sender)
+        || (chain_id.is_some_and(is_hyperliquid_chain)
+            && (is_hyperliquid_token_system_address(sender)
+                || HYPERLIQUID_USDC_SYSTEM_SENDERS.contains(&sender)))
 }
 
 /// EIP-1967 proxy implementation slot:
@@ -141,8 +154,12 @@ mod tests {
 
     #[test]
     fn test_hyperliquid_system_senders() {
+        let hyperevm = NamedChain::Hyperliquid as u64;
         // HYPE.
-        assert!(is_known_system_sender(address!("0x2222222222222222222222222222222222222222")));
+        assert!(is_known_system_sender(
+            address!("0x2222222222222222222222222222222222222222"),
+            Some(hyperevm)
+        ));
         // Spot tokens: `0x20`, zeros, then the big-endian token index.
         for token in [
             address!("0x2000000000000000000000000000000000000000"),
@@ -152,12 +169,12 @@ mod tests {
             address!("0x200000000000000000000000ffffffffffffffff"),
         ] {
             assert!(is_hyperliquid_token_system_address(token), "{token}");
-            assert!(is_known_system_sender(token), "{token}");
+            assert!(is_known_system_sender(token, Some(hyperevm)), "{token}");
         }
         // USDC credits from outside the `0x20` range.
         for sender in HYPERLIQUID_USDC_SYSTEM_SENDERS {
             assert!(!is_hyperliquid_token_system_address(sender), "{sender}");
-            assert!(is_known_system_sender(sender), "{sender}");
+            assert!(is_known_system_sender(sender, Some(hyperevm)), "{sender}");
         }
         for other in [
             address!("0x2100000000000000000000000000000000000001"),
@@ -166,7 +183,26 @@ mod tests {
             address!("0x20deaddeaddeaddeaddeaddeaddeaddeaddead01"),
         ] {
             assert!(!is_hyperliquid_token_system_address(other), "{other}");
-            assert!(!is_known_system_sender(other), "{other}");
+            assert!(!is_known_system_sender(other, Some(hyperevm)), "{other}");
         }
+    }
+
+    #[test]
+    fn test_hyperliquid_system_senders_other_chains() {
+        // The same senders are ordinary accounts on other chains, and when the chain is unknown.
+        let senders = [
+            address!("0x20000000000000000000000000000000000000c8"),
+            HYPERLIQUID_USDC_SYSTEM_SENDERS[0],
+            HYPERLIQUID_USDC_SYSTEM_SENDERS[1],
+        ];
+        for sender in senders {
+            assert!(is_known_system_sender(sender, Some(NamedChain::HyperliquidTestnet as u64)));
+            for chain_id in [Some(NamedChain::Mainnet as u64), Some(NamedChain::Base as u64), None]
+            {
+                assert!(!is_known_system_sender(sender, chain_id), "{sender} on {chain_id:?}");
+            }
+        }
+        // Senders that are system senders on their own network keep working without a chain.
+        assert!(is_known_system_sender(OPTIMISM_SYSTEM_ADDRESS, None));
     }
 }
