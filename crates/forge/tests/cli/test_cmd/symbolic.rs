@@ -18447,9 +18447,9 @@ contract SymbolicCappedMultiple {
     }
 }
 
-// Products and quotients of symbolic words time out as bit-vector queries, which bit-blast them.
-// By default the integer encoding races them: the proofs pass, and the false property fails with
-// a counterexample from an integer model, confirmed by replay.
+// Products and quotients of symbolic words, including signed division of `int24` ticks, time out as
+// bit-vector queries, which bit-blast them. By default the integer encoding races them: the proofs
+// pass, and the false properties fail with counterexamples confirmed by replay.
 #[forgetest_init]
 fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_integer_encoding_decides_products_and_quotients");
@@ -18488,6 +18488,26 @@ contract SymbolicIntegerEncoding {
         uint256 p = uint256(a) * b;
         assert(p - p / d * d != 12345);
     }
+
+    // Uniswap V3 tick spacing: an `int24` multiple of the spacing survives division.
+    function checkTickMultiple(int24 tick, int24 spacing) public pure {
+        require(spacing > 0);
+        require(tick % spacing == 0);
+        assert(tick / spacing * spacing == tick);
+    }
+
+    // Uniswap V3 `compress` rounds toward negative infinity.
+    function checkTickCompress(int24 tick, int24 tickSpacing) public pure {
+        require(tickSpacing > 0);
+        int24 compressed = tick / tickSpacing;
+        if (tick < 0 && tick % tickSpacing != 0) compressed--;
+        assert(int256(compressed) * tickSpacing <= tick);
+    }
+
+    function checkTickNotMultiple(int24 tick, int24 spacing) public pure {
+        require(spacing > 0);
+        assert(tick / spacing * spacing == tick);
+    }
 }
 "#,
     );
@@ -18503,6 +18523,8 @@ contract SymbolicIntegerEncoding {
         for signature in [
             "checkMulDivUp(uint128,uint128,uint128)",
             "checkConstantProduct(uint112,uint112,uint112)",
+            "checkTickMultiple(int24,int24)",
+            "checkTickCompress(int24,int24)",
         ] {
             let result = json_test_result(&output, signature);
             let stats = &result["symbolic"]["solver"]["stats"];
@@ -18513,9 +18535,20 @@ contract SymbolicIntegerEncoding {
                 "{signature} optimized={optimized}: {result}"
             );
         }
-        let result = json_test_result(&output, "checkRoundedDownProduct(uint128,uint128,uint128)");
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+        for signature in [
+            "checkRoundedDownProduct(uint128,uint128,uint128)",
+            "checkTickNotMultiple(int24,int24)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}"
+            );
+        }
     }
 }
 
