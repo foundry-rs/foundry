@@ -1102,9 +1102,12 @@ pub struct Config {
     /// - `aggressive`: 50th-percentile priority fee and `base_fee * 2`, a larger tip for faster
     ///   inclusion.
     ///
-    /// Ignored for legacy transactions (`--legacy`). `--with-gas-price` and `--priority-gas-price`
-    /// override `maxFeePerGas` and `maxPriorityFeePerGas` respectively, and
-    /// `forge script --estimate` overrides the preset.
+    /// On Tempo, `low` and `market` send no tip, and the base-fee buffer stops at the TIP-1067
+    /// base-fee cap.
+    ///
+    /// Ignored for legacy transactions (`--legacy`). `--with-gas-price` sets `maxFeePerGas`;
+    /// `--priority-gas-price` sets `maxPriorityFeePerGas` and replaces the estimated tip in
+    /// `maxFeePerGas`. `forge script --estimate` overrides the preset.
     #[serde(default)]
     pub eip1559_fee_estimate: Eip1559FeeEstimatePreset,
     /// How many seconds `vm.prompt` and the related prompt cheatcodes wait for input before
