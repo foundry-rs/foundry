@@ -1090,6 +1090,7 @@ where
                                 call_config,
                                 tx.tx.gas_limit(),
                                 executed.result.ext.charged_gas,
+                                &executed.result.logs,
                             );
                         Ok((trace.into(), executed.state))
                     }

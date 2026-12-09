@@ -1016,10 +1016,15 @@ where
                     &call_config,
                 ))
             },
-            |inspector, _, gas_limit, mined| {
+            |inspector, executed, gas_limit, mined| {
                 DebugTrace::Geth(
                     inspector
-                        .into_geth_call_traces(call_config, gas_limit, mined.gas_used)
+                        .into_geth_call_traces(
+                            call_config,
+                            gas_limit,
+                            mined.gas_used,
+                            &executed.result.logs,
+                        )
                         .into(),
                 )
             },
@@ -1079,13 +1084,14 @@ where
                                     TracingInspectorConfig::from_geth_call_config(&call_config),
                                 )
                             },
-                            |_, _, inspector, prepared, _| {
+                            |executed, _, inspector, prepared, _| {
                                 DebugTrace::Geth(
                                     inspector
                                         .into_geth_call_traces(
                                             call_config,
                                             prepared.tx.gas_limit(),
                                             tx.info.gas_used,
+                                            &executed.result.logs,
                                         )
                                         .into(),
                                 )
