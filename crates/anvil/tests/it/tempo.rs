@@ -10441,6 +10441,79 @@ async fn test_tempo_call_tracer_omits_rolled_back_batch_logs() {
     assert_eq!(traced[0].data.as_ref(), Some(&receipt_logs[0].data().data));
 }
 
+/// When a rolled-back child Transfer matches the fee settlement payload exactly, callTracer must
+/// still keep the committed log on the root only and drop the child copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_call_tracer_keeps_matching_fee_payload_on_root_only() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let recipient = Address::random();
+    let balance = IERC20::new(PATH_USD, &provider).balanceOf(from).call().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let chain_id = provider.get_chain_id().await.unwrap();
+
+    // Converge on a first-call amount equal to the fee this batch actually charges, so the
+    // rolled-back child Transfer payload matches the fee settlement log exactly.
+    let mut fee_amount = U256::from(1);
+    let mut receipt = None;
+    for nonce in 0..30u64 {
+        let tempo_tx = TempoTransaction {
+            chain_id,
+            fee_token: None,
+            max_priority_fee_per_gas: gas_price / 10,
+            max_fee_per_gas: gas_price * 2,
+            gas_limit: TIP20_TRANSFER_GAS,
+            calls: vec![
+                tempo_transfer(TIP_FEE_MANAGER_ADDRESS, fee_amount),
+                tempo_transfer(recipient, balance),
+            ],
+            access_list: Default::default(),
+            nonce_key: U256::ZERO,
+            nonce,
+            fee_payer_signature: None,
+            valid_before: None,
+            valid_after: None,
+            key_authorization: None,
+            tempo_authorization_list: vec![],
+        };
+        let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
+        let mined = send_signed_tempo_tx(&provider, tempo_tx, signature.into()).await.unwrap();
+        assert!(!mined.status(), "second transfer should revert the batch: {mined:?}");
+        let logs = mined.inner.logs();
+        assert_eq!(logs.len(), 1, "receipt should keep only the fee log: {mined:?}");
+        let charged = U256::from_be_slice(logs[0].data().data.as_ref());
+        if charged == fee_amount {
+            receipt = Some(mined);
+            break;
+        }
+        fee_amount = charged;
+    }
+    let receipt = receipt.expect("fee amount should converge so payloads match");
+    let receipt_logs = receipt.inner.logs();
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+
+    let root_logs = &frame.logs;
+    let mut nested = Vec::new();
+    fn collect_nested<'a>(frame: &'a CallFrame, out: &mut Vec<&'a CallLogFrame>) {
+        for child in &frame.calls {
+            out.extend(child.logs.iter());
+            collect_nested(child, out);
+        }
+    }
+    collect_nested(&frame, &mut nested);
+    assert_eq!(root_logs.len(), 1, "committed fee log should sit on the root: {frame:?}");
+    assert!(nested.is_empty(), "rolled-back matching child log must be dropped: {frame:?}");
+    assert_eq!(root_logs[0].index, Some(0));
+    assert_eq!(root_logs[0].address, Some(receipt_logs[0].address()));
+    assert_eq!(root_logs[0].topics.as_deref(), Some(receipt_logs[0].topics()));
+    assert_eq!(root_logs[0].data.as_ref(), Some(&receipt_logs[0].data().data));
+}
+
 mod subscriptions;
 
 mod create_token;

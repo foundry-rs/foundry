@@ -246,7 +246,15 @@ impl AnvilInspector {
         let mut frame = tracer.into_geth_builder().geth_call_traces(opts, gas_used);
         let with_log = opts.with_log.unwrap_or_default();
         if with_log {
-            retain_committed_call_logs(&mut frame, committed_logs);
+            // Indices owned by depth-0 handler logs must stay on the root even when a rolled-back
+            // child emitted an identical payload before fee settlement reused that index.
+            let handler_indices = self
+                .handler_logs
+                .iter()
+                .filter(|log| call_log_matches_committed(log, committed_logs))
+                .map(|log| log.index)
+                .collect::<Vec<_>>();
+            retain_committed_call_logs(&mut frame, committed_logs, &handler_indices, true);
             self.retain_handler_logs_on_frame(
                 &mut frame,
                 opts.only_top_call.unwrap_or_default(),
@@ -566,10 +574,26 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
 }
 
 /// Drops call-frame logs that are not in the committed receipt/journal.
-fn retain_committed_call_logs(frame: &mut CallFrame, committed_logs: &[Log]) {
-    frame.logs.retain(|log| call_log_frame_matches_committed(log, committed_logs));
+///
+/// `handler_indices` are depth-0 settlements. Only the root frame may keep those indices, so a
+/// rolled-back child that emitted the same payload cannot keep a duplicate at the fee log index.
+fn retain_committed_call_logs(
+    frame: &mut CallFrame,
+    committed_logs: &[Log],
+    handler_indices: &[u64],
+    is_root: bool,
+) {
+    frame.logs.retain(|log| {
+        if !call_log_frame_matches_committed(log, committed_logs) {
+            return false;
+        }
+        match log.index {
+            Some(index) if handler_indices.contains(&index) => is_root,
+            _ => true,
+        }
+    });
     for child in &mut frame.calls {
-        retain_committed_call_logs(child, committed_logs);
+        retain_committed_call_logs(child, committed_logs, handler_indices, false);
     }
 }
 
