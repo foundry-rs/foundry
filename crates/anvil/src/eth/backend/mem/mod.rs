@@ -3381,7 +3381,7 @@ impl<N: Network> Backend<N> {
                         monad::rollback_transaction(context);
                     }
                 },
-            );
+            )?;
             let (result, state, bal) = executor.finish()?;
             Ok(ExecutedBlock { pool, result, state, bal })
         })

@@ -24,6 +24,9 @@ use tokio::time::{Instant, Sleep};
 /// Default delay before instant mining. Zero avoids delaying receipt availability.
 pub(crate) const INSTANT_COALESCE_WINDOW: Duration = Duration::ZERO;
 
+/// Delay before automining retries a block that failed on a transient fork error.
+const FAILED_BLOCK_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// How far ahead to schedule a block whose deadline overflows an instant, as tokio's timers do.
 const FAR_FUTURE: Duration = Duration::from_secs(86400 * 365 * 30);
 
@@ -115,7 +118,9 @@ impl<T> Miner<T> {
     }
 
     /// Resets the mode that launched a failed candidate.
-    pub(crate) fn handle_failed_candidate(&self, generation: u64) {
+    ///
+    /// With `retry`, automining selects the ready transactions again after a delay.
+    pub(crate) fn handle_failed_candidate(&self, generation: u64, retry: bool) {
         let mut mode = self.mode.write();
         if self.generation.load(Ordering::Relaxed) != generation {
             if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *mode {
@@ -126,7 +131,12 @@ impl<T> Miner<T> {
         // Selecting the candidate already made the miner idle, so keep any retry requested
         // since then, e.g. by a block mined via `evm_mine` before this failure was processed.
         if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *mode {
-            miner.stop_coalescing();
+            if retry && matches!(miner.readiness, Readiness::Idle) {
+                miner.readiness =
+                    Readiness::Coalescing(Box::pin(tokio::time::sleep(FAILED_BLOCK_RETRY_DELAY)));
+            } else {
+                miner.stop_coalescing();
+            }
         }
         match &mut *mode {
             MiningMode::FixedBlockTime(miner) | MiningMode::Mixed(_, miner) => {
@@ -424,7 +434,7 @@ enum Readiness {
     Idle,
     /// Ready transactions may be waiting, so the next poll selects them.
     Pending,
-    /// Ready transactions were announced and are accumulated until the timer completes.
+    /// Ready transactions were announced, or a failed block is retried, once the timer completes.
     Coalescing(Pin<Box<Sleep>>),
 }
 
@@ -542,7 +552,7 @@ mod tests {
         let miner = Miner::<()>::new(MiningMode::None);
         miner.set_mining_mode(MiningMode::instant(1, rx));
 
-        miner.handle_failed_candidate(0);
+        miner.handle_failed_candidate(0, true);
 
         let mode = miner.mode.read();
         let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
@@ -555,11 +565,38 @@ mod tests {
         let miner = Miner::<()>::new(MiningMode::instant(1, rx));
         miner.retry_ready_transactions();
 
-        miner.handle_failed_candidate(0);
+        miner.handle_failed_candidate(0, true);
 
         let mode = miner.mode.read();
         let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
         assert!(matches!(auto.readiness, Readiness::Pending));
+    }
+
+    #[tokio::test]
+    async fn transient_failure_delays_autominer_retry() {
+        for retry in [false, true] {
+            let (_tx, rx) = mpsc::channel(1);
+            let mut miner = Miner::<()>::new(MiningMode::instant(1, rx));
+            let pool = Arc::new(Pool::default());
+            assert!(
+                miner
+                    .poll(&pool, &mut Context::from_waker(futures::task::noop_waker_ref()))
+                    .is_pending()
+            );
+
+            miner.handle_failed_candidate(0, retry);
+
+            let mode = miner.mode.read();
+            let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
+            match &auto.readiness {
+                Readiness::Coalescing(sleep) => {
+                    assert!(retry);
+                    assert!(sleep.deadline() > Instant::now());
+                }
+                Readiness::Idle => assert!(!retry),
+                Readiness::Pending => panic!("failed block retried at once"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -570,7 +607,7 @@ mod tests {
             .await
             .unwrap();
 
-        miner.handle_failed_candidate(0);
+        miner.handle_failed_candidate(0, false);
 
         tokio::time::timeout(Duration::from_secs(1), poll_fn(|cx| miner.poll(&pool, cx)))
             .await
@@ -728,7 +765,7 @@ mod tests {
         miner.set_paused(false);
 
         // The candidate selected at generation 0, before the pause, fails after mining resumed.
-        miner.handle_failed_candidate(0);
+        miner.handle_failed_candidate(0, false);
 
         assert_eq!(deadline(&miner), next);
     }
@@ -741,7 +778,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         // The candidate failed before the pause, so its transactions are no longer retried.
         assert!(miner.poll(&pool, &mut cx).is_pending());
-        miner.handle_failed_candidate(0);
+        miner.handle_failed_candidate(0, false);
         miner.set_paused(true);
         miner.set_paused(false);
 

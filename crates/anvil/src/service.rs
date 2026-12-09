@@ -4,7 +4,7 @@ use crate::{
     NodeResult,
     eth::{
         backend::validate::TransactionValidator, error::BlockchainError, fees::FeeHistoryService,
-        miner::Miner, pool::Pool,
+        macros::node_info, miner::Miner, pool::Pool,
     },
     filter::Filters,
     mem::Backend,
@@ -89,8 +89,8 @@ where
                     BlockProduction::Mined(block_number) => {
                         trace!(target: "node", "mined block {block_number}");
                     }
-                    BlockProduction::Failed(generation) => {
-                        pin.miner.handle_failed_candidate(generation);
+                    BlockProduction::Failed { generation, retry } => {
+                        pin.miner.handle_failed_candidate(generation, retry);
                         break;
                     }
                     BlockProduction::Skipped => {}
@@ -128,7 +128,7 @@ type MiningResult<N> = (Result<Option<u64>, BlockchainError>, Arc<Backend<N>>, u
 
 enum BlockProduction {
     Mined(u64),
-    Failed(u64),
+    Failed { generation: u64, retry: bool },
     Skipped,
 }
 
@@ -238,8 +238,9 @@ where
                 Ok(None) => BlockProduction::Skipped,
                 Err(error) => {
                     pin.queued.clear();
-                    warn!(target: "miner", %error, "failed to finalize block");
-                    BlockProduction::Failed(generation)
+                    let retry = error.is_transient_fork_error();
+                    node_info!(%error, retry, "Failed to mine block");
+                    BlockProduction::Failed { generation, retry }
                 }
             }));
         }

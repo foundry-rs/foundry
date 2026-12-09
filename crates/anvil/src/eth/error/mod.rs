@@ -165,6 +165,23 @@ pub enum BlockchainError {
     FilterNotFound,
 }
 
+impl BlockchainError {
+    /// Whether a fork request failed, so the same operation may succeed later.
+    pub(crate) fn is_transient_fork_error(&self) -> bool {
+        matches!(
+            self,
+            Self::DatabaseError(
+                err @ (DatabaseError::GetAccount(..)
+                | DatabaseError::GetStorage(..)
+                | DatabaseError::GetBlockHash(..)
+                | DatabaseError::GetFullBlock(..)
+                | DatabaseError::GetTransaction(..)
+                | DatabaseError::AnyRequest(..))
+            ) if !err.is_possibly_non_archive_node_error()
+        )
+    }
+}
+
 impl From<eyre::Report> for BlockchainError {
     fn from(err: eyre::Report) -> Self {
         Self::Message(err.to_string())

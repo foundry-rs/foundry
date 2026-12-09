@@ -58,9 +58,9 @@ use foundry_evm_networks::{NetworkConfigs, arbitrum};
 use foundry_primitives::{FoundryNetwork, FoundryReceiptEnvelope};
 use foundry_test_utils::rpc::{
     self, next_http_rpc_endpoint, next_rpc_endpoint, spawn_rpc_proxy_canned_method,
-    spawn_rpc_proxy_internal_error_after, spawn_rpc_proxy_mapping_method,
-    spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
-    spawn_rpc_proxy_rejecting_method_when_enabled,
+    spawn_rpc_proxy_failing_account, spawn_rpc_proxy_internal_error_after,
+    spawn_rpc_proxy_mapping_method, spawn_rpc_proxy_method_not_found_before,
+    spawn_rpc_proxy_rejecting_method_after, spawn_rpc_proxy_rejecting_method_when_enabled,
     spawn_rpc_proxy_retyping_first_block_transaction,
 };
 use futures::{
@@ -6491,4 +6491,77 @@ async fn test_fork_debug_get_raw_header_and_block_pre_fork() {
             fork.client().request::<_, Bytes>(method, (BlockId::number(3),)).await.unwrap_err();
         assert_eq!(err.as_error_resp().unwrap().code, -32001, "{method}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_retries_after_upstream_storage_error() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let (fork_url, reject_storage) =
+        spawn_rpc_proxy_rejecting_method_when_enabled(origin.http_endpoint(), "eth_getStorageAt")
+            .await;
+    let (_api, handle) = spawn(
+        NodeConfig::test()
+            .with_eth_rpc_url(Some(fork_url))
+            .with_hardfork(Some(EthereumHardfork::Prague.into())),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    // Mining reads the EIP-2935 history storage upstream, so the block fails while it's rejected.
+    reject_storage.store(true, Ordering::SeqCst);
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(Address::random())
+        .value(U256::from(1))
+        .nonce(nonce)
+        .gas_limit(21_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+
+    reject_storage.store(false, Ordering::SeqCst);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("automine did not retry the failed block");
+    assert!(receipt.status());
+    assert_eq!(receipt.block_number, Some(block_number + 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_keeps_tx_when_upstream_account_read_fails() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let to = Address::random();
+    let fork_url = spawn_rpc_proxy_failing_account(origin.http_endpoint(), to).await;
+    let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .value(U256::from(1))
+        .nonce(nonce)
+        .gas_limit(21_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let _pending = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The transaction can't execute, so it stays pending and no block without it is mined.
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 }
