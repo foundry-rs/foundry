@@ -204,7 +204,7 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, calc_gas_balance_spending,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -1207,7 +1207,6 @@ fn ensure_mined_trace_block(block: BlockNumber) -> Result<(), BlockchainError> {
 }
 
 /// A block request, which includes the Pool Transactions if it's Pending
-#[derive(Clone)]
 pub enum BlockRequest<T> {
     Pending(Vec<Arc<PoolTransaction<T>>>),
     Number(u64),
@@ -1239,6 +1238,9 @@ struct StateSnapshot {
     next_block: NextBlockOverrides,
     /// The snapshot block, when it is a transaction-hash fork replay block.
     replayed_block: Option<ForkReplayedBlock>,
+    /// The pending block gas limit, which runtime changes and a loaded state may have set apart
+    /// from the snapshot block's header.
+    gas_limit: u64,
 }
 
 /// Where [`Backend::with_account_at`] found an account.
@@ -1470,25 +1472,6 @@ impl<N: Network> Backend<N> {
     /// Whether we're forked off some remote client
     pub fn is_fork(&self) -> bool {
         self.fork.read().is_some()
-    }
-
-    /// Whether a call at `block_request` can block its thread on more than its own EVM work.
-    ///
-    /// Fork state reads wait for the remote node, trace printing waits for the trace decoder
-    /// through `block_in_place`, and calls at a past block wait for each other on the `states`
-    /// lock. A pending call builds the pending block from the database before
-    /// [`Self::call_from_runtime`] can check it for a fork.
-    pub(crate) fn call_may_block(
-        &self,
-        block_request: Option<&BlockRequest<FoundryTxEnvelope>>,
-    ) -> bool {
-        self.is_fork()
-            || self.print_traces
-            || match block_request {
-                Some(BlockRequest::Pending(_)) => true,
-                Some(BlockRequest::Number(number)) => *number < self.best_number(),
-                None => false,
-            }
     }
 
     /// Writes the CREATE2 deployer code directly to the database at the address provided.
@@ -1842,6 +1825,21 @@ impl<N: Network> Backend<N> {
         }
         let _ = (db, parent_timestamp);
         Ok(self.time.prepare_next_timestamp(pin_timestamp))
+    }
+
+    /// Returns the millisecond timestamp of the block `hash`, the fork block when it is not stored
+    /// locally.
+    fn tempo_timestamp_millis(&self, hash: B256) -> u64 {
+        if let Some(block) = self.blockchain.storage.read().blocks.get(&hash) {
+            return block.header.as_tempo().map_or_else(
+                || block.header.timestamp().saturating_mul(1000),
+                |header| header.timestamp_millis(),
+            );
+        }
+        self.get_fork().map_or(0, |fork| {
+            let config = fork.config.read();
+            config.timestamp.saturating_mul(1000).saturating_add(config.timestamp_millis_part)
+        })
     }
 
     /// Builds the required deposits from the same parent state used to prepare the clock.
@@ -2229,6 +2227,7 @@ impl<N: Network> Backend<N> {
                 time: self.time.snapshot(),
                 next_block: self.cheats.next_block_overrides(),
                 replayed_block: self.fork_replayed_blocks.lock().get(&hash).copied(),
+                gas_limit: self.evm_env.read().block_env.gas_limit,
             },
         );
         id
@@ -2309,9 +2308,17 @@ impl<N: Network> Backend<N> {
         evm_env.block_env.number = evm_env.block_env.number.saturating_add(U256::ONE);
         evm_env.block_env.basefee = self.base_fee();
         evm_env.block_env.blob_excess_gas_and_price = self.excess_blob_gas_and_price();
-        let pending =
-            self.prepare_block_timestamp(db, evm_env.block_env.timestamp.saturating_to(), false)?;
-        evm_env.block_env.timestamp = U256::from(pending.timestamp);
+        let mut timestamp = self
+            .prepare_block_timestamp(db, evm_env.block_env.timestamp.saturating_to(), false)?
+            .timestamp;
+        // Execute at the second the next mined block will use.
+        if self.is_tempo() {
+            let best_hash = self.blockchain.storage.read().best_hash;
+            timestamp =
+                tempo_next_timestamp_millis(self.tempo_timestamp_millis(best_hash), timestamp)
+                    / 1000;
+        }
+        evm_env.block_env.timestamp = U256::from(timestamp);
         Ok(evm_env)
     }
 
@@ -4115,7 +4122,7 @@ impl<N: Network> Backend<N> {
         )
     }
 
-    /// Returns the gas the fee payer of the Tempo AA `request` pays for at its max fee per gas
+    /// Returns the gas the fee payer of `request` in Tempo mode pays for at its max fee per gas
     /// with its balance of the fee token the protocol charges, or `None` when it is unpriced.
     ///
     /// A Tempo node caps a gas estimate by this allowance, since estimates charge no fee.
@@ -6117,7 +6124,7 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let Some((num, hash, fees, time, next_block, replayed_block)) =
+        let Some((num, hash, fees, time, next_block, replayed_block, gas_limit)) =
             self.active_state_snapshots.lock().get(&id).map(|snapshot| {
                 (
                     snapshot.block_number,
@@ -6126,6 +6133,7 @@ impl<N: Network> Backend<N> {
                     snapshot.time,
                     snapshot.next_block,
                     snapshot.replayed_block,
+                    snapshot.gas_limit,
                 )
             })
         else {
@@ -6198,9 +6206,8 @@ impl<N: Network> Backend<N> {
                 difficulty: block.header.difficulty(),
                 // ensures prevrandao is set
                 prevrandao: Some(block.header.mix_hash().unwrap_or_default()),
+                gas_limit,
                 // Keep previous `beneficiary` and `basefee` value
-                gas_limit: replayed_block
-                    .map_or_else(|| block.header.gas_limit(), |block| block.local_gas_limit),
                 beneficiary: env.block_env.beneficiary,
                 basefee: env.block_env.basefee,
                 ..Default::default()
@@ -6671,8 +6678,15 @@ where
         apply_chain_specific_tx_replay_env_changes_for_chain(&mut replay_env, source_chain_id);
         let inspector_tx_config = self.inspector_tx_config();
 
-        let scheduled_hardfork =
-            source_hardfork(self.networks.execution_network(), source_chain_id, timestamp);
+        let scheduled_hardfork = source_hardfork(
+            self.networks.execution_network(),
+            source_chain_id,
+            timestamp,
+        )
+        .map(|hardfork| {
+            arbitrum::block_hardfork(source_chain_id, timestamp, source_block.header().mix_hash())
+                .unwrap_or(hardfork)
+        });
         #[cfg(feature = "monad")]
         let mut monad_replay = self
             .prepare_monad_fork_replay(source_chain_id, execution_chain_id, timestamp, best_hash)
@@ -6740,6 +6754,9 @@ where
             if let Some(tempo) = &self.blockchain.storage.read().tempo
                 && let FoundryHeader::Tempo(header) = &mut block_info.block.header
             {
+                // Keep the source block's own millisecond timestamp (the helper reads it from
+                // the block it is given), which already follows its parent's.
+                header.timestamp_millis_part = tempo_simulation_parent_fields(&source_block).2;
                 tempo.prepare(header, self.tempo_hardfork())?;
             }
             let block_hash = block_info.block.header.hash_slow();
@@ -7063,6 +7080,8 @@ where
                 let storage = self.blockchain.storage.read();
                 (storage.best_number.saturating_add(1), storage.best_hash)
             };
+            let tempo_parent_timestamp_millis =
+                self.is_tempo().then(|| self.tempo_timestamp_millis(best_hash));
 
             // Advance the EVM number independently of the RPC header number. On Arbitrum
             // forks this preserves the L1 number read by NUMBER while the header tracks L2.
@@ -7108,11 +7127,17 @@ where
                 // finally set the next block timestamp, this is done just before execution, because
                 // there can be concurrent requests that can delay acquiring the db lock and we want
                 // to ensure the timestamp is as close as possible to the actual execution.
-                let pending_timestamp = self.prepare_block_timestamp(
+                let mut pending_timestamp = self.prepare_block_timestamp(
                     &**db,
                     evm_env.block_env.timestamp.saturating_to(),
                     pin_timestamp,
                 )?;
+                // Tempo blocks can share a second but must advance their millisecond timestamps.
+                let tempo_timestamp_millis_part = tempo_parent_timestamp_millis.map(|parent| {
+                    let millis = tempo_next_timestamp_millis(parent, pending_timestamp.timestamp);
+                    pending_timestamp.timestamp = millis / 1000;
+                    millis % 1000
+                });
                 let block_timestamp = pending_timestamp.timestamp;
                 evm_env.block_env.timestamp = U256::from(block_timestamp);
 
@@ -7205,6 +7230,7 @@ where
                 );
 
                 if let FoundryHeader::Tempo(header) = &mut block_info.block.header {
+                    header.timestamp_millis_part = tempo_timestamp_millis_part.unwrap_or_default();
                     let storage = self.blockchain.storage.read();
                     let tempo = storage.tempo.as_ref().expect("Tempo chain is initialized");
                     tempo.prepare(header, TempoHardfork::from(hardfork))?;
@@ -7512,7 +7538,14 @@ where
             BlockExecutionKind::Complete,
             |state, header, pool, receipts| {
                 let root = state.maybe_state_root().unwrap_or_default();
-                let block = self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+                let mut block =
+                    self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
+                // Report the millisecond timestamp the next mined block will use.
+                if let FoundryHeader::Tempo(header) = &mut block.block.header {
+                    let parent = self.tempo_timestamp_millis(header.inner.parent_hash);
+                    header.timestamp_millis_part =
+                        tempo_next_timestamp_millis(parent, header.inner.timestamp) % 1000;
+                }
                 f(Box::new(state), block)
             },
         )
@@ -7698,89 +7731,31 @@ where
         overrides: EvmOverrides,
     ) -> Result<CallOutcome, BlockchainError> {
         self.prefetch_impersonated_configurable_accounts([request.from]).await;
-        self.with_database_at_and_context(block_request, |state, block, monad_context| {
-            self.call_with_database(state, block, monad_context, request, fee_details, overrides)
+        self.with_database_at_and_context(block_request, |state, mut block, monad_context| {
+            let block_number = block.number;
+            let outcome = {
+                let mut cache_db = CacheDB::new(state);
+                if let Some(block_overrides) = overrides.block {
+                    apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
+                }
+                let precompile_overrides =
+                    self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
+                if let Some(state_overrides) = overrides.state {
+                    apply_state_overrides(state_overrides, &mut cache_db)?;
+                }
+                self.call_with_state_and_context(
+                    &cache_db,
+                    request,
+                    fee_details,
+                    block,
+                    monad_context,
+                    &precompile_overrides,
+                )
+            }?;
+            trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
+            Ok(outcome)
         })
         .await
-    }
-
-    /// Executes the [TransactionRequest] like [`Self::call`], for a caller on a runtime worker.
-    ///
-    /// A call that can only block on its own EVM work runs on this thread, which saves the
-    /// handoff to a blocking thread. Other calls, such as fork state reads
-    /// (<https://github.com/foundry-rs/foundry/issues/6036>), run on a blocking thread.
-    pub async fn call_from_runtime(
-        self: &Arc<Self>,
-        request: WithOtherFields<TransactionRequest>,
-        fee_details: FeeDetails,
-        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
-        overrides: EvmOverrides,
-    ) -> Result<CallOutcome, BlockchainError> {
-        let (request, fee_details, overrides) = if self.call_may_block(block_request.as_ref()) {
-            (request, fee_details, overrides)
-        } else {
-            let inline = self
-                .with_database_at_and_context(block_request.clone(), |state, block, context| {
-                    // `anvil_reset` installs a fork while it holds the database for writing, so
-                    // this check sees the database that the call reads. Without a fork, the
-                    // configurable account prefetch of `call` has nothing to do.
-                    if self.is_fork() {
-                        return Ok(Err((request, fee_details, overrides)));
-                    }
-                    self.call_with_database(state, block, context, request, fee_details, overrides)
-                        .map(Ok)
-                })
-                .await?;
-            match inline {
-                Ok(outcome) => return Ok(outcome),
-                Err(call) => call,
-            }
-        };
-        let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(this.call(
-                request,
-                fee_details,
-                block_request,
-                overrides,
-            ))
-        })
-        .await
-        .map_err(|_| BlockchainError::Internal("blocking task panicked".to_string()))?
-    }
-
-    /// Executes the [TransactionRequest] on `state` at `block` without writing to the DB.
-    fn call_with_database(
-        &self,
-        state: Box<dyn MaybeFullDatabase + '_>,
-        mut block: BlockEnv,
-        monad_context: Option<MonadReplayContext>,
-        request: WithOtherFields<TransactionRequest>,
-        fee_details: FeeDetails,
-        overrides: EvmOverrides,
-    ) -> Result<CallOutcome, BlockchainError> {
-        let block_number = block.number;
-        let outcome = {
-            let mut cache_db = CacheDB::new(state);
-            if let Some(block_overrides) = overrides.block {
-                apply_block_overrides(*block_overrides, &mut cache_db, &mut block);
-            }
-            let precompile_overrides =
-                self.call_precompile_overrides(overrides.state.as_ref(), &block)?;
-            if let Some(state_overrides) = overrides.state {
-                apply_state_overrides(state_overrides, &mut cache_db)?;
-            }
-            self.call_with_state_and_context(
-                &cache_db,
-                request,
-                fee_details,
-                block,
-                monad_context,
-                &precompile_overrides,
-            )
-        }?;
-        trace!(target: "backend", "call return {:?} out: {:?} gas {} on block {}", outcome.exit, outcome.output, outcome.gas_used, block_number);
-        Ok(outcome)
     }
 
     pub async fn call_with_tracing(
@@ -9564,9 +9539,8 @@ where
         }
 
         if let Some(fork) = self.get_fork() {
-            let number = match self.ensure_block_number(Some(number)).await {
-                Err(_) => return Ok(None),
-                Ok(n) => n,
+            let Ok(number) = self.ensure_block_number(Some(number)).await else {
+                return Ok(None);
             };
 
             if fork.predates_fork_inclusive(number) {
@@ -9653,6 +9627,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
     /// Apply [SerializableState] data to the backend storage.
     pub async fn load_state(&self, mut state: SerializableState) -> Result<bool, BlockchainError> {
         let _mining_guard = self.mining.lock().await;
+        let gas_limit_override = self.node_config.read().await.gas_limit_override();
         let mut block_env = state.block.take();
         let replayed_blocks = std::mem::take(&mut state.fork_replayed_blocks);
         let mut fork_block_boundary = None;
@@ -9922,7 +9897,11 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         if let Some(timestamp) = canonical_timestamp {
             self.time.reset(timestamp);
         }
-        if let Some(block_env) = block_env {
+        if let Some(mut block_env) = block_env {
+            // The node's `--gas-limit` or `--disable-block-gas-limit` replaces the saved limit.
+            if let Some(gas_limit) = gas_limit_override {
+                block_env.gas_limit = gas_limit;
+            }
             self.evm_env.write().block_env = block_env;
         }
         if let Some((parent_fees, blob_excess_gas_and_price)) = next_fees {
@@ -11303,9 +11282,8 @@ where
         let opts = self.evm_options(&evm_env);
         self.with_database_at(None, move |state, _| {
             let mut evm = build_evm::<TempoEvmNetwork>(&*state, &evm_env, &opts)?;
-            // Pool admission does not require the lower validity bound or fee AMM liquidity.
+            // Pool admission does not require the lower validity bound.
             evm.ext_mut().skip_valid_after_check = true;
-            evm.ext_mut().skip_liquidity_check = true;
             let evm_tx = TempoEvmNetwork::prepared_evm_tx(&tx, opts.cheats.as_ref())?;
             TempoEvmNetwork::set_tx_context(&mut evm, &evm_tx, &TxContext::default());
             let Err(err) = evm.transact(&evm_tx) else { return Ok(()) };
@@ -11322,12 +11300,57 @@ where
                 .into());
             }
             match err.into() {
-                // The pool queues transactions ahead of their nonce lane, and fee AMM liquidity
-                // is only required at inclusion; evm2 has no validation-only entry point.
+                // The pool queues transactions ahead of their nonce lane; evm2 has no
+                // validation-only entry point.
                 BlockchainError::InvalidTransaction(InvalidTransactionError::NonceTooHigh) => {
-                    Ok(())
+                    // The nonce check runs before fees are collected, so check the FeeAMM route
+                    // directly, as the Tempo pool does at every nonce, without depending on an
+                    // access key or balance the transactions filling the gap may provide.
+                    let Ok(fee_payer) = evm_tx.fee_payer() else { return Ok(()) };
+                    let hardfork = opts.hardfork.into();
+                    let mut db = EvmDb::for_storage(&*state);
+                    let mut db: &mut dyn DynDatabase = &mut db;
+                    let actions = StorageActions::disabled();
+                    let Ok(fee_token) = TempoFeeManager::new().resolve_fee_token(
+                        &mut db,
+                        &evm_tx,
+                        fee_payer,
+                        hardfork,
+                        actions.clone(),
+                    ) else {
+                        return Ok(());
+                    };
+                    let base_fee = evm_env.block_env.basefee;
+                    let fee = calc_gas_balance_spending(
+                        evm_tx.evm_tx().gas_limit(),
+                        evm_tx.evm_tx().effective_gas_price(Some(base_fee)),
+                    );
+                    // Execution collects no fee, and so needs no liquidity, when it is zero.
+                    if fee.is_zero() {
+                        return Ok(());
+                    }
+                    let beneficiary = evm_env.block_env.beneficiary;
+                    let (validator_token, route) = db
+                        .with_read_only_storage_ctx(hardfork, actions, || {
+                            let fee_manager = TipFeeManager::new();
+                            let validator_token = fee_manager.get_validator_token(beneficiary)?;
+                            let (route, ..) =
+                                fee_manager.plan_fee_route(fee_token, validator_token, fee)?;
+                            Ok::<_, TempoPrecompileError>((validator_token, route))
+                        })
+                        .map_err(|err| BlockchainError::Message(err.to_string()))?;
+                    if route.is_some() {
+                        return Ok(());
+                    }
+                    Err(HandlerError::external(TempoInvalidTransaction::CollectFeePreTx(
+                        FeePaymentError::InsufficientAmmLiquidity {
+                            user_token: Some(fee_token),
+                            validator_token: Some(validator_token),
+                            fee,
+                        },
+                    ))
+                    .into())
                 }
-                err if err.to_string().contains("InsufficientLiquidity") => Ok(()),
                 err => Err(err),
             }
         })
@@ -12324,6 +12347,14 @@ fn foundry_header(tempo_hardfork: Option<TempoHardfork>, header: Header) -> Foun
         header.shared_gas_limit = shared_gas_limit;
     }
     header
+}
+
+/// Returns the millisecond timestamp of a Tempo block mined at `timestamp` on a parent at
+/// `parent_millis`. Tempo blocks can share a second, but their millisecond timestamps must advance
+/// past the parent's, so this moves to a later second when the parent used up the requested one
+/// or the clock was set behind the parent.
+fn tempo_next_timestamp_millis(parent_millis: u64, timestamp: u64) -> u64 {
+    parent_millis.saturating_add(1).max(timestamp.saturating_mul(1000))
 }
 
 /// Returns the general (non-payment) and shared gas limits of a Tempo block, as Tempo's consensus

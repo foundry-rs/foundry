@@ -483,8 +483,9 @@ pub struct Config {
     /// selects the EVM rules used by `forge test` and `forge script`.
     ///
     /// If the selected compiler version doesn't support the configured EVM version, the newest one
-    /// it supports is used for compilation. Pin the version if you rely on it for compatibility,
-    /// since the default follows new hardforks:
+    /// it supports is used for compilation. Solc 0.9 and later reject EVM versions before
+    /// `constantinople`, so those fail to compile. Pin the version if you rely on it for
+    /// compatibility, since the default follows new hardforks:
     ///
     /// ```toml
     /// [profile.default]
@@ -674,14 +675,18 @@ pub struct Config {
     ///
     /// - `contracts`: the contracts to check, as a table from source path to contract names.
     ///   Without it every contract is checked, which can take a long time.
-    /// - `engine`: `chc` (constrained Horn clauses, recommended), `bmc` (bounded model checker),
-    ///   `all` (both) or `none`. solc runs no engine unless one is set.
+    /// - `engine`: `chc` (constrained Horn clauses, recommended), `bmc` (bounded model checker,
+    ///   removed in solc 0.9), `all` (every available engine) or `none`. solc runs no engine
+    ///   unless one is set.
     /// - `timeout`: the solver timeout per query, in milliseconds.
     /// - `targets`: what to check: `assert`, `underflow`, `overflow`, `divByZero`,
     ///   `constantCondition`, `popEmptyArray`, `outOfBounds` and `balance`. When omitted, Forge
-    ///   checks only `assert`, unlike solc, which checks all targets.
+    ///   checks only `assert`, unlike solc, which checks all targets. Forge drops
+    ///   `constantCondition` for solc 0.9 and later, which removed it, and checks `assert` if no
+    ///   other target is left.
     /// - `invariants`: invariants to report: `contract` and `reentrancy` (solc 0.8.10 or later).
-    /// - `solvers`: `cvc4`, `eld` (solc 0.8.18 or later), `smtlib2` and `z3`.
+    /// - `solvers`: `cvc4` (solc 0.8.26 or earlier), `eld` (solc 0.8.18 or later), `smtlib2` and
+    ///   `z3`. Forge drops `cvc4` for solc 0.8.27 and later, which renamed it to `cvc5`.
     /// - `showUnproved`, `showUnsupported` and `showProvedSafe`: whether to report unproved
     ///   targets, unsupported language features and targets proved safe (the last two need solc
     ///   0.8.20).
@@ -1097,9 +1102,12 @@ pub struct Config {
     /// - `aggressive`: 50th-percentile priority fee and `base_fee * 2`, a larger tip for faster
     ///   inclusion.
     ///
-    /// Ignored for legacy transactions (`--legacy`). `--with-gas-price` and `--priority-gas-price`
-    /// override `maxFeePerGas` and `maxPriorityFeePerGas` respectively, and
-    /// `forge script --estimate` overrides the preset.
+    /// On Tempo, `low` and `market` send no tip, and the base-fee buffer stops at the TIP-1067
+    /// base-fee cap.
+    ///
+    /// Ignored for legacy transactions (`--legacy`). `--with-gas-price` sets `maxFeePerGas`;
+    /// `--priority-gas-price` sets `maxPriorityFeePerGas` and replaces the estimated tip in
+    /// `maxFeePerGas`. `forge script --estimate` overrides the preset.
     #[serde(default)]
     pub eip1559_fee_estimate: Eip1559FeeEstimatePreset,
     /// How many seconds `vm.prompt` and the related prompt cheatcodes wait for input before
@@ -2269,6 +2277,7 @@ impl Config {
         allowed.invariant.check_interval = self.invariant.check_interval;
         allowed.invariant.call_gas_limit = self.invariant.call_gas_limit;
         allowed.invariant.max_gas_price = self.invariant.max_gas_price;
+        allowed.invariant.gas_starvation_weight = self.invariant.gas_starvation_weight;
         allowed.invariant.show_metrics = self.invariant.show_metrics;
         allowed.invariant.show_solidity = self.invariant.show_solidity;
         allowed.allow_internal_expect_revert = self.allow_internal_expect_revert;
@@ -3540,6 +3549,8 @@ impl Config {
             via_ir: Some(self.via_ir || self.via_ssa_cfg),
             via_ssa_cfg: Some(self.via_ssa_cfg),
             experimental: Some(self.experimental),
+            // Not used.
+            solar: None,
             // Not used.
             stop_after: None,
             // Set in project paths.

@@ -797,6 +797,17 @@ impl Cheatcode for txGasPriceCall {
     }
 }
 
+impl Cheatcode for nextCallGasPriceCall {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        let Self { newGasPrice } = self;
+        ensure!(*newGasPrice <= U256::from(u64::MAX), "gas price must be less than 2^64");
+        // The call sets the gas price that a configured `gas_price` sets, as invariant campaigns
+        // do for their fuzzed gas prices, so `vm.txGasPrice` overrides still take precedence.
+        ccx.state.set_next_call_gas_price(ccx.depth(), newGasPrice.saturating_to());
+        Ok(Default::default())
+    }
+}
+
 impl Cheatcode for warpCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { newTimestamp } = self;

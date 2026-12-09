@@ -186,6 +186,91 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
+fn symbolic_check_entrypoints_only_run_in_test_dir(prj: _, cmd: _) {
+    if !z3_available() {
+        let _ = sh_eprintln!(
+            "skipping symbolic_check_entrypoints_only_run_in_test_dir because z3 is not available"
+        );
+        return;
+    }
+
+    prj.add_source(
+        "Vault.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+contract Vault {
+    function checkSolvency(uint256 assets) public pure {
+        assert(assets != 42);
+    }
+}
+
+/// forge-config: default.symbolic.enabled = true
+contract OptedIn {
+    function checkOptedIn(uint256 x) public pure {
+        assert(x != 7);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "utils/Checks.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+contract Checks {
+    function checkInTestDir(uint256 x) public pure {
+        assert(x != 9);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "VaultCheck.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+import {Vault} from "../src/Vault.sol";
+
+contract VaultCheck {
+    Vault vault = new Vault();
+
+    function checkSolvent(uint256 assets) public view {
+        if (assets != 42) vault.checkSolvency(assets);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkSolv"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/VaultCheck.t.sol:VaultCheck
+[PASS] checkSolvent(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
+
+"#]]);
+
+    // A source contract that opts in and a non-`.t.sol` file under the test directory run.
+    for (path, test) in [
+        ("src/Vault.sol:OptedIn", "checkOptedIn"),
+        ("test/utils/Checks.sol:Checks", "checkInTestDir"),
+    ] {
+        assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--match-test", test]))
+            .failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for {path}\n[FAIL: panic: assertion failed (0x01); counterexample: \t\t[SENDER] [SENDER] [CALLDATA] [ARGS]] {test}(uint256) ([METRICS])\n..."
+            ));
+    }
+}
+
+#[forgetest_init]
 fn symbolic_single_call_artifact_replay_honors_env_fields(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicSingleCallArtifactEnv.t.sol",
@@ -1436,6 +1521,163 @@ contract SymbolicOperationState {
     let result = json_test_result(&output, "checkOperationState(uint256,uint256)");
     assert_eq!(result["symbolic"]["status"], "pass");
     assert_eq!(result["symbolic"]["solver"]["stats"]["heuristic_witnesses"], 0);
+}
+
+#[forgetest_init]
+fn symbolic_proves_branchless_select_over_scaled_value(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_proves_branchless_select_over_scaled_value");
+
+    prj.add_test(
+        "SymbolicBranchlessSelect.t.sol",
+        r#"
+contract SymbolicBranchlessSelect {
+    // OpenZeppelin's branchless `Math.ternary`.
+    function ternary(bool condition, uint256 a, uint256 b) internal pure returns (uint256) {
+        unchecked {
+            uint256 c;
+            assembly {
+                c := iszero(iszero(condition))
+            }
+            return b ^ ((a ^ b) * c);
+        }
+    }
+
+    // A symbolic exponent turns the unit into one ITE arm per possible exponent, larger than the
+    // budget for rewrites that place an operand in both arms.
+    function scaled(uint256 amount, uint256 price, uint8 decimals) internal pure returns (uint256) {
+        uint256 unit;
+        assembly {
+            unit := exp(10, decimals)
+        }
+        return amount * price / unit;
+    }
+
+    function checkMaxCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) >= v);
+    }
+
+    function checkMinIsBounded(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) <= 2);
+    }
+
+    function checkMaxOfScaledPair(uint256 amount, uint256 other, uint256 price, uint8 decimals)
+        public
+        pure
+    {
+        uint256 v = scaled(amount, price, decimals);
+        uint256 w = scaled(other, price, decimals);
+        assert(ternary(v > w, v, w) >= v);
+    }
+
+    function checkMaxExceedsValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) > v);
+    }
+
+    function checkMinCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) >= v);
+    }
+
+    // A conditional swap applies one mask to both sides, so XOR cancels it.
+    function checkSortedPair(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ mask;
+        assert((lo ^ hi) == (a ^ b));
+    }
+
+    function sortPair(uint256 a, uint256 b) internal pure returns (uint256, uint256) {
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        return (a ^ mask, b ^ mask);
+    }
+
+    // A sorting network compares a swapped value again, so its masks have different conditions.
+    function checkSortedTriple(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        (uint256 low, uint256 mid) = sortPair(a, 2);
+        (uint256 rest, uint256 high) = sortPair(mid, 5);
+        (low, mid) = sortPair(low, rest);
+        assert((low ^ mid ^ high) == (a ^ 2 ^ 5));
+    }
+
+    // Masks with different conditions do not cancel: `a == 3` sets only the first.
+    function checkSwapWithMismatchedMasks(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        bool late = a > 3;
+        uint256 mask;
+        uint256 other;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+            other := mul(xor(a, b), iszero(iszero(late)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ other;
+        assert((lo ^ hi) == (a ^ b));
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkMaxCoversValue|checkMinIsBounded|checkMaxOfScaledPair|checkSorted",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    // An order comparison with an arm folds `b ^ ite(c, a ^ b, 0)` to `ite(c, a, b)` whatever the
+    // operand size, while XOR keeps the shared masks, so these are decided without an SMT query.
+    for signature in [
+        "checkMaxCoversValue(uint256,uint256,uint8)",
+        "checkMinIsBounded(uint256,uint256,uint8)",
+        "checkMaxOfScaledPair(uint256,uint256,uint256,uint8)",
+        "checkSortedPair(uint256,uint256,uint8)",
+        "checkSortedTriple(uint256,uint256,uint8)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["heuristic_witnesses"], 0, "{signature}");
+    }
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMaxExceedsValue|checkMinCoversValue|checkSwapWithMismatchedMasks",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicBranchlessSelect.t.sol:SymbolicBranchlessSelect
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMaxExceedsValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMinCoversValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSwapWithMismatchedMasks(uint256,uint256,uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 #[forgetest_init]
@@ -8457,15 +8699,23 @@ contract SymbolicSqrt {
 
 // Lending checks cross-multiply `debt * BPS <= collateral * ltv`, and an `ltv` of at most `BPS`
 // then bounds the debt by the collateral. A rate limit `x <= m * d` bounds the quotient `x / d` by
-// `m` for a nonzero `d`, even when the product wraps. Conversely, Synthetix's `notifyRewardAmount`
-// checks `rewardRate <= balance / duration`, which bounds `rewardRate * duration` by the balance,
-// but not with a larger numerator, a smaller divisor, or another rate in the guard.
+// `m` for a nonzero `d`, even when the product wraps, and also `x` rounded up: OpenZeppelin's
+// `ceilDiv` in v4 and v5, Solmate's and Solady's `x / d + (x % d != 0)`, `(x + d - 1) / d`, and
+// `(x + (d - 1)) / d`, which the optimizer folds for a constant `d`. With guards in both
+// directions, a ceiling and a floor bound each other either way. So an Aave-style vault that burns
+// `ceilDiv(assets * RAY, index)` scaled tokens lets an owner withdraw what the balance is worth. A
+// revert only prunes the path, so the vault checks call it at a low level and assert
+// success. Conversely, Synthetix's `notifyRewardAmount` checks `rewardRate <= balance / duration`,
+// which bounds `rewardRate * duration` by the balance, but not with a larger numerator, a smaller
+// divisor, or another rate in the guard.
 #[forgetest_init]
 fn symbolic_proves_scaled_order(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_proves_scaled_order");
     prj.add_test(
         "SymbolicScaledOrder.t.sol",
         r#"
+import "forge-std/Test.sol";
+
 contract SymbolicScaledOrder {
     uint256 internal constant BPS = 10_000;
 
@@ -8618,6 +8868,251 @@ contract SymbolicScaledOrder {
         require(rewardRate <= balance / (duration - 1));
         assert(rewardRate * duration <= balance);
     }
+
+    function checkCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilV5WithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDivV5(x, d) <= m);
+    }
+
+    function checkModCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.divUp(x, d) <= m);
+    }
+
+    function checkCeilSumWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + d - 1) / d <= m);
+        }
+    }
+
+    function checkBiasedCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (d - 1)) / d <= m);
+        }
+    }
+
+    function checkCeilSumWithinWadBound(uint256 x, uint256 m) public pure {
+        unchecked {
+            require(x <= m * 1e18);
+            assert((x + 1e18 - 1) / 1e18 <= m);
+        }
+    }
+
+    function checkQuoteOrder(uint256 x, uint256 y, uint256 d, uint256 e) public pure {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            require(y <= up * e);
+            assert(down <= up);
+        }
+    }
+
+    function checkQuoteOrderReversed(uint256 x, uint256 y, uint256 d, uint256 e) public pure {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            require(y <= up * e);
+            assert(up <= down);
+        }
+    }
+
+    function checkCeilStrictlyBelowScaledBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDivV5(x, d) < m);
+    }
+
+    // The ceiling guard alone bounds `up` by `down`, not `down` by `up`.
+    function checkQuoteOrderWithoutFloorBound(uint256 x, uint256 y, uint256 d, uint256 e)
+        public
+        pure
+    {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            assert(down <= up);
+        }
+    }
+
+    // The remainder of another value does not round `x` up.
+    function checkModCeilOfOtherRemainder(uint256 x, uint256 y, uint256 m, uint256 d)
+        public
+        pure
+    {
+        require(d != 0);
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+            up = x / d + CeilSafeCast.toUint(y % d != 0);
+        }
+        assert(up <= m);
+    }
+
+    function checkCeilBoundByOtherDivisor(uint256 x, uint128 m, uint128 d, uint128 e)
+        public
+        pure
+    {
+        require(d != 0);
+        require(x <= uint256(m) * e);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilWithinLargerMultiple(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= (uint256(m) + 1) * d);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    // Without the zero selector, `(0 - 1) / d + 1` is large.
+    function checkUnselectedCeilOfZero(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x - 1) / d + 1 <= m);
+        }
+    }
+
+    function checkCeilSelectedByOtherValue(uint256 x, uint256 c, uint256 m, uint256 d)
+        public
+        pure
+    {
+        require(d != 0);
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+            up = CeilSafeCast.toUint(c > 0) * ((x - 1) / d + 1);
+        }
+        assert(up <= m);
+    }
+
+    function checkNextQuotientWithinWadBound(uint256 x, uint256 m) public pure {
+        unchecked {
+            require(x <= m * 1e18);
+            assert((x + 1e18) / 1e18 <= m);
+        }
+    }
+
+    function checkBiasOfOtherDivisor(uint256 x, uint256 m, uint128 d, uint128 e) public pure {
+        require(d != 0 && e != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (uint256(e) - 1)) / d <= m);
+        }
+    }
+
+    // A zero `k` makes the bias a whole divisor.
+    function checkBiasOfDivisorMinusOther(uint256 x, uint256 k, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (d - k)) / d <= m);
+        }
+    }
+}
+
+library CeilSafeCast {
+    function toUint(bool b) internal pure returns (uint256 u) {
+        assembly ("memory-safe") {
+            u := iszero(iszero(b))
+        }
+    }
+}
+
+library CeilMath {
+    function ceilDiv(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a == 0 ? 0 : (a - 1) / b + 1;
+    }
+
+    function ceilDivV5(uint256 a, uint256 b) internal pure returns (uint256) {
+        if (b == 0) revert();
+        unchecked {
+            return CeilSafeCast.toUint(a > 0) * ((a - 1) / b + 1);
+        }
+    }
+
+    function divUp(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly ("memory-safe") {
+            if iszero(b) { revert(0, 0) }
+            c := add(gt(mod(a, b), 0), div(a, b))
+        }
+    }
+}
+
+contract ScaledVault {
+    error InsufficientBalance(uint256 balance, uint256 needed);
+
+    uint256 public liquidityIndex;
+    mapping(address => uint256) public scaledBalanceOf;
+
+    function withdraw(uint256 assets) external returns (uint256 scaled) {
+        scaled = CeilMath.ceilDiv(assets * 1e27, liquidityIndex);
+        uint256 balance = scaledBalanceOf[msg.sender];
+        if (scaled > balance) revert InsufficientBalance(balance, scaled);
+        scaledBalanceOf[msg.sender] = balance - scaled;
+    }
+}
+
+contract SymbolicScaledOrderVault is Test {
+    ScaledVault vault;
+
+    function setUp() public {
+        vault = new ScaledVault();
+        vm.setArbitraryStorage(address(vault));
+    }
+
+    function tryMul(uint256 a, uint256 b) internal pure returns (bool, uint256) {
+        unchecked {
+            if (a == 0) return (true, 0);
+            uint256 c = a * b;
+            if (c / a != b) return (false, 0);
+            return (true, c);
+        }
+    }
+
+    function affordable(address owner, uint256 assets) internal view {
+        uint256 index = vault.liquidityIndex();
+        vm.assume(index != 0);
+        vm.assume(assets <= type(uint256).max / 1e27);
+        (bool fits, uint256 worth) = tryMul(vault.scaledBalanceOf(owner), index);
+        vm.assume(fits && worth >= assets * 1e27);
+    }
+
+    function checkWithdrawAffordable(address owner, uint256 assets) external {
+        affordable(owner, assets);
+        vm.prank(owner);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
+
+    function checkWithdrawByOtherAccount(address owner, address other, uint256 assets) external {
+        affordable(owner, assets);
+        vm.prank(other);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
 }
 "#,
     );
@@ -8642,6 +9137,15 @@ contract SymbolicScaledOrder {
             "checkProductStrictlyBelowWithCrossBound(uint256,uint256,uint256,uint128,uint256)",
             "checkRewardRateWithinBalance(uint256,uint256,uint256)",
             "checkRewardRateWithLeftover(uint256,uint256,uint64,uint256,uint64)",
+            "checkCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilV5WithinWrappingBound(uint256,uint256,uint256)",
+            "checkModCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilSumWithinWrappingBound(uint256,uint256,uint256)",
+            "checkBiasedCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilSumWithinWadBound(uint256,uint256)",
+            "checkQuoteOrder(uint256,uint256,uint256,uint256)",
+            "checkQuoteOrderReversed(uint256,uint256,uint256,uint256)",
+            "checkWithdrawAffordable(address,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -8657,6 +9161,17 @@ contract SymbolicScaledOrder {
             "checkRewardRateWithLargerNumerator(uint256,uint256,uint256)",
             "checkRewardRateWithSmallerDivisor(uint256,uint256,uint256)",
             "checkOtherRateWithinBalance(uint256,uint256,uint256,uint256)",
+            "checkCeilStrictlyBelowScaledBound(uint256,uint256,uint256)",
+            "checkQuoteOrderWithoutFloorBound(uint256,uint256,uint256,uint256)",
+            "checkModCeilOfOtherRemainder(uint256,uint256,uint256,uint256)",
+            "checkCeilBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
+            "checkCeilWithinLargerMultiple(uint256,uint128,uint128)",
+            "checkUnselectedCeilOfZero(uint256,uint256,uint256)",
+            "checkCeilSelectedByOtherValue(uint256,uint256,uint256,uint256)",
+            "checkNextQuotientWithinWadBound(uint256,uint256)",
+            "checkBiasOfOtherDivisor(uint256,uint256,uint128,uint128)",
+            "checkBiasOfDivisorMinusOther(uint256,uint256,uint256,uint256)",
+            "checkWithdrawByOtherAccount(address,address,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
@@ -9884,6 +10399,67 @@ contract SymbolicUnknownBudget {
     );
     assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
     assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+}
+
+// A path the solver leaves undecided makes the run incomplete for that reason, even when every
+// path it did decide reverts. The solver answers `unknown`, and the product of two 120-bit primes
+// leaves the local witness search nothing to find, so only the control reports revert-all.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_reports_undecided_path_before_revert_all(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicUnknownNotRevertAll.t.sol",
+        r#"
+contract SymbolicUnknownNotRevertAll {
+    function checkUnknownFactor(uint256 a, uint256 b) public pure {
+        require(
+            a > 1 && b > 1
+                && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+        );
+        assert(false);
+    }
+
+    function checkRevertAllControl(uint256 x) public pure {
+        require(x > 1);
+        revert();
+    }
+}
+"#,
+    );
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicUnknownNotRevertAll"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkUnknownFactor(uint256,uint256)");
+    assert_eq!(
+        result["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    let control = json_test_result(&output, "checkRevertAllControl(uint256)");
+    assert_eq!(
+        control["reason"], "incomplete symbolic execution (RevertAll): all symbolic paths reverted",
+        "{control}"
+    );
 }
 
 // The local witness search finds no factor pair for the nested product branch, which repeats on
@@ -17782,9 +18358,9 @@ contract SymbolicCappedMultiple {
     }
 }
 
-// Products and quotients of symbolic words time out as bit-vector queries, which bit-blast them.
-// By default the integer encoding races them: the proofs pass, and the false property fails with
-// a counterexample from an integer model, confirmed by replay.
+// Products and quotients of symbolic words, including signed division of `int24` ticks, time out as
+// bit-vector queries, which bit-blast them. By default the integer encoding races them: the proofs
+// pass, and the false properties fail with counterexamples confirmed by replay.
 #[forgetest_init]
 fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_integer_encoding_decides_products_and_quotients");
@@ -17823,6 +18399,26 @@ contract SymbolicIntegerEncoding {
         uint256 p = uint256(a) * b;
         assert(p - p / d * d != 12345);
     }
+
+    // Uniswap V3 tick spacing: an `int24` multiple of the spacing survives division.
+    function checkTickMultiple(int24 tick, int24 spacing) public pure {
+        require(spacing > 0);
+        require(tick % spacing == 0);
+        assert(tick / spacing * spacing == tick);
+    }
+
+    // Uniswap V3 `compress` rounds toward negative infinity.
+    function checkTickCompress(int24 tick, int24 tickSpacing) public pure {
+        require(tickSpacing > 0);
+        int24 compressed = tick / tickSpacing;
+        if (tick < 0 && tick % tickSpacing != 0) compressed--;
+        assert(int256(compressed) * tickSpacing <= tick);
+    }
+
+    function checkTickNotMultiple(int24 tick, int24 spacing) public pure {
+        require(spacing > 0);
+        assert(tick / spacing * spacing == tick);
+    }
 }
 "#,
     );
@@ -17838,6 +18434,8 @@ contract SymbolicIntegerEncoding {
         for signature in [
             "checkMulDivUp(uint128,uint128,uint128)",
             "checkConstantProduct(uint112,uint112,uint112)",
+            "checkTickMultiple(int24,int24)",
+            "checkTickCompress(int24,int24)",
         ] {
             let result = json_test_result(&output, signature);
             let stats = &result["symbolic"]["solver"]["stats"];
@@ -17848,9 +18446,20 @@ contract SymbolicIntegerEncoding {
                 "{signature} optimized={optimized}: {result}"
             );
         }
-        let result = json_test_result(&output, "checkRoundedDownProduct(uint128,uint128,uint128)");
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+        for signature in [
+            "checkRoundedDownProduct(uint128,uint128,uint128)",
+            "checkTickNotMultiple(int24,int24)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{signature} optimized={optimized}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{signature} optimized={optimized}"
+            );
+        }
     }
 }
 

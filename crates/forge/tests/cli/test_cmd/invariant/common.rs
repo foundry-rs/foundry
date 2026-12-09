@@ -1,6 +1,5 @@
 use super::*;
 use foundry_compilers::artifacts::EvmVersion;
-use foundry_config::fs_permissions::PathPermission;
 
 #[forgetest]
 fn invariant_after_invariant(prj: _, cmd: _) {

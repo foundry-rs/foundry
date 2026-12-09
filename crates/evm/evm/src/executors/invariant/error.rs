@@ -595,6 +595,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         };
         HandlerAssertionFailure::from_replayed_sequence(

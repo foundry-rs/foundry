@@ -1658,6 +1658,7 @@ mod tests {
                 calldata: Bytes::new(),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -1672,6 +1673,7 @@ mod tests {
                 calldata: Bytes::from(vec![byte]),
                 value: None,
                 gas_price: None,
+                gas_starvation: None,
             },
         }
     }

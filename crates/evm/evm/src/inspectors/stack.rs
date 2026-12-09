@@ -1275,6 +1275,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         message: &MessageFor<FEN>,
         result: &mut MessageResultFor<FEN>,
     ) {
+        if let Some(fuzzer) = &mut self.inner.fuzzer {
+            Inspector::<TypesFor<FEN>>::create_end(&mut **fuzzer, interp, message, result);
+        }
+
         let stop = result.stop;
         let backend = Some(&mut *self.backend);
         let cheats = self.cheatcodes.as_deref_mut();
@@ -2498,6 +2502,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             return Some(result);
         }
 
+        // The fuzzer tells the calls of a created contract from those of its creator, also when
+        // the factory creates the contract.
+        if let Some(fuzzer) = &mut self.inner.fuzzer {
+            Inspector::<TypesFor<FEN>>::create(&mut **fuzzer, interp, message);
+        }
+
         // A CREATE redirected to the CREATE2 factory is observed as a call to the factory.
         if self.redirect_create2(interp, message) {
             // The call hook suspends the step again, and `create_end` ends it through `call_end`.
@@ -2603,6 +2613,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         // A redirected CREATE ends as the call to the factory, then becomes the CREATE result.
         if message.kind == MessageKind::Call {
             self.call_end(interp, message, result);
+            if let Some(fuzzer) = &mut self.inner.fuzzer {
+                Inspector::<TypesFor<FEN>>::create_end(&mut **fuzzer, interp, message, result);
+            }
             self.finish_create2_redirect(message, result);
             return;
         }
@@ -2872,6 +2885,8 @@ impl InspectorStackInner {
         // The replay reads its own transaction environment, not the surrounding execution's.
         let origin_override = cheats.origin_override.take();
         let gas_price = cheats.gas_price.take();
+        // Its frames neither take nor leave gas prices set for the surrounding execution's calls.
+        let next_call_gas_prices = mem::take(&mut cheats.next_call_gas_prices);
         // The replayed transaction has its own journal.
         let snapshot_restores = mem::take(&mut cheats.snapshot_restores);
         let fork_id = backend.backend().active_fork_id();
@@ -2896,6 +2911,7 @@ impl InspectorStackInner {
         );
         cheats.origin_override = origin_override;
         cheats.gas_price = gas_price;
+        cheats.next_call_gas_prices = next_call_gas_prices;
         self.exit_inner_context(previous);
         executed
     }
