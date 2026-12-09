@@ -50,10 +50,11 @@ jobs:
     if: github.ref_name == 'master' && github.event_name == 'push'
     needs: [docs]
     # GitHub Pages rejects a deployment while another one is in progress, so deployments from
-    # consecutive master pushes wait for each other.
+    # consecutive master pushes wait for each other. With the default single-entry queue a third
+    # push would cancel the waiting deployment, which fails ci-success on that commit.
     concurrency:
       group: github-pages
-      cancel-in-progress: false
+      queue: max
     runs-on: depot-ubuntu-latest
     timeout-minutes: 30
     permissions:
