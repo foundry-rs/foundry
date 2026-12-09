@@ -5445,8 +5445,8 @@ impl EthApi<FoundryNetwork> {
         let outcome = self.backend.mine_block_locked(transactions, pin_timestamp).await?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
-        if self.pool.on_mined_block(outcome) {
-            self.miner.retry_ready_transactions();
+        if let Some(delay) = self.pool.on_mined_block(outcome) {
+            self.miner.retry_ready_transactions(delay);
         }
         Ok(())
     }

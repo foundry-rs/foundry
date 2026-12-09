@@ -168,12 +168,18 @@ impl<T> Miner<T> {
         mode.poll(pool, cx).map(|transactions| MiningWork { transactions, generation, pause_epoch })
     }
 
-    /// Makes the instant miner select ready transactions again without waiting for a new one.
+    /// Makes the instant miner select ready transactions again after `delay` without waiting for
+    /// a new one. A selection that is already due or scheduled is kept.
     ///
-    /// Used when a mined block left ready transactions behind, e.g. because it ran out of gas.
-    pub(crate) fn retry_ready_transactions(&self) {
+    /// Used when a mined block left ready transactions behind, e.g. because it ran out of gas, or
+    /// skipped not-yet-valid ones.
+    pub(crate) fn retry_ready_transactions(&self, delay: Duration) {
         if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *self.mode.write() {
-            miner.mark_pending();
+            if delay.is_zero() {
+                miner.mark_pending();
+            } else if matches!(miner.readiness, Readiness::Idle) {
+                miner.readiness = Readiness::Coalescing(Box::pin(tokio::time::sleep(delay)));
+            }
             self.inner.wake();
         }
     }
@@ -565,13 +571,38 @@ mod tests {
     fn failure_keeps_retry_requested_after_candidate_selection() {
         let (_tx, rx) = mpsc::channel(1);
         let miner = Miner::<()>::new(MiningMode::instant(1, rx));
-        miner.retry_ready_transactions();
+        miner.retry_ready_transactions(Duration::ZERO);
 
         miner.handle_failed_candidate(0, true);
 
         let mode = miner.mode.read();
         let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
         assert!(matches!(auto.readiness, Readiness::Pending));
+    }
+
+    #[tokio::test]
+    async fn delayed_retry_keeps_scheduled_selection() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut miner = Miner::<()>::new(MiningMode::instant(1, rx));
+        let pool = Arc::new(Pool::default());
+        assert!(
+            miner
+                .poll(&pool, &mut Context::from_waker(futures::task::noop_waker_ref()))
+                .is_pending()
+        );
+        let deadline = |miner: &Miner<()>| {
+            let mode = miner.mode.read();
+            let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
+            let Readiness::Coalescing(sleep) = &auto.readiness else { panic!("expected a delay") };
+            sleep.deadline()
+        };
+
+        miner.retry_ready_transactions(Duration::from_secs(1));
+        let scheduled = deadline(&miner);
+        // Another block skipping the same transactions, e.g. in mixed mining, keeps the delay.
+        miner.retry_ready_transactions(Duration::from_secs(1));
+
+        assert_eq!(deadline(&miner), scheduled);
     }
 
     #[tokio::test]

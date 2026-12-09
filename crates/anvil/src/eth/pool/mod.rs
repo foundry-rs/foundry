@@ -38,15 +38,12 @@ use crate::{
     mem::storage::MinedBlockOutcome,
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{
-    Address, TxHash,
-    map::{AddressMap, B256HashSet},
-};
+use alloy_primitives::{Address, TxHash, map::AddressMap};
 use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use parking_lot::{Mutex, RwLock};
-use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc, time::Duration};
 
 #[cfg(feature = "base")]
 use alloy_consensus::Typed2718;
@@ -56,6 +53,9 @@ use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
 
 pub mod transactions;
 
+/// How long mining waits before it selects skipped not-yet-valid transactions again.
+pub const NOT_YET_VALID_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// Transaction pool that performs validation.
 pub struct Pool<T> {
     /// processes all pending transactions
@@ -64,8 +64,6 @@ pub struct Pool<T> {
     transaction_listener: Mutex<Vec<ReadyListener>>,
     /// source of the base fee that ready transactions are ranked at.
     fees: Option<FeeManager>,
-    /// Skipped transactions with a scheduled re-notification.
-    renotify: Mutex<B256HashSet>,
 }
 
 struct ReadyListener {
@@ -85,7 +83,6 @@ impl<T> Default for Pool<T> {
             inner: RwLock::new(PoolInner::default()),
             transaction_listener: Default::default(),
             fees: None,
-            renotify: Default::default(),
         }
     }
 }
@@ -290,9 +287,10 @@ impl<T: Transaction + Clone> Pool<T> {
     ///
     /// This will remove the transactions from the pool.
     ///
-    /// Returns `true` if ready transactions left behind by the block can be included by mining
-    /// again right away, e.g. because the block hit `max_transactions` or ran out of gas.
-    pub fn on_mined_block(self: &Arc<Self>, outcome: MinedBlockOutcome<T>) -> bool {
+    /// Returns after how long mining should select the ready transactions again, if at all: right
+    /// away when the block left some behind, e.g. because it hit `max_transactions` or ran out of
+    /// gas, and after [`NOT_YET_VALID_RETRY_DELAY`] when it skipped not-yet-valid transactions.
+    pub fn on_mined_block(&self, outcome: MinedBlockOutcome<T>) -> Option<Duration> {
         let MinedBlockOutcome {
             block_number,
             included,
@@ -302,10 +300,9 @@ impl<T: Transaction + Clone> Pool<T> {
             account_nonces,
         } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
-        // can never be included. Not-yet-valid txs and their dependents are retried by the delayed
-        // re-notify.
+        // can never be included. Not-yet-valid txs and their dependents are retried after a delay
+        // instead.
         let made_progress = !included.is_empty() || !stale.is_empty() || !invalid.is_empty();
-        let retry_ready = made_progress && not_yet_valid.is_empty();
 
         // remove invalid transactions from the pool
         self.remove_invalid(invalid.into_iter().map(|tx| tx.hash()).collect());
@@ -320,30 +317,12 @@ impl<T: Transaction + Clone> Pool<T> {
         );
         trace!(target: "txpool", "pruned transaction markers {:?}", res);
 
-        // Re-notify the miner about not-yet-valid transactions so they'll be retried.
-        // Delay by 1 second to let time advance before the next mining attempt. A transaction
-        // skipped again before then, e.g. by a block time tick, keeps its scheduled notification.
-        let tx_hashes = {
-            let mut renotify = self.renotify.lock();
-            not_yet_valid
-                .iter()
-                .map(|tx| tx.hash())
-                .filter(|hash| renotify.insert(*hash))
-                .collect::<Vec<_>>()
-        };
-        if !tx_hashes.is_empty() {
-            let pool = Arc::clone(self);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                for hash in tx_hashes {
-                    pool.renotify.lock().remove(&hash);
-                    trace!(target: "txpool", "re-notifying for not-yet-valid tx: {:?}", hash);
-                    pool.notify_listener(hash);
-                }
-            });
+        if !not_yet_valid.is_empty() {
+            // Let time advance, or the fork recover, before the next attempt.
+            return Some(NOT_YET_VALID_RETRY_DELAY);
         }
-
-        retry_ready && !self.inner.read().ready_transactions.is_empty()
+        (made_progress && !self.inner.read().ready_transactions.is_empty())
+            .then_some(Duration::ZERO)
     }
 
     /// Removes ready transactions for the given iterator of identifying markers.
@@ -905,9 +884,9 @@ mod tests {
         assert!(ready.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn skipped_transaction_is_renotified_once() {
-        let pool = Arc::new(Pool::default());
+    #[test]
+    fn skipped_transaction_is_retried_without_announcing_it_again() {
+        let pool = Pool::default();
         let transaction =
             TxEnvelope::Legacy(TxLegacy::default().into_signed(Signature::test_signature()));
         let tx = Arc::new(PoolTransaction::new(PendingTransaction::with_impersonated(
@@ -916,20 +895,17 @@ mod tests {
         )));
         let mut ready = pool.add_ready_listener();
 
-        // Two blocks skip the transaction within the re-notification delay.
-        for block_number in 1..=2 {
-            pool.on_mined_block(MinedBlockOutcome {
-                block_number,
-                included: Vec::new(),
-                stale: Vec::new(),
-                invalid: Vec::new(),
-                not_yet_valid: vec![tx.clone()],
-                account_nonces: Default::default(),
-            });
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let retry = pool.on_mined_block(MinedBlockOutcome {
+            block_number: 1,
+            included: Vec::new(),
+            stale: Vec::new(),
+            invalid: Vec::new(),
+            not_yet_valid: vec![tx],
+            account_nonces: Default::default(),
+        });
 
-        assert_eq!(ready.try_recv().unwrap(), tx.hash());
+        assert_eq!(retry, Some(NOT_YET_VALID_RETRY_DELAY));
+        // Pending transaction filters and subscriptions already saw it.
         assert!(ready.try_recv().is_err());
     }
 }
