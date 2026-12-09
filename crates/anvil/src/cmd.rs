@@ -5,6 +5,7 @@ use crate::{
         EthApi, backend::db::SerializableState, miner::INSTANT_COALESCE_WINDOW,
         pool::transactions::TransactionOrder,
     },
+    logging::TRACE_PRINT_MIN_VERBOSITY,
 };
 use alloy_genesis::Genesis;
 use alloy_network::Network;
@@ -13,7 +14,7 @@ use alloy_signer_local::coins_bip39::{English, Entropy, Mnemonic, WordCount};
 use anvil_server::ServerConfig;
 use clap::Parser;
 use core::fmt;
-use foundry_common::shell;
+use foundry_common::{sh_err, sh_warn, shell};
 use foundry_config::{Chain, Config, FigmentProviders};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::NetworkConfigs;
@@ -143,8 +144,8 @@ pub struct NodeArgs {
     pub mixed_mining: bool,
 
     /// Allow blocks without an explicit timestamp to share their parent's timestamp when the wall
-    /// clock has not advanced past it, as on sub-second chains. By default each block advances at
-    /// least one second.
+    /// clock has not advanced past it, as on sub-second chains. Always enabled on Tempo. By
+    /// default each block advances at least one second.
     #[arg(long)]
     pub allow_equal_timestamps: bool,
 
@@ -200,7 +201,8 @@ pub struct NodeArgs {
     /// This will save the in-memory states of the chain at particular block hashes.
     ///
     /// These historical states will be loaded into the memory when `--load-state` / `--state`, and
-    /// aids in RPC calls beyond the block at which state was dumped.
+    /// aids in RPC calls beyond the block at which state was dumped. Without them, debug and trace
+    /// calls cannot replay transactions mined before the dump.
     #[arg(long, conflicts_with = "init", default_value = "false")]
     pub preserve_historical_states: bool,
 
@@ -227,6 +229,8 @@ pub struct NodeArgs {
     /// If a number argument is specified, at most this number of states is kept in memory.
     ///
     /// If enabled, no state will be persisted on disk, so `max_persisted_states` will be 0.
+    /// Calls that replay transactions, including the default `debug_traceTransaction`, fail for
+    /// blocks whose state was dropped.
     #[arg(long)]
     pub prune_history: Option<Option<usize>>,
 
@@ -365,12 +369,14 @@ impl NodeArgs {
             .with_server_config(self.server_config)
             .with_host(self.host)
             .set_silent(shell::is_quiet())
+            .with_verbosity(shell::verbosity())
             .set_config_out(self.config_out)
             .with_transaction_order(self.order)
             .with_genesis(self.init)
-            .with_steps_tracing(self.evm.steps_tracing)
             .with_print_logs(!self.evm.disable_console_log)
-            .with_print_traces(self.evm.print_traces)
+            .with_print_traces(
+                self.evm.print_traces || shell::verbosity() >= TRACE_PRINT_MIN_VERBOSITY,
+            )
             .with_auto_impersonate(self.evm.auto_impersonate)
             .with_ipc(self.ipc)
             .with_code_size_limit(self.evm.code_size_limit)
@@ -701,7 +707,9 @@ pub struct AnvilEvmArgs {
     /// Enable the transaction gas limit check as imposed by EIP-7825 (Osaka hardfork).
     ///
     /// From Amsterdam, the cap always applies to regular gas only, and gas above it becomes the
-    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap.
+    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap. Arbitrum chains keep
+    /// the cap lifted, because Arbitrum caps L2 execution gas, which excludes the L1 gas that a
+    /// transaction's gas limit includes.
     #[arg(long, visible_alias = "tx-gas-limit", help_heading = "Environment config")]
     pub enable_tx_gas_limit: bool,
 
@@ -740,12 +748,10 @@ pub struct AnvilEvmArgs {
     #[arg(long, alias = "chain", help_heading = "Environment config")]
     pub chain_id: Option<Chain>,
 
-    /// Enable steps tracing used for debug calls returning geth-style traces
+    /// Enable steps tracing used for debug calls returning geth-style traces.
     ///
-    /// Steps are recorded by replaying the transaction from its parent block's state, so they
-    /// are unavailable once that state is pruned or when loading a state dump created without
-    /// `--preserve-historical-states`.
-    #[arg(long, visible_alias = "tracing")]
+    /// This noop flag is kept for backwards compatibility, as struct logs no longer depend on it.
+    #[arg(long, alias = "tracing", hide = true)]
     pub steps_tracing: bool,
 
     /// Disable printing of `console.log` invocations to stdout.
@@ -753,6 +759,8 @@ pub struct AnvilEvmArgs {
     pub disable_console_log: bool,
 
     /// Enable printing of traces for executed transactions and `eth_call` to stdout.
+    ///
+    /// Also enabled by `-vv` or higher.
     #[arg(long, visible_alias = "enable-trace-printing")]
     pub print_traces: bool,
 
@@ -825,7 +833,8 @@ impl AnvilEvmArgs {
 
 /// Helper type to periodically dump the state of the chain to disk
 struct PeriodicStateDumper<N: Network> {
-    in_progress_dump: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>>,
+    in_progress_dump:
+        Option<Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + Sync + 'static>>>,
     api: EthApi<N>,
     dump_state: Option<PathBuf>,
     preserve_historical_states: bool,
@@ -854,26 +863,30 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
     async fn dump(mut self) {
         // Shutdown no longer polls the periodic future, so release its locks first.
         self.in_progress_dump = None;
-        if let Some(state) = self.dump_state {
-            Self::dump_state(self.api, state, self.preserve_historical_states).await
+        if let Some(state) = self.dump_state
+            && let Err(err) =
+                Self::dump_state(self.api, state, self.preserve_historical_states).await
+        {
+            let _ = sh_err!("failed to dump state: {err}");
         }
     }
 
-    /// Infallible state dump
-    async fn dump_state(api: EthApi<N>, dump_state: PathBuf, preserve_historical_states: bool) {
-        trace!(path=?dump_state, "Dumping state on shutdown");
-        match api.serialized_state(preserve_historical_states).await {
-            Ok(state) => {
-                if let Err(err) = foundry_common::fs::write_json_file(&dump_state, &state) {
-                    error!(?err, "Failed to dump state");
-                } else {
-                    trace!(path=?dump_state, "Dumped state on shutdown");
-                }
-            }
-            Err(err) => {
-                error!(?err, "Failed to extract state");
-            }
+    /// Dumps the state to `dump_state`, creating its parent directory if needed.
+    async fn dump_state(
+        api: EthApi<N>,
+        dump_state: PathBuf,
+        preserve_historical_states: bool,
+    ) -> eyre::Result<()> {
+        trace!(path=?dump_state, "Dumping state");
+        let state = api.serialized_state(preserve_historical_states).await?;
+        if let Some(parent) = dump_state.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            foundry_common::fs::create_dir_all(parent)?;
         }
+        foundry_common::fs::write_json_file(&dump_state, &state)?;
+        trace!(path=?dump_state, "Dumped state");
+        Ok(())
     }
 }
 
@@ -890,7 +903,11 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Future for PeriodicSt
         loop {
             if let Some(mut flush) = this.in_progress_dump.take() {
                 match flush.poll_unpin(cx) {
-                    Poll::Ready(_) => {
+                    Poll::Ready(result) => {
+                        // A later periodic or the shutdown dump may still succeed.
+                        if let Err(err) = result {
+                            let _ = sh_warn!("failed to dump state: {err}");
+                        }
                         this.interval.reset();
                     }
                     Poll::Pending => {
@@ -1049,6 +1066,26 @@ mod tests {
             let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
             assert_eq!(state.best_block_number, Some(0));
         }
+    }
+
+    #[tokio::test]
+    async fn dump_state_creates_missing_parent_dirs() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("sub").join("state.json");
+        PeriodicStateDumper::dump_state(api.clone(), path.clone(), false).await.unwrap();
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+
+        // A parent that cannot be created fails the dump instead of being skipped.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let parent = file.join("sub");
+        let io_err = std::fs::create_dir_all(&parent).unwrap_err();
+        let err = PeriodicStateDumper::dump_state(api, parent.join("state.json"), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), format!("failed to create dir {parent:?}: {io_err}"));
     }
 
     #[cfg(feature = "base")]

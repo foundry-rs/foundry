@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256, Bytes, U256, hex};
 use alloy_provider::{Provider, ProviderBuilder as AlloyProviderBuilder};
 use alloy_rpc_types::BlockId;
 use alloy_signer::Signer;
-use alloy_sol_types::SolCall;
+use alloy_sol_types::{SolCall, SolInterface};
 use chrono::DateTime;
 use clap::Parser;
 use eyre::{Result, WrapErr};
@@ -34,9 +34,11 @@ use foundry_common::{
     tempo::{
         self, AccountsStoreView, KeyType, active_tempo_hardfork,
         configurable_account::{ca_error, config_commitment},
-        is_tempo_hardfork_active, read_tempo_accounts_store, tempo_accounts_store_path,
+        held_fallback_fee_tokens, is_tempo_hardfork_active, read_tempo_accounts_store,
+        tempo_accounts_store_path,
     },
 };
+use foundry_config::Config;
 use foundry_wallets::{
     BrowserWalletOpts, WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner,
 };
@@ -434,7 +436,7 @@ pub enum KeyAuthorizationSubcommand {
     ///
     /// With `--tempo.configurable-account`, the configurable account's owners sign the
     /// authorization (T14, TIP-1111) and it is bound to the account. Its configuration is read
-    /// from the RPC or supplied with `--tempo.config` for a fresh multisig.
+    /// from the RPC or supplied with `--tempo.config` for an unregistered configurable account.
     Sign {
         #[command(flatten)]
         authorization: KeyAuthorizationArgs,
@@ -2352,17 +2354,8 @@ async fn payer_fee_token<P: Provider<TempoNetwork>>(
     {
         return preferred;
     }
-    let Some(hardfork) = hardfork.filter(|hardfork| hardfork.is_t13()) else {
-        return DEFAULT_FEE_TOKEN;
-    };
-    for &token in hardfork.fallback_fee_tokens() {
-        // A fallback token missing from this chain, like OUSD on a devnet, fails the lookup.
-        let balance = ITIP20::new(token, provider).balanceOf(payer).call().await;
-        if balance.is_ok_and(|balance| !balance.is_zero()) {
-            return token;
-        }
-    }
-    DEFAULT_FEE_TOKEN
+    let Some(hardfork) = hardfork else { return DEFAULT_FEE_TOKEN };
+    held_fallback_fee_tokens(provider, hardfork, payer).await[0]
 }
 
 /// Validate TIP-1009 expiring-nonce options, if supplied.
@@ -3227,15 +3220,31 @@ pub(crate) async fn send_keychain_tx(
                     )
                 })?;
             }
-            return SendTxArgs::send_as_configurable_account(
+            let sender = account.sender();
+            let linked = if explicit || expected_from.is_some() {
+                None
+            } else {
+                tx_opts.tempo.configurable.linked_account(&send_tx.eth.wallet)?
+            };
+            let sent = SendTxArgs::send_as_configurable_account(
                 ACCOUNT_KEYCHAIN_ADDRESS,
-                hex::encode_prefixed(calldata),
+                hex::encode_prefixed(&calldata),
                 send_tx.clone(),
                 tx_opts,
                 force,
                 account,
             )
             .await;
+            if sent.is_err()
+                && let Some((_, owner)) = linked
+                && only_owner_holds_key(&config, sender, owner, &calldata).await
+            {
+                return sent.wrap_err(format!(
+                    "the keystore sends from its linked configurable account {sender}, but its \
+                     key holds this access key; pass --eoa to send from its key"
+                ));
+            }
+            return sent;
         }
         keychain_root_wallet(signer, send_tx, expected_from, print_sponsor_hash).await?
     };
@@ -3250,6 +3259,32 @@ pub(crate) async fn send_keychain_tx(
     )
     .await?;
     Ok(())
+}
+
+/// Returns whether `owner`, and not its linked configurable `account`, holds the access key that
+/// `calldata` manages, as keys authorized before keychain changes were sent from the linked
+/// account are. It only picks a hint for a failed send, so any error returns `false`.
+async fn only_owner_holds_key(
+    config: &Config,
+    account: Address,
+    owner: Address,
+    calldata: &[u8],
+) -> bool {
+    let key = match IAccountKeychain::IAccountKeychainCalls::abi_decode(calldata) {
+        Ok(IAccountKeychain::IAccountKeychainCalls::revokeKey(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::updateSpendingLimit(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::setAllowedCalls(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::removeAllowedCalls(call)) => call.keyId,
+        _ => return false,
+    };
+    let Ok(provider) = ProviderBuilder::<TempoNetwork>::from_config(config).and_then(|b| b.build())
+    else {
+        return false;
+    };
+    let held_by = |root| provider.get_keychain_key(root, key);
+    tokio::try_join!(held_by(account), held_by(owner)).is_ok_and(|(on_account, on_owner)| {
+        on_account.keyId.is_zero() && !on_account.isRevoked && !on_owner.keyId.is_zero()
+    })
 }
 
 /// Send calldata to the Tempo precompile at `to` with an already-resolved root signer.
@@ -4241,7 +4276,11 @@ mod tests {
                 vec![preference(Address::ZERO), balance(0), balance(5)],
                 OUSD_ADDRESS,
             ),
-            (TempoHardfork::T13, vec![preference(Address::ZERO), balance(3)], PATH_USD_ADDRESS),
+            (
+                TempoHardfork::T13,
+                vec![preference(Address::ZERO), balance(3), balance(0)],
+                PATH_USD_ADDRESS,
+            ),
         ];
         for (hardfork, responses, expected) in cases {
             let asserter = alloy_provider::mock::Asserter::new();

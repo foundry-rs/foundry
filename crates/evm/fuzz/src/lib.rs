@@ -32,7 +32,7 @@ pub mod strategies;
 pub use strategies::LiteralMaps;
 
 mod inspector;
-pub use inspector::{Fuzzer, ObservedCall};
+pub use inspector::{Fuzzer, ObservedCall, OutgoingCall, OutgoingCallGas};
 
 /// Metadata needed to reproduce a fuzz run.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -82,6 +82,31 @@ pub struct CallDetails {
     /// Uses `#[serde(default)]` for backwards compatibility with existing corpus files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<U256>,
+    /// `tx.gasprice` the call reads, drawn when `invariant.max_gas_price` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u64>,
+    /// Call to another contract that runs short of gas, drawn at the rate of
+    /// `invariant.gas_starvation_weight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_starvation: Option<GasStarvation>,
+}
+
+/// Limits the gas of one call that a fuzzed call makes to another contract.
+///
+/// Only the calls that succeed when the fuzzed call runs with all its gas, and that can run
+/// short, are counted. The starvation is kept only when the starved call still succeeds although
+/// a call below it ran out of gas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GasStarvation {
+    /// Position of the starved call among the counted calls.
+    pub call: u32,
+    /// Gas limit of the starved call. A call that transfers value keeps at least its stipend.
+    pub gas: u64,
+    /// Whether `call` and `gas` are random numbers from the generator. The execution reduces
+    /// them once to a position among the counted calls and a gas limit below the gas that call
+    /// used. It applies a recorded starvation as it is.
+    #[serde(skip)]
+    pub random: bool,
 }
 
 impl BasicTxDetails {
@@ -115,6 +140,12 @@ pub struct BaseCounterExample {
     /// Ether value sent with the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<U256>,
+    /// `tx.gasprice` the call reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u64>,
+    /// Call to another contract that runs short of gas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_starvation: Option<GasStarvation>,
     /// Contract name if it exists.
     pub contract_name: Option<String>,
     /// Function name if it exists.
@@ -151,6 +182,8 @@ impl BaseCounterExample {
         let target = tx.call_details.target;
         let bytes = &tx.call_details.calldata;
         let value = tx.call_details.value;
+        let gas_price = tx.call_details.gas_price;
+        let gas_starvation = tx.call_details.gas_starvation;
         let warp = tx.warp;
         let roll = tx.roll;
         if let Some((name, abi)) = &contracts.get(&target)
@@ -165,6 +198,8 @@ impl BaseCounterExample {
                     addr: Some(target),
                     calldata: bytes.clone(),
                     value,
+                    gas_price,
+                    gas_starvation,
                     contract_name: Some(name.clone()),
                     func_name: Some(func.name.clone()),
                     signature: Some(func.signature()),
@@ -187,6 +222,8 @@ impl BaseCounterExample {
             addr: Some(target),
             calldata: bytes.clone(),
             value,
+            gas_price,
+            gas_starvation,
             contract_name: None,
             func_name: None,
             signature: None,
@@ -212,6 +249,8 @@ impl BaseCounterExample {
             addr: None,
             calldata: bytes,
             value: None,
+            gas_price: None,
+            gas_starvation: None,
             contract_name: None,
             func_name: None,
             signature: None,
@@ -237,6 +276,8 @@ impl BaseCounterExample {
             addr: Some(tx.call_details.target),
             calldata: tx.call_details.calldata.clone(),
             value: tx.call_details.value,
+            gas_price: tx.call_details.gas_price,
+            gas_starvation: tx.call_details.gas_starvation,
             contract_name: None,
             func_name: None,
             signature: None,
@@ -269,29 +310,27 @@ impl fmt::Display for BaseCounterExample {
             if let Some(roll) = &self.roll {
                 writeln!(f, "\t\tvm.roll(block.number + {roll});")?;
             }
+            // The call reads its fuzzed gas price where the campaign sets it, below `vm.txGasPrice`
+            // overrides, and the previous price is restored once it returns.
+            if let Some(gas_price) = &self.gas_price {
+                writeln!(f, "\t\tvm.nextCallGasPrice({gas_price});")?;
+            }
+            // Solidity cannot limit the gas of a call that the handler makes, so the repro only
+            // names the starved call.
+            if let Some(GasStarvation { call, gas, .. }) = &self.gas_starvation {
+                writeln!(f, "\t\t// Gas starvation: call {call} runs with {gas} gas.")?;
+            }
             writeln!(f, "\t\tvm.prank({sender});")?;
+            let contract =
+                contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract);
+            write!(f, "\t\t{contract}({address}).{func_name}")?;
             // Use value syntax for payable calls.
             if let Some(value) = &self.value
                 && !value.is_zero()
             {
-                write!(
-                    f,
-                    "\t\t{}({}).{}{{value: {value}}}({});",
-                    contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract),
-                    address,
-                    func_name,
-                    args
-                )?;
-                return Ok(());
+                write!(f, "{{value: {value}}}")?;
             }
-            write!(
-                f,
-                "\t\t{}({}).{}({});",
-                contract.split_once(':').map_or(contract.as_str(), |(_, contract)| contract),
-                address,
-                func_name,
-                args
-            )?;
+            write!(f, "({args});")?;
 
             return Ok(());
         }
@@ -320,6 +359,12 @@ impl fmt::Display for BaseCounterExample {
         }
         if let Some(roll) = &self.roll {
             write!(f, "roll={roll} ")?;
+        }
+        if let Some(gas_price) = &self.gas_price {
+            write!(f, "gasprice={gas_price} ")?;
+        }
+        if let Some(GasStarvation { call, gas, .. }) = &self.gas_starvation {
+            write!(f, "starved_call={call} starved_gas={gas} ")?;
         }
 
         // Display value if non-zero (for payable calls).

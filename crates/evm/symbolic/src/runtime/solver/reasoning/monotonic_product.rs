@@ -36,7 +36,7 @@ pub(crate) fn product_monotonic_unsat_normalized(
     let powers = shift_powers(cx, constraints);
     let mut facts = order_facts(constraints.iter());
     facts.powers = Some(&powers);
-    let bounds = ConstraintContext::new(constraints);
+    let bounds = ConstraintContext::for_refutation(cx, constraints);
     if crossed_quotients(&facts, &bounds) {
         return true;
     }
@@ -68,6 +68,9 @@ pub(crate) fn product_monotonic_unsat_normalized(
                     )
                 },
             )
+            || bounds
+                .wrapping_product_factors(cx, constraint)
+                .is_some_and(|(left, right)| product_cannot_wrap(&left, &right, &facts, &bounds))
     })
 }
 
@@ -347,10 +350,10 @@ fn expr_less_or_equal_uncached<'a>(
     if let Some((left_a, left_b)) = product_operands(left, facts)
         && let Some((right_a, right_b)) = product_operands(right, facts)
     {
-        // A failed bounded proof falls through: later branches can still order non-wrapping
-        // products.
-        if bounds.mul_cannot_overflow_256(left_a, left_b)
-            && bounds.mul_cannot_overflow_256(right_a, right_b)
+        // Factor-wise order bounds the left integer product, and so its low word, by the right
+        // integer product, which is the right word once it cannot wrap. A failed bounded proof
+        // falls through: later branches can still order non-wrapping products.
+        if product_cannot_wrap(right_a, right_b, facts, bounds)
             && product_less_or_equal_known(left_a, left_b, right_a, right_b, facts, bounds)
         {
             return true;
@@ -422,6 +425,14 @@ fn expr_less_or_equal_uncached<'a>(
             if e == f
                 && expr_less_or_equal(b, e, facts, bounds)
                 && expr_less_or_equal(a, b, facts, bounds) =>
+        {
+            true
+        }
+        // `left <= ite(c, a, b)` once `left` is at most both branches, as for a value below the
+        // floor of Solady's `divWadUp`, whichever way its remainder test goes.
+        (_, SymExprKind::Ite(_, a, b))
+            if expr_less_or_equal(left, a, facts, bounds)
+                && expr_less_or_equal(left, b, facts, bounds) =>
         {
             true
         }
@@ -613,8 +624,7 @@ fn successor_below_exact_quotient<'a>(
             matches!(
                 remainder.kind(),
                 SymExprKind::TernOp(SymTernOp::MulMod, x, y, denominator)
-                    if (product_quotient_fits(x, y, denominator, facts)
-                        || bounds.mul_cannot_overflow_256(x, y))
+                    if product_quotient_fits(x, y, denominator, facts, bounds)
                         && rounded_quotients_ordered(
                             upper,
                             (x, y, denominator, Rounding::Ceil),
@@ -634,7 +644,7 @@ fn quotient_lower_bound<'a>(
 ) -> Option<RoundedQuotient<'a>> {
     // A quotient that fits is `floor(x * y / d)`, which is also the ceiling when `r == 0`.
     if let Some((x, y, denominator)) = quotient_operands(expr, facts, bounds) {
-        if !quotient_fits(expr, facts) {
+        if !quotient_fits(expr, facts, bounds) {
             return None;
         }
         let exact = has_remainder(x, y, denominator, facts) == Some(false);
@@ -647,7 +657,12 @@ fn quotient_lower_bound<'a>(
         // A word division `x * y / d` reaches `MAX` only for `d == 1`, which leaves no remainder.
         || (matches!(quotient.kind(), SymExprKind::BinOp(SymBinOp::UDiv, ..))
             && has_remainder(x, y, denominator, facts) == Some(true));
-    (quotient_fits(quotient, facts) && below_max).then_some((x, y, denominator, Rounding::Ceil))
+    (quotient_fits(quotient, facts, bounds) && below_max).then_some((
+        x,
+        y,
+        denominator,
+        Rounding::Ceil,
+    ))
 }
 
 /// Returns whether the facts assert `mulmod(x, y, d) != 0`, or `false` when they assert it is zero.
@@ -729,23 +744,30 @@ fn quotient_operands<'a>(
 }
 
 /// Returns whether a quotient is known not to be truncated to a word.
-fn quotient_fits(expr: &SymExpr, facts: &OrderFacts<'_>) -> bool {
+fn quotient_fits<'a>(
+    expr: &'a SymExpr,
+    facts: &OrderFacts<'a>,
+    bounds: &'a ConstraintContext,
+) -> bool {
     match expr.kind() {
         SymExprKind::TernOp(SymTernOp::MulDiv, left, right, denominator) => {
-            product_quotient_fits(left, right, denominator, facts)
+            product_quotient_fits(left, right, denominator, facts, bounds)
         }
         _ => true,
     }
 }
 
-/// Returns whether the facts assert `mul_high(x, y) < d`, so `x * y / d` fits a word.
-fn product_quotient_fits(
-    x: &SymExpr,
-    y: &SymExpr,
+/// Returns whether `x * y / d` fits a word: the facts assert `mul_high(x, y) < d`, or the product
+/// cannot wrap.
+fn product_quotient_fits<'a>(
+    x: &'a SymExpr,
+    y: &'a SymExpr,
     denominator: &SymExpr,
-    facts: &OrderFacts<'_>,
+    facts: &OrderFacts<'a>,
+    bounds: &'a ConstraintContext,
 ) -> bool {
     facts.less_than.iter().any(|(high, bound)| *bound == denominator && is_mul_high_of(high, x, y))
+        || product_cannot_wrap(x, y, facts, bounds)
 }
 
 /// Returns whether the facts assert `x <= numerator / y`.
@@ -800,6 +822,21 @@ fn sum_cannot_wrap(
         .word_range(a)
         .zip(bounds.word_range(b))
         .is_some_and(|((_, a), (_, b))| a.checked_add(b).is_some())
+}
+
+/// Returns whether `a * b` cannot wrap: the context bounds it, or each factor is at most the
+/// matching factor of a product `x * y` that the context keeps from wrapping, such as one that a
+/// retained overflow guard checked. Then `a * b <= x * y < 2**256` over the integers.
+fn product_cannot_wrap<'a>(
+    a: &'a SymExpr,
+    b: &'a SymExpr,
+    facts: &OrderFacts<'a>,
+    bounds: &'a ConstraintContext,
+) -> bool {
+    bounds.mul_cannot_overflow_256(a, b)
+        || bounds
+            .non_wrapping_products()
+            .any(|(x, y)| product_less_or_equal_known(a, b, x, y, facts, bounds))
 }
 
 /// Returns whether `{a, b}` and `{x, y}` are the same factors in either order.

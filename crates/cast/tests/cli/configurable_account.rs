@@ -125,11 +125,14 @@ async fn tempo_t14_wallet_new_defaults_to_configurable_account(prj: _, cmd: _) {
     };
 
     // A T14 Tempo RPC, given or from `ETH_RPC_URL`, creates a configurable account, by default or
-    // with `--configurable-account`.
+    // with `--configurable-account`, and so does Tempo mainnet, where T14 is active, from `--chain`
+    // or `CHAIN`.
     let accounts = [
         (vec!["--rpc-url", t14_rpc.as_str()], vec![]),
         (vec!["--configurable-account", "--rpc-url", t14_rpc.as_str()], vec![]),
         (vec!["--configurable-account"], vec![("ETH_RPC_URL", t14_rpc.as_str())]),
+        (vec!["--configurable-account"], vec![("CHAIN", "4217")]),
+        (vec!["--configurable-account", "--chain", "4217"], vec![]),
     ];
     for (args, env) in accounts {
         let (stdout, stderr) = wallet_new(&mut cmd, &args, &env);
@@ -149,16 +152,13 @@ Private key: [..]
     // Otherwise a plain key is created, and only `--configurable-account` says why. Without a
     // Tempo signal no RPC is consulted. A `CHAIN` that is not a chain, such as one an app's `.env`
     // sets, does not break key generation, and a non-Tempo `CHAIN` creates a plain key before a
-    // T14 Tempo RPC is asked, as `--chain` does. The compiled schedule does not activate T14 on
-    // Tempo mainnet yet.
+    // T14 Tempo RPC is asked, as `--chain` does.
     let no_signal =
         "No Tempo chain was given (--chain, CHAIN, an RPC or foundry.toml); creating an EOA.\n";
-    let mainnet = "Tempo T14 is not active on chain tempo; creating an EOA.\n";
     let eoas = [
         (vec![], vec![], ""),
         (vec!["--configurable-account"], vec![], no_signal),
         (vec![], vec![("CHAIN", "local")], "...\n"),
-        (vec!["--configurable-account"], vec![("CHAIN", "4217")], mainnet),
         (vec!["--configurable-account", "--rpc-url", t14_rpc.as_str()], vec![("CHAIN", "1")], ""),
         (vec!["--rpc-url", t14_rpc.as_str(), "--eoa"], vec![], ""),
         (vec!["--rpc-url", t13_rpc.as_str()], vec![], ""),
@@ -170,7 +170,6 @@ Private key: [..]
             "Tempo T14 is not active on the RPC chain; creating an EOA.\n",
         ),
         (vec!["--configurable-account", "--rpc-url", eth_rpc.as_str()], vec![], no_signal),
-        (vec!["--configurable-account", "--chain", "4217"], vec![], mainnet),
     ];
     for (args, env, reason) in eoas {
         let (stdout, stderr) = wallet_new(&mut cmd, &args, &env);
@@ -1071,8 +1070,8 @@ async fn tempo_t14_send_configurable_account_sponsored(cmd: _) {
 }
 
 /// `cast wallet new` links a new keystore to its configurable account, and on T14 `--account`
-/// sends from that account. `--from` or `--eoa` sends from the owner key, a bare `--private-key`
-/// stays an EOA, and before T14 the keystore sends from its key.
+/// sends from that account, and `cast call` runs as it. `--from` or `--eoa` sends from the owner
+/// key, a bare `--private-key` stays an EOA, and before T14 the keystore sends from its key.
 // HOME does not override the default keystore directory on Windows.
 #[cfg(not(windows))]
 #[casttest]
@@ -1132,6 +1131,9 @@ linked (Local)
     let password = password.to_str().unwrap();
     let keystore = ["--account", "linked", "--password-file", password];
 
+    // The account registers its configuration with its first transaction, after this block.
+    let unregistered = provider.get_block_number().await.unwrap().to_string();
+
     // On T14 the keystore sends from its account, and the gas estimate is exact.
     let paying = format!("Paying gas in AlphaUSD ({ALPHA_USD_ADDRESS})\n");
     assert_data_eq!(
@@ -1156,6 +1158,94 @@ linked (Local)
     // Before T14 the keystore sends from its key.
     assert_data_eq!(send(&t13.http_endpoint(), &keystore), paying);
     assert_eq!(last_receipt(&t13.http_provider()).await["from"], serde_json::json!(owner));
+
+    // `cast wallet sign` signs with the key, offline too.
+    let mut sign = |args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["wallet", "sign", "hello"])
+            .args(args)
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+    };
+    assert_eq!(sign(&keystore), sign(&["--private-key", &key]));
+
+    // `call` runs as the account that `send` sends from, and `--eoa` as the key.
+    let echo = Address::repeat_byte(0x74);
+    // `mstore(0, caller())`, `return(0, 0x20)`.
+    let code = hex::decode("3360005260206000f3").unwrap();
+    for api in [&api, &t13_api] {
+        api.anvil_set_code(echo, code.clone().into()).await.unwrap();
+    }
+    let echo = echo.to_string();
+    let mut call = |rpc: &str, args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args(["call", &echo, "caller()(address)", "--rpc-url", rpc]).args(keystore).args(args);
+        cmd.assert_success().get_output().stdout_lossy()
+    };
+    assert_data_eq!(call(&rpc, &[]), format!("{account}\n"));
+    assert_data_eq!(call(&rpc, &["--eoa"]), format!("{owner}\n"));
+    assert_data_eq!(call(&t13.http_endpoint(), &[]), format!("{owner}\n"));
+
+    // As `send` does, `call` rejects a `--tempo.configurable-account` other than `--from`.
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &rpc]).args(keystore);
+    cmd.args(["--from", &owner_arg, "--tempo.configurable-account", &account.to_string()]);
+    cmd.assert_failure().stderr_eq(format!(
+        "Error: --tempo.configurable-account {account} does not match the sender {owner}\n"
+    ));
+
+    // A trace looks the account up at the block it forks, chosen with `--block` or
+    // `fork_block_number`, where the account has no registered configuration yet.
+    let account_arg = account.to_string();
+    for (env, block) in
+        [(None, &["--block", unregistered.as_str()][..]), (Some(&unregistered), &[])]
+    {
+        cmd.cast_fuse();
+        if let Some(number) = env {
+            cmd.env("FOUNDRY_FORK_BLOCK_NUMBER", number);
+        }
+        cmd.args(["call", &echo, "--trace", "--rpc-url", &rpc]).args(block);
+        cmd.args(["--tempo.configurable-account", &account_arg]).assert_failure().stderr_eq(format!(
+            "Error: {account} is not a configurable account: it has no registered configuration, \
+             and no local owner key derives it. Pass its configuration with --tempo.config if it \
+             has not sent its first transaction yet\n"
+        ));
+    }
+
+    // Neither an access key nor `--curl`, which stops at the account lookup, can run as it.
+    for (command, args) in [
+        ("call", &["--tempo.access-key", &key, "--tempo.root-account", &owner_arg][..]),
+        ("call", &["--curl", "--from", &account_arg]),
+        ("access-list", &["--curl", "--from", &account_arg]),
+    ] {
+        cmd.cast_fuse().args([command, &echo, "--rpc-url", &rpc]).args(args);
+        cmd.args(["--tempo.configurable-account", &account_arg]).assert_failure().stderr_eq(str![
+            [r#"
+Error: Tempo configurable accounts cannot be combined with --browser, --curl or a Tempo access key
+
+"#]
+        ]);
+    }
+
+    // Other networks never read the keystore's link, even an unreadable one.
+    let (eth_api, eth) = anvil::spawn(NodeConfig::test()).await;
+    eth_api.anvil_set_code(echo.parse().unwrap(), code.into()).await.unwrap();
+    std::fs::write(home.join(".foundry/keystores/linked.tempo-account"), "not json").unwrap();
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["call", &echo, "caller()(address)", "--rpc-url", &eth.http_endpoint()]);
+    cmd.args(keystore).assert_success().stdout_eq(format!("{owner}\n"));
+
+    // An unsigned transaction cannot be built for a configurable account, which needs its owners'
+    // signatures, instead of silently leaving the sender out.
+    cmd.cast_fuse()
+        .args(["batch-mktx", "--call", &target, "--raw-unsigned"])
+        .args(["--tempo.configurable-account", &account.to_string(), "--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo configurable accounts cannot be combined with --raw-unsigned, --ethsign or a Tempo access key
+
+"#]]);
 }
 
 /// `cast tempo zone deposit` from a configurable account approves the portal and calls its
@@ -1412,4 +1502,31 @@ Error: [..] needs owner weight 2, but the local owner keys [..] reach weight 1. 
         .args(["--data", typed, current.trim()])
         .assert_success()
         .stdout_eq(success.as_str());
+}
+
+/// `--curl` prints the first request instead of sending it, so it would print the configurable
+/// account lookup instead of the transaction's request: every command that signs as a configurable
+/// account rejects the combination.
+#[casttest]
+fn curl_rejects_configurable_account(cmd: _) {
+    let account = Address::repeat_byte(0x11).to_string();
+    let to = Address::repeat_byte(0x73).to_string();
+    let key = private_key(&PrivateKeySigner::random());
+    for args in [
+        &["send", &to, "--private-key", &key][..],
+        &["mktx", &to, "--private-key", &key],
+        &["estimate", &to, "--from", &account],
+        &["batch-send", "--call", &to, "--private-key", &key],
+        &["batch-mktx", "--call", &to, "--private-key", &key],
+    ] {
+        cmd.cast_fuse().env("FOUNDRY_CHAIN_ID", "42431");
+        cmd.args(args);
+        cmd.args(["--curl", "--rpc-url", "http://127.0.0.1:1"]);
+        cmd.args(["--tempo.configurable-account", &account]).assert_failure().stderr_eq(str![[
+            r#"
+Error: Tempo configurable accounts cannot be combined with --curl
+
+"#
+        ]]);
+    }
 }

@@ -1,7 +1,7 @@
 //! Implementations of [`Environment`](spec::Group::Environment) cheatcodes.
 
 use crate::{Cheatcode, Error, Result, Vm::*, string};
-use alloy_dyn_abi::DynSolType;
+use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_sol_types::SolValue;
 use std::{env, sync::OnceLock};
 
@@ -292,6 +292,11 @@ fn env_default<T: SolValue>(key: &str, default: &T, ty: &DynSolType) -> Result {
 
 fn env_array(key: &str, delim: &str, ty: &DynSolType) -> Result {
     get_env(key).and_then(|val| {
+        // Only an empty (or whitespace-only) variable is an empty array; otherwise every element is
+        // parsed, so an empty one is treated the same wherever it appears.
+        if val.trim().is_empty() {
+            return Ok(DynSolValue::Array(Vec::new()).abi_encode());
+        }
         let mut consumed = 0usize;
         let values = val.split(delim).map(str::trim).inspect(|_| consumed += 1);
         string::parse_array(values, ty)
@@ -399,6 +404,8 @@ mod tests {
             ("secret\\value", 0),
             ("secret\nvalue", 0),
             ("1,secret\nvalue", 1),
+            (",1,2", 0),
+            (" ,1", 0),
         ] {
             unsafe {
                 env::set_var(key, value);

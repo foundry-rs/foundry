@@ -91,6 +91,16 @@ impl SymBoolExpr {
             };
         }
 
+        if matches!(op, SymCmpOp::Ult | SymCmpOp::Ugt | SymCmpOp::Ule | SymCmpOp::Uge) {
+            // `(a ^ ite(c, a ^ b, 0)) <= a => ite(c, b, a) <= a`, deferred from XOR simplification.
+            if let Some(left) = left.branchless_select_with_arm(cx, &right) {
+                return Self::cmp(cx, op, left, right);
+            }
+            if let Some(right) = right.branchless_select_with_arm(cx, &left) {
+                return Self::cmp(cx, op, left, right);
+            }
+        }
+
         match op {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)

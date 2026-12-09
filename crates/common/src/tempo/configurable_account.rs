@@ -754,6 +754,15 @@ impl ConfigurableAccountOwnerKey {
         }
     }
 
+    /// Whether the key can sign a raw hash, which hardware wallets refuse.
+    fn signs_hash(&self) -> bool {
+        !matches!(
+            self,
+            Self::Wallet(signer)
+                if matches!(**signer, WalletSigner::Ledger(_) | WalletSigner::Trezor(_))
+        )
+    }
+
     /// Approves `digest`.
     pub async fn sign(&self, digest: &B256) -> Result<PrimitiveSignature> {
         Ok(match self {
@@ -812,20 +821,54 @@ impl ConfigurableAccountSigner {
     /// Selects the owners among `keys` that approve for `account`.
     ///
     /// Owners are taken in ascending address order, as the node requires, until their weight
-    /// reaches the threshold; keys that are not owners are ignored. When the local owners do not
-    /// reach the threshold, the error names the owners and ends with `hint`, which says how to
-    /// provide the others.
+    /// reaches the threshold; keys that are not owners are ignored, and so are keys that cannot
+    /// sign a raw hash, such as a Ledger. When the local owners do not reach the threshold, the
+    /// error names the owners and the skipped hardware wallets, and ends with `hint`, which says
+    /// how to provide the others.
     pub fn new(
         account: Address,
         config: ConfigurableAccountConfig,
         keys: impl IntoIterator<Item = ConfigurableAccountOwnerKey>,
         hint: &str,
     ) -> Result<Self> {
+        let (keys, skipped) =
+            keys.into_iter().partition::<Vec<_>, _>(ConfigurableAccountOwnerKey::signs_hash);
+        let skipped = skipped
+            .iter()
+            .map(ConfigurableAccountOwnerKey::address)
+            .filter(|owner| config.owner_weight(*owner).is_some())
+            .collect::<Vec<_>>();
+        Self::from_hash_signers(account, config, keys, &skipped, hint)
+    }
+
+    /// [`Self::new`] with the keys that can sign a raw hash, and the `skipped` ones that cannot.
+    fn from_hash_signers(
+        account: Address,
+        config: ConfigurableAccountConfig,
+        keys: Vec<ConfigurableAccountOwnerKey>,
+        skipped: &[Address],
+        hint: &str,
+    ) -> Result<Self> {
         let mut keys = keys.into_iter().map(|key| (key.address(), key)).collect::<BTreeMap<_, _>>();
         let selected = select_owners(&config, |owner| keys.contains_key(owner)).map_err(
             |OwnerShortfall { owners, weight }| {
-                let local = if owners.is_empty() {
+                let skipped = if skipped.is_empty() {
+                    String::new()
+                } else {
+                    let owners = skipped.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    let short = match u16::from(config.threshold).saturating_sub(weight) {
+                        0 => String::new(),
+                        short => format!(", so the others are weight {short} short"),
+                    };
+                    format!(
+                        " The hardware wallet owners {} cannot sign a raw hash{short}.",
+                        owners.join(", ")
+                    )
+                };
+                let local = if owners.is_empty() && skipped.is_empty() {
                     "no local key is an owner".to_string()
+                } else if owners.is_empty() {
+                    "no local key that can sign a raw hash is an owner".to_string()
                 } else {
                     let keys = owners.iter().map(ToString::to_string).collect::<Vec<_>>();
                     let keys = keys.join(", ");
@@ -845,7 +888,7 @@ impl ConfigurableAccountSigner {
                     .collect::<Vec<_>>();
                 eyre::eyre!(
                     "{account} is a Tempo configurable account that needs owner weight {}, but \
-                     {local}. Its owners are {}. {hint}",
+                     {local}.{skipped} Its owners are {}. {hint}",
                     config.threshold,
                     all.join(", "),
                 )
@@ -1222,6 +1265,21 @@ mod tests {
         assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
     }
 
+    /// Among equally small quorums, local signing keeps address order instead of preferring
+    /// heavier owners, which are often hardware keys such as a Ledger that cannot sign a hash.
+    #[test]
+    fn select_owners_prefers_lower_owners() {
+        let owners = [(0x11, 1), (0x22, 2)]
+            .map(|(byte, weight)| ConfigurableAccountOwner {
+                owner: Address::repeat_byte(byte),
+                weight,
+            })
+            .to_vec();
+        let config =
+            ConfigurableAccountConfig { salt: B256::ZERO, version: 1, threshold: 1, owners };
+        assert_eq!(select_owners(&config, |_| true).unwrap(), [Address::repeat_byte(0x11)]);
+    }
+
     /// Assembly keeps the fewest supplied approvals that the node accepts, even when all of them
     /// together exceed the eight-signature limit.
     #[test]
@@ -1365,17 +1423,27 @@ mod tests {
         assert_eq!(signature.signatures().len(), 1);
         signature.verify_approvals(signed.tx().signature_hash()).unwrap();
 
-        // The highest owner alone does not reach the threshold.
-        let err = ConfigurableAccountSigner::new(account, config, [wallet(&high)], "Pass more.")
-            .unwrap_err()
-            .to_string();
+        // With the middle owner on a hardware wallet that cannot sign a raw hash, the highest
+        // owner alone does not reach the threshold.
+        let skipped = [mid.address()];
+        let err = ConfigurableAccountSigner::from_hash_signers(
+            account,
+            config,
+            vec![wallet(&high)],
+            &skipped,
+            "Pass more.",
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             format!(
                 "{account} is a Tempo configurable account that needs owner weight 2, but the \
-                 local owner keys {} reach weight 1. Its owners are {} (weight 1), {} (weight 2), \
-                 {} (weight 1). Pass more.",
+                 local owner keys {} reach weight 1. The hardware wallet owners {} cannot sign a \
+                 raw hash, so the others are weight 1 short. Its owners are {} (weight 1), {} \
+                 (weight 2), {} (weight 1). Pass more.",
                 high.address(),
+                mid.address(),
                 low.address(),
                 mid.address(),
                 high.address()

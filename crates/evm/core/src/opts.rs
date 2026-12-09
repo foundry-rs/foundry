@@ -1070,9 +1070,7 @@ impl EvmOpts {
         self.ensure_expected_fork_endpoint(&identity)?;
         self.ensure_inferred_execution_profile(&identity)?;
 
-        let block = if let Some(block) = block {
-            block
-        } else {
+        let Some(block) = block else {
             let block_number_message = match target {
                 BlockNumberOrTag::Number(block_number) => {
                     format!("block number: {block_number}")
