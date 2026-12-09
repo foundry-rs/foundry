@@ -1223,6 +1223,11 @@ impl SymbolicExecutor {
                                 return Ok(StepOutcome::Continue);
                             }
                         };
+                        if self.try_merge_loop_exit(
+                            executor, code, state, worklist, used_paths, &true_cond, dest,
+                        ) {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
                         // A forward branch whose arms only compute stack words continues as one
@@ -1356,7 +1361,7 @@ impl SymbolicExecutor {
                 {
                     return Ok(outcome);
                 }
-                return self.return_or_revert(state, op == opcode::REVERT);
+                return self.return_or_revert(executor, state, op == opcode::REVERT);
             }
             opcode::INVALID => return Ok(StepOutcome::ExceptionalHalt),
             opcode::CALL => {
@@ -1525,6 +1530,7 @@ impl SymbolicExecutor {
                     log_topics.push(topic);
                 }
                 return self.handle_log(
+                    executor,
                     state,
                     worklist,
                     SymbolicLog::new(log_topics, data_len, data, state.address),
@@ -1605,6 +1611,7 @@ impl SymbolicExecutor {
 
     pub(super) fn return_or_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         is_revert: bool,
     ) -> Result<StepOutcome, SymbolicError> {
@@ -1624,11 +1631,12 @@ impl SymbolicExecutor {
                     state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
             }
         }
-        if is_revert { self.classify_revert(state) } else { Ok(StepOutcome::Halt) }
+        if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }
     }
 
     pub(super) fn classify_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<StepOutcome, SymbolicError> {
         // Forge consumes this assumption in call_end, not create_end. A constructor must leave
@@ -1657,6 +1665,41 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
+        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` settles on the
+        // test frame's revert, before the revert data is read as an assumption or a skip. A
+        // failed assertion that only set the fail slot fails the test first; one that reverted
+        // is the revert the expectation catches.
+        if state.root_calldata.is_some()
+            && !assumed
+            && let Some(expected) = state.expected_revert.take()
+        {
+            if state.assertion_failed && !executor.assertions_revert {
+                return Ok(StepOutcome::Failure);
+            }
+            // Outside internal `expectRevert` mode, Forge requires the revert to come from a
+            // deeper call: "call didn't revert at a lower depth than cheatcode call depth".
+            if !executor.internal_expect_revert
+                && !expected.deeper_frame_ran()
+                && !expected.matched_any()
+            {
+                return Ok(StepOutcome::Failure);
+            }
+            // A revert of the test frame itself has the test contract as its reverter.
+            let reverter = expected.reverted_by(
+                Some(state.address),
+                state.first_failed_callee.or(Some(state.address)),
+            );
+            let return_data = state.return_data.clone();
+            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                return Ok(StepOutcome::Failure);
+            }
+            // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
+            // ends here without checking a count left unmet or other pending expectations.
+            state.expected_emit = None;
+            state.expected_calls.clear();
+            state.expected_creates.clear();
+            return Ok(StepOutcome::Halt);
+        }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
         // or a `vm.skip` that reaches the top frame discards the run. Invariant predicates still
         // treat it as a revert.
@@ -1671,22 +1714,6 @@ impl SymbolicExecutor {
         // was caught or only set the fail slot.
         if state.root_calldata.is_some() && state.assertion_failed {
             return Ok(StepOutcome::Failure);
-        }
-        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` that a frame
-        // deeper left pending passes the depth check and turns a matching revert into a return.
-        if state.root_calldata.is_some()
-            && !assumed
-            && let Some(mut expected) = state.expected_revert.take_if(|e| e.deeper_frame_ran())
-        {
-            let reverter = expected.reverted_by(Some(state.address), state.first_failed_callee);
-            let return_data = state.return_data.clone();
-            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
-                return Ok(StepOutcome::Failure);
-            }
-            if !expected.consume_one() {
-                state.expected_revert = Some(expected);
-            }
-            return Ok(StepOutcome::Halt);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
         // unmet `vm.expectRevert`, is a failure. Invariant handlers treat it as a revert.

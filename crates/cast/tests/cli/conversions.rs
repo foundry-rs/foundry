@@ -428,6 +428,14 @@ fn to_hexdata(cmd: _) {
 Error: invalid hex data: 01zz
 
 "#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x0x12"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 0x12
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x12:0x0x34"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 120x34
+
+"#]]);
 }
 
 #[casttest]

@@ -887,6 +887,51 @@ impl SymExpr {
         }
     }
 
+    /// Folds the constant operand of a word into the constant operand of its operand, so a word
+    /// that a loop steps by a constant stays one operation deep: `(a ± c1) ± c2` becomes
+    /// `a ± c`, and `(a u/ c1) u/ c2` becomes `a u/ (c1 * c2)`, or `0` when the product exceeds
+    /// every word. Divisions fold only by nonzero divisors and keep a product dividend, whose
+    /// mul-div shape other rewrites match. Only the outermost operation folds, so a word whose
+    /// operands were folded the same way is fully folded.
+    pub(crate) fn fold_constant_operands(self, cx: &mut SymCx) -> Self {
+        let SymExprKind::BinOp(outer, inner, outer_operand) = self.kind() else { return self };
+        let (outer, inner) = (*outer, inner.clone());
+        let Some(outer_operand) = outer_operand.as_const() else { return self };
+        let SymExprKind::BinOp(inner_op, value, inner_operand) = inner.kind() else { return self };
+        let Some(inner_operand) = inner_operand.as_const() else { return self };
+        match (*inner_op, outer) {
+            (SymBinOp::Add | SymBinOp::Sub, SymBinOp::Add | SymBinOp::Sub) => {
+                let offset = |op, operand: U256| {
+                    if op == SymBinOp::Add { operand } else { operand.wrapping_neg() }
+                };
+                let offset =
+                    offset(*inner_op, inner_operand).wrapping_add(offset(outer, outer_operand));
+                // Keep the smaller constant, `a - 1` rather than `a + (2**256 - 1)`.
+                let (op, operand) = if offset.wrapping_neg() < offset {
+                    (SymBinOp::Sub, offset.wrapping_neg())
+                } else {
+                    (SymBinOp::Add, offset)
+                };
+                let operand = Self::constant(cx, operand);
+                Self::binop(cx, op, value.clone(), operand)
+            }
+            (SymBinOp::UDiv, SymBinOp::UDiv)
+                if !inner_operand.is_zero()
+                    && !outer_operand.is_zero()
+                    && !matches!(value.kind(), SymExprKind::BinOp(SymBinOp::Mul, ..)) =>
+            {
+                match inner_operand.checked_mul(outer_operand) {
+                    Some(divisor) => {
+                        let divisor = Self::constant(cx, divisor);
+                        Self::binop(cx, SymBinOp::UDiv, value.clone(), divisor)
+                    }
+                    None => Self::zero(cx),
+                }
+            }
+            _ => self,
+        }
+    }
+
     pub(crate) fn ternop(
         cx: &mut SymCx,
         ternop: SymTernOp,
@@ -1126,6 +1171,35 @@ impl SymExpr {
             return Some(Self::ite(cx, condition.clone(), selected, base.clone()));
         }
         None
+    }
+
+    /// Folds a branchless select `a ^ ite(c, a ^ b, 0)` to `ite(c, b, a)` when `arm` is `a` or `b`.
+    ///
+    /// [`Self::xor_with_zero_ite`] leaves the select in XOR form when its operands exceed the
+    /// rewrite budget, which keeps a mask shared with other XORs visible to XOR cancellation. An
+    /// order comparison with one of the arms is decided by the ITE form instead, so the fold is
+    /// deferred to that comparison. The ITE is smaller than its input and needs no budget.
+    pub(in crate::runtime::expr) fn branchless_select_with_arm(
+        &self,
+        cx: &mut SymCx,
+        arm: &Self,
+    ) -> Option<Self> {
+        let SymExprKind::BinOp(SymBinOp::Xor, left, right) = self.kind() else { return None };
+        [(left, right), (right, left)].into_iter().find_map(|(base, conditional)| {
+            let SymExprKind::Ite(condition, then_expr, else_expr) = conditional.kind() else {
+                return None;
+            };
+            let (then_expr, else_expr) =
+                if then_expr.as_const().is_some_and(|value| value.is_zero()) {
+                    (base.clone(), Self::xor_with_shared_operand(base, else_expr)?)
+                } else if else_expr.as_const().is_some_and(|value| value.is_zero()) {
+                    (Self::xor_with_shared_operand(base, then_expr)?, base.clone())
+                } else {
+                    return None;
+                };
+            (then_expr == *arm || else_expr == *arm)
+                .then(|| Self::ite(cx, condition.clone(), then_expr, else_expr))
+        })
     }
 
     /// Checks the occurrence cost of a rewrite that places one operand in both ITE arms.

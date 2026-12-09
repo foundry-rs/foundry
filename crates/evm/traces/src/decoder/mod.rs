@@ -908,12 +908,19 @@ impl CallTraceDecoder {
         // Suffixed calldata must start with the exact ABI encoding of the function inputs, so
         // packed calldata isn't decoded as a function with fewer inputs. Cheatcode calls are
         // always decoded to redact sensitive inputs.
-        if trace.address != CHEATCODE_ADDRESS
-            && let Some(args) = suffixed_abi_args(&trace.data)
+        let suffixed_args =
+            if trace.address == CHEATCODE_ADDRESS { None } else { suffixed_abi_args(&trace.data) };
+        if let Some(args) = suffixed_args
+            && let Some(func) = functions.iter().find(|func| is_abi_encoded_input(func, args))
         {
-            return functions
-                .iter()
-                .find(|func| is_abi_encoded_input(func, args))
+            return std::slice::from_ref(func);
+        }
+
+        // Calldata that isn't plain ABI may come from a clone proxy, and without its immutable args
+        // it must be exactly the ABI encoding of the function inputs.
+        if suffixed_args.is_some() || !is_abi_call_data(&trace.data) {
+            return immutable_args_call_args(trace)
+                .and_then(|args| functions.iter().find(|func| is_abi_encoded_input(func, args)))
                 .map_or(&[], std::slice::from_ref);
         }
 
@@ -1142,7 +1149,7 @@ impl CallTraceDecoder {
             };
         }
 
-        if is_abi_call_data(cdata) {
+        if is_abi_call_data(cdata) || immutable_args_call_args(trace).is_some() {
             let selector = Selector::from_slice(&cdata[..SELECTOR_LEN]);
             let mut identified_functions = Vec::new();
             let functions = match self.functions_for_selector(trace.address, &selector) {
@@ -1941,6 +1948,19 @@ fn suffixed_abi_args(data: &[u8]) -> Option<&[u8]> {
     (args.starts_with(&[0; 12]) && suffix.iter().any(|byte| *byte != 0)).then_some(args)
 }
 
+/// Returns the ABI-shaped arguments of a delegate call without the immutable args that a
+/// `ClonesWithImmutableArgs` proxy appends to the calldata: the packed args, then their length in 2
+/// big-endian bytes. Cheatcode calls are skipped, so their sensitive inputs stay redacted.
+fn immutable_args_call_args(trace: &CallTrace) -> Option<&[u8]> {
+    if !trace.kind.is_delegate() || trace.address == CHEATCODE_ADDRESS {
+        return None;
+    }
+    let (data, len) = trace.data.split_last_chunk::<2>()?;
+    let args = data.get(SELECTOR_LEN..)?;
+    let args = &args[..args.len().checked_sub(usize::from(u16::from_be_bytes(*len)))?];
+    is_abi_data(args).then_some(args)
+}
+
 /// Returns `true` if `args` is exactly the ABI encoding of the function inputs.
 fn is_abi_encoded_input(func: &Function, args: &[u8]) -> bool {
     func.abi_decode_input(args)
@@ -2239,6 +2259,53 @@ mod tests {
         // Should return only the function that can decode the calldata (func1)
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+
+        // A delegate call whose last bytes read as a clone args length keeps the function that
+        // matches the complete calldata, also with a router tag or a dirty address word.
+        let mut data = trace.data.to_vec();
+        *data.last_mut().unwrap() = 0x3e;
+        let tagged = [&trace.data[..], &[0, 0, 0, 0x42]].concat();
+        let mut dirty = data.clone();
+        dirty[SELECTOR_LEN + 32] = 1;
+        for data in [data, tagged, dirty] {
+            let trace =
+                CallTrace { kind: CallKind::DelegateCall, data: data.into(), ..trace.clone() };
+            let result = decoder.select_contract_function(&functions, &trace);
+            assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_clone_calls_without_immutable_args() {
+        let increment = Function::parse("increment()").unwrap();
+        let set_number = Function::parse("setNumber(uint256)").unwrap();
+        let mut decoder = CallTraceDecoder::new().clone();
+        decoder.push_function(increment.clone());
+        decoder.push_function(set_number.clone());
+
+        // A clone appends its packed immutable args, here an address and a word, then their
+        // length.
+        let increment = [&increment.selector()[..], &[0x11; 20], &[0, 20]].concat();
+        let set_number = [
+            &set_number.selector()[..],
+            &U256::from(5).to_be_bytes::<32>()[..],
+            &[0x22; 32],
+            &[0, 32],
+        ]
+        .concat();
+        for (data, signature, args) in
+            [(increment, "increment()", vec![]), (set_number, "setNumber(uint256)", vec!["5"])]
+        {
+            let trace = CallTrace {
+                kind: CallKind::DelegateCall,
+                address: Address::repeat_byte(0x12),
+                data: data.into(),
+                ..Default::default()
+            };
+            let call_data = decoder.decode_function(&trace).await.call_data.unwrap();
+            assert_eq!(call_data.signature, signature);
+            assert_eq!(call_data.args, args);
+        }
     }
 
     #[test]
@@ -3410,6 +3477,17 @@ mod tests {
         data.push(0xff);
         let decoded = decoder.decode_function(&cheatcode_trace(data)).await;
         let call_data = decoded.call_data.expect("malformed calldata must not fall back to raw");
+        assert_eq!(call_data.signature, "sign(uint256,bytes32)");
+        assert!(!call_data.args.join(",").contains(pk_hex));
+
+        // A delegate call whose last bytes read as a clone args length keeps the redaction, also
+        // with a colliding function that matches the calldata without those args.
+        let mut clone_decoder = decoder.clone();
+        clone_decoder.push_function(Function::parse("probe1fd46aa4(uint256)").unwrap());
+        let data = [call.abi_encode(), vec![0, 0x20]].concat();
+        let trace = CallTrace { kind: CallKind::DelegateCall, ..cheatcode_trace(data) };
+        let decoded = clone_decoder.decode_function(&trace).await;
+        let call_data = decoded.call_data.expect("clone-shaped calldata must not fall back to raw");
         assert_eq!(call_data.signature, "sign(uint256,bytes32)");
         assert!(!call_data.args.join(",").contains(pk_hex));
 

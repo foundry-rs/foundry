@@ -236,6 +236,9 @@ pub enum SymbolicRunResult {
         test_frame_failure: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
+        /// An earlier counterexample whose model needs nonzero unwritten storage, which replay
+        /// usually reads as zero, for callers to replay when this one does not replay.
+        fallback: Option<Box<Self>>,
     },
     /// Execution was intentionally stopped because V1 semantics were insufficient.
     Incomplete {
@@ -608,6 +611,10 @@ pub struct SymbolicExecutor {
     folded_slots: runtime::FoldedSlots,
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
+    loop_merge: executor::LoopMerge,
+    /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
+    /// as zero without a fork. The run reports it only when it finds no other counterexample.
+    unwritten_storage_counterexample: Option<SymbolicRunResult>,
 }
 
 /// Settings of a running equivalence check.

@@ -10605,3 +10605,289 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
+// a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
+// matched, and fails otherwise.
+#[forgetest_init]
+fn symbolic_expect_revert_settles_on_test_frame_revert(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_expect_revert_settles_on_test_frame_revert");
+
+    prj.add_test(
+        "TestFrameExpectRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library MulDiv {
+    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y) / d;
+    }
+}
+
+contract TestFrameBoomer {
+    function boom() external pure {
+        revert("boom");
+    }
+}
+
+interface TestFrameVm {
+    function assumeNoRevert() external pure;
+}
+
+contract TestFrameExpectRevert is Test {
+    TestFrameBoomer boomer;
+
+    function setUp() public {
+        boomer = new TestFrameBoomer();
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevert(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkInternalRevertWithoutFlag(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertWrongReverter(uint256 x, uint256 y) public {
+        vm.expectRevert(address(0xBEEF));
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkCountedRevertEndsInTestFrame(uint256 x) public {
+        vm.expectRevert(uint64(2));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssumeRejection(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    function checkAssumeRejectionWithoutFlag(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssertion(uint256) public {
+        vm.expectRevert();
+        vm.assertTrue(false);
+    }
+
+    function checkAssumeNoRevertThenTestFrameRevert(uint256) public {
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        boomer.boom();
+    }
+
+    function checkAssumeNoRevertOnMockedRevert(uint256) public {
+        vm.mockCallRevert(address(0xdead), bytes(""), bytes("mocked"));
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        (bool ok,) = address(0xdead).call("");
+        require(ok);
+    }
+
+    function checkLeftoverCountEndsWithTest(uint256 x) public {
+        vm.expectRevert(uint64(3));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkUnmetExpectCallEndsWithTest(uint256 x, uint256 y) public {
+        vm.expectCall(address(boomer), abi.encodeCall(TestFrameBoomer.boom, ()));
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "TestFrameExpectRevert",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
+[PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[PASS] checkInternalAssertion(uint256) ([METRICS])
+[PASS] checkInternalAssumeRejection(uint256) ([METRICS])
+[PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
+[FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
+[PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
+[PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
+Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
+// fails with a reason that says so, while a `setUp` that fails without calling one keeps its
+// reason.
+#[forgetest_init]
+fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_svm_helper_in_setup_explains_failure");
+
+    prj.add_test(
+        "SvmSetUp.t.sol",
+        r#"
+interface SVM {
+    function createUint256(string memory name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+    function snapshotState() external returns (uint256);
+}
+
+interface Vm {
+    function etch(address target, bytes calldata code) external;
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
+}
+
+contract SvmSetUpCreate {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 supply;
+
+    function setUp() public {
+        supply = svm.createUint256("supply");
+    }
+
+    function checkSupply(uint256 x) public view {
+        assert(supply + x >= x);
+    }
+}
+
+contract SvmSetUpStorage {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        svm.enableSymbolicStorage(address(this));
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpUserMock {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        vm.mockCall(address(svm), "", abi.encode(uint256(5)));
+    }
+
+    function testUserMockSurvivesSetUp() public {
+        require(svm.createUint256("x") == 5, "mock removed");
+    }
+}
+
+contract SvmSetUpEtch {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 value;
+
+    function setUp() public {
+        // Returns 5 for every call.
+        vm.etch(address(svm), hex"600560005260206000f3");
+        value = svm.createUint256("x");
+    }
+
+    function testEtchedHelperAnswersSetUp() public view {
+        require(value == 5, "shim not called");
+    }
+}
+
+contract SvmSetUpPlainCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) = address(svm).call("");
+        require(ok, "plain call failed");
+    }
+
+    function testPlainCallInSetUp() public pure {}
+}
+
+contract SvmSetUpSnapshot {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 snapshot;
+
+    function setUp() public {
+        snapshot = svm.snapshotState();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpDelegateCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) =
+            address(svm).delegatecall(abi.encodeWithSelector(SVM.createUint256.selector, "x"));
+        require(ok, "delegatecall failed");
+    }
+
+    function testDelegateCallInSetUp() public pure {}
+}
+
+contract SvmSetUpRevert {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        if (address(svm).code.length > 0) svm.createUint256("unused");
+        revert();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+"#,
+    );
+
+    let svm_reason = "svm.* symbolic helpers do not work in setUp, which runs concretely; call them \
+                      in a check* or prove* test instead";
+    // Solidity checks for code before calling a helper without a return value, so the call never
+    // reaches the helper address.
+    for (contract, reason) in [
+        ("SvmSetUpCreate", svm_reason),
+        ("SvmSetUpSnapshot", svm_reason),
+        ("SvmSetUpStorage", "EvmError: Revert"),
+        ("SvmSetUpRevert", "EvmError: Revert"),
+    ] {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for test/SvmSetUp.t.sol:{contract}\n[FAIL: {reason}] setUp() ([GAS])\n..."
+            ));
+    }
+
+    // A user's mock of the helper, or code etched at it, answers the calls made in `setUp`, and
+    // calls that cannot reach a helper, without its selector or by delegatecall, behave as before.
+    for contract in
+        ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall", "SvmSetUpDelegateCall"]
+    {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_success();
+    }
+}

@@ -140,14 +140,10 @@ impl ExtTester {
         }
         checkout_revision(root, self.rev, recursive);
 
-        // Export fixture-local Python packages, vyper, and forge in the test command.
+        // Put fixture-local Python packages and the sibling forge binary first on PATH.
         let mut new_paths = Vec::new();
         if let Some(python_bin_dir) = self.install_python_packages(root) {
             new_paths.push(python_bin_dir);
-        }
-        if let Some(vyper) = &prj.inner.project().compiler.vyper {
-            let vyper_dir = vyper.path.parent().expect("vyper path should have a parent");
-            new_paths.push(vyper_dir.to_path_buf());
         }
         let forge_bin = prj.foundry_bin_path("forge");
         let forge_dir = forge_bin.parent().expect("forge path should have a parent");

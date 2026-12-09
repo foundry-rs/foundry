@@ -55,10 +55,13 @@ use foundry_common::{
         pretty_calldata,
     },
     shell, stdin,
-    tempo::{NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, classify_payment_lane},
+    tempo::{
+        NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, active_tempo_hardfork,
+        classify_payment_lane,
+    },
 };
 use foundry_config::Chain;
-use foundry_evm::backend::rpc_failure_in;
+use foundry_evm::{backend::rpc_failure_in, hardforks::latest_active_tempo_hardfork};
 use foundry_evm_networks::NetworkVariant;
 use foundry_primitives::{FoundryNetwork, FoundryTxEnvelope};
 use rayon::prelude::*;
@@ -68,7 +71,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-use tempo_alloy::TempoNetwork;
+use tempo_alloy::{TempoNetwork, chainspec::hardfork::TempoHardfork};
 use tempo_contracts::precompiles::{ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS};
 
 #[cfg(feature = "base")]
@@ -221,7 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let output = match value {
                 s if s.starts_with('@') => hex::encode(std::env::var(&s[1..])?),
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
-                s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
+                s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
@@ -1140,9 +1143,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Transaction(TransactionSubcommand::SendTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::BatchMakeTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::BatchSend(cmd)) => cmd.run().await?,
-        CastSubcommand::Transaction(TransactionSubcommand::Classify { raw_tx }) => {
+        CastSubcommand::Transaction(TransactionSubcommand::Classify { raw_tx, hardfork }) => {
             let raw_tx = hex::decode(stdin::unwrap_line(raw_tx)?)?;
-            let out = format_lane_classification(&raw_tx, "failed to decode raw transaction")?;
+            let out = format_lane_classification(
+                &raw_tx,
+                hardfork.unwrap_or_else(latest_active_tempo_hardfork),
+                "failed to decode raw transaction",
+            )?;
             print_json_value_or_scalar(out)?
         }
         CastSubcommand::Transaction(TransactionSubcommand::Tx {
@@ -1186,8 +1193,14 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                     }
                 );
                 if lane {
+                    // Any error reading the node's Tempo hardfork, such as from a non-Tempo node,
+                    // falls back to the rules of the latest hardfork active on Tempo mainnet.
+                    let hardfork = active_tempo_hardfork(&utils::get_provider(&config)?)
+                        .await
+                        .unwrap_or_else(|_| latest_active_tempo_hardfork());
                     format_lane_classification(
                         &encoded,
+                        hardfork,
                         "failed to decode transaction for lane classification",
                     )?
                 } else {
@@ -1489,11 +1502,15 @@ async fn resolve_or(
     })
 }
 
-/// Validates that `encoded` is a supported EIP-2718 transaction and renders its Tempo T5 payment
-/// lane classification.
-fn format_lane_classification(encoded: &[u8], decode_context: &'static str) -> Result<String> {
+/// Validates that `encoded` is a supported EIP-2718 transaction and renders its Tempo payment-lane
+/// classification under the rules of `hardfork`.
+fn format_lane_classification(
+    encoded: &[u8],
+    hardfork: TempoHardfork,
+    decode_context: &'static str,
+) -> Result<String> {
     FoundryTxEnvelope::decode_2718_exact(encoded).wrap_err(decode_context)?;
-    let classification = classify_payment_lane(encoded);
+    let classification = classify_payment_lane(encoded, hardfork);
     if shell::is_json() {
         Ok(serde_json::to_string_pretty(&classification)?)
     } else {
@@ -2131,8 +2148,9 @@ mod tests {
         assert!(decode_raw_transaction::<TempoNetwork>(&tempo_trailing).is_err());
 
         let mut encoded = hex::decode(ethereum_tx).unwrap();
-        assert!(format_lane_classification(&encoded, "failed to decode raw transaction").is_ok());
+        let context = "failed to decode raw transaction";
+        assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_ok());
         encoded.push(0xff);
-        assert!(format_lane_classification(&encoded, "failed to decode raw transaction").is_err());
+        assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_err());
     }
 }

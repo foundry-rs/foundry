@@ -272,6 +272,7 @@ failure_persist_dir = "cache/invariant"
 show_metrics = true
 show_solidity = false
 check_interval = 1
+gas_starvation_weight = 0
 
 [symbolic]
 enabled = false
@@ -2487,7 +2488,8 @@ fn test_default_config(prj: _, cmd: _) {
     "max_block_delay": null,
     "check_interval": 1,
     "call_gas_limit": null,
-    "max_gas_price": null
+    "max_gas_price": null,
+    "gas_starvation_weight": 0
   },
   "symbolic": {
     "enabled": false,

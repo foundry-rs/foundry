@@ -21,7 +21,8 @@ use alloy_eips::{eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_primitives::{Address, ChainId, address, map::AddressHashMap};
 use clap::Parser;
 use foundry_evm_hardforks::{
-    EthereumHardfork, ExecutionSpec, FoundryHardfork, TempoHardfork, latest_active_tempo_hardfork,
+    EthereumHardfork, ExecutionSpec, FoundryHardfork, TempoHardfork, ethereum_hardfork_at,
+    latest_active_tempo_hardfork,
 };
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use std::collections::BTreeMap;
@@ -250,8 +251,7 @@ impl NetworkVariant {
     pub fn historical_hardfork(self, chain_id: ChainId, timestamp: u64) -> Option<FoundryHardfork> {
         match self {
             Self::Ethereum => {
-                EthereumHardfork::from_chain_and_timestamp(Chain::from_id(chain_id), timestamp)
-                    .map(Into::into)
+                ethereum_hardfork_at(Chain::from_id(chain_id), timestamp).map(Into::into)
             }
             Self::Tempo => {
                 TempoHardfork::from_chain_and_timestamp(chain_id, timestamp).map(Into::into)

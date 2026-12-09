@@ -73,7 +73,10 @@ use foundry_evm::{
         },
         strategies::EvmFuzzState,
     },
-    inspectors::{CmpOperands, EdgeCovConfig, EdgeCovKind, cheatcodes::Vm::AccountAccess},
+    inspectors::{
+        CmpOperands, EdgeCovConfig, EdgeCovKind,
+        cheatcodes::{Error as CheatcodeError, Vm::AccountAccess},
+    },
     traces::{TraceKind, TraceRequirements, load_contracts},
 };
 use foundry_evm_networks::NetworkVariant;
@@ -713,7 +716,22 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         // Optionally call the `setUp` function
         if call_setup {
             trace!("calling setUp");
+            // `setUp` runs concretely, where the `svm.*` helpers have no code, so a call to one
+            // reverts with an explanation.
+            let svm_revert = self.config.symbolic.enabled.then(|| {
+                let data = CheatcodeError::encode(
+                    "svm.* symbolic helpers do not work in setUp, which runs concretely; \
+                     call them in a check* or prove* test instead",
+                );
+                (SYMBOLIC_VM_COMPAT_ADDRESS, symbolic_vm_selectors().collect(), data)
+            });
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = svm_revert;
+            }
             let res = self.executor.setup(None, address, Some(rd));
+            if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+                cheats.core.symbolic_helper_revert = None;
+            }
             let (raw, reason) = RawCallResult::from_evm_result(res)?;
             result.extend(raw, TraceKind::Setup, self.executor.backend().active_fork_id());
             if let Some(reason) = reason {
@@ -2745,17 +2763,52 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 storage,
                 test_frame_failure,
                 stats,
-            } => self.replay_symbolic_counterexample(
-                func,
-                args,
-                calldata,
-                svm_returns,
-                memory_halt_pc,
-                storage,
-                test_frame_failure,
-                stats,
-                &symbolic_config,
-            ),
+                fallback,
+            } => {
+                let before = fallback.is_some().then(|| self.result.clone());
+                let replayed = self.replay_symbolic_counterexample(
+                    func,
+                    args,
+                    calldata,
+                    svm_returns,
+                    memory_halt_pc,
+                    storage,
+                    test_frame_failure,
+                    stats,
+                    &symbolic_config,
+                );
+                // The engine preferred this candidate to one that needs nonzero unwritten
+                // storage, which may still replay where this one does not.
+                match (fallback.map(|fallback| *fallback), before) {
+                    (
+                        Some(SymbolicRunResult::Counterexample {
+                            args,
+                            calldata,
+                            svm_returns,
+                            memory_halt_pc,
+                            storage,
+                            test_frame_failure,
+                            stats,
+                            ..
+                        }),
+                        Some(before),
+                    ) if replayed.3.replay.status != SymbolicReplayStatus::Confirmed => {
+                        self.result = before;
+                        self.replay_symbolic_counterexample(
+                            func,
+                            args,
+                            calldata,
+                            svm_returns,
+                            memory_halt_pc,
+                            storage,
+                            test_frame_failure,
+                            stats,
+                            &symbolic_config,
+                        )
+                    }
+                    _ => replayed,
+                }
+            }
         };
         let symbolic_result = match corpus_seed_metadata {
             Some(metadata) => symbolic_result.with_corpus_seeds(metadata),
@@ -3410,8 +3463,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 Some(target),
             ));
 
-            let (input, expect_failure) = match result {
-                SymbolicRunResult::Safe { success_input: Some(input), .. } => (input, false),
+            let (inputs, expect_failure) = match result {
+                SymbolicRunResult::Safe { success_input: Some(input), .. } => (vec![input], false),
                 SymbolicRunResult::Safe { success_input: None, .. } => {
                     warn!(
                         id,
@@ -3430,21 +3483,29 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     );
                     continue;
                 }
-                SymbolicRunResult::Counterexample { args, calldata, .. } => {
-                    (SymbolicConcreteInput { args, calldata }, true)
+                SymbolicRunResult::Counterexample { args, calldata, fallback, .. } => {
+                    let mut inputs = vec![SymbolicConcreteInput { args, calldata }];
+                    // The engine preferred this input to one that needs nonzero unwritten
+                    // storage, which may still fail on replay where this one does not.
+                    if let Some(SymbolicRunResult::Counterexample { args, calldata, .. }) =
+                        fallback.map(|fallback| *fallback)
+                    {
+                        inputs.push(SymbolicConcreteInput { args, calldata });
+                    }
+                    (inputs, true)
                 }
             };
 
-            let replay = self.symbolic_fuzz_seed_replay(sender, &input, fuzz_config);
-            if replay != Some(!expect_failure) {
+            let Some(input) = inputs.into_iter().find(|input| {
+                self.symbolic_fuzz_seed_replay(sender, input, fuzz_config) == Some(!expect_failure)
+            }) else {
                 warn!(
                     id,
-                    ?replay,
                     test = %func.signature(),
                     "targeted symbolic frontier seed did not replay with the expected outcome"
                 );
                 continue;
-            }
+            };
 
             match self.persist_symbolic_fuzz_seed(&fuzz_config.corpus, sender, input.calldata) {
                 Ok(Some(path)) => {
@@ -3655,6 +3716,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         calldata: candidate.step.calldata,
                         value: None,
                         gas_price: None,
+                        gas_starvation: None,
                     },
                 };
                 let mut sequence = Vec::with_capacity(prefix.len() + 1);
@@ -4072,6 +4134,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     calldata,
                     value: Some(U256::ZERO),
                     gas_price: None,
+                    gas_starvation: None,
                 },
             }],
         )
@@ -6185,6 +6248,7 @@ fn base_counterexample_to_tx(seq: &BaseCounterExample) -> BasicTxDetails {
             calldata: seq.calldata.clone(),
             value: seq.value,
             gas_price: seq.gas_price,
+            gas_starvation: seq.gas_starvation,
         },
     }
 }
@@ -6206,6 +6270,7 @@ fn symbolic_invariant_counterexample_calls(
                     calldata: step.calldata.clone(),
                     value: None,
                     gas_price: None,
+                    gas_starvation: None,
                 },
             };
             let counterexample = BaseCounterExample::from_invariant_call(
@@ -6619,6 +6684,9 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.max_gas_price.is_some_and(|max| max > 0) {
         return Some("symbolic invariant execution does not model fuzzed gas prices");
+    }
+    if invariant_config.gas_starvation_weight > 0 {
+        return Some("symbolic invariant execution does not model gas starvation");
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");

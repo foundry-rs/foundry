@@ -1240,3 +1240,304 @@ Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
 ...
 "#]]);
 }
+
+// ---------------------------------------------------------------------------
+// Paths that leave a pure loop through its exit are merged.
+// ---------------------------------------------------------------------------
+// Each digit loop forks once per iteration count, so two of them exceed a 64-path budget. A run
+// that exceeds the budget runs once more with the loop exits merged into one path whose stack
+// selects each iteration's words by its branch conditions, while the reverting iterations stay
+// separate paths. Merging must keep the verdicts of forking: true properties pass and false ones
+// keep a replayed counterexample, also over the packed word a callee stores and over a quotient
+// whose folded divisor exceeds every word. A loop bound or a loop body that writes storage keeps
+// forking, and a loop that would iterate too often for one region forks within one more timeout.
+#[forgetest_init]
+fn loop_exit_merge(prj: _, cmd: _) {
+    skip_unless_z3!("loop_exit_merge");
+
+    prj.add_test(
+        "SymbolicLoopExits.t.sol",
+        r#"
+
+library Compact {
+    error Inexact(uint256 amount);
+
+    // The digit loop leaves through its exit or through the revert, after up to 13 iterations.
+    function pack(uint256 amount) internal pure returns (uint32) {
+        uint256 coefficient = amount;
+        uint256 scale;
+        while (coefficient >= 1 << 24) {
+            if (coefficient % 10 != 0) revert Inexact(amount);
+            coefficient /= 10;
+            ++scale;
+        }
+        return uint32(coefficient << 8 | scale);
+    }
+}
+
+// The quotient is zero after three iterations, once the divisor exceeds every word.
+library Chunks {
+    function count(uint256 x) internal pure returns (uint256 n) {
+        while (x != 0) {
+            x /= 1e30;
+            ++n;
+        }
+    }
+}
+
+library Count {
+    // Forks once per value of `v`, far more often than a region may iterate.
+    function countDown(uint256 v) internal pure returns (uint256 n) {
+        unchecked {
+            while (v != 0) {
+                --v;
+                ++n;
+            }
+        }
+    }
+}
+
+contract Caps {
+    mapping(uint256 id => uint64) public packed;
+    mapping(address account => uint256) public balanceOf;
+    uint256 public divisions;
+    bool internal immutable BUGGY;
+
+    constructor(bool buggy) {
+        BUGGY = buggy;
+    }
+
+    function setCaps(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        uint32 s = Compact.pack(supplyCap);
+        uint32 b = Compact.pack(borrowCap);
+        packed[id] = uint64(s) << 32 | b;
+        if (BUGGY && uint8(s) == 3 && uint8(b) == 5) balanceOf[msg.sender] += 1;
+    }
+
+    // Counts its divisions in storage, so the loop body is not pure.
+    function setCountedCaps(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        packed[id] = uint64(countedPack(supplyCap)) << 32 | countedPack(borrowCap);
+    }
+
+    function countedPack(uint256 coefficient) internal returns (uint32) {
+        uint256 scale;
+        while (coefficient >= 1 << 24) {
+            if (coefficient % 10 != 0) revert();
+            coefficient /= 10;
+            ++scale;
+            ++divisions;
+        }
+        return uint32(coefficient << 8 | scale);
+    }
+}
+
+contract SymbolicLoopExits {
+    Caps internal caps = new Caps(false);
+    Caps internal buggy = new Caps(true);
+
+    function checkBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who) external {
+        uint256 before = caps.balanceOf(who);
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(caps.balanceOf(who) == before);
+    }
+
+    function checkBuggyBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who) external {
+        uint256 before = buggy.balanceOf(who);
+        buggy.setCaps(id, supplyCap, borrowCap);
+        assert(buggy.balanceOf(who) == before);
+    }
+
+    function checkCoefficientFits(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        caps.setCaps(id, supplyCap, borrowCap);
+        uint64 packed = caps.packed(id);
+        assert(uint32(packed) >> 8 < 1 << 24 && uint32(packed >> 32) >> 8 < 1 << 24);
+    }
+
+    function checkScaleNeverFour(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(uint8(caps.packed(id)) != 4);
+    }
+
+    // The packed caps of 2e10 and 3e15.
+    function checkPackedWordUnreachable(uint256 id, uint64 supplyCap, uint64 borrowCap) external {
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(caps.packed(id) != (uint64(2000000 << 8 | 4) << 32 | (3000000 << 8 | 9)));
+    }
+
+    function checkChunksAtMostThree(uint64 supplyCap, uint64 borrowCap, uint256 x) external pure {
+        Compact.pack(supplyCap);
+        Compact.pack(borrowCap);
+        assert(Chunks.count(x) <= 3);
+    }
+
+    function checkChunksNeverThree(uint64 supplyCap, uint64 borrowCap, uint256 x) external pure {
+        uint32 s = Compact.pack(supplyCap);
+        uint32 b = Compact.pack(borrowCap);
+        assert(uint8(s) != 9 || uint8(b) != 9 || Chunks.count(x) != 3);
+    }
+
+    /// forge-config: default.symbolic.timeout = 10
+    function checkCountDown(uint16 a, uint16 b) external pure {
+        assert(Count.countDown(a) == a && Count.countDown(b) == b);
+    }
+
+    /// forge-config: default.symbolic.loop = 16
+    function checkBoundedLoopBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who)
+        external
+    {
+        uint256 before = caps.balanceOf(who);
+        caps.setCaps(id, supplyCap, borrowCap);
+        assert(caps.balanceOf(who) == before);
+    }
+
+    function checkCountedBalancesUnchanged(uint256 id, uint64 supplyCap, uint64 borrowCap, address who) external {
+        uint256 before = caps.balanceOf(who);
+        caps.setCountedCaps(id, supplyCap, borrowCap);
+        assert(caps.balanceOf(who) == before);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "64",
+        "--match-contract",
+        "SymbolicLoopExits",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 10 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
+[PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[PASS] checkChunksAtMostThree(uint64,uint64,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChunksNeverThree(uint64,uint64,uint256) ([METRICS])
+[PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountDown(uint16,uint16) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedWordUnreachable(uint256,uint64,uint64) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
+Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A loop stays eligible for merging after a state that leaves it on one path only, here a call
+// whose argument allows no iteration, so the two calls after it still merge. A loop whose last
+// JUMPI falls off the end of the code is a pure loop like one that a STOP follows.
+#[forgetest_init]
+fn loop_exit_merge_contexts(prj: _, cmd: _) {
+    skip_unless_z3!("loop_exit_merge_contexts");
+
+    prj.add_test(
+        "SymbolicLoopContexts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library Digits {
+    function count(uint256 x) internal pure returns (uint256 n) {
+        while (x != 0) {
+            x /= 10;
+            ++n;
+        }
+    }
+}
+
+contract SymbolicLoopContexts is Test {
+    address internal constant TARGET = address(0xC0DE);
+
+    // Divides each of its two calldata words by ten until it is zero, in two loops whose JUMPIs
+    // jump back while the quotient is not zero. The second JUMPI is the last byte of the code.
+    function setUp() public {
+        vm.etch(TARGET, hex"6020355f355b600a900480600557505b600a900480600f57");
+    }
+
+    function checkDigitsAfterSingleExit(uint8 zero, uint8 a, uint8 b) external pure {
+        if (zero != 0) return;
+        uint256 none = Digits.count(zero);
+        uint256 first = Digits.count(a);
+        uint256 second = Digits.count(b);
+        assert(none == 0 && first <= 3 && second <= 3);
+    }
+
+    function checkLoopsBeforeCodeEnd(uint8 a, uint8 b) external {
+        (bool ok,) = TARGET.call(abi.encode(a, b));
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "5",
+        "--match-contract",
+        "SymbolicLoopContexts",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLoopContexts.t.sol:SymbolicLoopContexts
+[PASS] checkDigitsAfterSingleExit(uint8,uint8,uint8) ([METRICS])
+[PASS] checkLoopsBeforeCodeEnd(uint8,uint8) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The first pass exceeds the path budget inside the callee before it completes a path, and the
+// second pass fails on its first path, which the reported path count includes.
+#[forgetest_init]
+fn loop_exit_merge_counterexample_paths(prj: _, cmd: _) {
+    skip_unless_z3!("loop_exit_merge_counterexample_paths");
+
+    prj.add_test(
+        "SymbolicLoopPaths.t.sol",
+        r#"
+contract DigitCounter {
+    function digits(uint8 a, uint8 b) external pure returns (uint256) {
+        return count(a) + count(b);
+    }
+
+    function count(uint256 x) internal pure returns (uint256 n) {
+        while (x != 0) {
+            x /= 10;
+            ++n;
+        }
+    }
+}
+
+contract SymbolicLoopPaths {
+    DigitCounter internal counter = new DigitCounter();
+
+    function checkFailsAfterMergedCallee(uint8 a, uint8 b) external view {
+        counter.digits(a, b);
+        assert(false);
+    }
+}
+"#,
+    );
+
+    // Unlike `[METRICS]`, the redaction of the solver metrics keeps the path count.
+    cmd.args(["test", "--symbolic", "--symbolic-width", "3", "--match-contract", "SymbolicLoopPaths"])
+        .assert_with(&[
+            ("[SOLVER_METRICS]", r"queries: \d+(?:, smt: \d+, sat: \d+ \(\d+ cached\), models: \d+ \(\d+ cached\), hard-arith: \d+, solver: \d+ms)?"),
+            ("[SENDER]", r"(?:sender=|addr=(?:\[[^\]]+\])?)0x[0-9a-fA-F]{40}"),
+            ("[CALLDATA]", r"calldata=0x[0-9a-fA-F]+"),
+            ("[ARGS]", r"args=\[(?:[^\[\]]|\[[^\]]*\])*\]"),
+        ])
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicLoopPaths.t.sol:SymbolicLoopPaths
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailsAfterMergedCallee(uint8,uint8) (paths: 1, [SOLVER_METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

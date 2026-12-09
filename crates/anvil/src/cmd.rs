@@ -144,8 +144,8 @@ pub struct NodeArgs {
     pub mixed_mining: bool,
 
     /// Allow blocks without an explicit timestamp to share their parent's timestamp when the wall
-    /// clock has not advanced past it, as on sub-second chains. By default each block advances at
-    /// least one second.
+    /// clock has not advanced past it, as on sub-second chains. Always enabled on Tempo. By
+    /// default each block advances at least one second.
     #[arg(long)]
     pub allow_equal_timestamps: bool,
 
@@ -547,8 +547,8 @@ pub struct AnvilEvmArgs {
     /// If you want to fetch state from a specific block number, add a block number like `http://localhost:8545@1400000` or use the `--fork-block-number` argument.
     ///
     /// Multiple `--fork-url` flags can be provided to distribute requests across endpoints
-    /// using round-robin load balancing. On failure, the retry layer rotates to the next
-    /// endpoint.
+    /// using round-robin load balancing. A request that an endpoint fails to deliver moves on to
+    /// the next endpoint.
     #[arg(
         long,
         short,
@@ -707,7 +707,9 @@ pub struct AnvilEvmArgs {
     /// Enable the transaction gas limit check as imposed by EIP-7825 (Osaka hardfork).
     ///
     /// From Amsterdam, the cap always applies to regular gas only, and gas above it becomes the
-    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap.
+    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap. Arbitrum chains keep
+    /// the cap lifted, because Arbitrum caps L2 execution gas, which excludes the L1 gas that a
+    /// transaction's gas limit includes.
     #[arg(long, visible_alias = "tx-gas-limit", help_heading = "Environment config")]
     pub enable_tx_gas_limit: bool,
 
