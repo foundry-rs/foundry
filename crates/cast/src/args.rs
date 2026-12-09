@@ -224,7 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let output = match value {
                 s if s.starts_with('@') => hex::encode(std::env::var(&s[1..])?),
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
-                s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
+                s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
