@@ -4362,6 +4362,23 @@ contract SymbolicUnloadedStorage {
         assert(key != 7 || value != 5);
     }
 
+    // The other branch fails without unwritten storage, but its replay runs out of gas expanding
+    // memory, so replay falls back to the aliased slot.
+    /// forge-config: default.symbolic.exploration_order = "dfs"
+    function checkAliasedBesideMemoryExpansion(uint256 key, bool flag) public view {
+        if (flag) {
+            bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+            uint256 value;
+            assembly {
+                value := sload(slot)
+            }
+            assert(key != 7 || value != 5);
+        } else {
+            uint256[] memory words = new uint256[](100000);
+            assert(words.length == 0);
+        }
+    }
+
     // The zero-storage model costs no queries beyond the counterexample's own.
     /// forge-config: default.symbolic.max_solver_queries = 3
     function checkEmptyAboveSeven(uint256 key) public view {
@@ -4376,11 +4393,14 @@ contract SymbolicUnloadedStorage {
         "--symbolic",
         "--match-contract",
         "SymbolicUnloadedStorage",
+        "--gas-limit",
+        "2000000",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 7 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+Ran 8 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedBesideMemoryExpansion(uint256,bool) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedHashSlot(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyAboveSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
@@ -4388,7 +4408,7 @@ Ran 7 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

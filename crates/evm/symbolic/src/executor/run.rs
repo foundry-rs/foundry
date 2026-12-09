@@ -204,7 +204,15 @@ impl SymbolicExecutor {
         }
 
         let execution = self.execute_run(input, Some(&mut candidates));
-        if let SymbolicRunResult::Counterexample { args, calldata, .. } = &execution {
+        if let SymbolicRunResult::Counterexample { args, calldata, fallback, .. } = &execution {
+            if let Some(SymbolicRunResult::Counterexample { args, calldata, .. }) =
+                fallback.as_deref()
+            {
+                candidates.insert(
+                    0,
+                    SymbolicConcreteInput { args: args.clone(), calldata: calldata.clone() },
+                );
+            }
             candidates.insert(
                 0,
                 SymbolicConcreteInput { args: args.clone(), calldata: calldata.clone() },
@@ -219,20 +227,22 @@ impl SymbolicExecutor {
         input: SymbolicRunInput<'_>,
         branch_candidates: Option<&mut Vec<SymbolicConcreteInput>>,
     ) -> SymbolicRunResult {
-        let result = self.execute_passes(input, branch_candidates);
-        match (result, self.unwritten_storage_counterexample.take()) {
-            (result @ SymbolicRunResult::Counterexample { .. }, _) | (result, None) => result,
-            (
-                SymbolicRunResult::Safe { stats, .. } | SymbolicRunResult::Incomplete { stats, .. },
-                Some(mut counterexample),
-            ) => {
-                if let SymbolicRunResult::Counterexample { stats: stashed, .. } =
-                    &mut counterexample
-                {
-                    *stashed = stats;
-                }
-                counterexample
+        let mut result = self.execute_passes(input, branch_candidates);
+        let Some(mut counterexample) = self.unwritten_storage_counterexample.take() else {
+            return result;
+        };
+        let (SymbolicRunResult::Safe { stats, .. }
+        | SymbolicRunResult::Incomplete { stats, .. }
+        | SymbolicRunResult::Counterexample { stats, .. }) = &result;
+        if let SymbolicRunResult::Counterexample { stats: stashed, .. } = &mut counterexample {
+            *stashed = *stats;
+        }
+        match &mut result {
+            SymbolicRunResult::Counterexample { fallback, .. } => {
+                *fallback = Some(Box::new(counterexample));
+                result
             }
+            _ => counterexample,
         }
     }
 
@@ -650,6 +660,7 @@ impl SymbolicExecutor {
                                 .as_ref()
                                 .is_some_and(ExpectedEmit::failed),
                             stats: self.stats_with_paths(*completed_paths + 1),
+                            fallback: None,
                         };
                         // Replay reads unwritten storage as zero, so look for another first.
                         if needs_unwritten_storage {

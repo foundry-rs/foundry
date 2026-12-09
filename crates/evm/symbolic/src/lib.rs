@@ -236,6 +236,9 @@ pub enum SymbolicRunResult {
         test_frame_failure: bool,
         /// Execution counters collected before the counterexample was returned.
         stats: SymbolicStats,
+        /// An earlier counterexample whose model needs nonzero unwritten storage, which replay
+        /// usually reads as zero, for callers to replay when this one does not replay.
+        fallback: Option<Box<Self>>,
     },
     /// Execution was intentionally stopped because V1 semantics were insufficient.
     Incomplete {

@@ -2763,17 +2763,52 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 storage,
                 test_frame_failure,
                 stats,
-            } => self.replay_symbolic_counterexample(
-                func,
-                args,
-                calldata,
-                svm_returns,
-                memory_halt_pc,
-                storage,
-                test_frame_failure,
-                stats,
-                &symbolic_config,
-            ),
+                fallback,
+            } => {
+                let before = fallback.is_some().then(|| self.result.clone());
+                let replayed = self.replay_symbolic_counterexample(
+                    func,
+                    args,
+                    calldata,
+                    svm_returns,
+                    memory_halt_pc,
+                    storage,
+                    test_frame_failure,
+                    stats,
+                    &symbolic_config,
+                );
+                // The engine preferred this candidate to one that needs nonzero unwritten
+                // storage, which may still replay where this one does not.
+                match (fallback.map(|fallback| *fallback), before) {
+                    (
+                        Some(SymbolicRunResult::Counterexample {
+                            args,
+                            calldata,
+                            svm_returns,
+                            memory_halt_pc,
+                            storage,
+                            test_frame_failure,
+                            stats,
+                            ..
+                        }),
+                        Some(before),
+                    ) if replayed.3.replay.status != SymbolicReplayStatus::Confirmed => {
+                        self.result = before;
+                        self.replay_symbolic_counterexample(
+                            func,
+                            args,
+                            calldata,
+                            svm_returns,
+                            memory_halt_pc,
+                            storage,
+                            test_frame_failure,
+                            stats,
+                            &symbolic_config,
+                        )
+                    }
+                    _ => replayed,
+                }
+            }
         };
         let symbolic_result = match corpus_seed_metadata {
             Some(metadata) => symbolic_result.with_corpus_seeds(metadata),
