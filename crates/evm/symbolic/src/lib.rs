@@ -609,6 +609,9 @@ pub struct SymbolicExecutor {
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
     loop_merge: executor::LoopMerge,
+    /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
+    /// as zero without a fork. The run reports it only when it finds no other counterexample.
+    unwritten_storage_counterexample: Option<SymbolicRunResult>,
 }
 
 /// Settings of a running equivalence check.
@@ -636,7 +639,6 @@ enum DeferredIncomplete {
     Unsupported(&'static str),
     SolverUnknown,
     HardArithmetic,
-    UnwrittenStorage,
 }
 
 const fn is_zero(value: &usize) -> bool {
