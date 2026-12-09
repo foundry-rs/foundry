@@ -229,34 +229,62 @@ impl AnvilInspector {
         }
     }
 
-    /// Builds a callTracer frame and keeps Tempo handler logs that the pinned builder would drop
-    /// on a reverted root.
+    /// Builds a callTracer frame aligned with the transaction's committed logs.
+    ///
+    /// Tempo can roll back sibling call logs before fee settlement while the synthetic root stays
+    /// successful, so the pinned builder may still expose those discarded logs. Filter the frame
+    /// to the committed receipt logs, then restore depth-0 handler logs that a reverted root would
+    /// otherwise drop.
     pub fn into_geth_call_traces(
         mut self,
         opts: CallConfig,
         gas_limit: u64,
         gas_used: u64,
+        committed_logs: &[Log],
     ) -> CallFrame {
         let tracer = self.tracer.take().expect("call tracer").with_transaction_gas_limit(gas_limit);
         let mut frame = tracer.into_geth_builder().geth_call_traces(opts, gas_used);
-        self.retain_handler_logs_on_frame(&mut frame, opts.with_log.unwrap_or_default());
+        let with_log = opts.with_log.unwrap_or_default();
+        if with_log {
+            retain_committed_call_logs(&mut frame, committed_logs);
+            self.retain_handler_logs_on_frame(
+                &mut frame,
+                opts.only_top_call.unwrap_or_default(),
+                committed_logs,
+            );
+        }
         frame
     }
 
     /// Reapplies depth-0 handler logs after `geth_call_traces` strips them from a failed root.
-    pub fn retain_handler_logs_on_frame(&self, frame: &mut CallFrame, with_log: bool) {
-        if !with_log || self.handler_logs.is_empty() {
+    fn retain_handler_logs_on_frame(
+        &self,
+        frame: &mut CallFrame,
+        only_top_call: bool,
+        committed_logs: &[Log],
+    ) {
+        if self.handler_logs.is_empty() {
             return;
         }
         for log in &self.handler_logs {
-            if frame.logs.iter().any(|existing| existing.index == Some(log.index)) {
+            if !call_log_matches_committed(log, committed_logs) {
                 continue;
             }
+            if frame.logs.iter().any(|existing| {
+                existing.index == Some(log.index)
+                    && existing.address == Some(log.address)
+                    && existing.topics.as_deref() == Some(log.raw_log.topics())
+                    && existing.data.as_ref() == Some(&log.raw_log.data)
+            }) {
+                continue;
+            }
+            // onlyTopCall drops child frames, so the builder normalizes root log positions to 0.
+            let position = if only_top_call { 0 } else { log.position };
             frame.logs.push(CallLogFrame {
                 address: Some(log.address),
                 topics: Some(log.raw_log.topics().to_vec()),
                 data: Some(log.raw_log.data.clone()),
-                position: Some(log.position),
+                position: Some(position),
                 index: Some(log.index),
             });
         }
@@ -407,7 +435,10 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
             if self.tracer_depth == 0 && tracer.config().record_logs {
                 let index = host.logs().len();
                 let root = &mut tracer.traces_mut().nodes_mut()[0];
-                let position = root.children.len() as u64;
+                // The Geth builder inserts a synthetic SELFDESTRUCT child after ordinary children.
+                // Fee settlement runs after that opcode, so count it in the log position.
+                let position =
+                    root.children.len() as u64 + u64::from(root.is_selfdestruct());
                 let call_log =
                     CallLog::from(log.clone()).with_position(position).with_index(index as u64);
                 root.ordering.push(TraceMemberOrder::Log(root.logs.len()));
@@ -532,6 +563,33 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
             collector.push_transfer(*contract, *target, *value);
         }
     }
+}
+
+/// Drops call-frame logs that are not in the committed receipt/journal.
+fn retain_committed_call_logs(frame: &mut CallFrame, committed_logs: &[Log]) {
+    frame.logs.retain(|log| call_log_frame_matches_committed(log, committed_logs));
+    for child in &mut frame.calls {
+        retain_committed_call_logs(child, committed_logs);
+    }
+}
+
+fn call_log_matches_committed(log: &CallLog, committed_logs: &[Log]) -> bool {
+    committed_logs.get(log.index as usize).is_some_and(|committed| {
+        committed.address == log.address
+            && committed.topics() == log.raw_log.topics()
+            && committed.data.data == log.raw_log.data
+    })
+}
+
+fn call_log_frame_matches_committed(log: &CallLogFrame, committed_logs: &[Log]) -> bool {
+    let Some(index) = log.index else {
+        return false;
+    };
+    committed_logs.get(index as usize).is_some_and(|committed| {
+        log.address == Some(committed.address)
+            && log.topics.as_deref() == Some(committed.topics())
+            && log.data.as_ref() == Some(&committed.data.data)
+    })
 }
 
 /// Prints all the logs

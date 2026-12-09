@@ -10362,6 +10362,83 @@ async fn test_tempo_call_tracer_keeps_fee_log_on_reverted_root() {
         }),
         "fee log should survive on the reverted root frame: receipt={receipt:?} frame={frame:?}"
     );
+
+    let top_only = GethDebugTracingOptions::call_tracer(
+        CallConfig::default().with_log().only_top_call(),
+    );
+    let top_trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, top_only).await.unwrap();
+    let GethTrace::CallTracer(top_frame) = top_trace else { panic!("expected call trace") };
+    assert!(top_frame.calls.is_empty(), "onlyTopCall should drop child frames: {top_frame:?}");
+    assert!(
+        top_frame.logs.iter().any(|log| {
+            log.index == Some((receipt_logs.len() - 1) as u64)
+                && log.position == Some(0)
+                && log.address == Some(fee.address())
+        }),
+        "onlyTopCall should normalize the restored fee log position to 0: {top_frame:?}"
+    );
+}
+
+/// A two-call Tempo AA batch that reverts after the first call emits a log keeps only the fee
+/// settlement log in the receipt. callTracer must omit the rolled-back child log.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_call_tracer_omits_rolled_back_batch_logs() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let recipient = Address::random();
+    let balance = IERC20::new(PATH_USD, &provider).balanceOf(from).call().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let tempo_tx = TempoTransaction {
+        chain_id,
+        fee_token: None,
+        max_priority_fee_per_gas: gas_price / 10,
+        max_fee_per_gas: gas_price * 2,
+        gas_limit: TIP20_TRANSFER_GAS,
+        calls: vec![
+            tempo_transfer(recipient, balance),
+            tempo_transfer(recipient, U256::ONE),
+        ],
+        access_list: Default::default(),
+        nonce_key: U256::ZERO,
+        nonce: 0,
+        fee_payer_signature: None,
+        valid_before: None,
+        valid_after: None,
+        key_authorization: None,
+        tempo_authorization_list: vec![],
+    };
+    let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
+    let receipt = send_signed_tempo_tx(&provider, tempo_tx, signature.into()).await.unwrap();
+    assert!(!receipt.status(), "second transfer should revert the batch: {receipt:?}");
+    let receipt_logs = receipt.inner.logs();
+    assert_eq!(
+        receipt_logs.len(),
+        1,
+        "rolled-back child Transfer must not remain in the receipt: {receipt:?}"
+    );
+    assert_eq!(
+        receipt_logs[0].topics().get(2).copied(),
+        Some(TIP_FEE_MANAGER_ADDRESS.into_word()),
+        "expected fee settlement log: {receipt:?}"
+    );
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+
+    fn logs(frame: &CallFrame) -> Vec<&CallLogFrame> {
+        frame.logs.iter().chain(frame.calls.iter().flat_map(logs)).collect()
+    }
+    let traced = logs(&frame);
+    assert_eq!(traced.len(), 1, "callTracer must omit the rolled-back child log: {frame:?}");
+    assert_eq!(traced[0].index, Some(0));
+    assert_eq!(traced[0].address, Some(receipt_logs[0].address()));
+    assert_eq!(traced[0].topics.as_deref(), Some(receipt_logs[0].topics()));
+    assert_eq!(traced[0].data.as_ref(), Some(&receipt_logs[0].data().data));
 }
 
 mod subscriptions;

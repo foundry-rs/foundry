@@ -8007,6 +8007,7 @@ where
                                 call_config,
                                 tx.tx.gas_limit(),
                                 executed.result.ext.charged_gas,
+                                &executed.result.logs,
                             )
                             .into())
                     }
@@ -9194,7 +9195,12 @@ where
                 ensure_replay_matches_mined(mined, &executed)?;
                 traces.push(TraceResult::Success {
                     result: inspector
-                        .into_geth_call_traces(call_config, tx.gas_limit(), mined.gas_used)
+                        .into_geth_call_traces(
+                            call_config,
+                            tx.gas_limit(),
+                            mined.gas_used,
+                            &executed.result.logs,
+                        )
                         .into(),
                     tx_hash: Some(tx.hash()),
                 });
@@ -9296,12 +9302,13 @@ where
                                             ),
                                         )
                                     },
-                                    |_, _, inspector, prepared, _| {
+                                    |executed, _, inspector, prepared, _| {
                                         inspector
                                             .into_geth_call_traces(
                                                 call_config,
                                                 prepared.tx.gas_limit(),
                                                 tx.info.gas_used,
+                                                &executed.result.logs,
                                             )
                                             .into()
                                     },
