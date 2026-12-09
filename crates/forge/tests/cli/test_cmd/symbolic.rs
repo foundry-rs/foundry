@@ -4390,6 +4390,95 @@ contract SymbolicFuzzFrontierTargetGate {
     assert!(!values.iter().any(|value| *value == U256::from(13)));
 }
 
+// The engine prefers the `ecrecover` failure, which does not replay, to the earlier failure that
+// reads a slot `setUp` wrote at a raw keccak, so seeding falls back to the earlier one.
+#[forgetest_init]
+fn symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure(prj: _, cmd: _) {
+    if !z3_available() {
+        let _ = sh_eprintln!(
+            "skipping symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure because z3 is not available"
+        );
+        return;
+    }
+
+    prj.add_test(
+        "SymbolicFuzzFrontierFallback.t.sol",
+        r#"
+/// forge-config: default.symbolic.exploration_order = "dfs"
+contract SymbolicFuzzFrontierFallback {
+    function setUp() public {
+        bytes32 slot = keccak256(abi.encode(uint256(7), uint256(12345)));
+        assembly {
+            sstore(slot, 5)
+        }
+    }
+
+    function testFuzz_fallback(uint256 key, bool flag, bytes32 h, bytes32 r, bytes32 s)
+        public
+        view
+    {
+        if (key < 100) {
+            if (flag) {
+                bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+                uint256 value;
+                assembly {
+                    value := sload(slot)
+                }
+                assert(key != 7 || value != 5);
+            } else {
+                assert(ecrecover(h, 27, r, s) != address(0x1234));
+            }
+        }
+    }
+}
+"#,
+    );
+
+    let args = [
+        "test",
+        "--match-test",
+        "testFuzz_fallback",
+        "--fuzz-seed",
+        "0x1234",
+        "--threads",
+        "1",
+        "--fuzz-frontier-dir",
+        "fuzz_frontiers",
+    ];
+    cmd.forge_fuse().args(args).args(["--fuzz-runs", "8"]).assert_success();
+
+    keep_only_matching_frontier(
+        &frontier_artifact_path(prj.root(), "SymbolicFuzzFrontierFallback", "testFuzz_fallback"),
+        "key < 100",
+        |frontier| {
+            frontier["site"]["opcode_name"] == "LT"
+                && frontier["operands"]["result"] == false
+                && (frontier["operands"]["lhs"] == "0x64" || frontier["operands"]["rhs"] == "0x64")
+        },
+    );
+
+    cmd.forge_fuse()
+        .args(args)
+        .args([
+            "--fuzz-runs",
+            "1",
+            "--fuzz-corpus-dir",
+            "fuzz_corpus",
+            "--symbolic-use-fuzz-frontiers",
+            "--symbolic-frontier-limit",
+            "1",
+        ])
+        .assert_success();
+
+    let values = single_uint_corpus_values(
+        prj.root(),
+        "SymbolicFuzzFrontierFallback",
+        "testFuzz_fallback",
+        "testFuzz_fallback(uint256,bool,bytes32,bytes32,bytes32)",
+    );
+    assert!(values.contains(&U256::from(7)), "{values:?}");
+}
+
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_keeps_deploy_code_target_progress(prj: _, cmd: _) {
     if !z3_available() {

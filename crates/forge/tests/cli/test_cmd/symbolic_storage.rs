@@ -4311,6 +4311,10 @@ contract SymbolicUnloadedStorage {
 
     function setUp() public {
         values[1] = 11;
+        bytes32 slot = keccak256(abi.encode(uint256(7), uint256(12345)));
+        assembly {
+            sstore(slot, 5)
+        }
     }
 
     function checkEmptyPlusTotal(uint256 key, uint256 amount) public view {
@@ -4338,6 +4342,48 @@ contract SymbolicUnloadedStorage {
     function checkValueIsNotSeven(uint256 key) public view {
         assert(values[key] != 7);
     }
+
+    // Only a nonzero unwritten value fails the first branch, but the second fails with zero.
+    function checkRealFailureBesideUnwritten(uint256 key, uint256 amount) public view {
+        if (amount != 9) {
+            assert(empty[key] == 0);
+        } else {
+            assert(empty[key] + amount != 9);
+        }
+    }
+
+    // The fallback symbol stands for a slot `setUp` wrote, which replay reads at key 7.
+    function checkAliasedHashSlot(uint256 key) public view {
+        bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+        uint256 value;
+        assembly {
+            value := sload(slot)
+        }
+        assert(key != 7 || value != 5);
+    }
+
+    // The other branch fails without unwritten storage, but its replay runs out of gas expanding
+    // memory, so replay falls back to the aliased slot.
+    /// forge-config: default.symbolic.exploration_order = "dfs"
+    function checkAliasedBesideMemoryExpansion(uint256 key, bool flag) public view {
+        if (flag) {
+            bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+            uint256 value;
+            assembly {
+                value := sload(slot)
+            }
+            assert(key != 7 || value != 5);
+        } else {
+            uint256[] memory words = new uint256[](100000);
+            assert(words.length == 0);
+        }
+    }
+
+    // The zero-storage model costs no queries beyond the counterexample's own.
+    /// forge-config: default.symbolic.max_solver_queries = 3
+    function checkEmptyAboveSeven(uint256 key) public view {
+        assert(empty[key] > 7);
+    }
 }
 "#,
     );
@@ -4347,16 +4393,22 @@ contract SymbolicUnloadedStorage {
         "--symbolic",
         "--match-contract",
         "SymbolicUnloadedStorage",
+        "--gas-limit",
+        "2000000",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+Ran 8 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedBesideMemoryExpansion(uint256,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedHashSlot(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyAboveSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRealFailureBesideUnwritten(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
