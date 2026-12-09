@@ -46,7 +46,8 @@ env:
     -p foundry-wallets
 
 jobs:
-  # The macOS Touch ID jobs only build foundry-wallets, so PRs run them when it changes.
+  # The macOS Touch ID jobs only build foundry-wallets, so PRs run them when it or its locked
+  # dependencies change.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -67,7 +68,7 @@ jobs:
           wallets=true
           if [[ "$EVENT_NAME" == pull_request ]]; then
             files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[].filename')
-            if ! grep -qE '^(crates/wallets/|\.github/workflows/ci-crates\.yml$)' <<<"$files"; then
+            if ! grep -qE '^(crates/wallets/|Cargo\.(toml|lock)$|\.github/workflows/ci-crates\.yml$)' <<<"$files"; then
               wallets=false
             fi
           fi
