@@ -546,7 +546,9 @@ impl SymbolicExecutor {
                         {
                             let input = match candidate {
                                 Some(input) => input,
-                                None => self.materialize_root_input(input.function, &state)?.0,
+                                None => {
+                                    self.materialize_root_input(input.function, &state, false)?.0
+                                }
                             };
                             success_input = Some((state.depth, input));
                         }
@@ -564,7 +566,7 @@ impl SymbolicExecutor {
                             "materializing counterexample from solver model"
                         );
                         let (SymbolicConcreteInput { args, calldata }, model) =
-                            self.materialize_root_input(input.function, &state)?;
+                            self.materialize_root_input(input.function, &state, true)?;
                         let svm_returns = state
                             .svm_returns
                             .iter()
@@ -672,33 +674,69 @@ impl SymbolicExecutor {
             return Ok(None);
         }
 
-        let (input, _) = self.materialize_root_input(function, state)?;
+        let (input, _) = self.materialize_root_input(function, state, false)?;
         candidates.push(input.clone());
         Ok(Some(input))
     }
 
     /// Returns a model for `state`, meeting its witness preferences when it can.
+    ///
+    /// For a `counterexample`, it also prefers zero for slots the backend has not loaded, which
+    /// hold zero without a fork and which replay cannot set.
     pub(super) fn witness_model(
         &mut self,
         state: &PathState,
+        counterexample: bool,
     ) -> Result<SymbolicModel, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
-        if !state.witness_preferences.is_empty() {
+        let model = if state.witness_preferences.is_empty() {
+            None
+        } else {
             let mut constraints = state.constraints.clone();
             constraints.extend(state.witness_preferences.iter().cloned());
-            if let Ok(model) = self.solver.model_with_replayable_storage(
-                &mut self.cx,
-                &constraints,
-                &replayable_storage,
-            ) {
-                return Ok(model);
-            }
+            self.solver
+                .model_with_replayable_storage(&mut self.cx, &constraints, &replayable_storage)
+                .ok()
+        };
+        let (model, preferences) = match model {
+            Some(model) => (model, state.witness_preferences.as_slice()),
+            None => (
+                self.solver.model_with_replayable_storage(
+                    &mut self.cx,
+                    &state.constraints,
+                    &replayable_storage,
+                )?,
+                [].as_slice(),
+            ),
+        };
+        if !counterexample || self.cx.unloaded_storage_symbols().is_empty() {
+            return Ok(model);
         }
-        self.solver.model_with_replayable_storage(
-            &mut self.cx,
-            &state.constraints,
-            &replayable_storage,
-        )
+
+        // A retry must pin every unloaded slot in these constraints. Pinning only the nonzero
+        // ones lets the solver move a nonzero value to another unloaded slot.
+        let mut vars = SymbolicVars::default();
+        for constraint in state.constraints.iter().chain(preferences) {
+            constraint.collect_vars(&mut vars);
+        }
+        vars.retain(|symbol| {
+            self.cx.unloaded_storage_symbols().contains(symbol)
+                && !replayable_storage.contains(symbol)
+        });
+        if !vars.iter().any(|symbol| model.get(symbol).is_some_and(|value| !value.is_zero())) {
+            return Ok(model);
+        }
+        let zero = SymExpr::zero(&mut self.cx);
+        let mut constraints = state.constraints.clone();
+        constraints.extend_from_slice(preferences);
+        for symbol in vars {
+            let value = SymExpr::get_var(&mut self.cx, symbol);
+            constraints.push(SymBoolExpr::eq(&mut self.cx, value, zero.clone()));
+        }
+        Ok(self
+            .solver
+            .model_with_replayable_storage(&mut self.cx, &constraints, &replayable_storage)
+            .unwrap_or(model))
     }
 
     /// Materializes the root call input for `state` from a solver model, and returns the model.
@@ -706,12 +744,13 @@ impl SymbolicExecutor {
         &mut self,
         function: &Function,
         state: &PathState,
+        counterexample: bool,
     ) -> Result<(SymbolicConcreteInput, SymbolicModel), SymbolicError> {
         let calldata = state
             .root_calldata
             .as_ref()
             .ok_or(SymbolicError::Unsupported("missing root symbolic calldata"))?;
-        let model = self.witness_model(state)?;
+        let model = self.witness_model(state, counterexample)?;
         let args = calldata.model_to_args(&mut self.cx, &model)?;
         let calldata_bytes = Bytes::from(function.abi_encode_input(&args)?);
         Ok((SymbolicConcreteInput { args, calldata: calldata_bytes }, model))
@@ -757,7 +796,7 @@ impl SymbolicExecutor {
         )? {
             if outcome.failed {
                 let (sequence, storage) =
-                    self.materialize_sequence(&initial.steps, &outcome.state)?;
+                    self.materialize_sequence(&initial.steps, &outcome.state, true)?;
                 return Ok(SymbolicInvariantRunResult::Counterexample {
                     kind: SymbolicInvariantCounterexampleKind::Predicate,
                     sequence,
@@ -813,8 +852,11 @@ impl SymbolicExecutor {
 
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        let (sequence, storage) =
-                                            self.materialize_sequence(&steps, &outcome.state)?;
+                                        let (sequence, storage) = self.materialize_sequence(
+                                            &steps,
+                                            &outcome.state,
+                                            true,
+                                        )?;
                                         return Ok(SymbolicInvariantRunResult::Counterexample {
                                             kind: SymbolicInvariantCounterexampleKind::Handler,
                                             sequence,
@@ -824,8 +866,11 @@ impl SymbolicExecutor {
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
                                         if input.fail_on_revert {
-                                            let (sequence, storage) =
-                                                self.materialize_sequence(&steps, &outcome.state)?;
+                                            let (sequence, storage) = self.materialize_sequence(
+                                                &steps,
+                                                &outcome.state,
+                                                true,
+                                            )?;
                                             return Ok(
                                                 SymbolicInvariantRunResult::Counterexample {
                                                     kind: SymbolicInvariantCounterexampleKind::Predicate,
@@ -865,6 +910,7 @@ impl SymbolicExecutor {
                                             let (sequence, storage) = self.materialize_sequence(
                                                 &steps,
                                                 &invariant_outcome.state,
+                                                true,
                                             )?;
                                             return Ok(SymbolicInvariantRunResult::Counterexample {
                                                 kind: SymbolicInvariantCounterexampleKind::Predicate,

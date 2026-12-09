@@ -23,7 +23,7 @@ fn interface_no_constructor(prj: _, cmd: _) {
     // Call `cast find-block`
     cmd.arg("interface").arg(&path).assert_success().stdout_eq(str![[
         r#"// SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 library IIntegrationManager {
     type SpendAssetsHandleType is uint8;
@@ -61,7 +61,7 @@ fn interface_flatten(prj: _, cmd: _) {
     // Without --flatten, a separate library is generated for the struct
     cmd.arg("interface").arg(&path).assert_success().stdout_eq(str![[
         r#"// SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 library IBase {
     struct TestStruct {
@@ -79,7 +79,7 @@ interface Interface {
     // With --flatten, the struct is inlined into the interface
     cmd.cast_fuse().arg("interface").arg("--flatten").arg(&path).assert_success().stdout_eq(str![
         [r#"// SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface Interface {
     // Types from `IBase`
@@ -129,7 +129,7 @@ fn interface_with_function_pointer_in_struct(prj: _, cmd: _) {
         .assert_success()
         .stdout_eq(str![[r#"
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface StructWithFunctionEvent {
     struct Action {
@@ -192,7 +192,7 @@ interface Token is BaseToken { function current() external; }
 
     cmd.args(["interface", "src/Derived.sol:Token"]).assert_success().stdout_eq(str![[r#"
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface Token {
     function current() external;
@@ -215,7 +215,7 @@ fn flaky_fetch_weth_interface_from_etherscan(cmd: _) {
     .assert_success()
     .stdout_eq(str![[r#"
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface WETH9 {
     event Approval(address indexed src, address indexed guy, uint256 wad);
@@ -727,7 +727,7 @@ local = {{ key = "test", url = "{url}/api" }}
     .unwrap();
 
     let proxy_interface = r#"// SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface {name} {
     event Upgraded(address indexed implementation);
@@ -791,7 +791,7 @@ interface {name} {
         .stderr_eq(following(collision_proxy, collision_impl))
         .stdout_eq(str![[r#"
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 library Shared {
     struct Data {
@@ -844,7 +844,7 @@ interface Token_2 {
         .stderr_eq(following(collision_proxy, collision_impl))
         .stdout_eq(str![[r#"
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.4;
+pragma solidity >=0.8.4 <0.10.0;
 
 interface Token {
     // Types from `Shared`

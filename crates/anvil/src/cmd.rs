@@ -547,8 +547,8 @@ pub struct AnvilEvmArgs {
     /// If you want to fetch state from a specific block number, add a block number like `http://localhost:8545@1400000` or use the `--fork-block-number` argument.
     ///
     /// Multiple `--fork-url` flags can be provided to distribute requests across endpoints
-    /// using round-robin load balancing. On failure, the retry layer rotates to the next
-    /// endpoint.
+    /// using round-robin load balancing. A request that an endpoint fails to deliver moves on to
+    /// the next endpoint.
     #[arg(
         long,
         short,

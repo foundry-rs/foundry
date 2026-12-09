@@ -4292,3 +4292,145 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 "#]]);
     }
 }
+
+// Without a fork, a slot the backend has not loaded holds zero, so a counterexample that reads one
+// at a symbolic key replays where the model keeps it zero. A property that only fails for a nonzero
+// value of such a slot still has no replayable counterexample.
+#[forgetest_init]
+fn symbolic_counterexample_prefers_zero_unloaded_storage(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_counterexample_prefers_zero_unloaded_storage");
+
+    prj.add_test(
+        "SymbolicUnloadedStorage.t.sol",
+        r#"
+contract SymbolicUnloadedStorage {
+    mapping(uint256 => uint256) values;
+    mapping(uint256 => uint256) empty;
+    uint256 total = 5;
+    mapping(uint256 => uint256) otherEmpty;
+
+    function setUp() public {
+        values[1] = 11;
+    }
+
+    function checkEmptyPlusTotal(uint256 key, uint256 amount) public view {
+        uint256 sum;
+        unchecked {
+            sum = empty[key] + total + amount;
+        }
+        assert(sum != 21);
+    }
+
+    function checkTwoUnloadedSlots(uint256 key, uint256 amount) public view {
+        unchecked {
+            assert(empty[key] + otherEmpty[key] + amount != 21);
+        }
+    }
+
+    function checkValuesAtKey(uint256 key, uint256 amount) public view {
+        uint256 sum;
+        unchecked {
+            sum = values[key % 4] + total + amount;
+        }
+        assert(sum != 21);
+    }
+
+    function checkValueIsNotSeven(uint256 key) public view {
+        assert(values[key] != 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicUnloadedStorage",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The zero preference for unloaded storage only applies to counterexamples, so it does not spend
+// the query budget that corpus seeding needs.
+#[forgetest_init]
+fn symbolic_zero_storage_preference_keeps_seed_budget(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_zero_storage_preference_keeps_seed_budget");
+
+    prj.add_test(
+        "SymbolicSeedBudget.t.sol",
+        r#"
+contract SymbolicSeedBudget {
+    mapping(uint256 => uint256) values;
+    uint256 result;
+
+    /// forge-config: default.symbolic.max_solver_queries = 3
+    function testSeed(uint256 key) public {
+        if (values[key] == 7) return;
+        result = key;
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 7
+    function testSeedSum(uint256 key, uint256 amount) public {
+        uint256 sum;
+        unchecked {
+            sum = values[key] + amount;
+        }
+        if (sum == 7) return;
+        if (sum == 9) return;
+        if (sum == 11) return;
+        result = key;
+    }
+
+    function checkZeroValue(uint256 key) public view {
+        assert(values[key] != 0);
+    }
+}
+"#,
+    );
+
+    cmd.args([
+        "test",
+        "--match-test",
+        "testSeed",
+        "--symbolic-seed-corpus",
+        "--fuzz-corpus-dir",
+        "fuzz_corpus",
+    ])
+    .assert_success();
+
+    // The inputs of the symbolic paths that do not return early, `testSeed(0)` and
+    // `testSeedSum(0, 0)`, end their calldata with zero words.
+    for (test, args) in [("testSeed", 1), ("testSeedSum", 2)] {
+        let seed = format!("{}\"", "0".repeat(64 * args));
+        let corpus_dir =
+            prj.root().join(format!("fuzz_corpus/SymbolicSeedBudget/{test}/worker0/corpus"));
+        let seeded = std::fs::read_dir(&corpus_dir)
+            .unwrap()
+            .any(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().contains(&seed));
+        assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
+    }
+
+    // The plain model already keeps the slot zero, so no preference query adds to the two
+    // satisfiability queries and the model query.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-test", "checkZeroValue"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkZeroValue(uint256)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 3);
+}
