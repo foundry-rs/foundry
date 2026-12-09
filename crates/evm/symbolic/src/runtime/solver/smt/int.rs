@@ -57,8 +57,12 @@ pub(in crate::runtime::solver) fn write_int_query(
     for (idx, binding) in plan.bindings.iter().enumerate() {
         match binding {
             SmtBinding::Expr(expr) => {
-                // A signed view gets its own definition, so later terms refer to it by name.
+                // A sign-extended view gets its own definition, so later terms refer to it by
+                // name. Other views only combine constants, so they stay inline.
                 let view = writer.signed_view_kind(expr)?.map(|view| {
+                    if !view.sign_extended {
+                        return view;
+                    }
                     let _ = writeln!(body, "(define-fun __sym_signed_{idx} () Int {})", view.term);
                     SignedView { term: format!("__sym_signed_{idx}"), ..view }
                 });
