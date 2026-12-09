@@ -2138,10 +2138,7 @@ contract SymbolicCallDepthNoIsolation is CallDepthFrames {}
         "--match-test",
         "check.*AtTheCallDepthLimit",
         "--symbolic-call-targets",
-        // Every nested frame completes a path for each outcome of the deepest call, and the
-        // depth budget spans all 1024 frames.
-        "--symbolic-max-paths",
-        "16384",
+        // The depth budget spans all 1024 frames.
         "--symbolic-max-depth",
         "1000000",
     ]))
@@ -2167,8 +2164,6 @@ Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
         "--symbolic",
         "--match-contract",
         "SymbolicCallDepthNoIsolation",
-        "--symbolic-max-paths",
-        "16384",
         "--symbolic-max-depth",
         "1000000",
     ]))
@@ -2193,8 +2188,6 @@ Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
         "--symbolic",
         "--match-test",
         "checkExpectedRevertOnCreateBeyondDepthLimit",
-        "--symbolic-max-paths",
-        "16384",
         "--symbolic-max-depth",
         "1000000",
     ]))
@@ -2467,4 +2460,132 @@ Suite result: FAILED. 9 passed; 4 failed; 0 skipped; [ELAPSED]
 [PASS] checkCallRunsDelegateCode() ([METRICS])
 ...
 "#]]);
+}
+
+// Nested external calls enforce the path budget without inflating completed top-level path counts.
+#[forgetest_init]
+fn symbolic_nested_calls_count_paths_only_at_top_level(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_nested_calls_count_paths_only_at_top_level");
+
+    prj.add_test(
+        "SymbolicNestedPathCount.t.sol",
+        r#"
+contract BranchingImpl {
+    function classify(uint256 x) external pure returns (uint256) {
+        if (x == 0) return 1;
+        if (x == 1) return 2;
+        return 3;
+    }
+
+    function id(uint256 x) external pure returns (uint256) {
+        return x;
+    }
+}
+
+contract MinimalProxy {
+    address immutable impl;
+
+    constructor(address impl_) {
+        impl = impl_;
+    }
+
+    fallback() external payable {
+        address target = impl;
+        assembly ("memory-safe") {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), target, 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(ok) {
+                revert(0, returndatasize())
+            }
+            return(0, returndatasize())
+        }
+    }
+}
+
+contract SymbolicNestedPathCount {
+    BranchingImpl proxy;
+
+    function setUp() public {
+        proxy = BranchingImpl(address(new MinimalProxy(address(new BranchingImpl()))));
+    }
+
+    function checkProxiedBranches(uint256 x) public view {
+        uint256 res = proxy.classify(x);
+        assert(res >= 1 && res <= 3);
+    }
+
+    function checkSequentialProxiedCalls(uint256 x) public view {
+        uint256 y = proxy.id(x);
+        y = proxy.id(y);
+        y = proxy.id(y);
+        y = proxy.id(y);
+        assert(y == x);
+    }
+}
+"#,
+    );
+
+    // Three branches through a proxy must complete within `--symbolic-width 3` and report 3 paths.
+    let stdout = assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "3",
+        "--match-test",
+        "checkProxiedBranches",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicNestedPathCount.t.sol:SymbolicNestedPathCount
+[PASS] checkProxiedBranches(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+    assert!(stdout.contains("(paths: 3,"), "{stdout}");
+
+    // The same call must still respect a tighter path limit inside the nested callee.
+    let stdout = assert_symbolic(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "2",
+        "--match-test",
+        "checkProxiedBranches",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicNestedPathCount.t.sol:SymbolicNestedPathCount
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkProxiedBranches(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+    assert!(stdout.contains("(paths: 0,"), "{stdout}");
+
+    // Sequential non-branching proxied calls only complete one top-level path.
+    let stdout = assert_symbolic(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "1",
+        "--match-test",
+        "checkSequentialProxiedCalls",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicNestedPathCount.t.sol:SymbolicNestedPathCount
+[PASS] checkSequentialProxiedCalls(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+    assert!(stdout.contains("(paths: 1,"), "{stdout}");
 }

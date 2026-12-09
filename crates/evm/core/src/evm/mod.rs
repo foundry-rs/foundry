@@ -23,7 +23,7 @@ use evm2::{
 };
 use foundry_common::{FoundryReceiptResponse, FoundryTransactionBuilder, fmt::UIfmt};
 use foundry_evm_hardforks::{ExecutionSpec, FoundryHardfork};
-use foundry_evm_networks::NetworkConfigs;
+use foundry_evm_networks::{NetworkConfigs, arbitrum::is_arbitrum_chain};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
@@ -279,12 +279,18 @@ pub type InterpreterFor<'frame, 'host, FEN> =
 ///
 /// A chain whose hardfork schedule this build does not know, such as a local or development node,
 /// uses `fallback`, the hardfork its node reports or the transaction was simulated under. Returns
-/// `None` when neither is known, or when the hardfork has no such cap.
+/// `None` when neither is known, when the hardfork has no such cap, or on Arbitrum chains, whose
+/// cap excludes the L1 data gas in a transaction's gas limit.
 pub fn tx_gas_limit_cap(
     chain_id: u64,
     timestamp: u64,
     fallback: Option<FoundryHardfork>,
 ) -> Option<u64> {
+    // Arbitrum caps a transaction's L2 execution gas at its own limit, not EIP-7825's, and does
+    // not count the L1 data gas that is part of the transaction's gas limit.
+    if is_arbitrum_chain(chain_id) {
+        return None;
+    }
     let hardfork = FoundryHardfork::from_chain_and_timestamp(chain_id, timestamp).or(fallback)?;
     // Under EIP-8037 the cap only bounds regular gas, not the transaction's gas limit.
     if evm2::SpecId::from(hardfork) >= evm2::SpecId::AMSTERDAM {

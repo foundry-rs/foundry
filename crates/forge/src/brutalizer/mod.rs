@@ -35,11 +35,8 @@ pub fn brutalize_source(path: &Path, source: &str) -> eyre::Result<String> {
         Ok(collect_transforms(source, &ast))
     });
 
-    let transforms = match result {
-        Ok(t) => t,
-        Err(_) => {
-            eyre::bail!("failed to parse {}", path.display());
-        }
+    let Ok(transforms) = result else {
+        eyre::bail!("failed to parse {}", path.display());
     };
 
     Ok(apply_transforms(source, transforms))

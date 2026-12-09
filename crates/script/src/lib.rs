@@ -18,7 +18,7 @@ use alloy_eips::BlockId;
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{
-    Address, B256, Bytes, Log, U256, hex,
+    Address, B256, Bytes, ChainId, Log, U256, hex,
     map::{AddressHashMap, HashMap},
 };
 use alloy_signer::Signer;
@@ -66,7 +66,7 @@ use foundry_evm::{
         CheatsConfig,
         cheatcodes::{BroadcastableTransactions, Wallets, parse_json_as},
     },
-    opts::{EvmOpts, ExecutionSpecContext, ForkContext, resolve_execution_spec},
+    opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
     traces::{InternalTraceMode, TraceRequirements, Traces},
 };
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
@@ -257,8 +257,10 @@ pub struct ScriptArgs {
     /// `--broadcast` saves its transactions unsigned and prints the digest of each. Owners sign
     /// the digests with `cast wallet sign --no-hash <DIGEST>` or with a passkey, and `--resume`
     /// sends the transactions once their approvals reach the threshold. Repeat for each approval,
-    /// in any order. Takes a hex signature, a JSON signature, or a browser WebAuthn assertion, as
-    /// `cast wallet assemble` does; a value naming a file is read from it.
+    /// in any order. An owner who resumes with their own key, such as `--tempo.owner`,
+    /// `--private-key` or a keystore, approves without this option. Takes a hex signature, a JSON
+    /// signature, or a browser WebAuthn assertion, as `cast wallet assemble` does; a value naming
+    /// a file is read from it.
     #[arg(
         long = "tempo.owner-signature",
         value_name = "SIGNATURE",
@@ -459,7 +461,7 @@ impl ScriptArgs {
 
         // An explicit configurable account is the sender of a bare `vm.startBroadcast()`, as
         // `--sender` would make it; its owner keys must not broadcast in its place.
-        if let Some(account) = args.tempo.configurable_account
+        if let Some(account) = args.tempo.configurable.account
             && !args.resume
         {
             if let Some(sender) = args.evm.sender {
@@ -473,7 +475,7 @@ impl ScriptArgs {
         } else if !args.resume
             && !args.batch
             && args.evm.sender.is_none()
-            && !args.tempo.eoa
+            && !args.tempo.configurable.eoa
             && let Some((account, owner)) = args.linked_account_sender(&config, &evm_opts).await?
         {
             // `vm.startBroadcast()` without an address broadcasts from the provided sender, and
@@ -874,7 +876,7 @@ impl ScriptArgs {
                 .wrap_err_with(|| {
                     format!(
                         "could not check the configurable account {account} linked to the \
-                             keystore; pass --sender {owner} or --eoa to send from the key"
+                             keystore; pass --sender {owner} or --tempo.eoa to send from the key"
                     )
                 })?;
                 return Ok(config.map(|_| (account, owner)));
@@ -1366,7 +1368,8 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
             return Ok(());
         }
         let (mut evm_env, _, fork_context) = self.evm_opts.env_with_fork_context::<FEN>().await?;
-        self.apply_execution_spec(&mut evm_env, fork_context);
+        let fork = fork_context.map(|context| (context.source_chain_id, context.hardfork));
+        self.apply_execution_spec(&mut evm_env, fork);
         Ok(())
     }
 
@@ -1475,19 +1478,21 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
         &mut self,
     ) -> Result<(EvmEnvFor<FEN>, TransactionRequestFor<FEN>)> {
         let (mut evm_env, tx) = self.backend.env(&self.evm_opts).await?;
-        let fork_context = self.backend.fork().map(|fork| fork.context());
-        self.apply_execution_spec(&mut evm_env, fork_context);
+        let fork =
+            self.backend.fork().map(|fork| (fork.context().source_chain_id, fork.exact_hardfork()));
+        self.apply_execution_spec(&mut evm_env, fork);
         Ok((evm_env, tx))
     }
 
-    /// Records the source chain and resolves the execution spec for `fork_context`.
+    /// Records the source chain and resolves the execution spec for a fork's source chain ID and
+    /// exact hardfork.
     fn apply_execution_spec(
         &mut self,
         evm_env: &mut EvmEnvFor<FEN>,
-        fork_context: Option<ForkContext>,
+        fork: Option<(ChainId, Option<FoundryHardfork>)>,
     ) {
-        let fork_chain_id = fork_context.map(|context| context.source_chain_id);
-        let fork_hardfork = fork_context.and_then(|context| context.hardfork);
+        let fork_chain_id = fork.map(|(chain_id, _)| chain_id);
+        let fork_hardfork = fork.and_then(|(_, hardfork)| hardfork);
         self.source_chain_id = fork_chain_id;
         self.hardfork = resolve_execution_spec::<EvmFactoryFor<FEN>>(
             self.config.evm_version,
@@ -2800,16 +2805,15 @@ mod tests {
             ..Default::default()
         };
 
-        let err = match args
+        let Err(err) = args
             .preprocess::<TempoEvmNetwork>(
                 Config::default(),
                 evm_opts,
                 ExecutorBuilder::<TempoEvmNetwork>::new(),
             )
             .await
-        {
-            Ok(_) => panic!("expected --tempo.session with --private-key to fail"),
-            Err(err) => err,
+        else {
+            panic!("expected --tempo.session with --private-key to fail")
         };
         assert!(err.to_string().contains("explicit wallet signer"), "{err}");
     }

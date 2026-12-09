@@ -9,11 +9,11 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
         let free_write_targets = self.free_address_write_targets(executor, state, kind)?;
-        self.guard_free_address_words(state, &free_write_targets)?;
+        self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
             || !state.expected_calls.is_empty()
@@ -35,6 +35,8 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Forked);
             }
         }
+        // The fork may have fixed a word.
+        state.settle_fixed_addresses(&mut self.cx, executor)?;
 
         let has_value = matches!(kind, CallKind::Call | CallKind::CallCode);
         let in_offset_idx = if has_value { 3 } else { 2 };
@@ -225,7 +227,7 @@ impl SymbolicExecutor {
                 executor,
                 state,
                 worklist,
-                completed_paths,
+                used_paths,
                 kind,
                 to,
                 Some(target),
@@ -239,18 +241,8 @@ impl SymbolicExecutor {
         }
 
         self.call_symbolic_target(
-            executor,
-            state,
-            worklist,
-            completed_paths,
-            kind,
-            target,
-            value,
-            gas,
-            in_offset,
-            in_size,
-            out_offset,
-            out_size,
+            executor, state, worklist, used_paths, kind, target, value, gas, in_offset, in_size,
+            out_offset, out_size,
         )
     }
 
@@ -696,6 +688,10 @@ impl SymbolicExecutor {
         {
             return_data = SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
         }
+        // The call ran a frame deeper, so a revert of the caller can meet its expectation.
+        if assumed_revert && let Some(expected) = &mut state.expected_revert {
+            expected.mark_deeper_frame_ran();
+        }
         // Like Forge, internal `expectRevert` mode keeps waiting after a successful call.
         if !assumed_revert
             && let Some(mut expected) = state.expected_revert.clone()
@@ -836,6 +832,7 @@ impl SymbolicExecutor {
 
     pub(super) fn handle_log(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         log: SymbolicLog,
@@ -880,7 +877,11 @@ impl SymbolicExecutor {
             if expected.is_forbidden() {
                 // Like Forge, a log matching a `count = 0` expectation reverts the emitting frame.
                 state.expected_emit = Some(expected);
-                return self.revert_expect_emit(state, "log emitted but expected 0 times");
+                return self.revert_expect_emit(
+                    executor,
+                    state,
+                    "log emitted but expected 0 times",
+                );
             }
             if !expected.consume_one() {
                 state.expected_emit = Some(expected);
@@ -890,6 +891,7 @@ impl SymbolicExecutor {
             // expectation and reverts the emitting frame.
             if !expected.is_anonymous() && !log.has_topics() {
                 return self.revert_expect_emit(
+                    executor,
                     state,
                     "use vm.expectEmitAnonymous to match anonymous events",
                 );
@@ -916,11 +918,12 @@ impl SymbolicExecutor {
     /// frame.
     fn revert_expect_emit(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         reason: &str,
     ) -> Result<StepOutcome, SymbolicError> {
         state.return_data = error_string_return_data(&mut self.cx, reason);
-        self.classify_revert(state)
+        self.classify_revert(executor, state)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -929,7 +932,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
         to: Address,
         target_word: Option<SymExpr>,
@@ -1097,7 +1100,7 @@ impl SymbolicExecutor {
                     executor,
                     state,
                     worklist,
-                    completed_paths,
+                    used_paths,
                     selector,
                     concrete_in_offset,
                     out_offset.clone(),
@@ -1573,7 +1576,7 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
-        let outcomes = self.execute_external_call(executor, child, &child_code, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -1960,7 +1963,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
         target: SymExpr,
         value: SymExpr,
@@ -2201,7 +2204,7 @@ impl SymbolicExecutor {
                     executor,
                     &mut branch,
                     &mut branch_worklist,
-                    completed_paths,
+                    used_paths.saturating_add(parents.len()),
                     kind,
                     to,
                     None,
@@ -2290,7 +2293,7 @@ impl SymbolicExecutor {
                     match_branches = self.split_branches_on(match_branches, condition)?;
                 }
                 if out.len() + match_branches.len() > self.config.path_width() as usize {
-                    return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                    return Err(SymbolicError::CallPathLimit);
                 }
                 out.extend(match_branches);
             }
@@ -2333,7 +2336,7 @@ impl SymbolicExecutor {
                 (false, false) => {}
             }
             if next.len() > self.config.path_width() as usize {
-                return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                return Err(SymbolicError::CallPathLimit);
             }
         }
         Ok(next)

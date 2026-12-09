@@ -11,6 +11,11 @@ pub(crate) struct SymCx {
     replayable_inputs: SymbolicVars,
     /// Ordered so that the closest hash below a constant is a range lookup.
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
+    /// Storage-read `(address, key)` recorded for each initial symbolic storage symbol.
+    storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
+    /// Initial storage symbols of slots the backend has not loaded where, without a fork, it holds
+    /// all storage, so their concrete value is zero.
+    unloaded_storage_symbols: SymbolicVars,
     cache: SymCxCache,
     /// Solver normalization results for `ite`-containing words, keyed by the input word.
     ///
@@ -46,6 +51,8 @@ impl SymCx {
             symbols: Interner::with_hasher(DefaultHashBuilder::default()),
             replayable_inputs: SymbolicVars::default(),
             concrete_keccak_preimages: BTreeMap::new(),
+            storage_read_keys: HashMap::default(),
+            unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
         }
@@ -118,6 +125,39 @@ impl SymCx {
     ) -> Option<U256> {
         let (&hash, _) = self.concrete_keccak_preimages.range(..=value).next_back()?;
         (value - hash < U256::ONE << offset_bits).then_some(hash)
+    }
+
+    pub(in crate::runtime) fn record_storage_read(
+        &mut self,
+        symbol: Symbol,
+        address: Address,
+        key: SymExpr,
+    ) {
+        self.storage_read_keys.entry(symbol).or_insert((address, key));
+    }
+
+    pub(in crate::runtime) fn storage_read(&self, symbol: Symbol) -> Option<(Address, &SymExpr)> {
+        self.storage_read_keys.get(&symbol).map(|(address, key)| (*address, key))
+    }
+
+    pub(in crate::runtime) fn has_storage_reads(&self) -> bool {
+        !self.storage_read_keys.is_empty()
+    }
+
+    /// Returns whether any path read storage of `address` at an arbitrary value.
+    pub(in crate::runtime) fn has_storage_reads_of(&self, address: Address) -> bool {
+        self.storage_read_keys.values().any(|(read, _)| *read == address)
+    }
+
+    /// Records that `symbol` names a slot the backend has not loaded, without a fork.
+    pub(in crate::runtime) fn record_unloaded_storage(&mut self, symbol: Symbol) {
+        self.unloaded_storage_symbols.insert(symbol);
+    }
+
+    /// Returns the symbols of slots the backend has not loaded, without a fork, whose concrete
+    /// value is zero.
+    pub(crate) const fn unloaded_storage_symbols(&self) -> &SymbolicVars {
+        &self.unloaded_storage_symbols
     }
 
     /// Returns the memoized solver normalization of `expr`.

@@ -20,16 +20,18 @@ use alloy_primitives::{
     keccak256,
 };
 use alloy_provider::{
-    Provider,
+    PendingTransactionBuilder, Provider,
     ext::{DebugApi, TraceApi, TxPoolApi},
 };
-use alloy_rlp::Decodable;
+use alloy_rlp::{Decodable, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     Authorization, BlockId, BlockNumberOrTag, EIP1186AccountProofResponse, TransactionRequest,
     anvil::Forking,
     simulate::SimulatedBlock,
     trace::{
-        geth::{CallConfig, GethDebugTracingOptions, GethTrace, TraceResult},
+        geth::{
+            CallConfig, CallFrame, CallLogFrame, GethDebugTracingOptions, GethTrace, TraceResult,
+        },
         parity::Action,
     },
 };
@@ -57,7 +59,7 @@ use commonware_cryptography::bls12381::primitives::{
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::{RetryProvider, redact_url},
-    tempo::configurable_account::abi_owners,
+    tempo::{PaymentLaneClassification, configurable_account::abi_owners},
 };
 use foundry_evm_core::tempo::{
     ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, ITIP20ChannelReserve, PATH_USD_ADDRESS,
@@ -78,12 +80,15 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU64,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderResponse};
 use tempo_contracts::{
     CREATEX_ADDRESS,
-    precompiles::{IConfigurableAccount, configurable_account::IConfigurableAccountShim},
+    precompiles::{
+        IConfigurableAccount, configurable_account::IConfigurableAccountShim,
+        tip20::MAX_PAYMENT_TRAILING_BYTES,
+    },
 };
 use tempo_dkg_onchain_artifacts::OnchainDkgOutcome;
 use tempo_hardfork::{
@@ -210,7 +215,7 @@ fn assert_tempo_header_fields(header: &TempoHeaderResponse) {
     // From T1, Tempo's general lane is fixed below the block gas limit.
     assert_eq!(inner.general_gas_limit, 30_000_000);
     assert_eq!(inner.shared_gas_limit, 0);
-    assert_eq!(inner.timestamp_millis_part, 0);
+    assert!(inner.timestamp_millis_part < 1000);
 }
 
 #[cfg(feature = "cli")]
@@ -2362,8 +2367,8 @@ async fn test_tempo_eip7702_replay_signature_override() {
 
 /// The pool admits a Tempo transaction only once the fee payer can cover the maximum fee,
 /// rounded up to a whole fee token unit like the execution precharge: one unit short is rejected,
-/// the exact amount is admitted and mined. Calls, estimates and simulations report the shortfall
-/// as missing funds.
+/// the exact amount is admitted and mined. Calls and simulations report the shortfall as missing
+/// funds, while an estimate, like a Tempo node's, is capped by the gas the balance pays for.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_pool_requires_max_fee_rounded_up_in_fee_token() {
     let (api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -2407,8 +2412,8 @@ async fn test_tempo_pool_requires_max_fee_rounded_up_in_fee_token() {
         format!("insufficient fee token balance: have {}, need {required}", required - U256::ONE)
     );
 
-    // Only pool admission names the fee token balance; calls, estimates and simulations report
-    // the shortfall as missing funds.
+    // Only pool admission names the fee token balance; calls and simulations report the
+    // shortfall as missing funds.
     let mut request = WithOtherFields::new(
         TransactionRequest::default()
             .with_from(sender)
@@ -2418,14 +2423,11 @@ async fn test_tempo_pool_requires_max_fee_rounded_up_in_fee_token() {
             .with_max_priority_fee_per_gas(gas_price / 10),
     );
     request.other.insert("feeToken".into(), serde_json::to_value(PATH_USD).unwrap());
-    for err in [
-        provider.call(request.clone()).await.unwrap_err(),
-        provider.estimate_gas(request.clone()).await.unwrap_err(),
-    ] {
-        let err = err.as_error_resp().unwrap();
-        assert_eq!(err.code, -32003);
-        assert_eq!(err.message, "Insufficient funds for gas * price + value");
-    }
+    let err = provider.call(request.clone()).await.unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32003);
+    assert_eq!(err.message, "Insufficient funds for gas * price + value");
+    assert!(provider.estimate_gas(request.clone()).await.unwrap() < gas_limit);
     let err = provider
         .raw_request::<_, serde_json::Value>(
             "eth_simulateV1".into(),
@@ -3089,6 +3091,88 @@ fn fee_payer_service_encoded(tx: &AASigned) -> Bytes {
     let mut buf = Vec::new();
     tx.encode_for_fee_payer_service(&mut buf);
     buf.into()
+}
+
+/// Encodes a Tempo AA transaction in ox's fee payer format, as viem's relay transport submits
+/// sponsorship requests: the `0x78` type byte with the sender address in the fee payer signature
+/// field and the fee token omitted.
+fn fee_payer_format_encoded(tx: &AASigned, sender: Address) -> Bytes {
+    let service_encoded = fee_payer_service_encoded(tx);
+    let mut encoded_fields = &service_encoded[1..];
+    let PayloadView::List(fields) = Header::decode_raw(&mut encoded_fields).unwrap() else {
+        panic!("expected an RLP list");
+    };
+    let mut payload = Vec::new();
+    for (index, field) in fields.into_iter().enumerate() {
+        if index == 11 {
+            sender.encode(&mut payload);
+        } else {
+            payload.extend_from_slice(field);
+        }
+    }
+    let mut raw = vec![0x78];
+    Header { list: true, payload_length: payload.len() }.encode(&mut raw);
+    raw.extend_from_slice(&payload);
+    raw.into()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_sponsors_fee_payer_format_requests() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let sponsor = handle.dev_accounts().last().unwrap();
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+
+    // Sign-only relay mode: the node returns the sponsored transaction for the client to send.
+    let unsigned = sponsorship_requested_transfer(
+        chain_id,
+        gas_price,
+        0,
+        Address::random(),
+        U256::ONE,
+        None,
+        0,
+    )
+    .await;
+    let signed_raw = provider
+        .raw_request::<_, Bytes>(
+            "eth_signRawTransaction".into(),
+            (fee_payer_format_encoded(&unsigned, sender),),
+        )
+        .await
+        .unwrap();
+    let TempoTxEnvelope::AA(signed) =
+        TempoTxEnvelope::decode_2718(&mut signed_raw.as_ref()).unwrap()
+    else {
+        panic!("expected a Tempo AA transaction");
+    };
+    assert_eq!(signed.signature(), unsigned.signature(), "sender signature must be preserved");
+    assert_eq!(signed.tx().recover_fee_payer(sender).unwrap(), sponsor);
+    let receipt =
+        provider.send_raw_transaction(&signed_raw).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status(), "sponsored transaction should succeed");
+
+    // Sign-and-broadcast relay mode: the node sponsors the request on submission.
+    let unsigned = sponsorship_requested_transfer(
+        chain_id,
+        gas_price,
+        0,
+        Address::random(),
+        U256::ONE,
+        None,
+        1,
+    )
+    .await;
+    let receipt = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_sendRawTransactionSync".into(),
+            (fee_payer_format_encoded(&unsigned, sender),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {receipt}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3987,13 +4071,45 @@ async fn test_tempo_simulate_reverted_batch_discards_logs() {
     });
 
     let response = provider
-        .raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload,))
+        .raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload.clone(),))
         .await
         .unwrap();
     assert_eq!(response[0]["calls"][0]["status"], "0x0");
     assert_eq!(response[0]["calls"][0]["logs"], serde_json::json!([]));
     assert_eq!(response[0]["calls"][1]["status"], "0x1");
-    assert_eq!(response[0]["calls"][1]["logs"][0]["logIndex"], "0x1");
+    assert_eq!(response[0]["calls"][1]["logs"][0]["logIndex"], "0x0");
+
+    // A reverted call that pays fees keeps its fee transfer log, as its receipt does.
+    let mut payload = payload;
+    let max_fee = U256::from(provider.get_gas_price().await.unwrap() * 2);
+    for call in payload["blockStateCalls"][0]["calls"].as_array_mut().unwrap() {
+        call["maxFeePerGas"] = serde_json::json!(max_fee);
+    }
+    payload["validation"] = serde_json::json!(true);
+    let response = provider
+        .raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload,))
+        .await
+        .unwrap();
+    let calls = response[0]["calls"].as_array().unwrap();
+    assert_eq!(calls[0]["status"], "0x0");
+    assert_eq!(calls[1]["status"], "0x1");
+    let logs = calls
+        .iter()
+        .flat_map(|call| call["logs"].as_array().unwrap())
+        .map(|log| (log["transactionIndex"].clone(), log["logIndex"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        logs,
+        [
+            (serde_json::json!("0x0"), serde_json::json!("0x0")),
+            (serde_json::json!("0x1"), serde_json::json!("0x1")),
+            (serde_json::json!("0x1"), serde_json::json!("0x2")),
+        ]
+    );
+    assert_eq!(
+        calls[0]["logs"][0]["topics"][2],
+        serde_json::json!(TIP_FEE_MANAGER_ADDRESS.into_word())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4785,6 +4901,42 @@ async fn test_tempo_simulate_increments_protocol_nonce_for_call_batches() {
     let second: AASigned = serde_json::from_value(response[0]["transactions"][1].clone()).unwrap();
     assert_eq!(first.tx().nonce, 0);
     assert_eq!(second.tx().nonce, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_simulate_rejects_max_protocol_nonce() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let create = Call { to: TxKind::Create, value: U256::ZERO, input: Bytes::new() };
+
+    // Nonce key zero spends the protocol nonce even for a creation, which Tempo would otherwise
+    // run as a no-op. 2D nonce lanes do not spend it.
+    for (nonce_key, rejected) in [(U256::ZERO, true), (U256::ONE, false)] {
+        let mut request = tempo_call_request(from, [create.clone()]);
+        request["nonceKey"] = serde_json::json!(nonce_key);
+        let payload = serde_json::json!({
+            "blockStateCalls": [{
+                "stateOverrides": {(from.to_string()): {"nonce": "0xffffffffffffffff"}},
+                "calls": [request],
+            }],
+            "validation": false,
+        });
+        let response =
+            provider.raw_request::<_, serde_json::Value>("eth_simulateV1".into(), (payload,)).await;
+        if rejected {
+            let error = response.unwrap_err();
+            let error = error.as_error_resp().unwrap();
+            assert_eq!(error.code, -32603, "{nonce_key}");
+            assert_eq!(
+                error.message,
+                format!("nonce has max value: address {from}, nonce: {}", u64::MAX),
+                "{nonce_key}"
+            );
+        } else {
+            response.unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5715,6 +5867,112 @@ async fn test_tempo_aa_valid_after_pool_limit() {
     }
 }
 
+/// Transactions that can never be included leave the pool instead of blocking the sender's nonce:
+/// a fee token without FeeAMM liquidity is rejected on submission, at the current nonce or ahead of
+/// it, and a transaction whose `validBefore` passes while it waits is dropped when a block is
+/// mined while its successor waits for a replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_drops_transactions_that_cannot_be_included() {
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts: Vec<Address> = handle.dev_accounts().collect();
+    let token = IERC20::new(PATH_USD, &provider);
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let base_fee = provider.get_gas_price().await.unwrap();
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let pool_time = block.header.timestamp + 1;
+    api.evm_set_next_block_timestamp(pool_time).unwrap();
+    let calldata: Bytes = token.transfer(accounts[1], U256::ONE).calldata().clone();
+    let transfer = |fee_token, nonce_key, nonce, valid_before| TempoTransaction {
+        chain_id,
+        fee_token: Some(fee_token),
+        max_priority_fee_per_gas: base_fee / 10,
+        max_fee_per_gas: base_fee * 2,
+        gas_limit: TIP20_TRANSFER_GAS,
+        calls: vec![Call {
+            to: TxKind::Call(PATH_USD),
+            value: U256::ZERO,
+            input: calldata.clone(),
+        }],
+        access_list: Default::default(),
+        nonce_key: U256::from(nonce_key),
+        nonce,
+        fee_payer_signature: None,
+        valid_before,
+        valid_after: None,
+        key_authorization: None,
+        tempo_authorization_list: vec![],
+    };
+    let encode = async |tx: TempoTransaction, signer: &PrivateKeySigner| {
+        let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
+        TempoTxEnvelope::AA(tx.into_signed(signature.into())).encoded_2718()
+    };
+
+    // A new USD token has no FeeAMM pool into the validator's fee token.
+    let fee_token = address!("0x20c000000000000000000000c0ffeec0ffeec0ff");
+    let request = serde_json::json!({
+        "address": fee_token,
+        "name": "TUSD",
+        "symbol": "TUSD",
+        "currency": "USD",
+        "quoteToken": PATH_USD,
+        "admin": accounts[0],
+        "mint": [{ "to": accounts[0], "amount": U256::from(u64::MAX) }],
+    });
+    provider.raw_request::<_, Address>("anvil_tempoCreateToken".into(), (request,)).await.unwrap();
+    // The current protocol nonce, a future protocol nonce, and a future nonce on a new lane.
+    // The last case is signed by an access key nothing has authorized yet, which a transaction
+    // filling the gap could still authorize.
+    let access_key = PrivateKeySigner::random();
+    for (nonce_key, nonce, keychain) in [(0, 0, false), (0, 1, false), (1, 1, false), (0, 1, true)]
+    {
+        let tx = transfer(fee_token, nonce_key, nonce, None);
+        let raw = if keychain {
+            let hash = KeychainSignature::signing_hash(tx.signature_hash(), accounts[0]);
+            let signature = access_key.sign_hash(&hash).await.unwrap();
+            let signature = TempoSignature::Keychain(KeychainSignature::new(
+                accounts[0],
+                PrimitiveSignature::Secp256k1(signature),
+            ));
+            TempoTxEnvelope::AA(tx.into_signed(signature)).encoded_2718()
+        } else {
+            encode(tx, &dev_key(0)).await
+        };
+        let err = provider.send_raw_transaction(&raw).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "server returned an error response: error code -32603: tempo transaction error: \
+                 insufficient liquidity in FeeAMM pool to swap fee tokens for pair {fee_token} -> \
+                 {PATH_USD} (required: 13300)"
+            ),
+            "nonce key {nonce_key}, nonce {nonce}, keychain {keychain}"
+        );
+    }
+
+    // Nonce 0 on lane 1 expires; nonce 1 waits for a replacement instead of being dropped.
+    let valid_before = pool_time + 10;
+    let raw = encode(transfer(ALPHA_USD, 1, 0, NonZeroU64::new(valid_before)), &dev_key(0)).await;
+    let expired = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
+    let raw = encode(transfer(ALPHA_USD, 1, 1, None), &dev_key(0)).await;
+    let successor = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 1));
+    assert!(provider.get_transaction_by_hash(expired).await.unwrap().is_none());
+    assert!(provider.get_transaction_receipt(successor).await.unwrap().is_none());
+
+    // The nonce is free again, and filling it releases the successor.
+    let raw = encode(transfer(ALPHA_USD, 1, 0, None), &dev_key(0)).await;
+    let replacement = *provider.send_raw_transaction(&raw).await.unwrap().tx_hash();
+    api.mine_one().await.unwrap();
+    let replacement = provider.get_transaction_receipt(replacement).await.unwrap().unwrap();
+    let successor = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
+    assert!(replacement.status() && successor.status());
+    assert_eq!(replacement.block_number, successor.block_number);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_aa_nonce_replay_same_key() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
@@ -5902,6 +6160,48 @@ async fn test_gas_estimation_for_contract_call() {
 
     // Contract call should use more gas than simple transfer
     assert!(gas_estimate > 21000, "Contract call should use more than 21000 gas");
+}
+
+/// A plain priced request from an account that holds only fee tokens, like every real Tempo
+/// account, is estimated against its fee token balance, and mines with the estimate.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gas_estimation_plain_request_pays_fee_token() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+
+    let signer = PrivateKeySigner::random();
+    let sender = signer.address();
+    api.anvil_deal_tip20(sender, PATH_USD, U256::from(100_000_000)).await.unwrap();
+
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let max_fee_per_gas = provider.get_gas_price().await.unwrap() * 2;
+    let max_priority_fee_per_gas = max_fee_per_gas / 20;
+    let input: Bytes =
+        IERC20::transferCall { to: Address::random(), amount: U256::from(1_000_000) }
+            .abi_encode()
+            .into();
+    let request = TransactionRequest::default()
+        .with_from(sender)
+        .with_to(PATH_USD)
+        .with_input(input.clone())
+        .with_max_fee_per_gas(max_fee_per_gas)
+        .with_max_priority_fee_per_gas(max_priority_fee_per_gas);
+    let gas_limit = provider.estimate_gas(WithOtherFields::new(request)).await.unwrap();
+
+    let tx = TxEip1559 {
+        chain_id,
+        nonce: 0,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to: TxKind::Call(PATH_USD),
+        input,
+        ..Default::default()
+    };
+    let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
+    let raw = FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718();
+    let receipt = provider.send_raw_transaction(&raw).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6288,6 +6588,99 @@ async fn test_block_timestamps_are_monotonic() {
         "Block timestamps must be strictly increasing: {timestamp2} should be > {timestamp1}",
     );
     assert_eq!(timestamp2, future_timestamp, "Block timestamp should match the set value");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_block_burst_tracks_wall_clock() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+
+    for _ in 0..10 {
+        api.mine_one().await.unwrap();
+    }
+
+    // Blocks mined within the same second share its timestamp instead of each adding a second.
+    let latest = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!(latest.header.timestamp <= now + 1, "{} ran ahead of {now}", latest.header.timestamp);
+}
+
+/// Blocks that share a second still order by their millisecond timestamp, including the first
+/// block of a fork, a replayed fork block, and the pending block.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_same_second_blocks_advance_millisecond_timestamp() {
+    async fn timestamp(handle: &anvil::NodeHandle, block: BlockNumberOrTag) -> (u64, u64) {
+        let block = handle
+            .http_provider()
+            .raw_request::<_, serde_json::Value>("eth_getBlockByNumber".into(), (block, false))
+            .await
+            .unwrap();
+        let field = |key: &str| u64::from_str_radix(&block[key].as_str().unwrap()[2..], 16);
+        (field("timestamp").unwrap(), field("timestampMillisPart").unwrap())
+    }
+
+    let (source_api, source) = spawn(NodeConfig::test_tempo()).await;
+    let second = source.http_provider().get_block(BlockId::latest()).await.unwrap().unwrap();
+    let second = second.header.timestamp + 10;
+    for _ in 0..3 {
+        source_api.evm_set_next_block_timestamp(second).unwrap();
+        source_api.mine_one().await.unwrap();
+    }
+    let mut timestamps = Vec::new();
+    for number in 1..=3 {
+        timestamps.push(timestamp(&source, BlockNumberOrTag::Number(number)).await);
+    }
+    assert_eq!(timestamps, [(second, 0), (second, 1), (second, 2)]);
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Pending).await, (second, 3));
+
+    // The first local block continues after the fork block's millisecond timestamp.
+    let (fork_api, fork) =
+        spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(source.http_endpoint()))).await;
+    fork_api.evm_set_next_block_timestamp(second).unwrap();
+    fork_api.mine_one().await.unwrap();
+    assert_eq!(timestamp(&fork, BlockNumberOrTag::Latest).await, (second, 3));
+
+    // A replayed block keeps the source block's millisecond timestamp.
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    let tx = TransactionRequest::default()
+        .from(source.dev_accounts().next().unwrap())
+        .to(Address::random());
+    let receipt = source
+        .http_provider()
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let (_replay_api, replay) = spawn(
+        NodeConfig::test_tempo()
+            .with_eth_rpc_url(Some(source.http_endpoint()))
+            .with_fork_transaction_hash(Some(receipt.transaction_hash)),
+    )
+    .await;
+    assert_eq!(timestamp(&replay, BlockNumberOrTag::Number(4)).await, (second, 3));
+
+    // Once the second is used up, the pending block and calls move to the next one, as mining does.
+    for _ in 4..1000 {
+        source_api.evm_set_next_block_timestamp(second).unwrap();
+        source_api.mine_one().await.unwrap();
+    }
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second, 999));
+    source_api.evm_set_next_block_timestamp(second).unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Pending).await, (second + 1, 0));
+    // Init code returning TIMESTAMP.
+    let call = TransactionRequest::default().input(bytes!("4260005260206000f3").into());
+    let pending_timestamp = source
+        .http_provider()
+        .call(WithOtherFields::new(call))
+        .block(BlockId::pending())
+        .await
+        .unwrap();
+    assert_eq!(U256::from_be_slice(&pending_timestamp), U256::from(second + 1));
+    source_api.mine_one().await.unwrap();
+    assert_eq!(timestamp(&source, BlockNumberOrTag::Latest).await, (second + 1, 0));
 }
 
 // ============================================================================
@@ -7297,6 +7690,75 @@ async fn test_tempo_t14_sponsored_estimate_stays_within_block_gas_limit() {
     assert_eq!(estimate(Some(sponsored), true).await.unwrap(), sponsored);
     // Enough block gas only for the unsponsored transaction.
     assert!(estimate(Some(unsponsored), true).await.is_err());
+}
+
+// A sponsored transaction pays no fee from the sender, so the sender's fee token balance stays
+// cold until its calls read it. A priced estimate must not warm it by charging the sender, and is
+// capped by what the fee payer's balance pays for, like a Tempo node.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_sponsored_fee_token_transfer_succeeds_with_its_estimate() {
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_accounts().collect::<Vec<_>>();
+    let (from, recipient) = (accounts[0], accounts[2]);
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let mut tx = TempoTransaction {
+        chain_id: provider.get_chain_id().await.unwrap(),
+        fee_token: Some(PATH_USD),
+        max_priority_fee_per_gas: gas_price / 10,
+        max_fee_per_gas: gas_price * 2,
+        calls: vec![tempo_transfer(recipient, U256::from(1000))],
+        nonce: provider.get_transaction_count(from).await.unwrap(),
+        ..Default::default()
+    };
+    let request = |tx: &TempoTransaction, fee_payer_signature: Signature| {
+        serde_json::json!({
+            "from": from,
+            "type": "0x76",
+            "chainId": tx.chain_id,
+            "feeToken": tx.fee_token,
+            "maxPriorityFeePerGas": tx.max_priority_fee_per_gas,
+            "maxFeePerGas": tx.max_fee_per_gas,
+            "gas": tx.gas_limit,
+            "calls": tx.calls,
+            "nonceKey": tx.nonce_key,
+            "nonce": tx.nonce,
+            "feePayerSignature": fee_payer_signature,
+        })
+    };
+
+    let mut estimate_request = request(&tx, FEE_PAYER_SIGNATURE_MARKER);
+    estimate_request.as_object_mut().unwrap().remove("gas");
+    tx.gas_limit = provider
+        .raw_request::<_, U256>("eth_estimateGas".into(), (estimate_request.clone(),))
+        .await
+        .unwrap()
+        .to();
+    tx.fee_payer_signature = Some(FEE_PAYER_SIGNATURE_MARKER);
+    let fee_payer_signature =
+        dev_key(1).sign_hash(&tx.fee_payer_signature_hash(from)).await.unwrap();
+    let hash = provider
+        .raw_request::<_, B256>("eth_sendTransaction".into(), (request(&tx, fee_payer_signature),))
+        .await
+        .unwrap();
+    let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+        .with_timeout(Some(Duration::from_secs(10)))
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status(), "sponsored transfer ran out of its estimated {} gas", tx.gas_limit);
+
+    // The estimate is capped by the fee payer's fee token balance, here the sender's since the
+    // marker leaves the fee payer unknown.
+    let unfunded = Address::random();
+    estimate_request["from"] = serde_json::json!(unfunded);
+    estimate_request["nonce"] = serde_json::json!(0);
+    let err = provider
+        .raw_request::<_, U256>("eth_estimateGas".into(), (estimate_request,))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("gas required exceeds allowance: 0"), "{err}");
 }
 
 // ============================================================================
@@ -8456,7 +8918,8 @@ async fn test_tempo_fork_startup_rejects_invalid_root() {
     source_api.mine_one().await.unwrap();
     let url = spawn_rpc_proxy_mapping_method(source.http_endpoint(), "eth_getBlockByHash", {
         move |_, mut result| {
-            result["timestampMillisPart"] = serde_json::json!("0x1");
+            // Block 1 never reaches 999 ms, so this always changes the header hash.
+            result["timestampMillisPart"] = serde_json::json!("0x3e7");
             result
         }
     })
@@ -9374,7 +9837,8 @@ async fn tempo_consensus_fork_state_root_survives_late_reads_and_writes() {
 
     // The sealed partial trie excludes upstream accounts that were not cached at mining time.
     let absent = provider.get_proof(remote, vec![B256::ZERO]).number(2).await.unwrap();
-    assert!(absent.is_empty());
+    assert!(absent.balance.is_zero() && absent.nonce == 0);
+    assert_eq!((absent.code_hash, absent.storage_hash), (B256::ZERO, B256::ZERO));
     assert_eq!(absent.storage_proof[0].value, U256::ZERO);
     verify_proof(root, Nibbles::unpack(keccak256(remote)), None, &absent.account_proof).unwrap();
     let snapshot: U256 = provider.client().request("evm_snapshot", ()).await.unwrap();
@@ -9739,6 +10203,46 @@ async fn test_tempo_call_tracer_with_logs() {
     }
 }
 
+/// A call trace gives a log the index that it has in the receipt, also when Tempo emits a log
+/// before the calls. The registration of a configurable account is such a log.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
+    fn logs(frame: &CallFrame) -> Vec<&CallLogFrame> {
+        frame.logs.iter().chain(frame.calls.iter().flat_map(logs)).collect()
+    }
+
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let provider = handle.http_provider();
+    let account = TestConfigurableAccount::fixture();
+    deal(&provider, account.address).await;
+
+    let transfer = IERC20::transferCall { to: Address::random(), amount: U256::from(1) };
+    let call = Call {
+        to: TxKind::Call(ALPHA_USD),
+        value: U256::ZERO,
+        input: transfer.abi_encode().into(),
+    };
+    let tx = configurable_account_tx(&provider, 0, vec![call]).await;
+    let signature = account.sign(&tx).await;
+    let receipt = send_signed_tempo_tx(&provider, tx, signature).await.unwrap();
+    assert!(receipt.status(), "registration should succeed: {receipt:?}");
+    let receipt_logs = receipt.inner.logs();
+    assert_eq!(receipt_logs[0].address(), CONFIGURABLE_ACCOUNT_ADDRESS);
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace = provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+    let traced = logs(&frame);
+    assert!(!traced.is_empty());
+    for log in traced {
+        let logged = &receipt_logs[log.index.unwrap() as usize];
+        assert_eq!(log.address, Some(logged.address()));
+        assert_eq!(log.topics.as_deref(), Some(logged.topics()));
+        assert_eq!(log.data.as_ref(), Some(&logged.data().data));
+    }
+}
+
 mod subscriptions;
 
 mod create_token;
@@ -9991,4 +10495,60 @@ async fn test_tempo_init_genesis_without_ousd() {
     let tx = TransactionRequest::default().from(sender).to(Address::random());
     let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
+}
+
+// A transaction sent without a gas limit is not estimated after transactions in other nonce lanes,
+// which may be mined after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let slot = NonceManager::new().nonces[from][U256::from(2)].slot();
+    api.anvil_set_storage_at(NONCE_PRECOMPILE_ADDRESS, slot, B256::with_last_byte(1))
+        .await
+        .unwrap();
+    let max_fee = provider.get_gas_price().await.unwrap() * 10;
+    let send = async |nonce_key: u64, nonce: u64, tip: u128, gas: Option<u64>| {
+        let mut request = serde_json::json!({
+            "from": from,
+            "type": "0x76",
+            "nonceKey": U256::from(nonce_key),
+            "nonce": format!("{nonce:#x}"),
+            "maxFeePerGas": format!("{max_fee:#x}"),
+            "maxPriorityFeePerGas": format!("{tip:#x}"),
+            "calls": [{"to": contract, "value": "0x0", "input": "0x"}],
+        });
+        if let Some(gas) = gas {
+            request["gas"] = format!("{gas:#x}").into();
+        }
+        provider.raw_request::<_, B256>("eth_sendTransaction".into(), (request,)).await.unwrap()
+    };
+
+    let low = send(1, 0, 1, Some(1_000_000)).await;
+    // Mined first because of its higher tip, so it writes the empty slot.
+    let high = send(2, 1, 2, None).await;
+    api.mine_one().await.unwrap();
+
+    for hash in [high, low] {
+        assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
+    }
+}
+
+// `anvil_classifyTransaction` applies the T15 payment-lane rules on T15: a TIP-20 transfer may
+// carry up to 32 bytes after its arguments, such as an attribution tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_classify_transaction_uses_t15_rules() {
+    let mut input = IERC20::transferCall { to: Address::random(), amount: U256::ONE }.abi_encode();
+    input.extend([0xab; MAX_PAYMENT_TRAILING_BYTES]);
+    let tx = TxEip1559 { to: TxKind::Call(PATH_USD), input: input.into(), ..Default::default() };
+    let signature = PrivateKeySigner::random().sign_hash(&tx.signature_hash()).await.unwrap();
+    let raw = Bytes::from(FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718());
+
+    let (api, _handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    assert_eq!(api.anvil_classify_transaction(raw).unwrap(), PaymentLaneClassification::payment());
 }

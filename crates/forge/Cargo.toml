@@ -68,7 +68,6 @@ evm2 = { workspace = true, features = ["parse"] }
 tempo-alloy.workspace = true
 
 clap = { version = "4", features = ["derive", "env", "unicode", "wrap_help"] }
-clap_complete.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 dialoguer.workspace = true
 dunce.workspace = true

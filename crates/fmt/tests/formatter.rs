@@ -430,6 +430,156 @@ fn wrapped_mixed_comment_at_line_start_is_idempotent() {
 }
 
 #[test]
+fn wrapped_mixed_comment_stays_glued_to_binary_rhs() {
+    let source = r#"contract C {
+    function f(uint256 x, uint256 y) external {
+        x += /* m1 */ h(x, // m2
+            y);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 x, uint256 y) external {
+        x += /* m1 */ h(
+            x, // m2
+            y
+        );
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { wrap_comments: true, ..Default::default() });
+
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
+fn docs_line_keeps_inline_doc_comments_beside_code() {
+    let source = r#"contract C {
+    function f(uint256 a) external {
+        while (a > 0) /** loop */ a--;
+        if (a > 2) /** threshold */ { a++; }
+        a += /** amount */ // explanation
+            a;
+        this.f{value: 1}(
+            /** doc */   
+            a, b);
+        uint256 /**
+                 * local note
+                 * second line
+                 */ // name follows
+            y = a;
+        if (a > 2) { /** a */ /* b */ a++; }
+        if (a > 2) {
+            /** */
+            /* b */ a++;
+        }
+        a += /**
+ * one
+ * two
+ */ // c
+            a;
+        g(a, /** a */ /* b */ /* c */ a);
+        assembly { /** */ let y := a }
+        unchecked { /* p */ /**
+     * doc
+     * two
+     */ // q
+            a++;
+        }
+        unchecked { /* p */ /* r */ /**
+     * doc
+     * two
+     */ // q
+            a++;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 a) external {
+        while (
+            a > 0 /** loop */
+        ) {
+            a--;
+        }
+        if (
+            a > 2 /** threshold */
+        ) {
+            a++;
+        }
+        a /** amount */ // explanation
+            += a;
+        this.f{value: 1}( /** doc */
+            a, b
+        );
+        uint256
+            /// local note
+            /// second line
+            // name follows
+            y = a;
+        if (a > 2) {
+            /// a
+            /* b */
+            a++;
+        }
+        if (a > 2) {
+            /* b */
+            a++;
+        }
+        a +=
+            /// one
+            /// two
+            // c
+            a;
+        g(
+            a,
+            /// a
+            /* b */ /* c */
+            a
+        );
+        assembly { let y := a }
+        unchecked { /* p */
+            /// doc
+            /// two
+            // q
+            a++;
+        }
+        unchecked {/* p */ /* r */
+            /// doc
+            /// two
+            // q
+            a++;
+        }
+    }
+}
+"#;
+    for wrap_comments in [false, true] {
+        let config = Arc::new(FormatterConfig {
+            docs_style: DocCommentStyle::Line,
+            wrap_comments,
+            ..Default::default()
+        });
+        assert_eq!(format(source, Path::new("test.sol"), config.clone()), expected);
+        assert_eq!(format(expected, Path::new("test.sol"), config), expected);
+    }
+
+    // Wrapping splits a run of plain comments, so this one is checked without it.
+    let source = "contract C { function f(uint256 a) external { if (a > 2) { /** a */ /* b */ /* c */ a++; } } }";
+    let expected = r#"contract C {
+    function f(uint256 a) external {
+        if (a > 2) {
+            /// a
+            /* b */ /* c */a++;
+        }
+    }
+}
+"#;
+    let config =
+        Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[test]
 fn trailing_line_comment_separates_following_comment() {
     let source = r#"contract C {
     function f() external {
@@ -1453,6 +1603,32 @@ fn fractional_and_wide_number_literals() {
 }
 
 #[test]
+fn trailing_comment_before_fn_body_is_idempotent() {
+    let cases = [
+        (
+            "contract C {\n    function f() internal returns (uint256 a) // note\n    {\n        a = 1;\n    }\n}\n",
+            IndentStyle::Space,
+        ),
+        (
+            "contract C {\n    function f() internal returns (uint256 a) // note\n    {\n        a = 1;\n    }\n}\n",
+            IndentStyle::Tab,
+        ),
+        ("function f() pure returns (uint256 a) // note\n{ a = 1; }\n", IndentStyle::Space),
+        ("function f() pure returns (uint256 a) // note\n{ a = 1; }\n", IndentStyle::Tab),
+        (
+            "contract C {\n    function f() internal returns (uint256 a) /* note */ {\n        a = 1;\n    }\n}\n",
+            IndentStyle::Space,
+        ),
+    ];
+    for (source, style) in cases {
+        let config = Arc::new(FormatterConfig { style, ..Default::default() });
+        let once = format(source, Path::new("test.sol"), config.clone());
+        let twice = format(&once, Path::new("test.sol"), config);
+        assert_eq!(once, twice, "not idempotent for {source:?} ({style:?})\n{once}");
+    }
+}
+
+#[test]
 fn own_line_comment_in_call_options_args_is_idempotent() {
     let cases = [
         (
@@ -1608,4 +1784,29 @@ fn wrapped_line_tail_comment_keeps_for_body_braces() {
         ..Default::default()
     });
     assert_data_eq!(format(source, Path::new("test.sol"), config), expected);
+}
+
+#[ephyra::test(tests = 64)]
+fn ephyra_format_commented_expression(
+    #[ephyra(gen = ephyra::gens::vec(ephyra::any::<bool>()).len(1..=12))] line_comments: Vec<bool>,
+    #[ephyra(gen = ephyra::gens::int(40..=120usize))] width: usize,
+) {
+    let mut source =
+        String::from("contract C { function f(uint x) external pure returns (uint) { return x");
+    for (i, &line) in line_comments.iter().enumerate() {
+        if line {
+            writeln!(source, " + // marker_{i}_").unwrap();
+        } else {
+            write!(source, " + /* marker_{i}_ */ ").unwrap();
+        }
+        write!(source, "{i}").unwrap();
+    }
+    source.push_str("; } }");
+    let config = Arc::new(FormatterConfig { line_length: width, ..Default::default() });
+    let path = Path::new("test.sol");
+    let formatted = format(&source, path, config.clone());
+    for i in 0..line_comments.len() {
+        assert_eq!(formatted.matches(&format!("marker_{i}_")).count(), 1, "{formatted}");
+    }
+    assert_eq!(format(&formatted, path, config), formatted);
 }

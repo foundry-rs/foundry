@@ -10,7 +10,9 @@ use alloy_primitives::{
 };
 use eyre::Report;
 use foundry_common::{ContractsByArtifact, get_contract_name, shell};
-use foundry_config::{SymbolicConfig, SymbolicExplorationOrder, SymbolicStorageLayout};
+use foundry_config::{
+    SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
+};
 use foundry_evm::{
     core::{Breakpoints, evm::FoundryEvmNetwork},
     coverage::HitMaps,
@@ -22,18 +24,18 @@ use foundry_evm::{
         },
     },
     fuzz::{
-        CallDetails, CounterExample, FuzzCase, FuzzFixtures, FuzzTestResult,
+        CallDetails, CounterExample, FuzzCase, FuzzFixtures, FuzzTestResult, GasStarvation,
         strategies::EvmFuzzState,
     },
     traces::{CallTraceArena, CallTraceDecoder, TraceKind, Traces},
 };
 use foundry_evm_symbolic::{SymbolicStats, SymbolicStopReason, SymbolicStorageAssignment};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap as Map},
     fmt::{self, Write},
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use yansi::Paint;
@@ -620,6 +622,7 @@ impl SymbolicResult {
                 name: config.solver.clone(),
                 command: config.solver_command.clone(),
                 portfolio: config.solver_portfolio.clone(),
+                integer_encoding: config.integer_encoding,
                 stats,
             },
             assumptions: SymbolicAssumption::default_assumptions(),
@@ -860,8 +863,15 @@ pub struct SymbolicSolverMetadata {
     pub command: Option<String>,
     /// Configured solver portfolio entries, when any.
     pub portfolio: Vec<String>,
+    /// Configured integer-encoding race, recorded when it is not the default `auto`.
+    #[serde(default, skip_serializing_if = "is_integer_encoding_auto")]
+    pub integer_encoding: SymbolicIntegerEncoding,
     /// Run counters.
     pub stats: SymbolicStats,
+}
+
+fn is_integer_encoding_auto(encoding: &SymbolicIntegerEncoding) -> bool {
+    *encoding == SymbolicIntegerEncoding::Auto
 }
 
 /// Explicit symbolic assumption attached to a result.
@@ -1172,6 +1182,12 @@ pub struct SymbolicCounterexampleCall {
     pub calldata: Bytes,
     /// Ether value sent with the call, when any.
     pub value: Option<U256>,
+    /// `tx.gasprice` the call reads, when fuzzed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u64>,
+    /// Call to another contract that runs short of gas, when the call was starved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_starvation: Option<GasStarvation>,
     /// Human-readable contract identifier, when known.
     pub contract_name: Option<String>,
     /// ABI function name, when known.
@@ -1202,6 +1218,8 @@ impl SymbolicCounterexampleCall {
             target: counterexample.addr.unwrap_or(default_target),
             calldata: counterexample.calldata.clone(),
             value: counterexample.value,
+            gas_price: counterexample.gas_price,
+            gas_starvation: counterexample.gas_starvation,
             contract_name: counterexample.contract_name.clone(),
             function_name: counterexample.func_name.clone(),
             signature: counterexample.signature.clone(),
@@ -1220,6 +1238,8 @@ impl SymbolicCounterexampleCall {
             addr: Some(self.target),
             calldata: self.calldata.clone(),
             value: self.value,
+            gas_price: self.gas_price,
+            gas_starvation: self.gas_starvation,
             contract_name: self.contract_name.clone(),
             func_name: self.function_name.clone(),
             signature: self.signature.clone(),
@@ -1242,8 +1262,54 @@ impl SymbolicCounterexampleCall {
                 target: self.target,
                 calldata: self.calldata.clone(),
                 value: self.value,
+                gas_price: self.gas_price,
+                gas_starvation: self.gas_starvation,
             },
         }
+    }
+}
+
+/// Logs from deployment and setup followed by those emitted during the test.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "Vec<Log>")]
+pub struct TestLogs {
+    setup: Arc<[Log]>,
+    pub(crate) execution: Vec<Log>,
+}
+
+impl TestLogs {
+    /// Shares the completed setup prefix across all test results in the suite.
+    pub(crate) fn share_setup(&mut self) {
+        if !self.execution.is_empty() {
+            self.setup = std::mem::take(&mut self.execution).into();
+        }
+    }
+
+    /// Iterates over raw logs in execution order.
+    pub fn iter(&self) -> impl Iterator<Item = &Log> {
+        self.setup.iter().chain(&self.execution)
+    }
+
+    /// Returns whether setup and test execution both emitted no logs.
+    pub fn is_empty(&self) -> bool {
+        self.setup.is_empty() && self.execution.is_empty()
+    }
+
+    /// Decodes the console events in execution order.
+    pub(crate) fn decode(&self) -> Vec<String> {
+        self.iter().filter_map(foundry_evm::decode::decode_console_log).collect()
+    }
+}
+
+impl From<Vec<Log>> for TestLogs {
+    fn from(execution: Vec<Log>) -> Self {
+        Self { execution, ..Default::default() }
+    }
+}
+
+impl Serialize for TestLogs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
     }
 }
 
@@ -1313,7 +1379,7 @@ pub struct TestResult {
 
     /// Any captured & parsed as strings logs along the test's execution which should
     /// be printed to the user.
-    pub logs: Vec<Log>,
+    pub logs: TestLogs,
 
     /// The decoded DSTest logging events and Hardhat's `console.log` from [logs](Self::logs).
     /// Used for json output.
@@ -1560,7 +1626,7 @@ macro_rules! extend {
         if $b.fork_block_number.is_some() {
             $a.fork_block_number = $b.fork_block_number;
         }
-        $a.logs.extend($b.logs);
+        $a.logs.execution.extend($b.logs);
         $a.labels.extend($b.labels);
         $a.traces.extend($b.traces.map(|traces| ($trace_kind, traces)));
         $a.debug_bytecodes.extend($b.debug_bytecodes);
@@ -1790,12 +1856,8 @@ impl TestResult {
 
     /// Returns the invariant test result.
     pub fn invariant_result(&mut self, kind: TestKind, outcome: InvariantOutcome) {
-        // For optimization mode (Some value), always succeed. For check mode (None), use success.
-        let optimizing =
-            matches!(kind, TestKind::Invariant { optimization_best_value: Some(_), .. });
         self.kind = kind;
-        self.status =
-            if optimizing || outcome.success { TestStatus::Success } else { TestStatus::Failure };
+        self.status = if outcome.success { TestStatus::Success } else { TestStatus::Failure };
         self.fork_block_number = outcome.fork_block_number;
         self.invariant_predicate_results = outcome.predicate_results;
         self.invariant_failure_dir = outcome.failure_dir;
@@ -2150,7 +2212,7 @@ pub struct TestSetup {
     pub fuzz_fixtures: FuzzFixtures,
 
     /// The logs emitted during setup.
-    pub logs: Vec<Log>,
+    pub logs: TestLogs,
     /// Addresses labeled during setup.
     pub labels: AddressHashMap<String>,
     /// Call traces of the setup.
@@ -2349,6 +2411,27 @@ mod tests {
             .collect();
         let suite = SuiteResult::new(Duration::ZERO, test_results, Vec::new());
         TestOutcome::new(None, BTreeMap::from([("suite".to_string(), suite)]), false, None)
+    }
+
+    #[test]
+    fn setup_logs_are_shared_and_serialize_in_order() {
+        let event = |byte| Log::new_unchecked(Address::ZERO, vec![], Bytes::from(vec![byte]));
+        let mut setup = TestSetup::default();
+        setup.logs.execution.push(event(1));
+        setup.logs.share_setup();
+        let mut first = TestResult::new(&setup);
+        let second = TestResult::new(&setup);
+        // Both results point at the same setup log, not at copies.
+        assert!(std::ptr::eq(
+            first.logs.iter().next().unwrap(),
+            second.logs.iter().next().unwrap()
+        ));
+        first.logs.execution.push(event(2));
+        assert_eq!(second.logs.iter().collect::<Vec<_>>(), [&event(1)]);
+        let json = serde_json::to_value(&first.logs).unwrap();
+        assert_eq!(json, serde_json::to_value([event(1), event(2)]).unwrap());
+        let decoded: TestLogs = serde_json::from_value(json).unwrap();
+        assert!(decoded.iter().eq(first.logs.iter()));
     }
 
     fn failed_result(kind: TestKind) -> TestResult {

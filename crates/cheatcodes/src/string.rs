@@ -154,16 +154,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut values = values.into_iter();
-    match values.next() {
-        Some(first) if !first.as_ref().is_empty() => std::iter::once(first)
-            .chain(values)
-            .map(|s| parse_value(s.as_ref(), ty))
-            .collect::<Result<Vec<_>, _>>()
-            .map(|vec| DynSolValue::Array(vec).abi_encode()),
-        // return the empty encoded Bytes when values is empty or the first element is empty
-        _ => Ok("".abi_encode()),
-    }
+    values
+        .into_iter()
+        .map(|s| parse_value(s.as_ref(), ty))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|vec| DynSolValue::Array(vec).abi_encode())
 }
 
 /// Parses `s` as `ty` like the `vm.parse*` cheatcodes, with Forge's lenient fallbacks and error

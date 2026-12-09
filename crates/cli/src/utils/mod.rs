@@ -85,10 +85,10 @@ fn apply_capped_gas_estimate_multiplier(
 /// Queries the node only when the multiplier changes the estimate and this build knows no
 /// hardfork schedule for the chain, such as a local or development Tempo node. Only Tempo nodes
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
-/// caller already read from the node, such as [`mark_sponsored_gas_estimation`]'s, which is used
+/// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
 ///
-/// [`mark_sponsored_gas_estimation`]: foundry_common::tempo::mark_sponsored_gas_estimation
+/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -216,13 +216,24 @@ where
 /// it is interpreted as wei.
 pub fn parse_ether_value(value: &str) -> Result<U256> {
     Ok(if value.starts_with("0x") || value.starts_with("0X") {
-        U256::from_str(value)?
+        parse_uint(value)?
     } else {
         alloy_dyn_abi::DynSolType::coerce_str(&alloy_dyn_abi::DynSolType::Uint(256), value)?
             .as_uint()
             .wrap_err("Could not parse ether value from string")?
             .0
     })
+}
+
+/// Parses a `ruint` integer such as [`U256`], rejecting input without digits instead of reading it
+/// as zero.
+pub fn parse_uint<T>(s: &str) -> Result<T>
+where
+    T: FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    eyre::ensure!(!is_empty_number(s), "cannot parse integer from empty string");
+    Ok(s.parse()?)
 }
 
 /// Parses a `T` from a string using [`serde_json::from_str`].
@@ -1152,6 +1163,12 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["rev-parse", "--absolute-git-dir"]).get_stdout_lossy().map(PathBuf::from)
     }
 
+    /// Returns the absolute path to a file or directory in Git's metadata.
+    pub fn git_path(self, path: &Path) -> Result<PathBuf> {
+        let git_path = self.cmd().args(["rev-parse", "--git-path"]).arg(path).get_stdout_lossy()?;
+        Ok(self.root.join(git_path))
+    }
+
     /// Returns the fetch URL of the given remote, or `None` if it doesn't exist.
     pub fn remote_url(self, name: &str) -> Option<String> {
         self.cmd().args(["remote", "get-url", name]).get_stdout_lossy().ok()
@@ -1345,6 +1362,7 @@ impl<'a> IntoIterator for &'a Submodules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::U64;
     use alloy_provider::ProviderBuilder;
     use alloy_transport::mock::Asserter;
     use foundry_common::fs;
@@ -1402,6 +1420,11 @@ mod tests {
         assert_eq!(
             apply_gas_estimate_multiplier(15_000_000, Some(130), Some(1), None).unwrap(),
             1 << 24
+        );
+        // Arbitrum keeps the whole margin, since its own cap does not count L1 data gas.
+        assert_eq!(
+            apply_gas_estimate_multiplier(15_000_000, Some(130), Some(42161), None).unwrap(),
+            19_500_000
         );
         // Chains without a known cap keep the whole margin.
         assert_eq!(
@@ -1582,6 +1605,21 @@ mod tests {
         assert_eq!(parse_ether_value("0xff").unwrap(), U256::from(0xff));
         assert_eq!(parse_ether_value("100").unwrap(), U256::from(100));
         assert_eq!(parse_ether_value("1ether").unwrap(), U256::from(1000000000000000000u128));
+    }
+
+    #[test]
+    fn parse_uint_rejects_empty_digits() {
+        for s in ["", "_", "0x", "0X", "0x_", "0b", "0o"] {
+            let err = parse_uint::<U256>(s).unwrap_err().to_string();
+            assert_eq!(err, "cannot parse integer from empty string", "{s:?}");
+            assert!(parse_uint::<U64>(s).is_err(), "{s:?}");
+            assert!(parse_ether_value(s).is_err(), "{s:?}");
+        }
+        for (s, n) in [("0", 0), ("1_000", 1000), ("0x0", 0), ("0X10", 16), ("0b11", 3)] {
+            assert_eq!(parse_uint::<U256>(s).unwrap(), U256::from(n), "{s:?}");
+        }
+        assert!(parse_uint::<U256>("1e18").is_err());
+        assert_eq!(parse_ether_value("1gwei").unwrap(), U256::from(1_000_000_000));
     }
 
     // loads .env from cwd and project dir, See [`find_project_root()`]

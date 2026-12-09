@@ -185,7 +185,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         hook: SymbolicStorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
@@ -205,7 +205,7 @@ impl SymbolicExecutor {
             calldata,
         );
         let child = state.storage_hook_child(frame);
-        let outcomes = self.execute_external_call(executor, child, &code, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &code, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -496,7 +496,7 @@ impl SymbolicExecutor {
         code: &SymCode,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         op: u8,
     ) -> Result<StepOutcome, SymbolicError> {
         // A path that kept running without a feasibility check, such as a caught `vm.assume`
@@ -532,6 +532,24 @@ impl SymbolicExecutor {
         if !fits {
             state.return_data = SymReturnData::empty(&mut self.cx);
             return Ok(StepOutcome::ExceptionalHalt);
+        }
+        // An account the path fixed a free address to must hold the state written through the
+        // address before an opcode reads or writes it.
+        if matches!(
+            op,
+            opcode::BALANCE
+                | opcode::EXTCODESIZE
+                | opcode::EXTCODECOPY
+                | opcode::EXTCODEHASH
+                | opcode::CALL
+                | opcode::CALLCODE
+                | opcode::DELEGATECALL
+                | opcode::STATICCALL
+                | opcode::CREATE
+                | opcode::CREATE2
+                | opcode::SELFDESTRUCT
+        ) {
+            state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
 
         match op {
@@ -1011,11 +1029,7 @@ impl SymbolicExecutor {
             opcode::SLOAD => {
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                if let Some(slot) = key.as_const()
-                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, self.deadline)
-                {
-                    self.defer_incomplete("folded mapping slot search incomplete");
-                }
+                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1024,6 +1038,7 @@ impl SymbolicExecutor {
                     key.clone(),
                     concrete_key,
                 )?;
+                state.link_slot_symbols();
                 state.stack.push(value.clone())?;
                 if !state.storage_hook_active
                     && let Some(hook) =
@@ -1034,12 +1049,7 @@ impl SymbolicExecutor {
                     let calldata =
                         self.storage_hook_calldata(hook.callback_selector, [account, key, value]);
                     return self.invoke_storage_hook(
-                        executor,
-                        state,
-                        worklist,
-                        completed_paths,
-                        hook,
-                        calldata,
+                        executor, state, worklist, used_paths, hook, calldata,
                     );
                 }
             }
@@ -1054,11 +1064,7 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                if let Some(slot) = key.as_const()
-                    && !self.folded_slots.resolve_nested(&mut self.cx, slot, self.deadline)
-                {
-                    self.defer_incomplete("folded mapping slot search incomplete");
-                }
+                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1094,13 +1100,17 @@ impl SymbolicExecutor {
                 state.record_sstore(state.storage_address, key.clone());
                 let old_value = if hook.is_some() || mapping.is_some() {
                     let concrete_key = state.constrained_word(&mut self.cx, &key);
-                    Some(state.world.sload(
+                    let fresh = state.fresh_word(&mut self.cx, "untracked_storage");
+                    let value = state.world.sload_untracked(
                         &mut self.cx,
                         executor,
                         state.storage_address,
                         key.clone(),
                         concrete_key,
-                    )?)
+                        fresh,
+                    )?;
+                    state.link_slot_symbols();
+                    Some(value)
                 } else {
                     None
                 };
@@ -1118,12 +1128,7 @@ impl SymbolicExecutor {
                         ],
                     );
                     return self.invoke_storage_hook(
-                        executor,
-                        state,
-                        worklist,
-                        completed_paths,
-                        hook,
-                        calldata,
+                        executor, state, worklist, used_paths, hook, calldata,
                     );
                 } else if let Some((hook, provenance)) = mapping {
                     let account =
@@ -1141,12 +1146,7 @@ impl SymbolicExecutor {
                         provenance.keys,
                     );
                     return self.invoke_storage_hook(
-                        executor,
-                        state,
-                        worklist,
-                        completed_paths,
-                        hook,
-                        calldata,
+                        executor, state, worklist, used_paths, hook, calldata,
                     );
                 }
             }
@@ -1223,6 +1223,11 @@ impl SymbolicExecutor {
                                 return Ok(StepOutcome::Continue);
                             }
                         };
+                        if self.try_merge_loop_exit(
+                            executor, code, state, worklist, used_paths, &true_cond, dest,
+                        ) {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
                         let false_cond = true_cond.clone().not(&mut self.cx);
@@ -1343,38 +1348,26 @@ impl SymbolicExecutor {
                 {
                     return Ok(outcome);
                 }
-                return self.return_or_revert(state, op == opcode::REVERT);
+                return self.return_or_revert(executor, state, op == opcode::REVERT);
             }
             opcode::INVALID => return Ok(StepOutcome::ExceptionalHalt),
             opcode::CALL => {
-                return self.call(executor, state, worklist, completed_paths, CallKind::Call);
+                return self.call(executor, state, worklist, used_paths, CallKind::Call);
             }
             opcode::CALLCODE => {
-                return self.call(executor, state, worklist, completed_paths, CallKind::CallCode);
+                return self.call(executor, state, worklist, used_paths, CallKind::CallCode);
             }
             opcode::DELEGATECALL => {
-                return self.call(
-                    executor,
-                    state,
-                    worklist,
-                    completed_paths,
-                    CallKind::DelegateCall,
-                );
+                return self.call(executor, state, worklist, used_paths, CallKind::DelegateCall);
             }
             opcode::STATICCALL => {
-                return self.call(executor, state, worklist, completed_paths, CallKind::StaticCall);
+                return self.call(executor, state, worklist, used_paths, CallKind::StaticCall);
             }
             opcode::CREATE => {
-                return self.create(executor, state, worklist, completed_paths, CreateKind::Create);
+                return self.create(executor, state, worklist, used_paths, CreateKind::Create);
             }
             opcode::CREATE2 => {
-                return self.create(
-                    executor,
-                    state,
-                    worklist,
-                    completed_paths,
-                    CreateKind::Create2,
-                );
+                return self.create(executor, state, worklist, used_paths, CreateKind::Create2);
             }
             opcode::SELFDESTRUCT => {
                 if state.is_static {
@@ -1524,6 +1517,7 @@ impl SymbolicExecutor {
                     log_topics.push(topic);
                 }
                 return self.handle_log(
+                    executor,
                     state,
                     worklist,
                     SymbolicLog::new(log_topics, data_len, data, state.address),
@@ -1604,6 +1598,7 @@ impl SymbolicExecutor {
 
     pub(super) fn return_or_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         is_revert: bool,
     ) -> Result<StepOutcome, SymbolicError> {
@@ -1623,11 +1618,12 @@ impl SymbolicExecutor {
                     state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
             }
         }
-        if is_revert { self.classify_revert(state) } else { Ok(StepOutcome::Halt) }
+        if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }
     }
 
     pub(super) fn classify_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<StepOutcome, SymbolicError> {
         // Forge consumes this assumption in call_end, not create_end. A constructor must leave
@@ -1656,6 +1652,41 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
+        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` settles on the
+        // test frame's revert, before the revert data is read as an assumption or a skip. A
+        // failed assertion that only set the fail slot fails the test first; one that reverted
+        // is the revert the expectation catches.
+        if state.root_calldata.is_some()
+            && !assumed
+            && let Some(expected) = state.expected_revert.take()
+        {
+            if state.assertion_failed && !executor.assertions_revert {
+                return Ok(StepOutcome::Failure);
+            }
+            // Outside internal `expectRevert` mode, Forge requires the revert to come from a
+            // deeper call: "call didn't revert at a lower depth than cheatcode call depth".
+            if !executor.internal_expect_revert
+                && !expected.deeper_frame_ran()
+                && !expected.matched_any()
+            {
+                return Ok(StepOutcome::Failure);
+            }
+            // A revert of the test frame itself has the test contract as its reverter.
+            let reverter = expected.reverted_by(
+                Some(state.address),
+                state.first_failed_callee.or(Some(state.address)),
+            );
+            let return_data = state.return_data.clone();
+            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                return Ok(StepOutcome::Failure);
+            }
+            // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
+            // ends here without checking a count left unmet or other pending expectations.
+            state.expected_emit = None;
+            state.expected_calls.clear();
+            state.expected_creates.clear();
+            return Ok(StepOutcome::Halt);
+        }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
         // or a `vm.skip` that reaches the top frame discards the run. Invariant predicates still
         // treat it as a revert.
@@ -1670,22 +1701,6 @@ impl SymbolicExecutor {
         // was caught or only set the fail slot.
         if state.root_calldata.is_some() && state.assertion_failed {
             return Ok(StepOutcome::Failure);
-        }
-        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` that a frame
-        // deeper left pending passes the depth check and turns a matching revert into a return.
-        if state.root_calldata.is_some()
-            && !assumed
-            && let Some(mut expected) = state.expected_revert.take_if(|e| e.deeper_frame_ran())
-        {
-            let reverter = expected.reverted_by(Some(state.address), state.first_failed_callee);
-            let return_data = state.return_data.clone();
-            if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
-                return Ok(StepOutcome::Failure);
-            }
-            if !expected.consume_one() {
-                state.expected_revert = Some(expected);
-            }
-            return Ok(StepOutcome::Halt);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
         // unmet `vm.expectRevert`, is a failure. Invariant handlers treat it as a revert.
@@ -1723,6 +1738,49 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)
+    }
+
+    /// Registers the folded nested mapping preimages needed to compare `key` with the storage
+    /// written in `world`, only with writes to `address` when given: that of a constant `key`
+    /// itself, and that of a constant chain root two mapping levels shallower than a chain it is
+    /// compared with, such as the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)`
+    /// against a write to `values[k1][k2][id]`.
+    pub(super) fn resolve_folded_slot(
+        &mut self,
+        world: &SymbolicWorld,
+        address: Option<Address>,
+        key: &SymExpr,
+    ) {
+        if let Some(slot) = key.as_const()
+            && !self.folded_slots.resolve_nested(&mut self.cx, slot, false, self.deadline)
+        {
+            self.defer_incomplete("folded mapping slot search incomplete");
+            return;
+        }
+        if !self.folded_slots.has_three_level_mapping() {
+            return;
+        }
+        let Some((root, depth)) = key.storage_mapping_root(&mut self.cx) else { return };
+        // The search only finds roots folded from two mapping levels, as level-one roots are
+        // registered up front, so only chains two levels apart can alias through one.
+        let mut roots = Vec::new();
+        for write in world.written_storage_keys(address) {
+            if let Some((write_root, write_depth)) = write.storage_mapping_root(&mut self.cx)
+                && write_root != root
+                && write_depth.abs_diff(depth) == 2
+            {
+                let shallow = if write_depth < depth { write_root } else { root };
+                if !roots.contains(&shallow) {
+                    roots.push(shallow);
+                }
+            }
+        }
+        for root in roots {
+            if !self.folded_slots.resolve_nested(&mut self.cx, root, true, self.deadline) {
+                self.defer_incomplete("folded mapping slot search incomplete");
+                return;
+            }
+        }
     }
 }
 

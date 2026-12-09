@@ -461,6 +461,18 @@ impl ArbitraryStorage {
         self.copies.iter().map(|(target, source)| (*target, *source))
     }
 
+    /// Returns the slots explicitly written with `vm.store`, by address.
+    fn explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.explicit_slots
+            .iter()
+            .flat_map(|(address, slots)| slots.iter().map(|slot| (*address, *slot)))
+    }
+
+    /// Returns the slots that hold a generated arbitrary value, by address.
+    fn cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.values.iter().flat_map(|(address, values)| values.keys().map(|slot| (*address, *slot)))
+    }
+
     /// Returns a cached arbitrary value for a slot.
     fn cached_value(&self, address: Address, slot: U256) -> Option<U256> {
         self.values.get(&address).and_then(|values| values.get(&slot)).copied()
@@ -545,6 +557,17 @@ struct CreatedAccountsSnapshot {
     bindings: AddressHashMap<usize>,
 }
 
+/// The gas prices `vm.nextCallGasPrice` set, each scoped to the frame that set it.
+#[derive(Clone, Debug, Default)]
+pub struct NextCallGasPrices {
+    /// The depth and gas price of the next call or create each running frame set one for,
+    /// innermost last.
+    pending: Vec<(usize, u128)>,
+    /// The depths of the running calls and creates that a set gas price applied to, with the
+    /// [`Cheatcodes::gas_price`] each one restores when it returns, innermost last.
+    restores: Vec<(usize, Option<u128>)>,
+}
+
 /// An EVM inspector that handles calls to various cheatcodes, each with their own behavior.
 ///
 /// Cheatcodes can be called by contracts during execution to modify the VM environment, such as
@@ -591,6 +614,9 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Executions run fee-less, so the `GASPRICE` opcode reads this value instead, unless
     /// `vm.txGasPrice` overrides it.
     pub gas_price: Option<u128>,
+
+    /// The gas prices `vm.nextCallGasPrice` set for the next call or create of a frame.
+    pub next_call_gas_prices: NextCallGasPrices,
 
     /// The fee token of the executed transactions, recorded in broadcast requests.
     pub fee_token: Option<Address>,
@@ -740,6 +766,11 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub failure_trace: Option<FailureTrace>,
     /// Records where each call failed while set, so a replay can check it failed the same way.
     pub failure_provenance: Option<FailureProvenance>,
+    /// Skips the cheatcodes with effects outside the EVM while set, for a run that repeats a call
+    /// that already ran. These are the cheatcodes that `has_host_effects` lists.
+    pub skip_host_effects: bool,
+    /// Whether a cheatcode with effects outside the EVM was applied or skipped.
+    pub had_host_effects: bool,
 
     /// Gas metering state.
     pub gas_metering: GasMetering,
@@ -871,6 +902,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             active_delegations: Default::default(),
             active_blob_sidecar: Default::default(),
             gas_price: Default::default(),
+            next_call_gas_prices: Default::default(),
             fee_token: Default::default(),
             origin_override: Default::default(),
             pending_origin_override: Default::default(),
@@ -909,6 +941,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             failed_assertion: None,
             failure_trace: Default::default(),
             failure_provenance: Default::default(),
+            skip_host_effects: false,
+            had_host_effects: false,
             gas_metering: Default::default(),
             gas_snapshots: Default::default(),
             pc: Default::default(),
@@ -1193,6 +1227,43 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// configured at depth 3.
     pub fn get_prank(&self, depth: usize) -> Option<&Prank> {
         self.pranks.range(..=depth).last().map(|(_, prank)| prank)
+    }
+
+    /// Sets the gas price `vm.nextCallGasPrice` set at `depth` for the call or create starting
+    /// there.
+    pub(crate) fn apply_next_call_gas_price(&mut self, depth: usize) {
+        let prices = &mut self.next_call_gas_prices;
+        if let Some((_, gas_price)) = prices.pending.pop_if(|(at, _)| *at == depth) {
+            prices.restores.push((depth, self.gas_price.replace(gas_price)));
+        }
+    }
+
+    /// Sets the gas price of the next call or create at `depth`, replacing one set there before.
+    ///
+    /// A price set for an enclosing frame's next call stays pending below it.
+    pub(crate) fn set_next_call_gas_price(&mut self, depth: usize, gas_price: u128) {
+        let pending = &mut self.next_call_gas_prices.pending;
+        pending.pop_if(|(at, _)| *at == depth);
+        pending.push((depth, gas_price));
+    }
+
+    /// Drops a gas price that `vm.nextCallGasPrice` set inside the call or create ending at
+    /// `depth` without making a call, so a later call at its depth does not read it.
+    ///
+    /// Runs when every frame ends, including storage hook callbacks, which skip the rest of the
+    /// end hooks.
+    fn drop_next_call_gas_price(&mut self, depth: usize) {
+        self.next_call_gas_prices.pending.retain(|(at, _)| *at <= depth);
+    }
+
+    /// Restores the gas price that `vm.nextCallGasPrice` replaced for the call or create ending
+    /// at `depth`.
+    pub(crate) fn restore_next_call_gas_price(&mut self, depth: usize) {
+        if let Some((_, gas_price)) =
+            self.next_call_gas_prices.restores.pop_if(|(at, _)| *at == depth)
+        {
+            self.gas_price = gas_price;
+        }
     }
 
     /// Adds a delegation to the active delegations list.
@@ -1493,6 +1564,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        self.apply_next_call_gas_price(curr_depth);
+
         // Handle mocked calls
         if let Some(mocks) = self.core.mocked_calls.get_mut(&call.call_target)
             && let Some(return_data_queue) = mock::find_mock_returns(
@@ -1532,6 +1605,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
             let stop = if return_data.reverts { InstrStop::Revert } else { InstrStop::Return };
             return Some(message_result(call, stop, return_data.data));
+        }
+
+        if let Some((address, selectors, data)) = &self.core.symbolic_helper_revert
+            && matches!(call.kind, MessageKind::Call | MessageKind::StaticCall)
+            && call.call_target == *address
+            && call
+                .input
+                .to_bytes(interp.memory())
+                .get(..4)
+                .is_some_and(|selector| selectors.iter().any(|helper| helper == selector))
+            && interp
+                .host()
+                .state_mut()
+                .account(address)
+                .and_then(|mut account| account.load_code())
+                .is_ok_and(|code| code.original_bytes().is_empty())
+        {
+            return Some(message_result(call, InstrStop::Revert, data.clone()));
         }
 
         self.apply_access_list(interp);
@@ -1807,6 +1898,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .as_ref()
             .into_iter()
             .flat_map(ArbitraryStorage::copied_target_sources)
+    }
+
+    /// Returns the slots of arbitrary-storage addresses and copies explicitly written with
+    /// `vm.store`.
+    pub fn arbitrary_storage_explicit_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::explicit_slots)
+    }
+
+    /// Returns the slots of arbitrary-storage addresses that hold a generated value.
+    pub fn arbitrary_storage_cached_slots(&self) -> impl Iterator<Item = (Address, U256)> + '_ {
+        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::cached_slots)
     }
 
     /// Sets the value that arbitrary storage draws for a slot instead of a random one, so a replay
@@ -2475,6 +2577,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
         let curr_depth = usize::from(call.depth);
+        self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self
             .halted_frame_gas
             .take()
@@ -2519,6 +2622,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                     self.pranks.remove(&curr_depth);
                 }
             }
+
+            self.restore_next_call_gas_price(curr_depth);
 
             // Clean up broadcast
             if let Some(broadcast) = self.broadcast.clone()
@@ -2812,6 +2917,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        self.apply_next_call_gas_price(curr_depth);
+
         self.apply_access_list(interp);
 
         // Apply our broadcast
@@ -2942,6 +3049,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         _backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
         let curr_depth = usize::from(call.depth);
+        self.drop_next_call_gas_price(curr_depth);
         let frame_ran = self.unrun_create_depth.take() != Some(curr_depth);
         // An expected halting create keeps consuming its gas, as on revm; drop its record so a
         // later call at this depth does not take it.
@@ -2970,6 +3078,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 self.pranks.remove(&curr_depth);
             }
         }
+
+        self.restore_next_call_gas_price(curr_depth);
 
         // Clean up broadcasts
         if let Some(broadcast) = self.broadcast.clone()
@@ -4125,6 +4235,15 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     } else if ccx.state.failure_trace.is_some() && matches!(calls, Vm::VmCalls::sleep(_)) {
         // A replay does not wait, which only `unixTime` could observe.
         Ok(Default::default())
+    } else if has_host_effects(calls) {
+        ccx.state.had_host_effects = true;
+        if ccx.state.skip_host_effects {
+            // The run repeats a call that already ran, so it must not repeat these effects. Its
+            // caller reads the flag and discards the run.
+            Ok(Default::default())
+        } else {
+            vm_calls!(dispatch)
+        }
     } else {
         vm_calls!(dispatch)
     }
