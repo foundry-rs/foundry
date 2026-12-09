@@ -19,7 +19,9 @@ use alloy_provider::{
 };
 use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_transport::{
-    TransportError, TransportFut, layers::RetryBackoffLayer, utils::guess_local_url,
+    TransportError, TransportFut,
+    layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy},
+    utils::guess_local_url,
 };
 use eyre::{Result, WrapErr};
 use foundry_config::Config;
@@ -124,7 +126,7 @@ where
                     // An endpoint that rejected the request with a JSON-RPC error delivered it,
                     // unless it is rate limited or failing itself.
                     Err(error)
-                        if error.error_code().is_some()
+                        if json_rpc_error_code(&error).is_some()
                             && error
                                 .as_transport_err()
                                 .and_then(|error| error.as_http_error())
@@ -133,8 +135,20 @@ where
                         return Err(error);
                     }
                     Err(error) => {
-                        debug!(target: "provider", idx, %error, "transport failed, trying the next one");
-                        last_error = Some(error);
+                        // The error can echo the endpoint's URL, so log only its HTTP status.
+                        let status = error
+                            .as_transport_err()
+                            .and_then(|error| error.as_http_error())
+                            .map(|error| error.status);
+                        debug!(target: "provider", idx, ?status, "transport failed, trying the next one");
+                        // Keep a retryable error over a later one that isn't, so the retry layer
+                        // still backs off when every endpoint fails.
+                        let policy = RateLimitRetryPolicy::default();
+                        if last_error.as_ref().is_none_or(|last| {
+                            !policy.should_retry(last) || policy.should_retry(&error)
+                        }) {
+                            last_error = Some(error);
+                        }
                     }
                 }
             }
@@ -887,7 +901,7 @@ mod tests {
     #[tokio::test]
     async fn round_robin_fails_over_until_an_endpoint_answers() {
         // A transport that counts its calls and fails, with an HTTP status and a JSON-RPC error
-        // body or without either.
+        // body, a gateway's error for 401, or without either.
         fn endpoint(
             status: Option<u16>,
             calls: Arc<AtomicUsize>,
@@ -904,9 +918,16 @@ mod tests {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async move {
                     Err(match status {
+                        // A gateway's own error, which is not a JSON-RPC response.
+                        Some(401) => TransportErrorKind::http_error(
+                            401,
+                            r#"{"status":401,"code":401,"title":"Unauthorized"}"#.to_string(),
+                        ),
                         Some(status) => TransportErrorKind::http_error(
                             status,
-                            format!(r#"{{"error":{{"code":-{status},"message":"no"}}}}"#),
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":-{status},"message":"no"}}}}"#
+                            ),
                         ),
                         None => TransportErrorKind::custom_str("refused"),
                     })
@@ -931,11 +952,21 @@ mod tests {
         }
         assert_eq!(refused_calls.load(Ordering::Relaxed), 1);
 
-        // A server error moves on even with a JSON-RPC error body.
+        // A server error moves on even with a JSON-RPC error body, and so does a gateway error.
+        for status in [500, 401] {
+            let mut service = RoundRobinService::new(vec![
+                endpoint(Some(status), Arc::new(AtomicUsize::new(0))),
+                endpoint(Some(403), Arc::new(AtomicUsize::new(0))),
+            ]);
+            let error = service.call(request.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), Some(-403), "status {status}");
+        }
+
+        // A rate limit outlives a later connection error, so the retry layer backs off.
         let mut service = RoundRobinService::new(vec![
-            endpoint(Some(500), Arc::new(AtomicUsize::new(0))),
-            endpoint(Some(403), Arc::new(AtomicUsize::new(0))),
+            endpoint(Some(429), Arc::new(AtomicUsize::new(0))),
+            endpoint(None, Arc::new(AtomicUsize::new(0))),
         ]);
-        assert_eq!(service.call(request).await.unwrap_err().error_code(), Some(-403));
+        assert_eq!(service.call(request).await.unwrap_err().error_code(), Some(-429));
     }
 }
