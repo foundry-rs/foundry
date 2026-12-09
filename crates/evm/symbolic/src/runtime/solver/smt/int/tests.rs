@@ -177,6 +177,16 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
             }
         }
     }
+    // A counter that guarded writes build, `v = ite(y < i, v + 1, v)`, shares each step twice, so
+    // its signed view must be named rather than repeated.
+    let mut counter = zero.clone();
+    for i in 0..40u64 {
+        let bound = SymExpr::constant(&mut cx, U256::from(i));
+        let cond = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ult, y.clone(), bound));
+        let next = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, counter.clone(), one.clone()));
+        counter = cx.mk_expr_kind(SymExprKind::Ite(cond, next, counter));
+    }
+    cases.push(Case { expr: counter, values: vec![(y.clone(), U256::from(17))] });
     // Ternary operators over a smaller domain, with symbolic and constant moduli.
     let small = [0usize, 1, 3, 6, 8, 11].map(|index| words[index]);
     for &a in &small {
