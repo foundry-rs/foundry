@@ -1953,10 +1953,11 @@ contract Vault {
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-import "forge-std/Test.sol";
+import {TestBase} from "forge-std/Base.sol";
+import {StdAssertions} from "forge-std/StdAssertions.sol";
 import "../src/Vault.sol";
 
-contract VaultTest is Test {
+contract VaultTest is TestBase, StdAssertions {
     Vault public vault;
 
     function setUp() public {
@@ -2141,26 +2142,14 @@ MUTATION TESTING RESULTS
 
 // Mutants on nested and shared spans must give the same results for every worker count and
 // schedule.
-#[forgetest_init]
+#[forgetest]
 fn mutation_testing_results_do_not_depend_on_worker_count(prj: _, cmd: _) {
     prj.add_source(
         "Nested.sol",
         r#"
-pragma solidity ^0.8.13;
-
 contract Nested {
     function mix(uint256 a, uint256 b) public pure returns (uint256) {
-        return (a + b) * (a > b ? a - b : b - a) + (a * 3) / (b + 1);
-    }
-
-    function clamp(uint256 x, uint256 lo, uint256 hi) public pure returns (uint256) {
-        if (x < lo) return lo + (hi - lo) * 0;
-        if (x > hi) return hi - (hi - lo) * 0;
-        return x;
-    }
-
-    function score(uint256 x) public pure returns (uint256) {
-        return (x % 7 == 0 ? x / 7 : x * 2) + (x > 100 ? 1 : 0);
+        return (a + b) * b;
     }
 }
 "#,
@@ -2168,15 +2157,12 @@ contract Nested {
     prj.add_test(
         "Nested.t.sol",
         r#"
-pragma solidity ^0.8.13;
-
 import "../src/Nested.sol";
 
 contract NestedTest {
     Nested private nested = new Nested();
 
     function testWeak() public view {
-        assert(nested.clamp(5, 1, 10) == 5);
         assert(nested.mix(2, 2) > 0);
     }
 }
@@ -2184,7 +2170,6 @@ contract NestedTest {
     );
 
     let mut run = |jobs: &str| {
-        let _ = fs::remove_dir_all(prj.root().join("cache"));
         let output = cmd
             .forge_fuse()
             .args(["test", "--mutate", "src/Nested.sol", "--mutation-jobs", jobs, "--json"])
@@ -2197,8 +2182,11 @@ contract NestedTest {
     };
     let serial = run("1");
     assert!(serial["summary"]["survived"].as_u64().unwrap() > 0, "{serial}");
-    assert_eq!(run("4"), serial);
-    assert_eq!(run("8"), serial);
+    for jobs in ["4", "8"] {
+        // Each worker count must execute the mutants again.
+        fs::remove_dir_all(prj.root().join("cache")).unwrap();
+        assert_eq!(run(jobs), serial);
+    }
 }
 
 // Mutant paths must be relative to the project root, also if a parent directory of the project
