@@ -107,7 +107,10 @@ fn lil_web3() {
 // <https://github.com/makerdao/multicall>
 #[test]
 fn makerdao_multicall() {
-    ExtTester::new("makerdao", "multicall", "103a8a28e4e372d582d6539b30031bda4cd48e21").run();
+    ExtTester::new("makerdao", "multicall", "103a8a28e4e372d582d6539b30031bda4cd48e21")
+        // Solc 0.9 removed the fixture's `pragma experimental ABIEncoderV2`.
+        .args(["--use", "0.8.38"])
+        .run();
 }
 
 // Legacy forking tests
