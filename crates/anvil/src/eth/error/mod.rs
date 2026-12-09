@@ -166,18 +166,27 @@ pub enum BlockchainError {
 }
 
 impl BlockchainError {
-    /// Whether a fork request failed, so the same operation may succeed later.
-    pub(crate) fn is_transient_fork_error(&self) -> bool {
-        matches!(
-            self,
-            Self::DatabaseError(
-                err @ (DatabaseError::GetAccount(..)
-                | DatabaseError::GetStorage(..)
-                | DatabaseError::GetBlockHash(..)
-                | DatabaseError::GetFullBlock(..)
-                | DatabaseError::GetTransaction(..)
-                | DatabaseError::AnyRequest(..))
-            ) if !err.is_possibly_non_archive_node_error()
+    /// Whether a fork request failed in transport, e.g. on a connection error or an HTTP server
+    /// error, so the same request may succeed later. Error responses and HTTP client errors such
+    /// as 403 are answers of the fork endpoint, so they don't count.
+    pub(crate) fn is_fork_transport_error(&self) -> bool {
+        let Self::DatabaseError(
+            DatabaseError::GetAccount(_, err)
+            | DatabaseError::GetStorage(_, _, err)
+            | DatabaseError::GetBlockHash(_, err)
+            | DatabaseError::GetFullBlock(_, err)
+            | DatabaseError::GetTransaction(_, err)
+            | DatabaseError::AnyRequest(err),
+        ) = self
+        else {
+            return false;
+        };
+        err.downcast_ref::<TransportError>().and_then(TransportError::as_transport_err).is_some_and(
+            |kind| {
+                kind.as_http_error().is_none_or(|http| {
+                    !(400..500).contains(&http.status) || matches!(http.status, 408 | 429)
+                })
+            },
         )
     }
 }

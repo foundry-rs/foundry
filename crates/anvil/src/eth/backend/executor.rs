@@ -201,6 +201,9 @@ pub struct ExecutedPoolTransactions<T> {
     pub tx_info: Vec<TransactionInfo>,
     /// The raw pending transactions that were included (in order).
     pub txs: Vec<MaybeImpersonatedTransaction<T>>,
+    /// The first fork transport error that made a transaction be skipped. Mining fails the block
+    /// on it rather than leave the transaction out only because the fork was unreachable.
+    pub fork_error: Option<BlockchainError>,
 }
 
 /// Gas-related configuration for pool transaction execution.
@@ -606,8 +609,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
     ///
     /// This is the shared core of mining and pending-block construction. `context` returns the
     /// network context of a candidate, and `rollback_context` undoes it when the candidate is not
-    /// included. A transient fork error aborts the block, because skipping the transaction would
-    /// leave it out only because state could not be read at the moment.
+    /// included.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn execute_pool_transactions(
         &mut self,
@@ -620,7 +622,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         ) -> Result<(), InvalidTransactionError>,
         context: &mut dyn FnMut(&PoolTransaction<FoundryTxEnvelope>) -> TxContext,
         rollback_context: &mut dyn FnMut(),
-    ) -> Result<ExecutedPoolTransactions<FoundryTxEnvelope>, BlockchainError> {
+    ) -> ExecutedPoolTransactions<FoundryTxEnvelope> {
         let timestamp = self.evm.block().timestamp;
 
         let mut included = Vec::new();
@@ -631,6 +633,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         let mut transactions = Vec::new();
         let mut blob_gas_used = 0u64;
         let mut unavailable_markers = HashSet::<TxMarker>::default();
+        let mut fork_error = None;
 
         for pool_tx in pool_transactions {
             let pending = &pool_tx.pending_transaction;
@@ -643,9 +646,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
             let account = match self.account(sender) {
                 Ok(account) => account,
-                Err(err) if err.is_transient_fork_error() => return Err(err),
                 Err(err) => {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
+                    if err.is_fork_transport_error() {
+                        fork_error.get_or_insert(err);
+                    }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
                 }
@@ -658,9 +663,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     let slot = NonceManager::new().nonces[sender][tx.tx().nonce_key].slot();
                     match self.storage(NONCE_PRECOMPILE_ADDRESS, slot) {
                         Ok(nonce) => Some(nonce.saturating_to::<u64>()),
-                        Err(err) if err.is_transient_fork_error() => return Err(err),
                         Err(err) => {
                             trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
+                            if err.is_fork_transport_error() {
+                                fork_error.get_or_insert(err);
+                            }
                             unavailable_markers.extend(pool_tx.provides.iter().cloned());
                             continue;
                         }
@@ -761,28 +768,29 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 }
                 Err(err) => {
                     rollback_context();
-                    if err.is_transient_fork_error() {
-                        return Err(err);
-                    }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
                         invalid.push(pool_tx.clone());
                     } else {
                         trace!(target: "backend", ?err, "tx execution error, skipping {:?}", pool_tx.hash());
+                        if err.is_fork_transport_error() {
+                            fork_error.get_or_insert(err);
+                        }
                     }
                 }
             }
         }
 
-        Ok(ExecutedPoolTransactions {
+        ExecutedPoolTransactions {
             included,
             stale,
             invalid,
             not_yet_valid,
             tx_info,
             txs: transactions,
-        })
+            fork_error,
+        }
     }
 
     /// Returns the block gas left for a transaction with `gas_limit` if the transaction doesn't

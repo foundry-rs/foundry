@@ -3381,7 +3381,7 @@ impl<N: Network> Backend<N> {
                         monad::rollback_transaction(context);
                     }
                 },
-            )?;
+            );
             let (result, state, bal) = executor.finish()?;
             Ok(ExecutedBlock { pool, result, state, bal })
         })
@@ -7170,7 +7170,7 @@ where
                 let gas_config = self.pool_tx_gas_config(&mining_evm_env);
 
                 let ExecutedBlock {
-                    pool: pool_result,
+                    pool: mut pool_result,
                     result: block_result,
                     state: block_state,
                     bal: block_access_list,
@@ -7190,6 +7190,9 @@ where
                         self.validate_mining_pool_transaction_for(pool_tx, account, validation_env)
                     },
                 )?;
+                if let Some(err) = pool_result.fork_error.take() {
+                    return Err(err);
+                }
 
                 #[cfg(feature = "base")]
                 base::validate_system_transactions(

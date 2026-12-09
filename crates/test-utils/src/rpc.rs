@@ -371,6 +371,24 @@ pub async fn spawn_rpc_proxy_rejecting_method_when_enabled(
     (proxy, enabled)
 }
 
+/// Spawns an RPC proxy that answers `method` with HTTP 502 while the returned switch is enabled.
+pub async fn spawn_rpc_proxy_failing_method_when_enabled(
+    endpoint: String,
+    method: &'static str,
+) -> (String, Arc<AtomicBool>) {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let proxy = spawn_rpc_proxy_rejecting_method(
+        endpoint,
+        method,
+        RpcMethodRejection::Enabled(enabled.clone()),
+        StatusCode::BAD_GATEWAY,
+        -32000,
+        "bad gateway",
+    )
+    .await;
+    (proxy, enabled)
+}
+
 /// Spawns an RPC proxy that forwards `successful_calls` requests to `method`, then rejects later
 /// requests while the returned switch is enabled.
 pub async fn spawn_rpc_proxy_rejecting_method_after_when_enabled(
@@ -783,6 +801,22 @@ pub async fn spawn_rpc_proxy_blocking_first_submission(
 /// Spawns an RPC proxy that answers every account read of `account` with a JSON-RPC error and
 /// forwards all other requests.
 pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address) -> String {
+    spawn_rpc_proxy_failing_account_with_status(endpoint, account, StatusCode::OK).await
+}
+
+/// Spawns an RPC proxy that answers every account read of `account` with HTTP 502 and forwards
+/// all other requests.
+pub async fn spawn_rpc_proxy_unreachable_account(endpoint: String, account: Address) -> String {
+    spawn_rpc_proxy_failing_account_with_status(endpoint, account, StatusCode::BAD_GATEWAY).await
+}
+
+/// Spawns an RPC proxy that answers every account read of `account` with a JSON-RPC error and
+/// `status`, and forwards all other requests.
+async fn spawn_rpc_proxy_failing_account_with_status(
+    endpoint: String,
+    account: Address,
+    status: StatusCode,
+) -> String {
     let client = reqwest::Client::new();
     let router = Router::new().route(
         "/",
@@ -805,11 +839,14 @@ pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address)
                     == Some(account);
                 if reads_account {
                     let id = request.get("id").cloned().unwrap_or(Value::Null);
-                    return Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": "account unavailable" },
-                    }));
+                    return (
+                        status,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "account unavailable" },
+                        })),
+                    );
                 }
                 let response = client
                     .post(endpoint)
@@ -820,7 +857,7 @@ pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address)
                     .json::<Value>()
                     .await
                     .unwrap();
-                Json(response)
+                (StatusCode::OK, Json(response))
             }
         }),
     );

@@ -24,7 +24,7 @@ use tokio::time::{Instant, Sleep};
 /// Default delay before instant mining. Zero avoids delaying receipt availability.
 pub(crate) const INSTANT_COALESCE_WINDOW: Duration = Duration::ZERO;
 
-/// Delay before automining retries a block that failed on a transient fork error.
+/// Delay before automining retries a block that failed on a fork transport error.
 const FAILED_BLOCK_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// How far ahead to schedule a block whose deadline overflows an instant, as tokio's timers do.

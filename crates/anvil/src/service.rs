@@ -238,7 +238,7 @@ where
                 Ok(None) => BlockProduction::Skipped,
                 Err(error) => {
                     pin.queued.clear();
-                    let retry = error.is_transient_fork_error();
+                    let retry = error.is_fork_transport_error();
                     node_info!(%error, retry, "Failed to mine block");
                     BlockProduction::Failed { generation, retry }
                 }
