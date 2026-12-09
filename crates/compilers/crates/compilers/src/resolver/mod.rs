@@ -868,21 +868,21 @@ impl<P: SourceParser> Graph<P> {
             let mut errors = Vec::new();
 
             // the sorted list of all versions
-            let all_versions = if project.offline {
-                project
-                    .compiler
-                    .available_versions(&language)
-                    .into_iter()
-                    .filter(|v| v.is_installed())
-                    .collect()
-            } else {
-                project.compiler.available_versions(&language)
-            };
+            let mut all_versions = project.compiler.available_versions(&language);
+            let downloadable = all_versions.iter().any(|v| !v.is_installed());
+            if project.offline {
+                all_versions.retain(|v| v.is_installed());
+            }
 
             if all_versions.is_empty() && !nodes.is_empty() {
-                return Err(SolcError::msg(format!(
-                    "Found {language} sources, but no compiler versions are available for it"
-                )));
+                let reason = if downloadable {
+                    "no compiler is installed and offline mode prevents downloading one. \
+                     Build once without offline mode, or configure the path to a local compiler."
+                } else {
+                    "no usable compiler was found. Check that a compatible compiler is installed \
+                     and runs, or configure its executable path."
+                };
+                return Err(SolcError::msg(format!("Found {language} sources, but {reason}")));
             }
 
             // stores all versions and their nodes that can be compiled
@@ -1184,6 +1184,66 @@ enum SourceVersionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ProjectBuilder,
+        compilers::{
+            CompilerOutput,
+            multi::{MultiCompiler, MultiCompilerParser},
+        },
+    };
+
+    /// A compiler that only reports the given versions.
+    #[derive(Clone)]
+    struct VersionsOnly(Vec<CompilerVersion>);
+
+    impl Compiler for VersionsOnly {
+        type Input = <MultiCompiler as Compiler>::Input;
+        type CompilationError = <MultiCompiler as Compiler>::CompilationError;
+        type CompilerContract = <MultiCompiler as Compiler>::CompilerContract;
+        type Parser = MultiCompilerParser;
+        type Settings = <MultiCompiler as Compiler>::Settings;
+        type Language = <MultiCompiler as Compiler>::Language;
+
+        fn compile(
+            &self,
+            _input: &Self::Input,
+        ) -> Result<CompilerOutput<Self::CompilationError, Self::CompilerContract>> {
+            unreachable!("version resolution does not compile")
+        }
+
+        fn available_versions(&self, _language: &Self::Language) -> Vec<CompilerVersion> {
+            self.0.clone()
+        }
+    }
+
+    fn missing_compiler_error(file: &str, versions: Vec<CompilerVersion>, offline: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        std::fs::create_dir_all(&paths.sources).unwrap();
+        std::fs::write(paths.sources.join(file), "").unwrap();
+        let mut project = ProjectBuilder::<VersionsOnly>::new(Default::default())
+            .paths(paths)
+            .build(VersionsOnly(versions))
+            .unwrap();
+        project.offline = offline;
+        let graph = Graph::<MultiCompilerParser>::resolve(&project.paths).unwrap();
+        graph.get_input_node_versions(&project).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn missing_compiler_error_blames_offline_mode_only_for_downloadable_compilers() {
+        // Vyper is never downloaded, so offline mode makes no difference.
+        for offline in [false, true] {
+            let err = missing_compiler_error("Example.vy", vec![], offline);
+            assert!(err.contains("Found Vyper sources, but no usable compiler was found"), "{err}");
+            assert!(!err.contains("offline"), "{err}");
+        }
+
+        let remote = vec![CompilerVersion::Remote(Version::new(0, 8, 30))];
+        let err = missing_compiler_error("Example.sol", remote, true);
+        assert!(err.contains("Found Solidity sources, but no compiler is installed"), "{err}");
+        assert!(err.contains("Build once without offline mode"), "{err}");
+    }
 
     #[test]
     fn batched_imports_preserve_order_cycles_and_missing_files() {
