@@ -181,9 +181,9 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        // A hashed address collides with another account the run created only when the address
-        // words are equal, which compares their preimages.
-        if created_word.address_keccak().is_some() {
+        // A hashed or concrete address collides with another account the run created only when
+        // the address words are equal, which compares their preimages.
+        if created_word.address_keccak().is_some() || created_word.as_const().is_some() {
             let collision = failure_world.hashed_address_collision(
                 &mut self.cx,
                 executor,

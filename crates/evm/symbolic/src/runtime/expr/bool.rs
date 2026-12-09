@@ -169,25 +169,7 @@ impl SymBoolExpr {
                         // `keccak(a) == keccak(b) => len(a) == len(b) && bytes(a) == bytes(b)`.
                         let mut conditions =
                             vec![Self::eq(cx, left_len.clone(), right_len.clone())];
-                        let mut index = 0;
-                        while index < left_bytes.len() {
-                            // Compare 32 bytes that spell out a word on each side as that word,
-                            // such as a hash in a CREATE2 preimage, which may compare by its
-                            // own preimage in turn.
-                            if left_bytes[index] != right_bytes[index]
-                                && let Some(left) = SymExpr::word_of_bytes(cx, &left_bytes[index..])
-                                && let Some(right) =
-                                    SymExpr::word_of_bytes(cx, &right_bytes[index..])
-                            {
-                                conditions.push(Self::eq(cx, left, right));
-                                index += 32;
-                            } else {
-                                let (left, right) =
-                                    (left_bytes[index].clone(), right_bytes[index].clone());
-                                conditions.push(Self::eq(cx, left, right));
-                                index += 1;
-                            }
-                        }
+                        conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
                         Self::and(cx, conditions)
                     }
                     (
@@ -428,14 +410,29 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, false));
         }
         // `keccak(a) == keccak(b) => bytes(a) == bytes(b)`.
-        let conditions = bytes
-            .get(..preimage.len())?
-            .iter()
-            .cloned()
-            .zip(preimage.iter().cloned())
-            .map(|(byte, expected)| Self::eq(cx, byte, expected))
-            .collect();
+        let conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
         Some(Self::and(cx, conditions))
+    }
+
+    /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
+    /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
+    /// preimage, which may compare by its own preimage in turn.
+    fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
+        let mut conditions = Vec::new();
+        let mut index = 0;
+        while index < left.len() {
+            if left[index] != right[index]
+                && let Some(left) = SymExpr::word_of_bytes(cx, &left[index..])
+                && let Some(right) = SymExpr::word_of_bytes(cx, &right[index..])
+            {
+                conditions.push(Self::eq(cx, left, right));
+                index += 32;
+            } else {
+                conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
+                index += 1;
+            }
+        }
+        conditions
     }
 
     /// Compares a word that keeps the low 160 bits of a Keccak hash, such as a CREATE2 address,

@@ -1113,6 +1113,33 @@ contract SymbolicCreate2Preimage is Test {
         assert(deploy(0, y) != address(0));
     }
 
+    function checkSymbolicThenConcrete(uint256 x) public {
+        deploy(0, x);
+        if (x == 1) return;
+        assert(deploy(0, 1) != address(0));
+    }
+
+    function checkSymbolicThenConcreteCollides(uint256 x) public {
+        deploy(0, x);
+        assert(deploy(0, 1) != address(0));
+    }
+
+    function checkConcreteThenSymbolic(uint256 x) public {
+        deploy(0, 1);
+        if (x == 1) return;
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkConcreteThenSymbolicCollides(uint256 x) public {
+        deploy(0, 1);
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkSymbolicSaltThenConcreteCollides(bytes32 salt) public {
+        deploy(salt, 1);
+        assert(deploy(0, 1) != address(0));
+    }
+
     function checkSaltCollides(bytes32 salt) public {
         deploy(0, 1);
         assert(deploy(salt, 1) != address(0));
@@ -1136,9 +1163,11 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 14 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
+[PASS] checkConcreteThenSymbolic(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteThenSymbolicCollides(uint256) ([METRICS])
 [PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
@@ -1146,7 +1175,10 @@ Ran 9 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 [PASS] checkSameArgsCollide(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 4 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
+[PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
+Suite result: FAILED. 7 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

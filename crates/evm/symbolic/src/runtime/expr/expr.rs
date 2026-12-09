@@ -2702,8 +2702,15 @@ pub(crate) fn create2_address_word(
 ) -> Result<(SymExpr, Address), SymbolicError> {
     match initcode.concrete_bytes(cx, "symbolic CREATE2 initcode") {
         Ok(initcode) => {
-            // A concrete address still hashes its preimage, which records it for comparisons.
-            let init_code_hash = SymExpr::constant(cx, keccak256(&initcode).into());
+            // Record the init code hash's preimage for comparisons. The address hashes its
+            // own preimage, which records it too.
+            let hash = keccak256(&initcode).into();
+            if cx.concrete_keccak_preimage(hash).is_none() {
+                let bytes =
+                    initcode.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))).collect();
+                cx.record_concrete_keccak_preimage(hash, bytes);
+            }
+            let init_code_hash = SymExpr::constant(cx, hash);
             let word = create2_hash_address_word(cx, creator, salt, &init_code_hash);
             let address = state.world.symbolic_address_slot(word.clone());
             Ok((word, address))

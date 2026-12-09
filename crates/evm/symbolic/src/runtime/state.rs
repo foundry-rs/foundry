@@ -2937,8 +2937,9 @@ impl SymbolicWorld {
     }
 
     /// Returns the condition under which the address word `expr`, the low 160 bits of a Keccak
-    /// hash, names another account the run created, other than `address`: one at such a word,
-    /// or one at a concrete address whose hash preimage the run recorded.
+    /// hash or a constant, names another account the run created, other than `address`: one at
+    /// the low 160 bits of a hash, or one at a concrete address whose hash preimage the run
+    /// recorded.
     pub(crate) fn hashed_address_collision(
         &mut self,
         cx: &mut SymCx,
@@ -2956,6 +2957,8 @@ impl SymbolicWorld {
             let word = match self.symbolic_word_for_address(account) {
                 Some(word) if word.address_keccak().is_some() => word,
                 Some(_) => continue,
+                // Two constants are equal only as the same account, which is not a candidate.
+                None if expr.as_const().is_some() => continue,
                 None => SymExpr::constant(cx, address_word(account)),
             };
             let condition = SymBoolExpr::eq(cx, expr.clone(), word);
