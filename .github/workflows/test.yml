@@ -131,18 +131,18 @@ jobs:
         if: runner.os == 'Linux'
         run: pip install z3-solver==5.3.2.0 && z3 --version
 
-      - name: Foundry test cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Foundry test cache
+        id: foundry-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &foundry-cache-paths |
             ~/.foundry/cache
             ~/.config/.foundry/cache
             testdata/cache
             testdata/out
-          # Use a unique key for each run to always update the cache.
-          key: ${{ runner.os }}-foundry-${{ matrix.name }}-${{ github.run_id }}
+          key: ${{ runner.os }}-foundry-${{ matrix.cache_name }}-${{ github.run_id }}
           restore-keys: |
-            ${{ runner.os }}-foundry-${{ matrix.name }}-
+            ${{ runner.os }}-foundry-${{ matrix.cache_name }}-
       - name: External compiler cache
         if: contains(matrix.name, 'external')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -184,7 +184,7 @@ jobs:
         with:
           cache-bin: false
           workspaces: . -> ${{ steps.windows-target.outputs.cache-target || 'target' }}
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
       - name: Setup Git config
@@ -211,3 +211,9 @@ jobs:
           fi
           args+=(--no-fail-fast)
           cargo nextest run --locked --features base,monad --profile ci "${args[@]}"
+      - name: Save Foundry test cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.foundry-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *foundry-cache-paths
+          key: ${{ steps.foundry-cache.outputs.cache-primary-key }}
