@@ -608,6 +608,7 @@ pub struct SymbolicExecutor {
     folded_slots: runtime::FoldedSlots,
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
+    loop_merge: executor::LoopMerge,
 }
 
 /// Settings of a running equivalence check.

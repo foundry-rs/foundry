@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Bug Fixes
+
+- [wallets] Keep browser wallet token private ([foundry-core#367](https://github.com/foundry-rs/foundry-core/issues/367))
+- [wallets] Use same-origin browser wallet API ([foundry-core#366](https://github.com/foundry-rs/foundry-core/issues/366))
+- [wallets] Hide secret env values in help ([foundry-core#365](https://github.com/foundry-rs/foundry-core/issues/365))
+- [wallets] Reject non-loopback Host in browser wallet ([foundry-core#362](https://github.com/foundry-rs/foundry-core/issues/362))
+- [wallets] Share one Ledger connection ([foundry-core#341](https://github.com/foundry-rs/foundry-core/issues/341))
+
+### Dependencies
+
+- [deps] Bump alloy to 2.7.0 ([foundry-core#370](https://github.com/foundry-rs/foundry-core/issues/370))
+- [deps] Bump the npm-weekly group in /crates/wallets/src/wallet_browser/app/src with 3 updates ([foundry-core#360](https://github.com/foundry-rs/foundry-core/issues/360))
+- [deps] Bump the npm-weekly group across 1 directory with 5 updates ([foundry-core#346](https://github.com/foundry-rs/foundry-core/issues/346))
+
+### Features
+
+- [wallets] Add Azure Key Vault signer ([foundry-core#228](https://github.com/foundry-rs/foundry-core/issues/228))
+- [wallets] Sign EIP-7702 authorizations on Ledger ([foundry-core#307](https://github.com/foundry-rs/foundry-core/issues/307))
+
 ## [0.1.0](https://github.com/foundry-rs/foundry-core/releases/tag/wallets-v0.1.0) - 2026-04-23
 
 ### Bug Fixes

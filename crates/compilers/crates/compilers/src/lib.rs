@@ -1011,6 +1011,10 @@ mod tests {
 
     #[test]
     #[cfg_attr(windows, ignore = "<0.7 solc is flaky")]
+    #[cfg_attr(
+        all(target_os = "linux", target_arch = "aarch64"),
+        ignore = "no solc <0.5 builds for linux-aarch64"
+    )]
     fn test_build_all_versions() {
         let paths = ProjectPathsConfig::builder()
             .root("../../test-data/test-contract-versions")

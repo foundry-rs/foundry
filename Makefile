@@ -118,6 +118,13 @@ doc: ## Build the documentation.
 	--no-deps \
 	--locked
 
+##@ Crates
+
+.PHONY: bump-crates
+bump-crates: ## Bump a crate group for the next Foundry release. Usage: make bump-crates group=<block-explorers|compilers|fork-db|wallets> version=X.Y.Z
+	@test -n "$(group)" -a -n "$(version)" || (echo "usage: make bump-crates group=<block-explorers|compilers|fork-db|wallets> version=X.Y.Z" && exit 1)
+	.github/scripts/crates/bump.sh "$(group)" "$(version)"
+
 ##@ Other
 
 .PHONY: lock

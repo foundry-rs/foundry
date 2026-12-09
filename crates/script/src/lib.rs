@@ -169,9 +169,10 @@ pub struct ScriptArgs {
     ///
     /// The preset sets the priority-fee percentile and the `maxFeePerGas` buffer
     /// (`low`: `base_fee * 1.5`, others: `* 2`); `low`'s tighter buffer is more
-    /// likely to stall if the base fee rises. `--with-gas-price` and
-    /// `--priority-gas-price` override only `maxFeePerGas` and
-    /// `maxPriorityFeePerGas` respectively. Ignored for `--legacy`.
+    /// likely to stall if the base fee rises. On Tempo only `aggressive` sends a
+    /// tip. `--with-gas-price` sets `maxFeePerGas`; `--priority-gas-price` sets
+    /// `maxPriorityFeePerGas` and replaces the estimated tip in `maxFeePerGas`.
+    /// Ignored for `--legacy`.
     #[arg(long = "estimate", value_name = "PRESET")]
     pub eip1559_fee_estimate: Option<Eip1559FeeEstimatePreset>,
 
