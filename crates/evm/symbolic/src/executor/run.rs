@@ -53,6 +53,15 @@ impl SymbolicExecutor {
         self.solver.set_deadline(self.deadline);
     }
 
+    /// Records the preimages of the CREATE2 deployments setup made, so a later CREATE2 address
+    /// compares with theirs.
+    fn record_setup_create2_preimages(&mut self, executor: &ExecutorView<'_>) {
+        for (_, deployer, salt, initcode) in executor.setup_create2_deployments() {
+            let salt = SymExpr::constant(&mut self.cx, (*salt).into());
+            concrete_initcode_create2_address_word(&mut self.cx, *deployer, salt, initcode);
+        }
+    }
+
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
         if let Some(deadline) = self.deadline
             && Instant::now() >= deadline
@@ -254,6 +263,7 @@ impl SymbolicExecutor {
         self.reset_run_state(branch_candidates.is_some());
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -380,6 +390,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -410,6 +421,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(error) = self.solver.check_available() {
             return SymbolicInvariantCandidateSearchResult {
                 candidates: Vec::new(),

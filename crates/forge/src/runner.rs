@@ -537,7 +537,15 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     /// the `setUp` function on the test contract.
     pub fn setup(&mut self, call_setup: bool) -> TestSetup {
         self.executor.set_collect_setup_storage(true);
+        // Symbolic tests compare CREATE2 addresses with the deployments setup made.
+        let symbolic = self.config.symbolic.enabled;
+        if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.core.record_create2_deployments = symbolic;
+        }
         let result = self._setup(call_setup);
+        if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.core.record_create2_deployments = false;
+        }
         self.executor.set_collect_setup_storage(false);
         result.unwrap_or_else(|err| {
             if matches!(err.downcast_ref::<EvmError<FEN>>(), Some(EvmError::Skip(_))) {
@@ -5804,10 +5812,17 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             ) {
                 debug!(?calldata, spec=?self.executor.spec_id(), "applying before_test_setup");
                 // Apply before test configured calldata.
+                let symbolic = self.config.symbolic.enabled;
                 let executor = self.executor.to_mut();
                 executor.set_collect_setup_storage(true);
+                if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
+                    cheats.core.record_create2_deployments = symbolic;
+                }
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);
+                if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
+                    cheats.core.record_create2_deployments = false;
+                }
                 executor.set_collect_setup_storage(false);
                 let Ok(call_result) = call_result else {
                     self.result.single_fail(None);

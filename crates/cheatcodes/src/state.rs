@@ -6,7 +6,7 @@ use crate::{
     inspector::ArbitraryStorage,
 };
 use alloy_primitives::{
-    Address, Bytes, U256,
+    Address, B256, Bytes, U256,
     map::{AddressHashMap, HashMap},
 };
 use alloy_rpc_types::AccessList;
@@ -57,6 +57,12 @@ pub struct CheatcodesCore {
     /// `STATICCALL` with one of these selectors reverts with while the address has no code,
     /// unless a mock answers it.
     pub symbolic_helper_revert: Option<(Address, Vec<[u8; 4]>, Bytes)>,
+    /// Whether CREATE2 deployments are recorded in `create2_deployments`, which Forge turns on
+    /// while it sets up a test contract for symbolic tests.
+    pub record_create2_deployments: bool,
+    /// Recorded CREATE2 deployments as address, deployer, salt, and initcode, which symbolic
+    /// tests compare later CREATE2 addresses with.
+    pub create2_deployments: Vec<(Address, Address, B256, Bytes)>,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
@@ -96,6 +102,8 @@ impl CheatcodesCore {
             mocked_calls: Default::default(),
             mocked_functions: Default::default(),
             symbolic_helper_revert: Default::default(),
+            record_create2_deployments: Default::default(),
+            create2_deployments: Default::default(),
             expected_calls: Default::default(),
             mapping_slots: Default::default(),
             recorded_logs: Default::default(),

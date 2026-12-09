@@ -2989,6 +2989,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         input.code_address = input.destination;
 
+        if self.core.record_create2_deployments && input.kind == MessageKind::Create2 {
+            let initcode = input.input.to_bytes(interp.memory());
+            let deployment = (input.destination, input.caller, input.salt, initcode);
+            self.core.create2_deployments.push(deployment);
+        }
+
         // Allow cheatcodes from the address of the new contract.
         let address = input.destination;
         self.allow_cheatcodes_on_create(backend, curr_depth, input.caller, address, creator);

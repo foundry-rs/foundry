@@ -2937,9 +2937,9 @@ impl SymbolicWorld {
     }
 
     /// Returns the condition under which the address word `expr`, the low 160 bits of a Keccak
-    /// hash or a constant, names another account the run created, other than `address`: one at
-    /// the low 160 bits of a hash, or one at a concrete address whose hash preimage the run
-    /// recorded.
+    /// hash or a constant, names another account the run or a CREATE2 in setup created, other
+    /// than `address`: one at the low 160 bits of a hash, or one at a concrete address whose hash
+    /// preimage the run recorded.
     pub(crate) fn hashed_address_collision(
         &mut self,
         cx: &mut SymCx,
@@ -2948,7 +2948,13 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<SymBoolExpr, SymbolicError> {
         let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
+        // Only a hashed address may equal a concrete address setup created.
+        if expr.address_keccak().is_some() {
+            candidates
+                .extend(executor.setup_create2_deployments().iter().map(|(address, ..)| *address));
+        }
         candidates.sort();
+        candidates.dedup();
         let mut conditions = Vec::new();
         for account in candidates {
             if account == address || !self.has_code_or_nonce(cx, executor, account)? {

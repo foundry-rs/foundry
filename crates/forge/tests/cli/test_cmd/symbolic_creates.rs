@@ -1183,6 +1183,94 @@ Suite result: FAILED. 7 passed; 7 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A CREATE2 in the test contract's constructor or `setUp` records its preimage, so a later CREATE2
+// with symbolic inputs collides with it exactly when the salts and initcode match.
+#[forgetest_init]
+fn symbolic_create2_collides_with_setup_deployments(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_create2_collides_with_setup_deployments");
+
+    prj.add_test(
+        "SymbolicCreate2SetUp.t.sol",
+        r#"
+contract Child {
+    uint256 public immutable x;
+
+    constructor(uint256 _x) {
+        x = _x;
+    }
+}
+
+contract SymbolicCreate2SetUp {
+    Child constructed = new Child{salt: bytes32(uint256(5))}(1);
+
+    function deploy(bytes32 salt, uint256 x) internal returns (address created) {
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function deployNew(bytes32 salt) external returns (address) {
+        return address(new Child{salt: salt}(1));
+    }
+
+    function setUp() public {
+        deploy(0, 1);
+    }
+
+    function checkOtherSalt(bytes32 salt) public {
+        if (salt == 0 || salt == bytes32(uint256(5))) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkOtherArg(uint256 x) public {
+        if (x == 1) return;
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkConstructorSaltCollides(bytes32 salt) public {
+        if (salt == 0) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkArgCollides(uint256 x) public {
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkNewCollides(bytes32 salt) public {
+        try this.deployNew(salt) {} catch {
+            assert(false);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCreate2SetUp",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2SetUp
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgCollides(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConstructorSaltCollides(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNewCollides(bytes32) ([METRICS])
+[PASS] checkOtherArg(uint256) ([METRICS])
+[PASS] checkOtherSalt(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
+Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_expect_create_matches_and_reports_missing(prj: _, cmd: _) {
     if !z3_available() {
