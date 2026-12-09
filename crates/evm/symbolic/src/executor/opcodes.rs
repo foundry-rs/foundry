@@ -1223,6 +1223,11 @@ impl SymbolicExecutor {
                                 return Ok(StepOutcome::Continue);
                             }
                         };
+                        if self.try_merge_loop_exit(
+                            executor, code, state, worklist, used_paths, &true_cond, dest,
+                        ) {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
                         let false_cond = true_cond.clone().not(&mut self.cx);

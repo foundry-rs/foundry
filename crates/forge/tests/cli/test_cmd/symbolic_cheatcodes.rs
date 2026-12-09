@@ -10736,3 +10736,158 @@ Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
+// fails with a reason that says so, while a `setUp` that fails without calling one keeps its
+// reason.
+#[forgetest_init]
+fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_svm_helper_in_setup_explains_failure");
+
+    prj.add_test(
+        "SvmSetUp.t.sol",
+        r#"
+interface SVM {
+    function createUint256(string memory name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+    function snapshotState() external returns (uint256);
+}
+
+interface Vm {
+    function etch(address target, bytes calldata code) external;
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
+}
+
+contract SvmSetUpCreate {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 supply;
+
+    function setUp() public {
+        supply = svm.createUint256("supply");
+    }
+
+    function checkSupply(uint256 x) public view {
+        assert(supply + x >= x);
+    }
+}
+
+contract SvmSetUpStorage {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        svm.enableSymbolicStorage(address(this));
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpUserMock {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        vm.mockCall(address(svm), "", abi.encode(uint256(5)));
+    }
+
+    function testUserMockSurvivesSetUp() public {
+        require(svm.createUint256("x") == 5, "mock removed");
+    }
+}
+
+contract SvmSetUpEtch {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 value;
+
+    function setUp() public {
+        // Returns 5 for every call.
+        vm.etch(address(svm), hex"600560005260206000f3");
+        value = svm.createUint256("x");
+    }
+
+    function testEtchedHelperAnswersSetUp() public view {
+        require(value == 5, "shim not called");
+    }
+}
+
+contract SvmSetUpPlainCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) = address(svm).call("");
+        require(ok, "plain call failed");
+    }
+
+    function testPlainCallInSetUp() public pure {}
+}
+
+contract SvmSetUpSnapshot {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 snapshot;
+
+    function setUp() public {
+        snapshot = svm.snapshotState();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpDelegateCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) =
+            address(svm).delegatecall(abi.encodeWithSelector(SVM.createUint256.selector, "x"));
+        require(ok, "delegatecall failed");
+    }
+
+    function testDelegateCallInSetUp() public pure {}
+}
+
+contract SvmSetUpRevert {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        if (address(svm).code.length > 0) svm.createUint256("unused");
+        revert();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+"#,
+    );
+
+    let svm_reason = "svm.* symbolic helpers do not work in setUp, which runs concretely; call them \
+                      in a check* or prove* test instead";
+    // Solidity checks for code before calling a helper without a return value, so the call never
+    // reaches the helper address.
+    for (contract, reason) in [
+        ("SvmSetUpCreate", svm_reason),
+        ("SvmSetUpSnapshot", svm_reason),
+        ("SvmSetUpStorage", "EvmError: Revert"),
+        ("SvmSetUpRevert", "EvmError: Revert"),
+    ] {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for test/SvmSetUp.t.sol:{contract}\n[FAIL: {reason}] setUp() ([GAS])\n..."
+            ));
+    }
+
+    // A user's mock of the helper, or code etched at it, answers the calls made in `setUp`, and
+    // calls that cannot reach a helper, without its selector or by delegatecall, behave as before.
+    for contract in
+        ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall", "SvmSetUpDelegateCall"]
+    {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_success();
+    }
+}

@@ -700,6 +700,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             // Validate.
             if let Err(err) = validator(pool_tx, &account) {
                 warn!(target: "backend", "Skipping invalid tx execution [{:?}] {}", pool_tx.hash(), err);
+                // An invalid transaction consumes no nonce, so its dependents cannot run either.
+                unavailable_markers.extend(pool_tx.provides.iter().cloned());
                 invalid.push(pool_tx.clone());
                 continue;
             }
@@ -739,11 +741,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 }
                 Err(err) => {
                     rollback_context();
+                    unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
                         invalid.push(pool_tx.clone());
                     } else {
-                        unavailable_markers.extend(pool_tx.provides.iter().cloned());
                         trace!(target: "backend", ?err, "tx execution error, skipping {:?}", pool_tx.hash());
                     }
                 }

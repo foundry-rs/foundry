@@ -199,8 +199,12 @@ impl<T> Pool<T> {
         pool.clear();
     }
 
-    /// Remove the given transactions from the pool
-    pub fn remove_invalid(&self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>> {
+    /// Removes the given transactions from the pool and queues the ready transactions that depend
+    /// on them until their missing nonces are provided again.
+    pub fn remove_invalid(&self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>>
+    where
+        T: Transaction + Clone,
+    {
         self.inner.write().remove_invalid(tx_hashes)
     }
 
@@ -210,8 +214,6 @@ impl<T> Pool<T> {
     }
 
     /// Removes a single transaction from the pool
-    ///
-    /// This is similar to `[Pool::remove_invalid()]` but for a single transaction.
     ///
     /// **Note**: this will also drop any transaction that depend on the `tx`
     pub fn drop_transaction(&self, tx: TxHash) -> Option<Arc<PoolTransaction<T>>> {
@@ -277,7 +279,7 @@ impl<T: Clone> Pool<T> {
     }
 }
 
-impl<T: Transaction> Pool<T> {
+impl<T: Transaction + Clone> Pool<T> {
     /// Invoked when a set of transactions ([Self::ready_transactions()]) was executed.
     ///
     /// This will remove the transactions from the pool.
@@ -383,7 +385,7 @@ impl<T: Transaction> Pool<T> {
 }
 
 #[cfg(feature = "base")]
-impl<T: Typed2718> Pool<T> {
+impl<T: Transaction + Clone> Pool<T> {
     /// Removes every transaction with the given EIP-2718 type.
     pub fn clear_transaction_type(&self, tx_type: u8) -> Vec<Arc<PoolTransaction<T>>> {
         let hashes = {
@@ -454,15 +456,30 @@ impl<T> PoolInner<T> {
     }
 
     /// Remove the given transactions from the pool
-    fn remove_invalid(&mut self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>> {
+    fn remove_invalid(&mut self, tx_hashes: Vec<TxHash>) -> Vec<Arc<PoolTransaction<T>>>
+    where
+        T: Transaction + Clone,
+    {
         // early exit in case there is no invalid transactions.
         if tx_hashes.is_empty() {
             return vec![];
         }
         trace!(target: "txpool", "Removing invalid transactions: {:?}", tx_hashes);
 
-        let mut removed = self.ready_transactions.remove_with_markers(tx_hashes.clone(), None);
+        let (mut removed, dependents) = self
+            .ready_transactions
+            .remove_with_markers(tx_hashes.clone(), None)
+            .into_iter()
+            .partition::<Vec<_>, _>(|tx| tx_hashes.contains(&tx.hash()));
         removed.extend(self.pending_transactions.remove(tx_hashes));
+
+        // Demote ready dependents instead of dropping them: they wait behind the gap until a
+        // replacement provides the missing nonce.
+        for tx in dependents {
+            if let Err(err) = self.add_transaction((*tx).clone()) {
+                warn!(target: "txpool", ?err, "failed to queue transaction [{:?}]", tx.hash());
+            }
+        }
 
         trace!(target: "txpool", "Removed invalid transactions: {:?}", removed.iter().map(|tx| tx.hash()).collect::<Vec<_>>());
 

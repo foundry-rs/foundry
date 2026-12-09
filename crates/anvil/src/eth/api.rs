@@ -60,7 +60,7 @@ use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
     map::{AddressSet, B256Set, HashMap, HashSet},
 };
-use alloy_rlp::{Encodable, Header, PayloadView};
+use alloy_rlp::{EMPTY_STRING_CODE, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     AccessListResult, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
     EIP1186AccountProofResponse, EIP1186StorageProof, FeeHistory, Filter, FilteredParams, Index,
@@ -124,7 +124,10 @@ use tempo_evm::account_access_gas;
 use tempo_hardfork::{TempoHardfork, gas_params};
 use tempo_primitives::{
     AASigned, TEMPO_TX_TYPE_ID,
-    transaction::{FEE_PAYER_SIGNATURE_MARKER, calc_gas_balance_spending},
+    transaction::{
+        FEE_PAYER_SIGNATURE_MARKER, calc_gas_balance_spending,
+        tempo_transaction::FEE_PAYER_SIGNATURE_MAGIC_BYTE,
+    },
 };
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, unbounded_channel},
@@ -3469,9 +3472,10 @@ impl EthApi<FoundryNetwork> {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
 
-        // Built-in Tempo fee payer: raw transactions submitted in the fee payer service encoding
-        // or carrying the sponsorship placeholder ask the node to sponsor them before submission
-        // (the sign-and-relay mode of the fee payer service contract).
+        // Built-in Tempo fee payer: raw transactions submitted in the fee payer service encoding,
+        // in ox's `0x78` fee payer format or carrying the sponsorship placeholder ask the node to
+        // sponsor them before submission (the sign-and-relay mode of the fee payer service
+        // contract).
         let service_encoded = if self.backend.is_tempo() {
             normalize_fee_payer_service_encoding(tx.as_ref())
         } else {
@@ -3590,8 +3594,8 @@ impl EthApi<FoundryNetwork> {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
 
-        // Fee payer service clients submit the request in the service encoding, which carries a
-        // `0x00` placeholder in the fee payer signature field.
+        // Fee payer service clients submit the request in the service encoding (a `0x00`
+        // placeholder in the fee payer signature field) or in ox's `0x78` fee payer format.
         let service_encoded = normalize_fee_payer_service_encoding(tx.as_ref());
         let data = service_encoded.as_deref().unwrap_or(tx.as_ref());
 
@@ -6166,13 +6170,15 @@ fn eip8130_replay_marker(replay_id: B256) -> TxMarker {
 ///
 /// Fee payer service clients submit sponsorship requests with a `0x00` placeholder in the fee
 /// payer signature field (and the fee token left empty for the sponsor to fill), which the
-/// standard envelope decoder rejects. The placeholder is rewritten to the standard encoding of
+/// standard envelope decoder rejects. Clients built on ox, such as viem's relay transport, instead
+/// send the fee payer format: the `0x78` type byte with the sender address (or the `0x00`
+/// placeholder) in that field. Either is rewritten to the standard `0x76` encoding with
 /// [`FEE_PAYER_SIGNATURE_MARKER`], preserving the sponsored signing state the sender committed
-/// to. Returns the normalized raw transaction when the input carries the placeholder and `None`
-/// for any other encoding.
+/// to. Returns the normalized raw transaction when the input is in one of these encodings and
+/// `None` for any other encoding.
 fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Vec<u8>> {
-    let (tx_type, mut encoded_fields) = raw.split_first()?;
-    if *tx_type != TEMPO_TX_TYPE_ID {
+    let (&tx_type, mut encoded_fields) = raw.split_first()?;
+    if tx_type != TEMPO_TX_TYPE_ID && tx_type != FEE_PAYER_SIGNATURE_MAGIC_BYTE {
         return None;
     }
     let PayloadView::List(fields) = Header::decode_raw(&mut encoded_fields).ok()? else {
@@ -6181,8 +6187,15 @@ fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Vec<u8>> {
     if !encoded_fields.is_empty() {
         return None;
     }
-    // The fee payer signature is the twelfth field of a Tempo AA transaction.
-    if fields.get(11).is_none_or(|field| *field != [0x00]) {
+    // The fee payer signature is the twelfth field of a Tempo AA transaction. The fee payer format
+    // may carry the sender address there, encoded as a 20-byte string.
+    let is_sponsorship_request = |field: &[u8]| {
+        field == [0x00]
+            || (tx_type == FEE_PAYER_SIGNATURE_MAGIC_BYTE
+                && field.len() == 21
+                && field[0] == EMPTY_STRING_CODE + 20)
+    };
+    if fields.get(11).is_none_or(|field| !is_sponsorship_request(field)) {
         return None;
     }
 
