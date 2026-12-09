@@ -3463,8 +3463,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 Some(target),
             ));
 
-            let (input, expect_failure) = match result {
-                SymbolicRunResult::Safe { success_input: Some(input), .. } => (input, false),
+            let (inputs, expect_failure) = match result {
+                SymbolicRunResult::Safe { success_input: Some(input), .. } => (vec![input], false),
                 SymbolicRunResult::Safe { success_input: None, .. } => {
                     warn!(
                         id,
@@ -3483,21 +3483,29 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     );
                     continue;
                 }
-                SymbolicRunResult::Counterexample { args, calldata, .. } => {
-                    (SymbolicConcreteInput { args, calldata }, true)
+                SymbolicRunResult::Counterexample { args, calldata, fallback, .. } => {
+                    let mut inputs = vec![SymbolicConcreteInput { args, calldata }];
+                    // The engine preferred this input to one that needs nonzero unwritten
+                    // storage, which may still fail on replay where this one does not.
+                    if let Some(SymbolicRunResult::Counterexample { args, calldata, .. }) =
+                        fallback.map(|fallback| *fallback)
+                    {
+                        inputs.push(SymbolicConcreteInput { args, calldata });
+                    }
+                    (inputs, true)
                 }
             };
 
-            let replay = self.symbolic_fuzz_seed_replay(sender, &input, fuzz_config);
-            if replay != Some(!expect_failure) {
+            let Some(input) = inputs.into_iter().find(|input| {
+                self.symbolic_fuzz_seed_replay(sender, input, fuzz_config) == Some(!expect_failure)
+            }) else {
                 warn!(
                     id,
-                    ?replay,
                     test = %func.signature(),
                     "targeted symbolic frontier seed did not replay with the expected outcome"
                 );
                 continue;
-            }
+            };
 
             match self.persist_symbolic_fuzz_seed(&fuzz_config.corpus, sender, input.calldata) {
                 Ok(Some(path)) => {
