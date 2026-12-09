@@ -2189,7 +2189,11 @@ impl Config {
     /// Applies an inline provider on top of the current config without reloading external
     /// providers such as `foundry.toml`, env vars, or remappings.
     pub fn merge_inline_provider<T: Provider>(&self, provider: T) -> Result<Self, Error> {
-        let provider = Figment::from(provider.legacy_labels()).select(self.profile.clone());
+        self.merge_inline_figment(Figment::from(provider.legacy_labels()))
+    }
+
+    fn merge_inline_figment(&self, provider: Figment) -> Result<Self, Error> {
+        let provider = provider.select(self.profile.clone());
         let invariant_corpus_random_sequence_weight_configured =
             self.invariant.corpus_random_sequence_weight_configured
                 || provider.contains("invariant.corpus_random_sequence_weight")
