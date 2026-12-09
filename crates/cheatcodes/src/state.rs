@@ -7,7 +7,7 @@ use crate::{
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
-    map::{AddressHashMap, HashMap},
+    map::{AddressHashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;
 use alloy_signer_local::PrivateKeySigner;
@@ -60,9 +60,9 @@ pub struct CheatcodesCore {
     /// Whether CREATE2 deployments are recorded in `create2_deployments`, which Forge turns on
     /// while it sets up a test contract.
     pub record_create2_deployments: bool,
-    /// Recorded CREATE2 deployments as address, deployer, salt, and initcode, which symbolic
-    /// tests compare later CREATE2 addresses with. Shared, so cloning the state per call is cheap.
-    pub create2_deployments: Arc<Vec<(Address, Address, B256, Bytes)>>,
+    /// Recorded CREATE2 deployments, which symbolic tests compare later CREATE2 addresses with.
+    /// Shared, so cloning the state per call is cheap.
+    pub create2_deployments: Arc<Create2Deployments>,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
@@ -206,5 +206,28 @@ impl TestContext {
     /// Clears the context.
     pub fn clear(&mut self) {
         self.opened_read_files.clear();
+    }
+}
+
+/// CREATE2 deployments recorded while Forge sets up a test contract.
+#[derive(Clone, Debug, Default)]
+pub struct Create2Deployments {
+    /// Address, deployer, salt, and initcode of each deployment.
+    pub deployments: Vec<(Address, Address, B256, Bytes)>,
+    /// Distinct initcodes, so deployments of the same code share one allocation.
+    initcodes: HashSet<Bytes>,
+}
+
+impl Create2Deployments {
+    /// Records a deployment, copying `initcode` only the first time it is seen.
+    pub fn push(&mut self, address: Address, deployer: Address, salt: B256, initcode: &[u8]) {
+        let initcode = if let Some(initcode) = self.initcodes.get(initcode) {
+            initcode.clone()
+        } else {
+            let initcode = Bytes::copy_from_slice(initcode);
+            self.initcodes.insert(initcode.clone());
+            initcode
+        };
+        self.deployments.push((address, deployer, salt, initcode));
     }
 }

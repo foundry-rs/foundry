@@ -261,6 +261,6 @@ impl<'a> ExecutorView<'a> {
 
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
     pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
-        self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments)
+        self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
     }
 }
