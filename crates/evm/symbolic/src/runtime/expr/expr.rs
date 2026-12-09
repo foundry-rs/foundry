@@ -1823,6 +1823,22 @@ impl SymExpr {
         });
     }
 
+    /// Returns whether evaluating this expression depends on any symbolic variable.
+    pub(crate) fn has_eval_vars(&self) -> bool {
+        self.visit_bool(|expr| expr.kind().get_eval_var().is_some())
+    }
+
+    /// Returns the condition of the outermost `Ite` node in this expression, if any.
+    pub(crate) fn first_ite_condition(&self) -> Option<SymBoolExpr> {
+        match self.visit(&mut |expr| match expr.kind() {
+            SymExprKind::Ite(condition, _, _) => ControlFlow::Break(condition.clone()),
+            _ => ControlFlow::Continue(()),
+        }) {
+            ControlFlow::Break(condition) => Some(condition),
+            ControlFlow::Continue(()) => None,
+        }
+    }
+
     pub(crate) fn known_byte(&self, index: usize) -> Option<u8> {
         debug_assert!(index < 32);
         match self.kind() {

@@ -9,6 +9,12 @@
 //! the forked path the condition selects, so merging neither adds nor drops behaviors.
 
 use super::*;
+use foundry_cheatcodes_spec::Vm::{
+    addrCall, coinbaseCall, deleteSnapshotCall, deleteStateSnapshotCall, loadCall, randomInt_1Call,
+    randomUint_2Call, rememberKeyCall, revertToAndDeleteCall, revertToCall,
+    revertToStateAndDeleteCall, revertToStateCall, rollFork_0Call, rollFork_2Call, selectForkCall,
+    setBlockhashCall, setNonceCall, setNonceUnsafeCall, sign_1Call, signCompact_1Call, storeCall,
+};
 
 /// Maximum number of instructions run in each arm while looking for the join.
 const MAX_MERGE_ARM_STEPS: usize = 32;
@@ -160,15 +166,17 @@ impl SymbolicExecutor {
                 continue;
             }
             merged_words += 1;
-            // A word that is concrete on an arm, such as a return address, a memory offset, an
-            // allocation size, or a storage key that reads the backend, may be needed concrete
-            // later on that arm, also when it is `0` or `1`. So may a word that the path
-            // constraints fix, such as an input an earlier check compared with a constant.
+            // Two concrete arms, such as distinct return addresses, allocation sizes, or `0`/`1`
+            // flags, keep forking so later code sees constants directly. A single concrete arm,
+            // such as `effect <= timepoint ? (valueAfter, 0, 0) : (valueBefore, valueAfter,
+            // effect)`, still merges and is split on demand if it reaches an operand that needs a
+            // concrete value.
             if merged_words > MAX_MERGED_WORDS
-                || [taken_word, fallthrough_word].into_iter().any(|word| {
-                    word.visit_bool(is_decided_by_forking)
-                        || state.constrained_word(&mut self.cx, word).is_some()
-                })
+                || [taken_word, fallthrough_word]
+                    .into_iter()
+                    .any(|word| word.visit_bool(is_decided_by_forking))
+                || (state.constrained_word(&mut self.cx, taken_word).is_some()
+                    && state.constrained_word(&mut self.cx, fallthrough_word).is_some())
             {
                 return None;
             }
@@ -244,6 +252,270 @@ impl SymbolicExecutor {
                 SymBoolExpr::or(&mut self.cx, vec![taken_case, fallthrough_case])
             }
         }
+    }
+
+    /// Forks the current opcode step on an `Ite` condition when a concrete-requiring operand
+    /// (such as a `BLOBHASH` index, jump destination, storage key, or memory offset/size) reduces
+    /// to constant arms under the current path constraints.
+    ///
+    /// Both branches rewind `pc` and `depth` by one to re-run `op` under the added condition.
+    pub(super) fn split_concrete_ite_operands(
+        &mut self,
+        state: &PathState,
+        worklist: &mut VecDeque<PathState>,
+        op: u8,
+    ) -> bool {
+        let cond = match op {
+            opcode::JUMP
+            | opcode::BLOBHASH
+            | opcode::SLOAD
+            | opcode::TLOAD
+            | opcode::MLOAD
+            | opcode::MSTORE
+            | opcode::MSTORE8
+            | opcode::CALLDATALOAD
+            | opcode::BLOCKHASH => self.stack_concrete_ite_split(state, 0, false),
+            opcode::SSTORE | opcode::TSTORE if !state.is_static => {
+                self.stack_concrete_ite_split(state, 0, false)
+            }
+            opcode::SELFDESTRUCT if !state.is_static => {
+                self.stack_concrete_ite_split(state, 0, true)
+            }
+            opcode::BALANCE | opcode::EXTCODESIZE | opcode::EXTCODEHASH => {
+                self.stack_concrete_ite_split(state, 0, true)
+            }
+            opcode::JUMPI => (!self.stack_word_is_zero(state, 1))
+                .then(|| self.stack_concrete_ite_split(state, 0, false))
+                .flatten(),
+            opcode::KECCAK256 | opcode::RETURN | opcode::REVERT => {
+                self.stack_concrete_ite_split(state, 1, false).or_else(|| {
+                    (!self.stack_word_is_zero(state, 1))
+                        .then(|| self.stack_concrete_ite_split(state, 0, false))
+                        .flatten()
+                })
+            }
+            opcode::LOG0..=opcode::LOG4 if !state.is_static => {
+                self.stack_concrete_ite_split(state, 1, false).or_else(|| {
+                    (!self.stack_word_is_zero(state, 1))
+                        .then(|| self.stack_concrete_ite_split(state, 0, false))
+                        .flatten()
+                })
+            }
+            opcode::MCOPY | opcode::CALLDATACOPY | opcode::CODECOPY | opcode::RETURNDATACOPY => {
+                self.stack_concrete_ite_split(state, 2, false).or_else(|| {
+                    if self.stack_word_is_zero(state, 2) {
+                        None
+                    } else {
+                        self.stack_concrete_ite_split(state, 0, false)
+                            .or_else(|| self.stack_concrete_ite_split(state, 1, false))
+                    }
+                })
+            }
+            opcode::EXTCODECOPY => self
+                .stack_concrete_ite_split(state, 0, true)
+                .or_else(|| self.stack_concrete_ite_split(state, 3, false))
+                .or_else(|| {
+                    if self.stack_word_is_zero(state, 3) {
+                        None
+                    } else {
+                        self.stack_concrete_ite_split(state, 1, false)
+                            .or_else(|| self.stack_concrete_ite_split(state, 2, false))
+                    }
+                }),
+            opcode::CREATE | opcode::CREATE2 if !state.is_static => {
+                self.stack_concrete_ite_split(state, 2, false).or_else(|| {
+                    (!self.stack_word_is_zero(state, 2))
+                        .then(|| self.stack_concrete_ite_split(state, 1, false))
+                        .flatten()
+                })
+            }
+            opcode::CALL | opcode::CALLCODE => self
+                .stack_concrete_ite_split(state, 1, true)
+                .or_else(|| {
+                    let is_cheatcode = state
+                        .stack
+                        .peek(1)
+                        .ok()
+                        .and_then(|word| {
+                            let target = word.clone().address_operand(&mut self.cx);
+                            state.constrained_word(&mut self.cx, &target).map(word_to_address)
+                        })
+                        .is_some_and(|to| {
+                            to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
+                        });
+                    is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
+                })
+                .or_else(|| self.stack_concrete_ite_split(state, 4, false))
+                .or_else(|| {
+                    (!self.stack_word_is_zero(state, 4))
+                        .then(|| self.stack_concrete_ite_split(state, 3, false))
+                        .flatten()
+                })
+                .or_else(|| self.stack_concrete_ite_split(state, 6, false))
+                .or_else(|| {
+                    (!self.stack_word_is_zero(state, 6))
+                        .then(|| self.stack_concrete_ite_split(state, 5, false))
+                        .flatten()
+                }),
+            opcode::DELEGATECALL | opcode::STATICCALL => self
+                .stack_concrete_ite_split(state, 1, true)
+                .or_else(|| self.stack_concrete_ite_split(state, 3, false))
+                .or_else(|| {
+                    (!self.stack_word_is_zero(state, 3))
+                        .then(|| self.stack_concrete_ite_split(state, 2, false))
+                        .flatten()
+                })
+                .or_else(|| self.stack_concrete_ite_split(state, 5, false))
+                .or_else(|| {
+                    (!self.stack_word_is_zero(state, 5))
+                        .then(|| self.stack_concrete_ite_split(state, 4, false))
+                        .flatten()
+                }),
+            _ => None,
+        };
+        let Some(cond) = cond else { return false };
+        self.fork_current_step_on_condition(state, worklist, cond);
+        true
+    }
+
+    /// Forks a cheatcode `CALL`/`STATICCALL` when a concrete-requiring ABI word argument reduces
+    /// to constant arms under the current path constraints.
+    pub(super) fn split_cheatcode_ite_args(
+        &mut self,
+        state: &PathState,
+        worklist: &mut VecDeque<PathState>,
+        kind: CallKind,
+    ) -> Result<bool, SymbolicError> {
+        let has_value = matches!(kind, CallKind::Call | CallKind::CallCode);
+        let in_offset_idx = if has_value { 3 } else { 2 };
+        let Ok(target) = state.stack.peek(1) else { return Ok(false) };
+        let target = target.clone().address_operand(&mut self.cx);
+        let Some(to) = state.constrained_word(&mut self.cx, &target).map(word_to_address) else {
+            return Ok(false);
+        };
+        if to != CHEATCODE_ADDRESS && to != SYMBOLIC_VM_COMPAT_ADDRESS {
+            return Ok(false);
+        }
+        let Ok(in_offset) = state.stack.peek(in_offset_idx) else { return Ok(false) };
+        let Ok(in_size) = state.stack.peek(in_offset_idx + 1) else { return Ok(false) };
+        let Some(in_offset) = state.constrained_usize(&mut self.cx, in_offset) else {
+            return Ok(false);
+        };
+        let Some(in_size) = state.constrained_usize(&mut self.cx, in_size) else {
+            return Ok(false);
+        };
+        if in_size < 4 {
+            return Ok(false);
+        }
+        let selector_word = state.memory.read_bytes(&mut self.cx, in_offset, 4).right_aligned_word(
+            &mut self.cx,
+            0,
+            4,
+        );
+        let Some(selector) = state.constrained_word(&mut self.cx, &selector_word) else {
+            return Ok(false);
+        };
+        let selector: [u8; 4] = selector.to_be_bytes::<32>()[28..].try_into().unwrap();
+        let arg_indices = if to == CHEATCODE_ADDRESS {
+            match selector {
+                addrCall::SELECTOR
+                | rememberKeyCall::SELECTOR
+                | selectForkCall::SELECTOR
+                | rollFork_0Call::SELECTOR
+                | revertToCall::SELECTOR
+                | revertToStateCall::SELECTOR
+                | revertToAndDeleteCall::SELECTOR
+                | revertToStateAndDeleteCall::SELECTOR
+                | deleteSnapshotCall::SELECTOR
+                | deleteStateSnapshotCall::SELECTOR
+                | setBlockhashCall::SELECTOR
+                | coinbaseCall::SELECTOR
+                | randomUint_2Call::SELECTOR
+                | randomInt_1Call::SELECTOR => [0].as_slice(),
+                sign_1Call::SELECTOR
+                | signCompact_1Call::SELECTOR
+                | rollFork_2Call::SELECTOR
+                | loadCall::SELECTOR
+                | storeCall::SELECTOR => [0, 1].as_slice(),
+                setNonceCall::SELECTOR | setNonceUnsafeCall::SELECTOR => [1].as_slice(),
+                _ => [].as_slice(),
+            }
+        } else {
+            match SymbolicVmCheatcode::from_selector(selector) {
+                Some(
+                    SymbolicVmCheatcode::CreateUint
+                    | SymbolicVmCheatcode::CreateInt
+                    | SymbolicVmCheatcode::CreateBytes
+                    | SymbolicVmCheatcode::CreateAddress,
+                ) => [0].as_slice(),
+                _ => [].as_slice(),
+            }
+        };
+        let args_offset = in_offset + 4;
+        for &index in arg_indices {
+            let Some(end) = 4usize.checked_add((index + 1) * 32) else { continue };
+            if in_size < end {
+                continue;
+            }
+            let word = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index)?;
+            if state.constrained_word(&mut self.cx, &word).is_none()
+                && let Some(cond) = state.concrete_ite_split(&mut self.cx, &word)
+            {
+                self.fork_current_step_on_condition(state, worklist, cond);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn stack_concrete_ite_split(
+        &mut self,
+        state: &PathState,
+        idx: usize,
+        mask_address: bool,
+    ) -> Option<SymBoolExpr> {
+        let word = state.stack.peek(idx).ok()?;
+        let word =
+            if mask_address { word.clone().address_operand(&mut self.cx) } else { word.clone() };
+        if state.constrained_word(&mut self.cx, &word).is_some() {
+            return None;
+        }
+        state.concrete_ite_split(&mut self.cx, &word)
+    }
+
+    fn stack_word_is_zero(&mut self, state: &PathState, idx: usize) -> bool {
+        state
+            .stack
+            .peek(idx)
+            .ok()
+            .and_then(|word| state.constrained_word(&mut self.cx, word))
+            .is_some_and(|value| value.is_zero())
+    }
+
+    fn fork_current_step_on_condition(
+        &mut self,
+        state: &PathState,
+        worklist: &mut VecDeque<PathState>,
+        cond: SymBoolExpr,
+    ) {
+        let not_cond = cond.clone().not(&mut self.cx);
+        let (true_seed_models, false_seed_models) = state.split_corpus_seed_models(&cond);
+        let op_pc = state.pc.saturating_sub(1);
+        let depth = state.depth.saturating_sub(1);
+        let mut true_state = state.clone();
+        true_state.pc = op_pc;
+        true_state.depth = depth;
+        true_state.constraints.push(cond);
+        true_state.set_corpus_seed_models(true_seed_models);
+        true_state.defer_feasibility_check();
+        let mut false_state = state.clone();
+        false_state.pc = op_pc;
+        false_state.depth = depth;
+        false_state.constraints.push(not_cond);
+        false_state.set_corpus_seed_models(false_seed_models);
+        false_state.defer_feasibility_check();
+        worklist.push_back(true_state);
+        worklist.push_back(false_state);
     }
 }
 

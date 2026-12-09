@@ -12,6 +12,9 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
+        if self.split_cheatcode_ite_args(state, worklist, kind)? {
+            return Ok(StepOutcome::Forked);
+        }
         let free_write_targets = self.free_address_write_targets(executor, state, kind)?;
         self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()

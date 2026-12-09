@@ -622,15 +622,20 @@ such as role lookups, stays within `max_paths`.
 The arms may follow jumps to constant destinations and branches on constant
 conditions, but not backward jumps while `symbolic.loop` is set. Arms that
 touch memory, storage, calldata, or gas, divide, call, or branch on a symbolic
-condition still fork. So does a branch whose arms leave different words in a
-stack slot where either word is a constant, also `0` or `1`, such as a return
-address, an allocation size, or a storage key that reads the backend only while
-it is constant, which would become symbolic; one whose condition or differing words
-multiply two symbolic words, divide, read the remaining gas, or pin a symbolic
-input to a nonzero constant, which the solver passes decide best on separate
-paths; and one whose merged word would grow beyond the size a branchless rewrite
-may produce, which bounds words that a loop merges on every iteration. Branches
-are also not merged while a branch-target search has not yet reached its target.
+condition still fork. So does a branch whose condition is already fixed by the
+path constraints; one whose arms leave different concrete words in a stack slot,
+also `0` or `1`, such as a return address or an allocation size; one whose
+condition or differing words multiply two symbolic words, divide, read the
+remaining gas, or pin a symbolic input to a nonzero constant, which the solver
+passes decide best on separate paths; and one whose merged word would grow
+beyond the size a branchless rewrite may produce, which bounds words that a loop
+merges on every iteration. When a merged word later reaches an operand that
+needs or benefits from a concrete value — such as a jump destination, `BLOBHASH`
+index, storage key, memory offset or size, or concrete cheatcode argument — and
+path constraints reduce its `Ite` arms to concrete values, the executor forks on
+the selection condition so each branch executes with the concrete operand.
+Branches are also not merged while a branch-target search has not yet reached
+its target.
 
 Supported ABI shapes include:
 

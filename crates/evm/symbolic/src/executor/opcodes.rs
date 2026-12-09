@@ -551,6 +551,9 @@ impl SymbolicExecutor {
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
+        if self.split_concrete_ite_operands(state, worklist, op) {
+            return Ok(StepOutcome::Forked);
+        }
 
         match op {
             opcode::PUSH0 => {
@@ -1237,6 +1240,7 @@ impl SymbolicExecutor {
                         if dest > op_pc
                             && state.satisfies_branch_target()
                             && state.constrained_word(&mut self.cx, &cond).is_none()
+                            && state.constrained_bool(&mut self.cx, &true_cond).is_none()
                             && self.try_merge_jumpi_diamond(
                                 executor, code, state, used_paths, &true_cond, dest,
                             )

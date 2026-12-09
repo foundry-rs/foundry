@@ -1241,6 +1241,74 @@ Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
 "#]]);
 }
 
+// A merged ternary whose operands become fixed only after the merge, or under its own branch
+// condition, splits on its condition when it reaches an opcode that needs or benefits from a
+// concrete operand, such as `BLOBHASH`, a storage key, or a memory allocation length.
+#[forgetest_init]
+fn post_merge_constrained_ternary_splits(prj: _, cmd: _) {
+    skip_unless_z3!("post_merge_constrained_ternary_splits");
+
+    prj.add_test(
+        "PostMergeTernary.t.sol",
+        r#"
+contract PostMergeTernary {
+    mapping(address => uint256) values;
+
+    function checkPostMergeTernaryIndex(bool c, uint256 a, uint256 b) public view {
+        uint256 i = c ? a : b;
+        if (a != 0) return;
+        if (b != 1) return;
+        assert(blobhash(i) == bytes32(0));
+    }
+
+    function checkPostMergeTernaryStorageKey(bool c, address a, address b) public view {
+        address key = c ? a : b;
+        if (a != address(0x1234)) return;
+        if (b != address(0x5678)) return;
+        assert(values[key] == 0);
+    }
+
+    function checkPostMergeZeroConditionIndex(uint256 x, uint256 y) public view {
+        uint256 i;
+        unchecked {
+            i = x == 0 ? x + 1 : y;
+        }
+        if (y != 2) return;
+        assert(blobhash(i) == bytes32(0));
+    }
+
+    function checkPostMergeTernaryLength(bool c, uint256 a, uint256 b) public pure {
+        uint256 n = c ? a : b;
+        if (a != 0) return;
+        if (b != 1) return;
+        uint256[] memory xs = new uint256[](n);
+        uint256[] memory ys = new uint256[](n);
+        assert(xs.length == ys.length);
+    }
+
+    function checkSingleConstantArmKeyBeforeBranch(uint256 x, address a) public view {
+        address key = x > 5 ? a : address(0x1234);
+        uint256 v = values[key];
+        if (x <= 5) assert(v == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "PostMergeTernary"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/PostMergeTernary.t.sol:PostMergeTernary
+[PASS] checkPostMergeTernaryIndex(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeTernaryLength(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeTernaryStorageKey(bool,address,address) ([METRICS])
+[PASS] checkPostMergeZeroConditionIndex(uint256,uint256) ([METRICS])
+[PASS] checkSingleConstantArmKeyBeforeBranch(uint256,address) ([METRICS])
+...
+"#]]);
+}
+
 // ---------------------------------------------------------------------------
 // Paths that leave a pure loop through its exit are merged.
 // ---------------------------------------------------------------------------
