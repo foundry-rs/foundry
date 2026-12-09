@@ -916,21 +916,12 @@ impl CallTraceDecoder {
             return std::slice::from_ref(func);
         }
 
-        // Without the immutable args of a clone proxy, the calldata must be exactly the ABI
-        // encoding of the function inputs. This is tried only when the calldata itself matches
-        // no function.
-        if let Some(args) = immutable_args_call_args(trace)
-            && !functions.iter().any(|func| is_abi_encoded_input(func, &trace.data[SELECTOR_LEN..]))
-        {
-            if let Some(func) = functions.iter().find(|func| is_abi_encoded_input(func, args)) {
-                return std::slice::from_ref(func);
-            }
-            if !is_abi_call_data(&trace.data) {
-                return &[];
-            }
-        }
-        if suffixed_args.is_some() {
-            return &[];
+        // Calldata that isn't plain ABI may come from a clone proxy, and without its immutable args
+        // it must be exactly the ABI encoding of the function inputs.
+        if suffixed_args.is_some() || !is_abi_call_data(&trace.data) {
+            return immutable_args_call_args(trace)
+                .and_then(|args| functions.iter().find(|func| is_abi_encoded_input(func, args)))
+                .map_or(&[], std::slice::from_ref);
         }
 
         // When there are selector collisions, try to decode the calldata with each function
@@ -2270,15 +2261,50 @@ mod tests {
         assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
 
         // A delegate call whose last bytes read as a clone args length keeps the function that
-        // matches the complete calldata, also with a router tag.
+        // matches the complete calldata, also with a router tag or a dirty address word.
         let mut data = trace.data.to_vec();
         *data.last_mut().unwrap() = 0x3e;
         let tagged = [&trace.data[..], &[0, 0, 0, 0x42]].concat();
-        for data in [data, tagged] {
+        let mut dirty = data.clone();
+        dirty[SELECTOR_LEN + 32] = 1;
+        for data in [data, tagged, dirty] {
             let trace =
                 CallTrace { kind: CallKind::DelegateCall, data: data.into(), ..trace.clone() };
             let result = decoder.select_contract_function(&functions, &trace);
             assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_clone_calls_without_immutable_args() {
+        let increment = Function::parse("increment()").unwrap();
+        let set_number = Function::parse("setNumber(uint256)").unwrap();
+        let mut decoder = CallTraceDecoder::new().clone();
+        decoder.push_function(increment.clone());
+        decoder.push_function(set_number.clone());
+
+        // A clone appends its packed immutable args, here an address and a word, then their
+        // length.
+        let increment = [&increment.selector()[..], &[0x11; 20], &[0, 20]].concat();
+        let set_number = [
+            &set_number.selector()[..],
+            &U256::from(5).to_be_bytes::<32>()[..],
+            &[0x22; 32],
+            &[0, 32],
+        ]
+        .concat();
+        for (data, signature, args) in
+            [(increment, "increment()", vec![]), (set_number, "setNumber(uint256)", vec!["5"])]
+        {
+            let trace = CallTrace {
+                kind: CallKind::DelegateCall,
+                address: Address::repeat_byte(0x12),
+                data: data.into(),
+                ..Default::default()
+            };
+            let call_data = decoder.decode_function(&trace).await.call_data.unwrap();
+            assert_eq!(call_data.signature, signature);
+            assert_eq!(call_data.args, args);
         }
     }
 
