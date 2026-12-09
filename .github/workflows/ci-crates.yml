@@ -46,7 +46,41 @@ env:
     -p foundry-wallets
 
 jobs:
+  # The macOS Touch ID jobs only build foundry-wallets, so PRs run them when it or its locked
+  # dependencies change.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      wallets: ${{ steps.filter.outputs.wallets }}
+    steps:
+      # Pull request runs check out the merge commit, so its first parent is the base and the
+      # diff is exactly what this run tests, even when rerun after the PR moves on.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          wallets=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            # Without renames, a file moved out of crates/wallets/ shows up under its old path.
+            files=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            if ! grep -qE '^(crates/wallets/|Cargo\.(toml|lock)$|\.github/workflows/ci-crates\.yml$)' <<<"$files"; then
+              wallets=false
+            fi
+          fi
+          echo "wallets=$wallets" >> "$GITHUB_OUTPUT"
+
   touch-id-link:
+    needs: changes
+    if: needs.changes.outputs.wallets == 'true'
     runs-on: ${{ matrix.toolchain.os }}
     timeout-minutes: 30
     permissions:
@@ -104,7 +138,7 @@ jobs:
           done < "$executables"
 
   feature-checks:
-    runs-on: ubuntu-latest
+    runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
       contents: read
@@ -121,7 +155,11 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
       - name: Install cargo-hack
-        run: cargo install --locked --version 0.6.45 cargo-hack
+        uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          tool: cargo-hack@0.6.45
+          checksum: true
+          fallback: none
       - name: cargo hack
         run: |
           # shellcheck disable=SC2086 # CRATES holds several -p arguments.
@@ -143,7 +181,7 @@ jobs:
       matrix:
         # Keep PR feedback fast by running the test matrix on Linux only.
         # Pushes to master retain cross-platform coverage.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["depot-ubuntu-latest-4"]' || '["depot-ubuntu-latest-4", "macos-latest", "windows-latest"]') }}
         rust: ["stable", "1.100"]
         flags: ["", "--all-features"]
         exclude:
@@ -159,6 +197,9 @@ jobs:
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@2ab28a31ae569be9f780c7675b684471060afa40
         with:
           toolchain: ${{ matrix.rust }}
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes libudev-dev
       - name: Install nextest
         uses: tempoxyz/gh-actions/vendor/taiki-e/install-action@2ab28a31ae569be9f780c7675b684471060afa40
         with:
@@ -173,7 +214,7 @@ jobs:
           cargo nextest run $CRATES --locked ${{ matrix.flags }}
 
   doctest:
-    runs-on: ubuntu-latest
+    runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
       contents: read
@@ -189,12 +230,14 @@ jobs:
           toolchain: stable
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
+      - name: Install Linux system dependencies
+        run: sudo apt-get update && sudo apt-get install --yes libudev-dev
       - run: |
           # shellcheck disable=SC2086 # CRATES holds several -p arguments.
           cargo test $CRATES --doc --all-features --locked
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
       contents: read
@@ -219,7 +262,7 @@ jobs:
   # Builds each crate as crates.io will, against registry dependencies without the workspace's
   # [patch] overrides, so code that needs a patched git dependency fails here instead of at release.
   package:
-    runs-on: ubuntu-latest
+    runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
       contents: read
@@ -272,6 +315,7 @@ jobs:
     if: always()
     permissions: {}
     needs:
+      - changes
       - touch-id-link
       - feature-checks
       - test
@@ -284,6 +328,7 @@ jobs:
       - name: Decide whether the needed jobs succeeded or failed
         uses: tempoxyz/gh-actions/actions/check-needs@2ab28a31ae569be9f780c7675b684471060afa40
         with:
+          allowed-skips: touch-id-link
           jobs: ${{ toJSON(needs) }}
 
   issue:
