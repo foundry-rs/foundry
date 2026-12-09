@@ -277,7 +277,7 @@ pub struct NodeConfig {
     pub max_transactions: usize,
     /// Fork URLs for RPC calls. The first entry is the primary endpoint.
     /// When multiple URLs are provided, requests are distributed using
-    /// round-robin load balancing with retry-based failover.
+    /// round-robin load balancing with failover to the next endpoint.
     pub fork_urls: Vec<String>,
     /// pins the block number or transaction hash for the state fork
     pub fork_choice: Option<ForkChoice>,

@@ -426,6 +426,44 @@ async fn test_fork_reset_keeps_validated_mirror_anvil_node_info_probe_strict() {
     );
 }
 
+// Requests an endpoint fails to deliver move on to the next fork URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_urls_fail_over_when_an_endpoint_goes_down() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let origin_url = origin.http_endpoint();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let upstream = origin_url.clone();
+    let router = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let client = client.clone();
+            let upstream = upstream.clone();
+            async move {
+                let response = client.post(upstream).json(&request).send().await.unwrap();
+                Json(response.json::<Value>().await.unwrap())
+            }
+        }),
+    );
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let proxy = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move { stopped.await.unwrap() })
+            .await
+            .unwrap()
+    });
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_fork_urls(vec![origin_url, proxy_url])).await;
+    shutdown.send(()).unwrap();
+    proxy.await.unwrap();
+
+    let provider = handle.http_provider();
+    for _ in 0..4 {
+        assert_eq!(provider.get_balance(Address::random()).await.unwrap(), U256::ZERO);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_retries_when_anvil_node_info_becomes_available() {
     let (_api, origin) = spawn(NodeConfig::test()).await;
