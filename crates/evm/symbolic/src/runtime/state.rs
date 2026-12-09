@@ -2936,6 +2936,42 @@ impl SymbolicWorld {
             .collect()
     }
 
+    /// Returns the condition under which the address word `expr`, the low 160 bits of a Keccak
+    /// hash, names another account the run created, other than `address`: one at such a word,
+    /// or one at a concrete address whose hash preimage the run recorded.
+    pub(crate) fn hashed_address_collision(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        expr: &SymExpr,
+        address: Address,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
+        candidates.sort();
+        let mut conditions = Vec::new();
+        for account in candidates {
+            if account == address || !self.has_code_or_nonce(cx, executor, account)? {
+                continue;
+            }
+            let word = match self.symbolic_word_for_address(account) {
+                Some(word) if word.address_keccak().is_some() => word,
+                Some(_) => continue,
+                None => SymExpr::constant(cx, address_word(account)),
+            };
+            let condition = SymBoolExpr::eq(cx, expr.clone(), word);
+            // A concrete address without a recorded preimage stays fresh, as before.
+            let unresolved = matches!(
+                condition.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
+                    if left.address_keccak().is_some() || right.address_keccak().is_some()
+            );
+            if !unresolved {
+                conditions.push(condition);
+            }
+        }
+        Ok(SymBoolExpr::or(cx, conditions))
+    }
+
     /// Returns whether the guarded cheatcode writes through the aliased word `expr` wrote
     /// `address` from the first write on.
     pub(crate) fn is_guarded_against(&self, expr: &SymExpr, address: Address) -> bool {

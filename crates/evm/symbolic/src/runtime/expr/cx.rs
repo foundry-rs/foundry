@@ -11,6 +11,8 @@ pub(crate) struct SymCx {
     replayable_inputs: SymbolicVars,
     /// Ordered so that the closest hash below a constant is a range lookup.
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
+    /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
+    concrete_keccak_addresses: HashMap<U256, U256>,
     /// Storage-read `(address, key)` recorded for each initial symbolic storage symbol.
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
     /// Initial storage symbols of slots the backend has not loaded where, without a fork, it holds
@@ -51,6 +53,7 @@ impl SymCx {
             symbols: Interner::with_hasher(DefaultHashBuilder::default()),
             replayable_inputs: SymbolicVars::default(),
             concrete_keccak_preimages: BTreeMap::new(),
+            concrete_keccak_addresses: HashMap::default(),
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
@@ -107,6 +110,8 @@ impl SymCx {
         bytes: Arc<[SymExpr]>,
     ) {
         self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
+        let address = hash & ((U256::ONE << 160) - U256::ONE);
+        self.concrete_keccak_addresses.entry(address).or_insert(hash);
     }
 
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
@@ -114,6 +119,14 @@ impl SymCx {
         hash: U256,
     ) -> Option<Arc<[SymExpr]>> {
         self.concrete_keccak_preimages.get(&hash).cloned()
+    }
+
+    /// Returns a recorded concrete hash whose low 160 bits are `address`.
+    pub(in crate::runtime::expr) fn concrete_keccak_with_address(
+        &self,
+        address: U256,
+    ) -> Option<U256> {
+        self.concrete_keccak_addresses.get(&address).copied()
     }
 
     /// Returns the closest recorded concrete hash below `value` that `value` is a storage layout

@@ -158,6 +158,7 @@ impl SymbolicExecutor {
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
+                matches!(size, BoundedCopySize::Concrete(_)),
             )?,
         };
 
@@ -178,6 +179,34 @@ impl SymbolicExecutor {
             state.world = failure_world;
             self.fail_create_before_frame(executor, state)?;
             return Ok(StepOutcome::Continue);
+        }
+
+        // A hashed address collides with another account the run created only when the address
+        // words are equal, which compares their preimages.
+        if created_word.address_keccak().is_some() {
+            let collision = failure_world.hashed_address_collision(
+                &mut self.cx,
+                executor,
+                &created_word,
+                created,
+            )?;
+            if collision.as_const() != Some(false) {
+                let mut failure = state.clone();
+                failure.constraints.push(collision.clone());
+                let mut success_constraints = state.constraints.clone();
+                success_constraints.push(collision.not(&mut self.cx));
+                if self.is_sat_with_state(state, &failure.constraints)? {
+                    let success_sat = self.is_sat_with_state(state, &success_constraints)?;
+                    failure.world = failure_world.clone();
+                    self.fail_create_before_frame(executor, &mut failure)?;
+                    if !success_sat {
+                        *state = failure;
+                        return Ok(StepOutcome::Continue);
+                    }
+                    worklist.push_back(failure);
+                }
+                state.constraints = success_constraints;
+            }
         }
 
         let calldata = SymBytes::empty(&mut self.cx);

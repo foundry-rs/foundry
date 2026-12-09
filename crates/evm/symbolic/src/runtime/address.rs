@@ -97,6 +97,18 @@ impl SymExpr {
     fn is_address_mask(&self) -> bool {
         self.as_const() == Some((U256::ONE << 160) - U256::ONE)
     }
+
+    /// Returns the Keccak hash whose low 160 bits this word keeps, as a CREATE2 address does.
+    pub(crate) fn address_keccak(&self) -> Option<&Self> {
+        match self.kind() {
+            SymExprKind::BinOp(SymBinOp::And, left, right)
+                if right.is_address_mask() && matches!(left.kind(), SymExprKind::Keccak { .. }) =>
+            {
+                Some(left)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn mask_bits(value: U256, bits: usize) -> U256 {

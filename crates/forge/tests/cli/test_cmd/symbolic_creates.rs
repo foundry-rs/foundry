@@ -1051,6 +1051,106 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("unsupported opcode: 0xf5"), "{stdout}");
 }
 
+// A CREATE2 address with symbolic constructor arguments or salt hashes its preimage, so equal
+// addresses compare their preimages and a deploy collides with an earlier one at the same address.
+#[forgetest_init]
+fn symbolic_create2_addresses_compare_by_preimage(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_create2_addresses_compare_by_preimage");
+
+    prj.add_test(
+        "SymbolicCreate2Preimage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {
+    uint256 public immutable x;
+
+    constructor(uint256 _x) {
+        x = _x;
+    }
+}
+
+contract SymbolicCreate2Preimage is Test {
+    function predict(bytes32 salt, uint256 x) internal view returns (address) {
+        bytes32 hash = keccak256(abi.encodePacked(type(Child).creationCode, abi.encode(x)));
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, hash)))));
+    }
+
+    function deploy(bytes32 salt, uint256 x) internal returns (address created) {
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function checkPredicted(bytes32 salt, uint256 x) public {
+        assert(address(new Child{salt: salt}(x)) == predict(salt, x));
+    }
+
+    function checkDistinctArgs(uint256 x, uint256 y) public {
+        if (x == y) return;
+        assert(deploy(0, x) != deploy(0, y));
+    }
+
+    function checkDistinctSalts(bytes32 s1, bytes32 s2) public {
+        if (s1 == s2) return;
+        assert(deploy(s1, 1) != deploy(s2, 1));
+    }
+
+    function checkSameArgsCollide(uint256 x) public {
+        assert(deploy(0, x) != address(0));
+        assert(deploy(0, x) == address(0));
+    }
+
+    function checkOtherSalt(bytes32 salt) public {
+        deploy(0, 1);
+        if (salt == 0) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkArgsCollide(uint256 x, uint256 y) public {
+        deploy(0, x);
+        assert(deploy(0, y) != address(0));
+    }
+
+    function checkSaltCollides(bytes32 salt) public {
+        deploy(0, 1);
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkPrecomputed(bytes32 salt) public {
+        address precomputed = predict(0, 1);
+        assert(deploy(salt, 1) != precomputed);
+    }
+
+    function checkComputed(bytes32 salt) public {
+        bytes32 hash = keccak256(abi.encodePacked(type(Child).creationCode, abi.encode(uint256(1))));
+        address computed = vm.computeCreate2Address(0, hash, address(this));
+        assert(deploy(salt, 1) != computed);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCreate2Preimage"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
+[PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
+[PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
+[PASS] checkOtherSalt(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
+[PASS] checkPredicted(bytes32,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
+[PASS] checkSameArgsCollide(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_expect_create_matches_and_reports_missing(prj: _, cmd: _) {
     if !z3_available() {
