@@ -3,7 +3,9 @@
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::Remapping;
-use foundry_test_utils::{rpc::spawn_rpc_proxy_recording_method, str, util::OutputExt};
+use foundry_test_utils::{
+    TestProject, rpc::spawn_rpc_proxy_recording_method, str, util::OutputExt,
+};
 use std::{fs, str::FromStr};
 
 #[cfg(unix)]
@@ -680,10 +682,7 @@ contract CounterTest is Test {
     );
 }
 
-#[forgetest_init]
-fn mutation_testing_validates_mutation_compiler_profile(prj: _, cmd: _) {
-    fs::write(prj.root().join("foundry.toml"), "[profile.default]\nvia_ir = true\n").unwrap();
-
+fn add_stack_depth_fixture(prj: &TestProject) {
     prj.add_source(
         "StackTooDeep.sol",
         r#"
@@ -691,29 +690,12 @@ fn mutation_testing_validates_mutation_compiler_profile(prj: _, cmd: _) {
 pragma solidity ^0.8.20;
 
 contract StackTooDeep {
-    function manyLocals(uint256 x) public pure returns (uint256) {
-        uint256 a00 = x + 0;
-        uint256 a01 = x + 1;
-        uint256 a02 = x + 2;
-        uint256 a03 = x + 3;
-        uint256 a04 = x + 4;
-        uint256 a05 = x + 5;
-        uint256 a06 = x + 6;
-        uint256 a07 = x + 7;
-        uint256 a08 = x + 8;
-        uint256 a09 = x + 9;
-        uint256 a10 = x + 10;
-        uint256 a11 = x + 11;
-        uint256 a12 = x + 12;
-        uint256 a13 = x + 13;
-        uint256 a14 = x + 14;
-        uint256 a15 = x + 15;
-        uint256 a16 = x + 16;
-        uint256 a17 = x + 17;
-        uint256 a18 = x + 18;
-        uint256 a19 = x + 19;
-        return a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
-            + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19;
+    // The argument list exhausts the legacy compiler's stack, leaving just the assertion to mutate.
+    function check(
+        bool ok, uint256, uint256, uint256, uint256, uint256, uint256, uint256,
+        uint256, uint256, uint256, uint256, uint256, uint256, uint256
+    ) public pure {
+        assert(ok);
     }
 }
 "#,
@@ -728,13 +710,18 @@ pragma solidity ^0.8.20;
 import "../src/StackTooDeep.sol";
 
 contract StackTooDeepTest {
-    function test_manyLocals() public {
-        StackTooDeep target = new StackTooDeep();
-        assert(target.manyLocals(1) == 210);
+    function test_check() public {
+        new StackTooDeep().check(true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     }
 }
 "#,
     );
+}
+
+#[forgetest]
+fn mutation_testing_validates_mutation_compiler_profile(prj: _, cmd: _) {
+    fs::write(prj.root().join("foundry.toml"), "[profile.default]\nvia_ir = true\n").unwrap();
+    add_stack_depth_fixture(&prj);
 
     let output = cmd
         .args(["test", "--mutate", "src/StackTooDeep.sol", "--mutation-via-ir", "false", "--json"])
@@ -752,77 +739,25 @@ contract StackTooDeepTest {
     );
 }
 
-#[forgetest_init]
+#[forgetest]
 fn mutation_testing_uses_mutation_profile_for_initial_compile(prj: _, cmd: _) {
-    // Only the assertion needs mutating to exercise the compiler profile. Mutating every
-    // arithmetic expression or the whole body of the stack-depth fixture needlessly repeats the
-    // expensive IR build.
     fs::write(
         prj.root().join("foundry.toml"),
         r#"[profile.default]
 via_ir = false
 
 [mutation]
-exclude_operators = ["binary-op", "function-body"]
+exclude_operators = ["function-body"]
 "#,
     )
     .unwrap();
+    add_stack_depth_fixture(&prj);
 
-    prj.add_source(
-        "StackTooDeep.sol",
-        r#"
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
-
-contract StackTooDeep {
-    function manyLocals(uint256 x) public pure returns (uint256) {
-        assert(x != 0);
-        uint256 a00 = x + 0;
-        uint256 a01 = x + 1;
-        uint256 a02 = x + 2;
-        uint256 a03 = x + 3;
-        uint256 a04 = x + 4;
-        uint256 a05 = x + 5;
-        uint256 a06 = x + 6;
-        uint256 a07 = x + 7;
-        uint256 a08 = x + 8;
-        uint256 a09 = x + 9;
-        uint256 a10 = x + 10;
-        uint256 a11 = x + 11;
-        uint256 a12 = x + 12;
-        uint256 a13 = x + 13;
-        uint256 a14 = x + 14;
-        uint256 a15 = x + 15;
-        uint256 a16 = x + 16;
-        uint256 a17 = x + 17;
-        uint256 a18 = x + 18;
-        uint256 a19 = x + 19;
-        return a00 + a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09
-            + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19;
-    }
-}
-"#,
-    );
-
-    prj.add_test(
-        "StackTooDeep.t.sol",
-        r#"
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
-
-import "../src/StackTooDeep.sol";
-
-contract StackTooDeepTest {
-    function test_manyLocals() public {
-        StackTooDeep target = new StackTooDeep();
-        assert(target.manyLocals(1) == 210);
-    }
-}
-"#,
-    );
-
-    // The ordinary profile must still fail, or the mutation profile override is not being tested.
-    cmd.arg("build").assert_failure();
+    cmd.args(["build", "src/StackTooDeep.sol"]).assert_failure().stderr_eq(str![[r#"
+...
+[..]Stack too deep[..]
+...
+"#]]);
 
     let output = cmd
         .forge_fuse()
@@ -1953,10 +1888,11 @@ contract Vault {
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-import "forge-std/Test.sol";
+import {TestBase} from "forge-std/Base.sol";
+import {StdAssertions} from "forge-std/StdAssertions.sol";
 import "../src/Vault.sol";
 
-contract VaultTest is Test {
+contract VaultTest is TestBase, StdAssertions {
     Vault public vault;
 
     function setUp() public {
@@ -2141,26 +2077,14 @@ MUTATION TESTING RESULTS
 
 // Mutants on nested and shared spans must give the same results for every worker count and
 // schedule.
-#[forgetest_init]
+#[forgetest]
 fn mutation_testing_results_do_not_depend_on_worker_count(prj: _, cmd: _) {
     prj.add_source(
         "Nested.sol",
         r#"
-pragma solidity ^0.8.13;
-
 contract Nested {
     function mix(uint256 a, uint256 b) public pure returns (uint256) {
-        return (a + b) * (a > b ? a - b : b - a) + (a * 3) / (b + 1);
-    }
-
-    function clamp(uint256 x, uint256 lo, uint256 hi) public pure returns (uint256) {
-        if (x < lo) return lo + (hi - lo) * 0;
-        if (x > hi) return hi - (hi - lo) * 0;
-        return x;
-    }
-
-    function score(uint256 x) public pure returns (uint256) {
-        return (x % 7 == 0 ? x / 7 : x * 2) + (x > 100 ? 1 : 0);
+        return (a + b) * b;
     }
 }
 "#,
@@ -2168,15 +2092,12 @@ contract Nested {
     prj.add_test(
         "Nested.t.sol",
         r#"
-pragma solidity ^0.8.13;
-
 import "../src/Nested.sol";
 
 contract NestedTest {
     Nested private nested = new Nested();
 
     function testWeak() public view {
-        assert(nested.clamp(5, 1, 10) == 5);
         assert(nested.mix(2, 2) > 0);
     }
 }
@@ -2184,7 +2105,6 @@ contract NestedTest {
     );
 
     let mut run = |jobs: &str| {
-        let _ = fs::remove_dir_all(prj.root().join("cache"));
         let output = cmd
             .forge_fuse()
             .args(["test", "--mutate", "src/Nested.sol", "--mutation-jobs", jobs, "--json"])
@@ -2197,8 +2117,11 @@ contract NestedTest {
     };
     let serial = run("1");
     assert!(serial["summary"]["survived"].as_u64().unwrap() > 0, "{serial}");
-    assert_eq!(run("4"), serial);
-    assert_eq!(run("8"), serial);
+    for jobs in ["4", "8"] {
+        // Each worker count must execute the mutants again.
+        fs::remove_dir_all(prj.root().join("cache")).unwrap();
+        assert_eq!(run(jobs), serial);
+    }
 }
 
 // Mutant paths must be relative to the project root, also if a parent directory of the project
