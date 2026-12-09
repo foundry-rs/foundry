@@ -440,7 +440,6 @@ fn test_fork_backtrace(prj: _, cmd: _) {
     prj.insert_ds_test();
     prj.insert_vm();
 
-    let etherscan_api_key = next_etherscan_api_key();
     let fork_url = next_http_rpc_endpoint();
 
     prj.add_source(
@@ -499,21 +498,39 @@ Backtrace:
 Suite result: FAILED. 0 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
 
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--mt",
-            "testTransferFromWithoutApproval",
-            "-vvvvv",
-            "--fork-url",
-            &fork_url,
-            "--etherscan-api-key",
-            &etherscan_api_key,
-        ])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-No files changed, compilation skipped
+// Resolving the forked contracts' names depends on a live Etherscan lookup, which is slow or
+// rate limited often enough to fail PR CI, so this runs in the nightly flaky workflow.
+#[forgetest]
+fn flaky_fork_backtrace_with_etherscan_names(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.insert_vm();
+
+    let etherscan_api_key = next_etherscan_api_key();
+    let fork_url = next_http_rpc_endpoint();
+
+    prj.add_source(
+        "ForkedERC20Wrapper.sol",
+        include_str!("../fixtures/backtraces/ForkedERC20Wrapper.sol"),
+    );
+
+    prj.add_test("ForkBacktrace.t.sol", include_str!("../fixtures/backtraces/ForkBacktrace.t.sol"));
+
+    cmd.args([
+        "test",
+        "--mt",
+        "testTransferFromWithoutApproval",
+        "-vvvvv",
+        "--fork-url",
+        &fork_url,
+        "--etherscan-api-key",
+        &etherscan_api_key,
+    ])
+    .assert_failure()
+    .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
 ...
 Ran 1 test for test/ForkBacktrace.t.sol:ForkBacktraceTest
 [FAIL: ERC20: transfer amount exceeds allowance] testTransferFromWithoutApproval() (block: [..]) ([GAS])

@@ -695,13 +695,13 @@ impl WordInterval {
 
 /// An inclusive range of a word read as a two's complement signed integer.
 #[derive(Clone, Copy)]
-struct SignedInterval {
-    min: I256,
-    max: I256,
+pub(in crate::runtime::solver) struct SignedInterval {
+    pub(in crate::runtime::solver) min: I256,
+    pub(in crate::runtime::solver) max: I256,
 }
 
 impl SignedInterval {
-    fn new(min: I256, max: I256) -> Option<Self> {
+    pub(in crate::runtime::solver) fn new(min: I256, max: I256) -> Option<Self> {
         (min <= max).then_some(Self { min, max })
     }
 
@@ -713,7 +713,7 @@ impl SignedInterval {
 
     /// Returns the range of the product, or `None` when it may overflow. The corners bound the
     /// product over the whole box.
-    fn checked_mul(self, other: Self) -> Option<Self> {
+    pub(in crate::runtime::solver) fn checked_mul(self, other: Self) -> Option<Self> {
         let corners = [
             self.min.checked_mul(other.min)?,
             self.min.checked_mul(other.max)?,

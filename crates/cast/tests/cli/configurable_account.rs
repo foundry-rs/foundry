@@ -125,11 +125,14 @@ async fn tempo_t14_wallet_new_defaults_to_configurable_account(prj: _, cmd: _) {
     };
 
     // A T14 Tempo RPC, given or from `ETH_RPC_URL`, creates a configurable account, by default or
-    // with `--configurable-account`.
+    // with `--configurable-account`, and so does Tempo mainnet, where T14 is active, from `--chain`
+    // or `CHAIN`.
     let accounts = [
         (vec!["--rpc-url", t14_rpc.as_str()], vec![]),
         (vec!["--configurable-account", "--rpc-url", t14_rpc.as_str()], vec![]),
         (vec!["--configurable-account"], vec![("ETH_RPC_URL", t14_rpc.as_str())]),
+        (vec!["--configurable-account"], vec![("CHAIN", "4217")]),
+        (vec!["--configurable-account", "--chain", "4217"], vec![]),
     ];
     for (args, env) in accounts {
         let (stdout, stderr) = wallet_new(&mut cmd, &args, &env);
@@ -149,16 +152,13 @@ Private key: [..]
     // Otherwise a plain key is created, and only `--configurable-account` says why. Without a
     // Tempo signal no RPC is consulted. A `CHAIN` that is not a chain, such as one an app's `.env`
     // sets, does not break key generation, and a non-Tempo `CHAIN` creates a plain key before a
-    // T14 Tempo RPC is asked, as `--chain` does. The compiled schedule does not activate T14 on
-    // Tempo mainnet yet.
+    // T14 Tempo RPC is asked, as `--chain` does.
     let no_signal =
         "No Tempo chain was given (--chain, CHAIN, an RPC or foundry.toml); creating an EOA.\n";
-    let mainnet = "Tempo T14 is not active on chain tempo; creating an EOA.\n";
     let eoas = [
         (vec![], vec![], ""),
         (vec!["--configurable-account"], vec![], no_signal),
         (vec![], vec![("CHAIN", "local")], "...\n"),
-        (vec!["--configurable-account"], vec![("CHAIN", "4217")], mainnet),
         (vec!["--configurable-account", "--rpc-url", t14_rpc.as_str()], vec![("CHAIN", "1")], ""),
         (vec!["--rpc-url", t14_rpc.as_str(), "--eoa"], vec![], ""),
         (vec!["--rpc-url", t13_rpc.as_str()], vec![], ""),
@@ -170,7 +170,6 @@ Private key: [..]
             "Tempo T14 is not active on the RPC chain; creating an EOA.\n",
         ),
         (vec!["--configurable-account", "--rpc-url", eth_rpc.as_str()], vec![], no_signal),
-        (vec!["--configurable-account", "--chain", "4217"], vec![], mainnet),
     ];
     for (args, env, reason) in eoas {
         let (stdout, stderr) = wallet_new(&mut cmd, &args, &env);

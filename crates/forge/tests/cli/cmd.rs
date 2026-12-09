@@ -3460,6 +3460,60 @@ contract GasReportFallbackTest is Test {
         proxied.deposit();
     }
 }
+
+contract ArgsCounter {
+    uint256 public number;
+    bool internal initialized = true;
+
+    function initialize() external {
+        require(!initialized);
+        initialized = true;
+        uint256 initialNumber;
+        assembly {
+            let argsLength := shr(240, calldataload(sub(calldatasize(), 2)))
+            initialNumber := calldataload(sub(calldatasize(), add(argsLength, 2)))
+        }
+        number = initialNumber;
+    }
+
+    function increment() external {
+        number++;
+    }
+}
+
+// Clones `ArgsCounter` like `ClonesWithImmutableArgs`: the clone appends its immutable args and
+// their length in 2 bytes to the calldata that it delegates.
+contract ArgsCounterFactory {
+    ArgsCounter public immutable implementation = new ArgsCounter();
+
+    function createCounter(uint256 initialNumber) external returns (ArgsCounter counter) {
+        bytes memory args = abi.encode(initialNumber);
+        uint16 extra = uint16(args.length + 2);
+        bytes memory code = abi.encodePacked(
+            hex"61", uint16(0x37 + extra), hex"3d81600a3d39f33d3d3d3d363d3d3761", extra,
+            hex"603736393661", extra, hex"013d73", address(implementation),
+            hex"5af43d3d93803e603557fd5bf3", args, uint16(args.length)
+        );
+        assembly {
+            counter := create(0, add(code, 0x20), mload(code))
+        }
+        counter.initialize();
+    }
+}
+
+// <https://github.com/foundry-rs/foundry/issues/19116>
+contract GasReportCloneTest {
+    ArgsCounter counter;
+
+    function setUp() public {
+        counter = new ArgsCounterFactory().createCounter(1);
+    }
+
+    function test_clone_gas_report() public {
+        counter.increment();
+        require(counter.number() == 2);
+    }
+}
 "#,
     );
 
@@ -3544,6 +3598,63 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
         "mean": 3661,
         "median": 3661,
         "max": 3661
+      }
+    }
+  }
+]
+"#]]
+            .is_json(),
+        );
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_clone_gas_report", "--gas-report", "--json"])
+        .assert_success()
+        .stdout_eq(
+            str![[r#"
+[
+  {
+    "contract": "test/DelegateProxyTest.sol:ArgsCounter",
+    "deployment": {
+      "gas": 0,
+      "size": 495
+    },
+    "functions": {
+      "increment()": {
+        "calls": 1,
+        "min": 5318,
+        "mean": 5318,
+        "median": 5318,
+        "max": 5318
+      },
+      "initialize()": {
+        "calls": 1,
+        "min": 44600,
+        "mean": 44600,
+        "median": 44600,
+        "max": 44600
+      },
+      "number()": {
+        "calls": 1,
+        "min": 2424,
+        "mean": 2424,
+        "median": 2424,
+        "max": 2424
+      }
+    }
+  },
+  {
+    "contract": "test/DelegateProxyTest.sol:ArgsCounterFactory",
+    "deployment": {
+      "gas": 567253,
+      "size": 2326
+    },
+    "functions": {
+      "createCounter(uint256)": {
+        "calls": 1,
+        "min": 122337,
+        "mean": 122337,
+        "median": 122337,
+        "max": 122337
       }
     }
   }
