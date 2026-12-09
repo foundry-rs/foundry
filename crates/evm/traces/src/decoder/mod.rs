@@ -1959,9 +1959,9 @@ fn suffixed_abi_args(data: &[u8]) -> Option<&[u8]> {
 
 /// Returns the ABI-shaped arguments of a delegate call without the immutable args that a
 /// `ClonesWithImmutableArgs` proxy appends to the calldata: the packed args, then their length in 2
-/// big-endian bytes.
+/// big-endian bytes. Cheatcode calls are skipped, so their sensitive inputs stay redacted.
 fn immutable_args_call_args(trace: &CallTrace) -> Option<&[u8]> {
-    if !trace.kind.is_delegate() {
+    if !trace.kind.is_delegate() || trace.address == CHEATCODE_ADDRESS {
         return None;
     }
     let (data, len) = trace.data.split_last_chunk::<2>()?;
@@ -3451,6 +3451,17 @@ mod tests {
         data.push(0xff);
         let decoded = decoder.decode_function(&cheatcode_trace(data)).await;
         let call_data = decoded.call_data.expect("malformed calldata must not fall back to raw");
+        assert_eq!(call_data.signature, "sign(uint256,bytes32)");
+        assert!(!call_data.args.join(",").contains(pk_hex));
+
+        // A delegate call whose last bytes read as a clone args length keeps the redaction, also
+        // with a colliding function that matches the calldata without those args.
+        let mut clone_decoder = decoder.clone();
+        clone_decoder.push_function(Function::parse("probe1fd46aa4(uint256)").unwrap());
+        let data = [call.abi_encode(), vec![0, 0x20]].concat();
+        let trace = CallTrace { kind: CallKind::DelegateCall, ..cheatcode_trace(data) };
+        let decoded = clone_decoder.decode_function(&trace).await;
+        let call_data = decoded.call_data.expect("clone-shaped calldata must not fall back to raw");
         assert_eq!(call_data.signature, "sign(uint256,bytes32)");
         assert!(!call_data.args.join(",").contains(pk_hex));
 
