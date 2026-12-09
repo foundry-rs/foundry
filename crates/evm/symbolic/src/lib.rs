@@ -636,6 +636,7 @@ enum DeferredIncomplete {
     Unsupported(&'static str),
     SolverUnknown,
     HardArithmetic,
+    UnwrittenStorage,
 }
 
 const fn is_zero(value: &usize) -> bool {

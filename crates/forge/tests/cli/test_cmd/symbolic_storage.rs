@@ -2249,8 +2249,8 @@ contract SymbolicSLoadUnwrittenMapping {
 ...
 Failing tests:
 Encountered 3 failing tests in test/SymbolicSLoadUnwrittenMapping.t.sol:SymbolicSLoadUnwrittenMapping
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: rejected by `vm.assume`] checkAssumedAdminIsUnreachable(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkNoUserIsAdmin(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): failing paths need nonzero unwritten storage, which is zero concretely] checkAssumedAdminIsUnreachable(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): failing paths need nonzero unwritten storage, which is zero concretely] checkNoUserIsAdmin(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetUpHolderKeepsBalance(address,uint256) ([METRICS])
 
 Encountered a total of 3 failing tests, 1 tests succeeded
@@ -2827,12 +2827,12 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// Each solver model takes the `assert(false)` branch with a nonzero unwritten balance, but the
-// concrete replay reads zero and runs out of gas in a loop, at the SSTORE sentry, or while
-// expanding memory. The engine does not model gas, so those halts do not confirm the model and
-// the run must report incomplete. A replay that failed a soft assertion before running out of
-// gas still confirms it, and so does a modeled memory-limit halt that replays as out of gas at the
-// same instruction, but not one whose replay runs out of gas elsewhere or within the limit.
+// The engine does not model gas, so each solver model fails where concrete replay first runs out
+// of gas in a loop, at an SSTORE, or while expanding memory. Those halts do not confirm the
+// model and the run must report incomplete. A replay that failed a soft assertion before running
+// out of gas still confirms it, and so does a modeled memory-limit halt that replays as out of gas
+// at the same instruction, but not one whose replay runs out of gas earlier. A model that only
+// reaches the halt with a nonzero unwritten balance is not reported, since replay reads zero.
 #[forgetest_init]
 fn symbolic_replay_out_of_gas_is_incomplete(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_replay_out_of_gas_is_incomplete");
@@ -2843,29 +2843,22 @@ fn symbolic_replay_out_of_gas_is_incomplete(prj: _, cmd: _) {
 contract SymbolicReplayOutOfGas {
     mapping(address => uint256) balanceOf;
 
-    function checkReplayOutOfGas(address owner) public view {
-        if (balanceOf[owner] == 0) {
-            uint256 acc;
-            for (uint256 i; i < 5000; i++) {
-                acc += i;
+    function checkReplayOutOfGas(uint256 x) public view {
+        uint256 acc;
+        assembly {
+            for { let i := 0x10000 } lt(i, 0x10087) { i := add(i, 1) } {
+                acc := add(acc, balance(i))
             }
-            require(acc != 1);
-            return;
         }
-        assert(false);
+        assert(x != 7 || acc != 0);
     }
 
-    function checkReplayOutOfGasBeforeMemoryHalt(address owner) public view {
-        if (balanceOf[owner] == 0) {
-            uint256 acc;
-            for (uint256 i; i < 5000; i++) {
-                acc += i;
+    function checkReplayOutOfGasBeforeMemoryHalt(uint256 x) public pure {
+        if (x == 7) {
+            assembly {
+                mstore(0x100000, 1)
+                mstore(0x10000000000, 1)
             }
-            require(acc != 1);
-            return;
-        }
-        assembly {
-            mstore(0x10000000000, 1)
         }
     }
 
@@ -2889,27 +2882,20 @@ interface Vm {
 contract SymbolicReplayGasHalts {
     Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
 
-    mapping(address => uint256) balanceOf;
-    uint256 counter;
+    mapping(uint256 => uint256) slots;
 
-    function checkReplaySstoreOutOfGas(address owner) public {
-        if (balanceOf[owner] == 0) {
-            for (uint256 i; i < 5000; i++) {
-                counter = i + 1;
-            }
-            return;
+    function checkReplaySstoreOutOfGas(uint256 x) public {
+        for (uint256 i; i < 20; i++) {
+            slots[i] = 1;
         }
-        assert(false);
+        assert(x != 7);
     }
 
-    function checkReplayMemoryOutOfGas(address owner) public view {
-        if (balanceOf[owner] == 0) {
-            assembly {
-                mstore(0x100000, 1)
-            }
-            return;
+    function checkReplayMemoryOutOfGas(uint256 x) public pure {
+        assembly {
+            mstore(0x100000, 1)
         }
-        assert(false);
+        assert(x != 7);
     }
 
     /// forge-config: default.assertions_revert = false
@@ -2935,9 +2921,9 @@ contract SymbolicReplayGasHalts {
     .stdout_eq(str![[r#"
 ...
 Ran 3 tests for test/SymbolicReplayOutOfGas.t.sol:SymbolicReplayOutOfGas
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGas(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasAtMemoryHalt(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasBeforeMemoryHalt(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGas(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): failing paths need nonzero unwritten storage, which is zero concretely] checkReplayOutOfGasAtMemoryHalt(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasBeforeMemoryHalt(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
@@ -2954,8 +2940,8 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
     .stdout_eq(str![[r#"
 ...
 Ran 3 tests for test/SymbolicReplayGasHalts.t.sol:SymbolicReplayGasHalts
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayMemoryOutOfGas(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplaySstoreOutOfGas(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayMemoryOutOfGas(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplaySstoreOutOfGas(uint256) ([METRICS])
 [FAIL: EvmError: MemoryOOG; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkSoftAssertThenOutOfGas(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
@@ -4338,6 +4324,15 @@ contract SymbolicUnloadedStorage {
     function checkValueIsNotSeven(uint256 key) public view {
         assert(values[key] != 7);
     }
+
+    // Only a nonzero unwritten value fails the first branch, but the second fails with zero.
+    function checkRealFailureBesideUnwritten(uint256 key, uint256 amount) public view {
+        if (amount != 9) {
+            assert(empty[key] == 0);
+        } else {
+            assert(empty[key] + amount != 9);
+        }
+    }
 }
 "#,
     );
@@ -4351,12 +4346,13 @@ contract SymbolicUnloadedStorage {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+Ran 5 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRealFailureBesideUnwritten(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): failing paths need nonzero unwritten storage, which is zero concretely] checkValueIsNotSeven(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
