@@ -4177,7 +4177,7 @@ struct DispatchInfo {
 impl DispatchInfo {
     const fn of<T: spec::CheatcodeDef>(_: &T) -> &'static Self {
         const {
-            &DispatchInfo {
+            &Self {
                 id: T::CHEATCODE.func.id,
                 signature: T::CHEATCODE.func.signature,
                 selector: T::SELECTOR,
