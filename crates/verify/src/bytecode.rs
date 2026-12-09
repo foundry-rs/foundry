@@ -992,7 +992,7 @@ fn replay_block_transactions<FEN: FoundryEvmNetwork>(
         if tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE) {
             continue;
         }
-        let replayed = if is_known_system_sender(tx.from()) {
+        let replayed = if is_known_system_sender(tx.from(), Some(evm_env.chain_id())) {
             // Only canonical protocol transactions replay; other system envelopes have no native
             // representation.
             match TypesFor::<FEN>::tx_from_any_rpc(tx) {
