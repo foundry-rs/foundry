@@ -1246,6 +1246,10 @@ contract SymbolicCreate2SetUp {
             assert(false);
         }
     }
+
+    function testFuzzSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
 }
 "#,
     );
@@ -1255,6 +1259,8 @@ contract SymbolicCreate2SetUp {
         "--symbolic",
         "--match-contract",
         "SymbolicCreate2SetUp",
+        "--match-test",
+        "check",
     ]))
     .failure()
     .stdout_eq(str![[r#"
@@ -1267,6 +1273,22 @@ Ran 6 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2SetUp
 [PASS] checkOtherSalt(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // Fuzz tests that run symbolically see the setup deployments too.
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic-use-fuzz-corpus",
+        "--match-contract",
+        "SymbolicCreate2SetUp",
+        "--match-test",
+        "testFuzz",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] testFuzzSaltCollides(bytes32) ([METRICS])
 ...
 "#]]);
 }

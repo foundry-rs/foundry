@@ -537,10 +537,10 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     /// the `setUp` function on the test contract.
     pub fn setup(&mut self, call_setup: bool) -> TestSetup {
         self.executor.set_collect_setup_storage(true);
-        // Symbolic tests compare CREATE2 addresses with the deployments setup made.
-        let symbolic = self.config.symbolic.enabled;
+        // Symbolic execution compares CREATE2 addresses with the deployments setup made. Every
+        // mode that runs it, such as symbolic fuzz corpus seeding, relies on them.
         if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
-            cheats.core.record_create2_deployments = symbolic;
+            cheats.core.record_create2_deployments = true;
         }
         let result = self._setup(call_setup);
         if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
@@ -5812,11 +5812,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             ) {
                 debug!(?calldata, spec=?self.executor.spec_id(), "applying before_test_setup");
                 // Apply before test configured calldata.
-                let symbolic = self.config.symbolic.enabled;
                 let executor = self.executor.to_mut();
                 executor.set_collect_setup_storage(true);
                 if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
-                    cheats.core.record_create2_deployments = symbolic;
+                    cheats.core.record_create2_deployments = true;
                 }
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);

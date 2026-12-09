@@ -58,11 +58,11 @@ pub struct CheatcodesCore {
     /// unless a mock answers it.
     pub symbolic_helper_revert: Option<(Address, Vec<[u8; 4]>, Bytes)>,
     /// Whether CREATE2 deployments are recorded in `create2_deployments`, which Forge turns on
-    /// while it sets up a test contract for symbolic tests.
+    /// while it sets up a test contract.
     pub record_create2_deployments: bool,
     /// Recorded CREATE2 deployments as address, deployer, salt, and initcode, which symbolic
-    /// tests compare later CREATE2 addresses with.
-    pub create2_deployments: Vec<(Address, Address, B256, Bytes)>,
+    /// tests compare later CREATE2 addresses with. Shared, so cloning the state per call is cheap.
+    pub create2_deployments: Arc<Vec<(Address, Address, B256, Bytes)>>,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
