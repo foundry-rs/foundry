@@ -11,6 +11,7 @@ use anvil_rpc::{
     response::ResponseResult,
 };
 use evm2::{interpreter::InstrStop, registry::HandlerError};
+use foundry_common::provider::runtime_transport::is_transient_transport_error;
 use foundry_evm_core::decode::RevertDecoder;
 use foundry_fork_db::DatabaseError;
 use serde::Serialize;
@@ -166,9 +167,7 @@ pub enum BlockchainError {
 }
 
 impl BlockchainError {
-    /// Whether a fork request failed in transport, e.g. on a connection error or an HTTP server
-    /// error, so the same request may succeed later. Error responses and HTTP client errors such
-    /// as 403 are answers of the fork endpoint, so they don't count.
+    /// Whether a fork request failed in transport, so the same request may succeed later.
     pub(crate) fn is_fork_transport_error(&self) -> bool {
         let Self::DatabaseError(
             DatabaseError::GetAccount(_, err)
@@ -181,13 +180,7 @@ impl BlockchainError {
         else {
             return false;
         };
-        err.downcast_ref::<TransportError>().and_then(TransportError::as_transport_err).is_some_and(
-            |kind| {
-                kind.as_http_error().is_none_or(|http| {
-                    !(400..500).contains(&http.status) || matches!(http.status, 408 | 429)
-                })
-            },
-        )
+        err.downcast_ref::<TransportError>().is_some_and(is_transient_transport_error)
     }
 }
 

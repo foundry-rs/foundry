@@ -194,15 +194,15 @@ pub struct ExecutedPoolTransactions<T> {
     pub stale: Vec<Arc<PoolTransaction<T>>>,
     /// Transactions that failed validation.
     pub invalid: Vec<Arc<PoolTransaction<T>>>,
-    /// Transactions skipped because they're not yet valid (e.g., valid_after in the future).
-    /// These remain in the pool and should be retried later.
+    /// Transactions skipped because they're not yet valid (e.g., valid_after in the future), or
+    /// because a fork read failed in transport. These remain in the pool and should be retried
+    /// later.
     pub not_yet_valid: Vec<Arc<PoolTransaction<T>>>,
     /// Per-transaction execution info.
     pub tx_info: Vec<TransactionInfo>,
     /// The raw pending transactions that were included (in order).
     pub txs: Vec<MaybeImpersonatedTransaction<T>>,
-    /// The first fork transport error that made a transaction be skipped. Mining fails the block
-    /// on it rather than leave the transaction out only because the fork was unreachable.
+    /// The fork transport error that put a transaction in `not_yet_valid`.
     pub fork_error: Option<BlockchainError>,
 }
 
@@ -609,7 +609,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
     ///
     /// This is the shared core of mining and pending-block construction. `context` returns the
     /// network context of a candidate, and `rollback_context` undoes it when the candidate is not
-    /// included.
+    /// included. A fork transport error defers its transaction and stops execution, so the
+    /// remaining transactions are retried with it once the fork is reachable.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn execute_pool_transactions(
         &mut self,
@@ -649,7 +650,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 Err(err) => {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                     if err.is_fork_transport_error() {
-                        fork_error.get_or_insert(err);
+                        not_yet_valid.push(pool_tx.clone());
+                        fork_error = Some(err);
+                        break;
                     }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
@@ -666,7 +669,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                         Err(err) => {
                             trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                             if err.is_fork_transport_error() {
-                                fork_error.get_or_insert(err);
+                                not_yet_valid.push(pool_tx.clone());
+                                fork_error = Some(err);
+                                break;
                             }
                             unavailable_markers.extend(pool_tx.provides.iter().cloned());
                             continue;
@@ -775,7 +780,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     } else {
                         trace!(target: "backend", ?err, "tx execution error, skipping {:?}", pool_tx.hash());
                         if err.is_fork_transport_error() {
-                            fork_error.get_or_insert(err);
+                            not_yet_valid.push(pool_tx.clone());
+                            fork_error = Some(err);
+                            break;
                         }
                     }
                 }

@@ -3331,6 +3331,14 @@ impl<N: Network> Backend<N> {
                 evm_env.block_env.timestamp.saturating_to(),
             );
             db.prefetch(&accounts, &slots);
+            // Read them before any transaction runs, so an unreachable fork fails the block before
+            // transactions print their logs or traces.
+            for &address in &accounts {
+                db.basic_ref(address)?;
+            }
+            for &(address, slot) in &slots {
+                db.storage_ref(address, slot)?;
+            }
         }
         let opts = self.evm_options_at(evm_env, hardfork);
         #[cfg(feature = "monad")]
@@ -7169,6 +7177,7 @@ where
                 let inspector_tx_config = self.inspector_tx_config();
                 let gas_config = self.pool_tx_gas_config(&mining_evm_env);
 
+                #[cfg_attr(not(feature = "base"), allow(unused_mut))]
                 let ExecutedBlock {
                     pool: mut pool_result,
                     result: block_result,
@@ -7190,14 +7199,11 @@ where
                         self.validate_mining_pool_transaction_for(pool_tx, account, validation_env)
                     },
                 )?;
-                if let Some(err) = pool_result.fork_error.take() {
-                    return Err(err);
-                }
 
                 #[cfg(feature = "base")]
                 base::validate_system_transactions(
                     &protocol_transactions[..system_transaction_count],
-                    &pool_result,
+                    &mut pool_result,
                 )?;
 
                 #[cfg_attr(not(feature = "base"), allow(unused_mut))]
@@ -7606,7 +7612,8 @@ where
         };
         let gas_config = self.pool_tx_gas_config(&evm_env);
 
-        let ExecutedBlock { pool: pool_result, result: block_result, state, .. } = self
+        #[cfg_attr(not(feature = "base"), allow(unused_mut))]
+        let ExecutedBlock { pool: mut pool_result, result: block_result, state, .. } = self
             .execute_with_block_executor(
                 &cache_db,
                 &evm_env,
@@ -7629,7 +7636,7 @@ where
         #[cfg(feature = "base")]
         base::validate_system_transactions(
             &pool_transactions[..system_transaction_count],
-            &pool_result,
+            &mut pool_result,
         )?;
 
         cache_db.commit(&state);

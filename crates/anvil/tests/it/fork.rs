@@ -6541,16 +6541,17 @@ async fn test_fork_automine_retries_after_upstream_storage_error() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fork_automine_keeps_tx_when_upstream_account_is_unreachable() {
+async fn test_fork_automine_retries_tx_after_upstream_account_error() {
     let (_origin_api, origin) = spawn(NodeConfig::test()).await;
     let to = Address::random();
-    let fork_url = spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
+    let (fork_url, fail_account) =
+        spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
     let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
     let nonce = provider.get_transaction_count(from).await.unwrap();
-    let block_number = provider.get_block_number().await.unwrap();
 
+    fail_account.store(true, Ordering::SeqCst);
     let tx = TransactionRequest::default()
         .from(from)
         .to(to)
@@ -6559,15 +6560,22 @@ async fn test_fork_automine_keeps_tx_when_upstream_account_is_unreachable() {
         .gas_limit(21_000)
         .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
         .max_priority_fee_per_gas(1);
-    let _pending = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // The transaction can't execute, so it stays pending and no block without it is mined.
-    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
-    // The pending block still leaves it out.
-    let pending = provider.get_block(BlockId::pending()).await.unwrap().unwrap();
-    assert!(pending.transactions.is_empty());
+
+    fail_account.store(false, Ordering::SeqCst);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("automine did not retry the skipped transaction");
+    assert!(receipt.status());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6590,8 +6598,10 @@ async fn test_fork_automine_skips_tx_when_upstream_rejects_account() {
         .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
         .max_priority_fee_per_gas(1);
     let _pending = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    // The endpoint answered with an error, which retrying won't change, so mining goes on.
+    // The endpoint answered with an error, which retrying won't change, so the transaction is
+    // left out of one block and not retried.
     assert_eq!(provider.get_block_number().await.unwrap(), block_number + 1);
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 }

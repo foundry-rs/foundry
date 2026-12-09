@@ -129,13 +129,15 @@ impl<T> Miner<T> {
             return;
         }
         // Selecting the candidate already made the miner idle, so keep any retry requested
-        // since then, e.g. by a block mined via `evm_mine` before this failure was processed.
+        // since then, e.g. by a block mined via `evm_mine` before this failure was processed. A
+        // retry keeps an armed timer, which a failed block time candidate in mixed mining may
+        // find.
         if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *mode {
-            if retry && matches!(miner.readiness, Readiness::Idle) {
+            if !retry {
+                miner.stop_coalescing();
+            } else if matches!(miner.readiness, Readiness::Idle) {
                 miner.readiness =
                     Readiness::Coalescing(Box::pin(tokio::time::sleep(FAILED_BLOCK_RETRY_DELAY)));
-            } else {
-                miner.stop_coalescing();
             }
         }
         match &mut *mode {
@@ -584,6 +586,8 @@ mod tests {
                     .is_pending()
             );
 
+            // A second failure, e.g. of a block time candidate in mixed mining, keeps the delay.
+            miner.handle_failed_candidate(0, retry);
             miner.handle_failed_candidate(0, retry);
 
             let mode = miner.mode.read();

@@ -103,7 +103,7 @@ impl<N: Network> Backend<N> {
             &self.inspector_tx_config(),
             &|_, _| Ok(()),
         )
-        .and_then(|executed| validate_system_transactions(&transactions, &executed.pool))
+        .and_then(|mut executed| validate_system_transactions(&transactions, &mut executed.pool))
         .map_err(|err| {
             db_err(format!(
                 "Denim system deposits fail on this fork; its L1Block likely predates Jovian (fork \
@@ -297,14 +297,21 @@ pub(super) fn ensure_base_tx_system_accounts(db: &mut dyn Db) -> Result<(), Data
 }
 
 /// Rejects a candidate whose mandatory prefix was skipped or reverted during execution.
+///
+/// A deposit that a fork transport error deferred fails with that error, so mining retries it.
 pub(super) fn validate_system_transactions(
     expected: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
-    executed: &ExecutedPoolTransactions<FoundryTxEnvelope>,
+    executed: &mut ExecutedPoolTransactions<FoundryTxEnvelope>,
 ) -> Result<(), BlockchainError> {
     for (index, transaction) in expected.iter().enumerate() {
         if executed.included.get(index).is_none_or(|included| included.hash() != transaction.hash())
             || executed.tx_info.get(index).is_none_or(|info| !info.exit.is_success())
         {
+            if executed.not_yet_valid.iter().any(|tx| tx.hash() == transaction.hash())
+                && let Some(err) = executed.fork_error.take()
+            {
+                return Err(err);
+            }
             return Err(BlockchainError::Internal(format!(
                 "required Base system deposit at transaction index {index} failed"
             )));
