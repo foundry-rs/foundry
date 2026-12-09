@@ -2293,7 +2293,7 @@ impl SymbolicExecutor {
                     match_branches = self.split_branches_on(match_branches, condition)?;
                 }
                 if out.len() + match_branches.len() > self.config.path_width() as usize {
-                    return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                    return Err(SymbolicError::CallPathLimit);
                 }
                 out.extend(match_branches);
             }
@@ -2336,7 +2336,7 @@ impl SymbolicExecutor {
                 (false, false) => {}
             }
             if next.len() > self.config.path_width() as usize {
-                return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                return Err(SymbolicError::CallPathLimit);
             }
         }
         Ok(next)

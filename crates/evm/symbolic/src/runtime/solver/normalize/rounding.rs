@@ -166,8 +166,10 @@ impl ConstraintContext {
     /// once `a <= c` and the quotient is at most `c - a`.
     /// A weighted average `(p * u + q * v) / k` with `u + v <= k` is at most a bound on `p` and
     /// `q`, also rounded up as `(p * u + q * v + (k - 1)) / k`. Another conjunct's `x <= m * d`
-    /// gives `x / d <= m` for a nonzero `d`. A virtual-share conversion `x * (a + 1) / (b + k)` is
-    /// at most `a` once `x <= b`, the constant `k` is at least 1, and `b + k` cannot wrap.
+    /// bounds `x / d` by `m` for a nonzero `d`, and also `x` rounded up as `(x - 1) / d + 1`,
+    /// `x / d + (x % d != 0)`, `(x + d - 1) / d` or `(x + e) / d` with `e < d`. A virtual-share
+    /// conversion `x * (a + 1) / (b + k)` is at most `a` once `x <= b`, the constant `k` is at
+    /// least 1, and `b + k` cannot wrap.
     /// The next multiple of a nonzero `d` after `n` is above `n`, and at most `d` above it, once
     /// `n + d` cannot wrap.
     /// A remainder `x % (s + 1)` is at most `s`, so `a + x % (c - a + 1)` is at most `c` once
@@ -207,21 +209,16 @@ impl ConstraintContext {
                 _ => None,
             };
         }
-        if self.asserts_quotient_bound(left, right, &mut intervals, &mut remaining) {
-            return match op {
-                SymCmpOp::Ule => Some(true),
-                SymCmpOp::Ugt => Some(false),
-                _ => None,
-            };
-        }
-        if self.asserts_quotient_bound(right, left, &mut intervals, &mut remaining) {
-            return match op {
-                SymCmpOp::Uge => Some(true),
-                SymCmpOp::Ult => Some(false),
-                _ => None,
-            };
-        }
-        None
+        // Guards in both directions can bound each side by the other, so only try the direction
+        // whose non-strict bound decides the operator.
+        let (small, large, value) = match op {
+            SymCmpOp::Ule => (left, right, true),
+            SymCmpOp::Ugt => (left, right, false),
+            SymCmpOp::Uge => (right, left, true),
+            SymCmpOp::Ult => (right, left, false),
+            _ => return None,
+        };
+        self.asserts_quotient_bound(small, large, &mut intervals, &mut remaining).then_some(value)
     }
 
     /// Returns whether a division shape proves `small <= large`, and whether the order is strict.
@@ -502,17 +499,11 @@ impl ConstraintContext {
                     let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind() else {
                         return None;
                     };
-                    let range = self
-                        .interval_cached(divisor, intervals, remaining)
+                    self.interval_cached(divisor, intervals, remaining)
                         .filter(|range| !range.min.is_zero())?;
-                    let addend_fits = addend.is_none_or(|addend| {
-                        matches!(addend.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
-                            if value == divisor && one.as_const() == Some(U256::ONE))
-                            || self
-                                .interval_cached(addend, intervals, remaining)
-                                .is_some_and(|addend| addend.max < range.min)
-                    });
-                    if !addend_fits {
+                    if !addend.is_none_or(|addend| {
+                        self.addend_below_divisor(addend, divisor, intervals, remaining)
+                    }) {
                         return None;
                     }
                     let factors = [(left, right), (right, left)].map(|(factor, other)| {
@@ -660,12 +651,16 @@ impl ConstraintContext {
         })
     }
 
-    /// Returns whether another conjunct asserts `x <= m * d` for `small = x / d`, `large = m`,
-    /// and a nonzero `d`, as in a rate limit. `x` is at most the wrapped product, which is at
-    /// most `m * d` over the integers, so `x / d <= m`. `x / 0` is all ones, so `d != 0`. The
-    /// bound is only non-strict, so it is tried after every other order proof in both
-    /// directions, and not inside the recursive order search, where it could end the search
-    /// before a strict proof.
+    /// Returns whether another conjunct asserts `x <= m * d` for `large = m`, a nonzero `d`, and
+    /// `small` the quotient `x / d` or `x` rounded up, as in a rate limit or a scaled balance. `x`
+    /// is at most the wrapped product, which is at most `m * d` over the integers, so
+    /// `ceil(x / d) <= m`. The ceiling may be OpenZeppelin's `(x - 1) / d + 1` for a nonzero `x`
+    /// or with zero selected for a zero `x`, Solmate's and Solady's `x / d + (x % d != 0)`,
+    /// `(x + d - 1) / d`, or `(x + e) / d` with `e < d`, as the optimizer folds a constant
+    /// `d - 1`; a wrapped sum only shrinks the dividend. `x / 0` is all ones, so `d != 0`. The
+    /// bound is only non-strict, so it is tried after every other order proof, only in the
+    /// direction that decides the comparison, and not inside the recursive order search, where it
+    /// could end the search before a strict proof.
     fn asserts_quotient_bound(
         &self,
         small: &SymExpr,
@@ -673,11 +668,34 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        let Some((dividend, divisor)) = small.udiv_operands() else { return false };
-        self.asserted_upper_bounds(dividend).iter().any(|bound| {
-            matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, a, b)
-                if (a == large && b == divisor) || (a == divisor && b == large))
-        }) && self.interval_cached(divisor, intervals, remaining).is_some_and(|d| !d.min.is_zero())
+        let bounded = |x: &SymExpr, d: &SymExpr| {
+            self.asserted_upper_bounds(x).iter().any(|bound| {
+                matches!(bound.kind(), SymExprKind::BinOp(SymBinOp::Mul, a, b)
+                    if (a == large && b == d) || (a == d && b == large))
+            })
+        };
+        let (divisor, nonzero) = if let Some((x, d)) = ceil_div_operands(small) {
+            // `(x - 1) / d + 1` is the ceiling only for a nonzero `x`, unless it selects zero. The
+            // mod-based ceiling is an `Ite` too and exact for every `x`.
+            let selected = matches!(small.kind(), SymExprKind::Ite(..));
+            (bounded(x, d).then_some(d), (!selected).then_some(x))
+        } else if let Some((dividend, d)) = small.udiv_operands() {
+            let rounded = bounded(dividend, d)
+                || ceil_sum_operands(small).is_some_and(|(x, _)| bounded(x, d))
+                || matches!(dividend.kind(), SymExprKind::BinOp(SymBinOp::Add, a, b)
+                if [(a, b), (b, a)].into_iter().any(|(x, bias)| {
+                    bounded(x, d) && self.addend_below_divisor(bias, d, intervals, remaining)
+                }));
+            (rounded.then_some(d), None)
+        } else {
+            (None, None)
+        };
+        let Some(divisor) = divisor else { return false };
+        let mut positive = |expr: &SymExpr| {
+            self.interval_cached(expr, intervals, remaining)
+                .is_some_and(|range| !range.min.is_zero())
+        };
+        positive(divisor) && nonzero.is_none_or(positive)
     }
 
     /// Returns `w` for the shares `w * a / k` and `w * b / k` of a nonzero `k` once `a + b <= k`,
@@ -986,6 +1004,23 @@ impl ConstraintContext {
                 .interval_cached(factor, intervals, remaining)
                 .zip(self.interval_cached(divisor, intervals, remaining))
                 .is_some_and(|(factor, divisor)| factor.max <= divisor.min)
+    }
+
+    /// Returns whether `addend < divisor`, from the addend being `divisor - 1` or from value
+    /// ranges. The caller proves the divisor nonzero, or `divisor - 1` would wrap.
+    fn addend_below_divisor(
+        &self,
+        addend: &SymExpr,
+        divisor: &SymExpr,
+        intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
+        remaining: &mut usize,
+    ) -> bool {
+        matches!(addend.kind(), SymExprKind::BinOp(SymBinOp::Sub, value, one)
+            if value == divisor && one.as_const() == Some(U256::ONE))
+            || self
+                .interval_cached(addend, intervals, remaining)
+                .zip(self.interval_cached(divisor, intervals, remaining))
+                .is_some_and(|(addend, divisor)| addend.max < divisor.min)
     }
 
     /// Bounds a subtraction only when the relation proves it cannot underflow.
