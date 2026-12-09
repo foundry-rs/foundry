@@ -19,7 +19,7 @@ use foundry_cli::{
     utils::{self, LoadConfig},
 };
 use foundry_common::{ContractsByArtifact, compile::ProjectCompiler};
-use foundry_compilers::{artifacts::EvmVersion, info::ContractInfo};
+use foundry_compilers::{SVM_BUILD, artifacts::EvmVersion, info::ContractInfo, svm_untagged};
 use foundry_config::{
     Chain, Config, NamedChain,
     figment::{
@@ -30,7 +30,7 @@ use foundry_config::{
 };
 use itertools::Itertools;
 use reqwest::{Client, StatusCode, Url};
-use semver::BuildMetadata;
+use semver::{BuildMetadata, Version};
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
 
@@ -821,10 +821,16 @@ impl VerifyArgs {
             };
 
             let cache = project.read_cache_file().ok();
+            // A restriction can build the target with another compiler than the configured one,
+            // identified by the end of the build metadata of its versions.
+            let compiler =
+                project.restrictions.get(&contract_path).and_then(|r| r.compiler.clone());
 
             let mut version = if let Some(ref version) = self.compiler_version {
                 version.trim_start_matches('v').parse()?
-            } else if let Some(ref solc) = config.solc {
+            } else if let Some(ref solc) = config.solc
+                && compiler.is_none()
+            {
                 solc.try_version()?
             } else if let Some(entry) =
                 cache.as_ref().and_then(|cache| cache.files.get(&contract_path).cloned())
@@ -832,7 +838,16 @@ impl VerifyArgs {
                 let unique_versions = entry
                     .artifacts
                     .get(&contract.name)
-                    .map(|artifacts| artifacts.keys().collect::<HashSet<_>>())
+                    .map(|artifacts| {
+                        let build = compiler.as_ref().map_or("", |build| build.as_str());
+                        artifacts
+                            .keys()
+                            .filter(|v| match build {
+                                "" => v.build.is_empty(),
+                                build => v.build.as_str().ends_with(build),
+                            })
+                            .collect::<HashSet<_>>()
+                    })
                     .unwrap_or_default();
 
                 if unique_versions.is_empty() {
@@ -874,7 +889,18 @@ impl VerifyArgs {
                     .artifacts
                     .get(&contract.name)
                     .and_then(|artifacts| {
-                        let mut cached_artifacts = artifacts.get(&version);
+                        // A target restricted to solc releases is cached under the tagged release,
+                        // apart from the builds of importers that aren't restricted.
+                        let release = Version { build: BuildMetadata::EMPTY, ..version.clone() };
+                        let mut cached_artifacts = artifacts
+                            .iter()
+                            .find_map(|(cached, artifacts)| {
+                                compiler.as_ref().filter(|build| build.as_str() == SVM_BUILD)?;
+                                let cached = svm_untagged(cached)?;
+                                (Version { build: BuildMetadata::EMPTY, ..cached } == release)
+                                    .then_some(artifacts)
+                            })
+                            .or_else(|| artifacts.get(&version));
                         // If we try to verify with specific build version and no cached artifacts
                         // found, then check if we have artifacts cached for same version but
                         // without any build metadata.

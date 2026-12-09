@@ -2061,6 +2061,120 @@ fn deny_warnings_allows_solar_experimental_codegen(prj: _, cmd: _) {
     cmd.args(["build"]).assert_success();
 }
 
+// A restriction's `compiler` builds its paths with solc in a Solar project, since Solar implements
+// only 0.8, and with Solar in a solc project. Inspection and verification of a file built by solc
+// target that solc release.
+#[forgetest]
+fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
+    Solc::find_or_install(&"0.7.6".parse().unwrap()).unwrap();
+    prj.add_source("New.sol", "pragma solidity ^0.8.0; contract New { uint256 public x = 1; }");
+    prj.add_source("Old.sol", "pragma solidity =0.7.6; contract Old { uint256 public x = 1; }");
+    let solar = prj.ensure_foundry_bin("solar");
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Local(solar.clone()));
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Old.sol", "compiler": "solc", "version": "=0.7.6" }
+        ]))
+        .unwrap();
+    });
+    let compiler = |name: &str| {
+        let artifact = prj.artifacts().join(format!("{name}.sol/{name}.json"));
+        let artifact: serde_json::Value = serde_json::from_str(&read_string(artifact)).unwrap();
+        artifact["metadata"]["compiler"]["version"].as_str().unwrap().to_string()
+    };
+
+    let solc = Solc::find_svm_installed_version(&"0.7.6".parse().unwrap()).unwrap().unwrap();
+
+    cmd.arg("build").assert_success();
+    assert_eq!(compiler("Old"), "0.7.6+commit.7338295f");
+    assert!(compiler("New").contains("solar"), "{}", compiler("New"));
+    cmd.forge_fuse()
+        .args(["compiler", "resolve", "--path", "--skip", "New"])
+        .assert_success()
+        .stdout_eq(format!("{}\n", solc.solc.display()));
+    let verify = [
+        "verify-contract",
+        "0x0000000000000000000000000000000000000001",
+        "src/Old.sol:Old",
+        "--show-standard-json-input",
+    ];
+    let verify_pinned = [&verify[..], &["--compiler-version", "0.7.6"]].concat();
+    for args in [&["inspect", "Old", "standardJson"][..], &verify, &verify_pinned] {
+        let output = cmd.forge_fuse().args(args).assert_success();
+        let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(input["settings"]["evmVersion"], "istanbul", "{args:?}");
+        assert_eq!(input["settings"].get("experimental"), None, "{args:?}");
+    }
+
+    // Solar's experimental code generation notice doesn't fail a solc project that denies
+    // warnings either.
+    prj.update_config(|config| {
+        config.solc = None;
+        config.deny = DenyLevel::Warnings;
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/New.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    assert_eq!(compiler("Old"), "0.7.6+commit.7338295f");
+    assert!(compiler("New").contains("solar"), "{}", compiler("New"));
+    cmd.forge_fuse()
+        .args(["compiler", "resolve", "--path", "--skip", "Old"])
+        .assert_success()
+        .stdout_eq(format!("{}\n", solar.display()));
+
+    // A file pinned below Solar's version builds with the settings of the pinned version.
+    prj.add_source("Pinned.sol", "pragma solidity =0.8.19; contract Pinned {}");
+    prj.update_config(|config| {
+        config.deny = DenyLevel::Never;
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Pinned.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    let output = cmd.forge_fuse().args(["inspect", "Pinned", "standardJson"]).assert_success();
+    let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(input["settings"]["evmVersion"], "paris");
+}
+
+// Verifying a target restricted to solc releases picks its own build, not the build of an importer
+// that isn't restricted and uses another profile.
+#[forgetest]
+fn verify_picks_restricted_target_build(prj: _, cmd: _) {
+    prj.add_source("Target.sol", "pragma solidity =0.8.19; contract Target {}");
+    prj.add_source(
+        "User.sol",
+        "pragma solidity =0.8.19; import \"./Target.sol\"; contract User {}",
+    );
+    prj.update_config(|config| {
+        config.additional_compiler_profiles = serde_json::from_value(serde_json::json!([
+            { "name": "runs", "optimizer_runs": 999 }
+        ]))
+        .unwrap();
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Target.sol", "compiler": "solc" },
+            { "paths": "src/User.sol", "optimizer_runs": 999 }
+        ]))
+        .unwrap();
+    });
+    cmd.arg("build").assert_success();
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "verify-contract",
+            "0x0000000000000000000000000000000000000001",
+            "src/Target.sol:Target",
+            "--show-standard-json-input",
+            "--compiler-version",
+            "0.8.19",
+        ])
+        .assert_success();
+    let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(input["settings"]["optimizer"]["runs"], 200);
+}
+
 // A `solar:<version>` pin builds with the release installed in `~/.foundry/solar`, and
 // `forge config` reports the pin.
 #[cfg(unix)]

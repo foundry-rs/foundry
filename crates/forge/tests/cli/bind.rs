@@ -5,7 +5,7 @@ use foundry_compilers::{
     utils::read_json_file,
 };
 use foundry_config::SolcReq;
-use foundry_test_utils::{TestProject, cargo_profile_dir, snapbox::IntoData};
+use foundry_test_utils::{TestProject, cargo_profile_dir, snapbox::IntoData, util::SOLC_VERSION};
 use serde_json::json;
 use std::{fs, path::Path, process::Command};
 
@@ -1621,4 +1621,18 @@ Bindings have been generated to [..]
     assert_eq!(fs::read(prj.cache()).unwrap(), cache);
     let binding = fs::read_to_string(prj.artifacts().join("bindings/src/foo.rs")).unwrap();
     assert_binding_bytecode(&binding, &artifact);
+}
+
+// A release built for a file restricted to solc releases isn't a default candidate, so
+// `forge bind --skip-build` selects the build of a file with the same pragma that isn't restricted.
+#[forgetest]
+fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
+    prj.add_source("A.sol", &format!("pragma solidity ={SOLC_VERSION}; contract A {{}}"));
+    prj.add_source("B.sol", &format!("pragma solidity ={SOLC_VERSION}; contract B {{}}"));
+    prj.update_config(|config| {
+        config.compilation_restrictions =
+            serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": "solc" }])).unwrap();
+    });
+    cmd.arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build"]).assert_success();
 }

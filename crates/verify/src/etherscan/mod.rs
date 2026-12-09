@@ -413,7 +413,7 @@ impl EtherscanVerificationProvider {
         let compiler_version = if matches!(lang, ContractLanguage::Vyper) {
             format!("vyper:{}", compiler_version.to_string().split('+').next().unwrap_or("0.0.0"))
         } else {
-            format!("v{}", ensure_solc_build_metadata(context.compiler_version.clone()).await?)
+            format!("v{}", ensure_solc_build_metadata(context.request_compiler_version()).await?)
         };
 
         let constructor_args = self.constructor_args(args, context).await?;
