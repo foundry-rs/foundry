@@ -460,7 +460,8 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
         }
         message.push_str(&source.to_string());
         if let Some(error) = source.downcast_ref::<reqwest::Error>() {
-            transient |= error.is_connect() || error.is_timeout();
+            transient |=
+                error.is_connect() || error.is_timeout() || error.is_request() || error.is_body();
         }
         error = source.source();
     }
@@ -483,12 +484,14 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
 #[error("{message}")]
 struct RedactedHttpError {
     message: String,
-    /// Whether the connection failed or timed out, so the request may succeed later.
+    /// Whether the connection failed, closed before the response was read, or timed out, so the
+    /// request may succeed later.
     transient: bool,
 }
 
 /// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
-/// server error, a timeout or rate limit, or a failed connection.
+/// server error, a timeout or rate limit, or a connection that failed or closed before the
+/// response was read.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
 /// client rejects, such as a disallowed redirect, are not transient.
@@ -803,6 +806,37 @@ mod tests {
         drop(listener);
         let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
         assert!(is_transient_transport_error(&refused.unwrap_err()));
+
+        // A server that closes the connection before it responds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await.unwrap());
+            }
+        });
+        let dropped = RuntimeTransportBuilder::new(url).build().request(request()).await;
+        server.abort();
+        assert!(is_transient_transport_error(&dropped.unwrap_err()));
+
+        // A server that closes the connection while it sends the response body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{",
+                )
+                .await;
+            }
+        });
+        let truncated = RuntimeTransportBuilder::new(url).build().request(request()).await;
+        server.abort();
+        assert!(is_transient_transport_error(&truncated.unwrap_err()));
 
         // A cross-origin redirect is refused while custom headers are set.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

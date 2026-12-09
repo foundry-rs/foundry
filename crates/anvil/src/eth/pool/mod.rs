@@ -38,7 +38,10 @@ use crate::{
     mem::storage::MinedBlockOutcome,
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, TxHash, map::AddressMap};
+use alloy_primitives::{
+    Address, TxHash,
+    map::{AddressMap, B256HashSet},
+};
 use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
 use futures::channel::mpsc::{Receiver, Sender, channel};
@@ -61,6 +64,8 @@ pub struct Pool<T> {
     transaction_listener: Mutex<Vec<ReadyListener>>,
     /// source of the base fee that ready transactions are ranked at.
     fees: Option<FeeManager>,
+    /// Skipped transactions with a scheduled re-notification.
+    renotify: Mutex<B256HashSet>,
 }
 
 struct ReadyListener {
@@ -80,6 +85,7 @@ impl<T> Default for Pool<T> {
             inner: RwLock::new(PoolInner::default()),
             transaction_listener: Default::default(),
             fees: None,
+            renotify: Default::default(),
         }
     }
 }
@@ -315,13 +321,22 @@ impl<T: Transaction + Clone> Pool<T> {
         trace!(target: "txpool", "pruned transaction markers {:?}", res);
 
         // Re-notify the miner about not-yet-valid transactions so they'll be retried.
-        // Delay by 1 second to let time advance before the next mining attempt.
-        if !not_yet_valid.is_empty() {
-            let tx_hashes: Vec<_> = not_yet_valid.iter().map(|tx| tx.hash()).collect();
+        // Delay by 1 second to let time advance before the next mining attempt. A transaction
+        // skipped again before then, e.g. by a block time tick, keeps its scheduled notification.
+        let tx_hashes = {
+            let mut renotify = self.renotify.lock();
+            not_yet_valid
+                .iter()
+                .map(|tx| tx.hash())
+                .filter(|hash| renotify.insert(*hash))
+                .collect::<Vec<_>>()
+        };
+        if !tx_hashes.is_empty() {
             let pool = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 for hash in tx_hashes {
+                    pool.renotify.lock().remove(&hash);
                     trace!(target: "txpool", "re-notifying for not-yet-valid tx: {:?}", hash);
                     pool.notify_listener(hash);
                 }
@@ -887,6 +902,34 @@ mod tests {
         assert!(pool.contains(&ready_stale));
         assert_eq!(pool.txpool_status(), TxpoolStatus { pending: 2, queued: 1 });
         assert_eq!(ready.try_recv().unwrap(), next);
+        assert!(ready.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn skipped_transaction_is_renotified_once() {
+        let pool = Arc::new(Pool::default());
+        let transaction =
+            TxEnvelope::Legacy(TxLegacy::default().into_signed(Signature::test_signature()));
+        let tx = Arc::new(PoolTransaction::new(PendingTransaction::with_impersonated(
+            transaction,
+            Address::with_last_byte(1),
+        )));
+        let mut ready = pool.add_ready_listener();
+
+        // Two blocks skip the transaction within the re-notification delay.
+        for block_number in 1..=2 {
+            pool.on_mined_block(MinedBlockOutcome {
+                block_number,
+                included: Vec::new(),
+                stale: Vec::new(),
+                invalid: Vec::new(),
+                not_yet_valid: vec![tx.clone()],
+                account_nonces: Default::default(),
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+        assert_eq!(ready.try_recv().unwrap(), tx.hash());
         assert!(ready.try_recv().is_err());
     }
 }

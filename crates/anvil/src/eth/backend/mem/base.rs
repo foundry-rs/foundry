@@ -310,6 +310,7 @@ pub(super) fn validate_system_transactions(
             if executed.not_yet_valid.iter().any(|tx| tx.hash() == transaction.hash())
                 && let Some(err) = executed.fork_error.take()
             {
+                // Deposits come first, so the first fork error is a deposit's.
                 return Err(err);
             }
             return Err(BlockchainError::Internal(format!(

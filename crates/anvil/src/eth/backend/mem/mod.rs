@@ -57,7 +57,7 @@ use crate::{
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
     mem::{
-        inspector::{AnvilInspector, InspectorTxConfig},
+        inspector::{AnvilInspector, InspectorTxConfig, TxOutput},
         storage::{BlockchainStorage, InMemoryBlockStates, MinedBlockOutcome},
     },
 };
@@ -593,6 +593,8 @@ struct ExecutedBlock {
     result: BlockExecutionResult,
     state: BlockStateAccumulator,
     bal: Option<BlockAccessList>,
+    /// Output of the transactions that [`InspectorTxConfig::defer_output`] kept for the caller.
+    output: Vec<TxOutput>,
 }
 
 /// Deposit fields of an OP-stack call request.
@@ -2086,6 +2088,7 @@ impl<N: Network> Backend<N> {
             print_traces: self.print_traces,
             print_logs: self.print_logs,
             call_trace_decoder: self.call_trace_decoder(),
+            defer_output: false,
         }
     }
 
@@ -3331,14 +3334,6 @@ impl<N: Network> Backend<N> {
                 evm_env.block_env.timestamp.saturating_to(),
             );
             db.prefetch(&accounts, &slots);
-            // Read them before any transaction runs, so an unreachable fork fails the block before
-            // transactions print their logs or traces.
-            for &address in &accounts {
-                db.basic_ref(address)?;
-            }
-            for &(address, slot) in &slots {
-                db.storage_ref(address, slot)?;
-            }
         }
         let opts = self.evm_options_at(evm_env, hardfork);
         #[cfg(feature = "monad")]
@@ -3390,8 +3385,9 @@ impl<N: Network> Backend<N> {
                     }
                 },
             );
+            let output = executor.inspector.take_deferred_output();
             let (result, state, bal) = executor.finish()?;
-            Ok(ExecutedBlock { pool, result, state, bal })
+            Ok(ExecutedBlock { pool, result, state, bal, output })
         })
     }
 
@@ -7174,7 +7170,10 @@ where
                 #[cfg(not(feature = "base"))]
                 let protocol_transactions = pool_transactions;
 
-                let inspector_tx_config = self.inspector_tx_config();
+                // Transactions print their output once the block is committed, so a failed block
+                // that is mined again doesn't print it twice.
+                let inspector_tx_config =
+                    InspectorTxConfig { defer_output: true, ..self.inspector_tx_config() };
                 let gas_config = self.pool_tx_gas_config(&mining_evm_env);
 
                 #[cfg_attr(not(feature = "base"), allow(unused_mut))]
@@ -7183,6 +7182,7 @@ where
                     result: block_result,
                     state: block_state,
                     bal: block_access_list,
+                    output,
                 } = self.execute_with_block_executor(
                     &**db,
                     &mining_evm_env,
@@ -7248,6 +7248,7 @@ where
                 // The database guard protects the prepared consensus state until publication.
                 // Keep the expensive execution commit and state root outside the storage lock.
                 db.commit(&block_state);
+                output.iter().for_each(TxOutput::print);
                 #[cfg(test)]
                 if let Some(hook) = self.mining_state_root_hook.lock().as_ref() {
                     hook();

@@ -202,7 +202,7 @@ pub struct ExecutedPoolTransactions<T> {
     pub tx_info: Vec<TransactionInfo>,
     /// The raw pending transactions that were included (in order).
     pub txs: Vec<MaybeImpersonatedTransaction<T>>,
-    /// The fork transport error that put a transaction in `not_yet_valid`.
+    /// The first fork transport error that put a transaction in `not_yet_valid`.
     pub fork_error: Option<BlockchainError>,
 }
 
@@ -609,8 +609,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
     ///
     /// This is the shared core of mining and pending-block construction. `context` returns the
     /// network context of a candidate, and `rollback_context` undoes it when the candidate is not
-    /// included. A fork transport error defers its transaction and stops execution, so the
-    /// remaining transactions are retried with it once the fork is reachable.
+    /// included.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn execute_pool_transactions(
         &mut self,
@@ -651,8 +650,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                     if err.is_fork_transport_error() {
                         not_yet_valid.push(pool_tx.clone());
-                        fork_error = Some(err);
-                        break;
+                        fork_error.get_or_insert(err);
                     }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
@@ -670,8 +668,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                             trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                             if err.is_fork_transport_error() {
                                 not_yet_valid.push(pool_tx.clone());
-                                fork_error = Some(err);
-                                break;
+                                fork_error.get_or_insert(err);
                             }
                             unavailable_markers.extend(pool_tx.provides.iter().cloned());
                             continue;
@@ -734,7 +731,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 warn!(target: "backend", "Skipping invalid tx execution [{:?}] {}", pool_tx.hash(), err);
                 // An invalid transaction consumes no nonce, so its dependents cannot run either.
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
-                invalid.push(pool_tx.clone());
+                // It may only be invalid because a deferred transaction didn't run, e.g. one that
+                // funds its sender, so it is retried with it.
+                if fork_error.is_none() {
+                    invalid.push(pool_tx.clone());
+                }
                 continue;
             }
 
@@ -776,13 +777,14 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
-                        invalid.push(pool_tx.clone());
+                        if fork_error.is_none() {
+                            invalid.push(pool_tx.clone());
+                        }
                     } else {
                         trace!(target: "backend", ?err, "tx execution error, skipping {:?}", pool_tx.hash());
                         if err.is_fork_transport_error() {
                             not_yet_valid.push(pool_tx.clone());
-                            fork_error = Some(err);
-                            break;
+                            fork_error.get_or_insert(err);
                         }
                     }
                 }
@@ -958,6 +960,7 @@ mod tests {
             print_logs: false,
             print_traces: false,
             call_trace_decoder: Default::default(),
+            defer_output: false,
         };
         let mut included = 0;
         for Transfer { from_second_account, self_transfer, amount, future_nonce } in transfers {
