@@ -441,6 +441,18 @@ Error: invalid hex data: 01zz
 }
 
 #[casttest]
+fn concat_hex_rejects_odd_length_output(cmd: _) {
+    cmd.cast_fuse().args(["concat-hex", "0x123", "0x45"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 12345
+
+"#]]);
+    cmd.cast_fuse().args(["concat-hex", "1"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 1
+
+"#]]);
+}
+
+#[casttest]
 fn to_uint256(cmd: _) {
     cmd.cast_fuse()
         .args(["to-uint256", "100"])
