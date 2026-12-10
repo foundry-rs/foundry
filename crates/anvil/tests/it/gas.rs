@@ -1379,10 +1379,11 @@ async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
     let provider = handle.http_provider();
     api.anvil_set_auto_mine(false).await.unwrap();
 
-    // Each transfer creates an account: 21,000 regular gas and 183,600 state gas.
+    // Each transfer creates an account: 21,000 regular gas and 183,600 state gas, so the third
+    // doesn't fit the 400,000 state gas left after two.
     let transfers = handle
         .dev_accounts()
-        .take(2)
+        .take(3)
         .map(|from| {
             TransactionRequest::default()
                 .from(from)
@@ -1394,7 +1395,7 @@ async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
     let simulated = provider
         .raw_request::<_, serde_json::Value>(
             "eth_simulateV1".into(),
-            (serde_json::json!({ "blockStateCalls": [{ "calls": transfers }] }),),
+            (serde_json::json!({ "blockStateCalls": [{ "calls": transfers[..2] }] }),),
         )
         .await
         .unwrap();
@@ -1408,11 +1409,16 @@ async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
 
     let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
     assert_eq!(block.transactions.len(), 2);
+    assert_eq!(block.header.gas_used, 367_200);
+    api.mine_one().await.unwrap();
+    let mut blocks = Vec::new();
     for hash in hashes {
         let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
         assert_eq!(receipt.gas_used(), 204_600);
+        blocks.push(receipt.block_number.unwrap());
     }
-    assert_eq!(block.header.gas_used, 367_200);
+    blocks.sort_unstable();
+    assert_eq!(blocks, [block.header.number, block.header.number, block.header.number + 1]);
     assert_eq!(simulated[0]["gasUsed"], serde_json::json!(U64::from(367_200)));
 }
 
