@@ -835,16 +835,24 @@ impl VerifyArgs {
             } else if let Some(entry) =
                 cache.as_ref().and_then(|cache| cache.files.get(&contract_path).cloned())
             {
+                // An unrestricted target may have been built with any compiler, such as Solar
+                // through `--use`, so only the builds of restricted importers are left out.
+                let restriction_builds = project
+                    .restrictions
+                    .values()
+                    .filter_map(|r| r.compiler.as_ref())
+                    .collect::<HashSet<_>>();
                 let unique_versions = entry
                     .artifacts
                     .get(&contract.name)
                     .map(|artifacts| {
-                        let build = compiler.as_ref().map_or("", |build| build.as_str());
                         artifacts
                             .keys()
-                            .filter(|v| match build {
-                                "" => v.build.is_empty(),
-                                build => v.build.as_str().ends_with(build),
+                            .filter(|v| match &compiler {
+                                Some(build) => v.build.as_str().ends_with(build.as_str()),
+                                None => !restriction_builds
+                                    .iter()
+                                    .any(|build| v.build.as_str().ends_with(build.as_str())),
                             })
                             .collect::<HashSet<_>>()
                     })
