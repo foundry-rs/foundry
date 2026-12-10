@@ -1199,6 +1199,15 @@ contract SymbolicCreate2Preimage is Test {
         }
     }
 
+    function checkRestoredFailedDeployHasCode(bytes32 x) public {
+        deploy(x, 1);
+        uint256 id = vm.snapshotState();
+        if (deploy(0, 1) == address(0)) {
+            vm.revertToState(id);
+            assert(predict(0, 1).code.length == 0);
+        }
+    }
+
     function checkSymbolicSize(uint256 n) public {
         uint256 size = 1 + (n & 1);
         address created;
@@ -1248,7 +1257,7 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 21 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 22 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
@@ -1263,6 +1272,7 @@ Ran 21 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkOtherSalt(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkRestoredFailedDeployHasCode(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 [PASS] checkSameArgsCollide(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
@@ -1270,7 +1280,7 @@ Ran 21 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
-Suite result: FAILED. 8 passed; 13 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 14 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
