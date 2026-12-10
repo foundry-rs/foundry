@@ -6546,10 +6546,11 @@ async fn test_fork_automine_retries_tx_after_upstream_account_error() {
     let to = Address::random();
     let (fork_url, fail_account) =
         spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
-    let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
     let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
 
     fail_account.store(true, Ordering::SeqCst);
     let tx = TransactionRequest::default()
@@ -6562,6 +6563,12 @@ async fn test_fork_automine_retries_tx_after_upstream_account_error() {
         .max_priority_fee_per_gas(1);
     let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+    // A block whose only transaction is deferred is retried rather than mined empty.
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+    // Manual mining still mines the block.
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number + 1);
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
     fail_account.store(false, Ordering::SeqCst);
@@ -6576,6 +6583,7 @@ async fn test_fork_automine_retries_tx_after_upstream_account_error() {
     .await
     .expect("automine did not retry the skipped transaction");
     assert!(receipt.status());
+    assert_eq!(receipt.block_number, Some(block_number + 2));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -120,8 +120,9 @@ impl<T> Miner<T> {
 
     /// Resets the mode that launched a failed candidate.
     ///
-    /// With `retry`, automining selects the ready transactions again after a delay.
-    pub(crate) fn handle_failed_candidate(&self, generation: u64, retry: bool) {
+    /// With `retry`, automining selects the ready transactions again after a delay. The block
+    /// time interval restarts only if a tick selected the candidate.
+    pub(crate) fn handle_failed_candidate(&self, generation: u64, retry: bool, block_time: bool) {
         let mut mode = self.mode.write();
         if self.generation.load(Ordering::Relaxed) != generation {
             if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *mode {
@@ -138,11 +139,10 @@ impl<T> Miner<T> {
                 miner.stop_coalescing();
             }
         }
-        match &mut *mode {
-            MiningMode::FixedBlockTime(miner) | MiningMode::Mixed(_, miner) => {
-                *miner = FixedBlockTimeMiner::new(miner.period);
-            }
-            MiningMode::None | MiningMode::Auto(_) => {}
+        if block_time
+            && let MiningMode::FixedBlockTime(miner) | MiningMode::Mixed(_, miner) = &mut *mode
+        {
+            *miner = FixedBlockTimeMiner::new(miner.period);
         }
     }
 
@@ -163,7 +163,12 @@ impl<T> Miner<T> {
         }
         let generation = self.generation.load(Ordering::Relaxed);
         let pause_epoch = self.pause_epoch.load(Ordering::SeqCst);
-        mode.poll(pool, cx).map(|transactions| MiningWork { transactions, generation, pause_epoch })
+        mode.poll_work(pool, cx).map(|(transactions, block_time)| MiningWork {
+            transactions,
+            generation,
+            pause_epoch,
+            block_time,
+        })
     }
 
     /// Makes the instant miner select ready transactions again after `delay` without waiting for
@@ -219,6 +224,8 @@ pub(crate) struct MiningWork<T> {
     pub(crate) generation: u64,
     /// Pause epoch when the transactions were selected, see [`Miner::is_stale`].
     pub(crate) pause_epoch: u64,
+    /// Whether a block time tick selected the transactions, so the block is due even if empty.
+    pub(crate) block_time: bool,
 }
 
 /// A Mining mode that does nothing
@@ -306,10 +313,19 @@ impl MiningMode {
         pool: &Arc<Pool<T>>,
         cx: &mut Context<'_>,
     ) -> Poll<Vec<Arc<PoolTransaction<T>>>> {
+        self.poll_work(pool, cx).map(|(transactions, _)| transactions)
+    }
+
+    /// Like [`Self::poll`], but also returns whether a block time tick selected the transactions.
+    fn poll_work<T>(
+        &mut self,
+        pool: &Arc<Pool<T>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(Vec<Arc<PoolTransaction<T>>>, bool)> {
         match self {
             Self::None => Poll::Pending,
-            Self::Auto(miner) => miner.poll(pool, cx),
-            Self::FixedBlockTime(miner) => miner.poll(pool, cx),
+            Self::Auto(miner) => miner.poll(pool, cx).map(|txs| (txs, false)),
+            Self::FixedBlockTime(miner) => miner.poll(pool, cx).map(|txs| (txs, true)),
             Self::Mixed(auto, fixed) => {
                 let auto_txs = auto.poll(pool, cx);
                 let fixed_txs = fixed.poll(pool, cx);
@@ -324,13 +340,13 @@ impl MiningMode {
                             }
                             auto_txs.push(tx);
                         }
-                        Poll::Ready(auto_txs)
+                        Poll::Ready((auto_txs, true))
                     }
                     // Only auto transactions are ready, return them
-                    (Poll::Ready(auto_txs), Poll::Pending) => Poll::Ready(auto_txs),
+                    (Poll::Ready(auto_txs), Poll::Pending) => Poll::Ready((auto_txs, false)),
                     // Only fixed transactions are ready or both are pending,
                     // return fixed transactions or pending status
-                    (Poll::Pending, fixed_txs) => fixed_txs,
+                    (Poll::Pending, fixed_txs) => fixed_txs.map(|txs| (txs, true)),
                 }
             }
         }
@@ -606,7 +622,7 @@ mod tests {
         let miner = Miner::<()>::new(MiningMode::None);
         miner.set_mining_mode(MiningMode::instant(1, rx));
 
-        miner.handle_failed_candidate(0, true);
+        miner.handle_failed_candidate(0, true, false);
 
         let mode = miner.mode.read();
         let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
@@ -619,7 +635,7 @@ mod tests {
         let miner = Miner::<()>::new(MiningMode::instant(1, rx));
         miner.retry_ready_transactions(Duration::ZERO);
 
-        miner.handle_failed_candidate(0, true);
+        miner.handle_failed_candidate(0, true, false);
 
         let mode = miner.mode.read();
         let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
@@ -662,9 +678,9 @@ mod tests {
                     .is_pending()
             );
 
-            // A second failure, e.g. of a block time candidate in mixed mining, keeps the delay.
-            miner.handle_failed_candidate(0, retry);
-            miner.handle_failed_candidate(0, retry);
+            // A second failure keeps the delay.
+            miner.handle_failed_candidate(0, retry, false);
+            miner.handle_failed_candidate(0, retry, false);
 
             let mode = miner.mode.read();
             let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
@@ -786,11 +802,24 @@ mod tests {
             .await
             .unwrap();
 
-        miner.handle_failed_candidate(0, false);
+        miner.handle_failed_candidate(0, false, true);
 
         tokio::time::timeout(Duration::from_secs(1), poll_fn(|cx| miner.poll(&pool, cx)))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_auto_candidate_keeps_mixed_interval() {
+        let (_tx, rx) = mpsc::channel(1);
+        let period = Duration::from_secs(3600);
+        let miner = Miner::<()>::new(MiningMode::mixed(1, rx, period));
+        let next = Instant::now() + period * 2;
+        set_deadline(&miner, next);
+
+        miner.handle_failed_candidate(0, true, false);
+
+        assert_eq!(deadline(&miner), next);
     }
 
     #[tokio::test]
@@ -944,7 +973,7 @@ mod tests {
         miner.set_paused(false);
 
         // The candidate selected at generation 0, before the pause, fails after mining resumed.
-        miner.handle_failed_candidate(0, false);
+        miner.handle_failed_candidate(0, false, true);
 
         assert_eq!(deadline(&miner), next);
     }
@@ -957,7 +986,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         // The candidate failed before the pause, so its transactions are no longer retried.
         assert!(miner.poll(&pool, &mut cx).is_pending());
-        miner.handle_failed_candidate(0, false);
+        miner.handle_failed_candidate(0, false, false);
         miner.set_paused(true);
         miner.set_paused(false);
 

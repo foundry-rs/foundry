@@ -6592,12 +6592,16 @@ where
     }
 
     /// Mines a new block while the caller holds the mining lock.
+    ///
+    /// With `retry_deferred`, a block whose pool transactions a fork error all deferred fails
+    /// with that error instead of being mined empty.
     pub(crate) async fn mine_block_locked(
         &self,
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
         pin_timestamp: bool,
+        retry_deferred: bool,
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
-        self.do_mine_block_locked(pool_transactions, pin_timestamp, None).await
+        self.do_mine_block_locked(pool_transactions, pin_timestamp, retry_deferred, None).await
     }
 
     /// Replays a transaction-hash fork prefix before the live pool and miner are created.
@@ -7050,17 +7054,19 @@ where
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
         let _mining_guard = self.mining.lock().await;
-        self.do_mine_block_locked(pool_transactions, false, None).await
+        self.do_mine_block_locked(pool_transactions, false, false, None).await
     }
 
     /// Mines a block while the caller holds the mining lock.
     ///
     /// `replaced_block` is the hash of the block a reorg replaces at this height. It salts the
-    /// derived `prevrandao`, so the new block never equals the one it replaces.
+    /// derived `prevrandao`, so the new block never equals the one it replaces. See
+    /// [`Self::mine_block_locked`] for `retry_deferred`.
     async fn do_mine_block_locked(
         &self,
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
         pin_timestamp: bool,
+        retry_deferred: bool,
         replaced_block: Option<B256>,
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
         trace!(target: "backend", "creating new block with {} transactions", pool_transactions.len());
@@ -7214,6 +7220,17 @@ where
                 included.drain(..system_transaction_count);
                 let stale = pool_result.stale;
                 let invalid = pool_result.invalid;
+                // A block that would neither include nor drop a pool transaction because a fork
+                // error deferred them would only be empty, so auto mining fails it like a block
+                // hitting that error and retries.
+                if retry_deferred
+                    && included.is_empty()
+                    && stale.is_empty()
+                    && invalid.is_empty()
+                    && let Some(err) = pool_result.fork_error
+                {
+                    return Err(err);
+                }
                 let not_yet_valid = pool_result.not_yet_valid;
 
                 let account_nonces = block_state
@@ -7510,7 +7527,8 @@ where
         for i in 0..depth {
             let to_be_mined = tx_pairs.get(&i).cloned().unwrap_or_else(Vec::new);
             let replaced_block = replaced_blocks.get(i as usize).copied();
-            let outcome = self.do_mine_block_locked(to_be_mined, false, replaced_block).await?;
+            let outcome =
+                self.do_mine_block_locked(to_be_mined, false, false, replaced_block).await?;
             node_info!(
                 "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
                 outcome.block_number,

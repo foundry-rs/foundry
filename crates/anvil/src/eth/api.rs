@@ -5454,7 +5454,7 @@ impl EthApi<FoundryNetwork> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
         let outcome = self
             .backend
-            .mine_block_locked(transactions, pin_timestamp)
+            .mine_block_locked(transactions, pin_timestamp, false)
             .await
             .map_err(BlockchainError::redact_fork_request)?;
 

@@ -90,8 +90,8 @@ where
                     BlockProduction::Mined(block_number) => {
                         trace!(target: "node", "mined block {block_number}");
                     }
-                    BlockProduction::Failed { generation, retry } => {
-                        pin.miner.handle_failed_candidate(generation, retry);
+                    BlockProduction::Failed { generation, retry, block_time } => {
+                        pin.miner.handle_failed_candidate(generation, retry, block_time);
                         break;
                     }
                     BlockProduction::Skipped => {}
@@ -125,11 +125,11 @@ where
     }
 }
 
-type MiningResult<N> = (Result<Option<u64>, BlockchainError>, Arc<Backend<N>>, u64);
+type MiningResult<N> = (Result<Option<u64>, BlockchainError>, Arc<Backend<N>>, u64, bool);
 
 enum BlockProduction {
     Mined(u64),
-    Failed { generation: u64, retry: bool },
+    Failed { generation: u64, retry: bool, block_time: bool },
     Skipped,
 }
 
@@ -189,6 +189,7 @@ where
             let backend = backend.clone();
             let generation = work.generation;
             let pause_epoch = work.pause_epoch;
+            let block_time = work.block_time;
             let selected = work.transactions.len();
             let pool = pin.pool.clone();
             let miner = pin.miner.clone();
@@ -203,15 +204,19 @@ where
                     // it has resumed since. Ready transactions are mined by auto mining on
                     // resume, or by the next tick.
                     if miner.is_stale(pause_epoch) {
-                        return (Ok(None), backend, generation);
+                        return (Ok(None), backend, generation, block_time);
                     }
                     let transactions = pool.ready_transactions().take(selected).collect::<Vec<_>>();
                     if selected > 0 && transactions.is_empty() {
-                        return (Ok(None), backend, generation);
+                        return (Ok(None), backend, generation, block_time);
                     }
                     trace!(target: "miner", "creating new block");
-                    let result =
-                        backend.mine_block_locked(transactions, false).await.map(|outcome| {
+                    // Only auto mining waits for transactions deferred by a fork error; a block
+                    // time tick mines the block even if it ends up empty.
+                    let result = backend
+                        .mine_block_locked(transactions, false, !block_time)
+                        .await
+                        .map(|outcome| {
                             let block_number = outcome.block_number;
                             if let Some(delay) = pool.on_mined_block(outcome) {
                                 miner.retry_ready_transactions(delay);
@@ -220,7 +225,7 @@ where
                             Some(block_number)
                         });
                     drop(mining_guard);
-                    (result, backend, generation)
+                    (result, backend, generation, block_time)
                 })
             });
             pin.state = ProducerState::Mining(mining);
@@ -229,7 +234,7 @@ where
         if let ProducerState::Mining(mining) = &mut pin.state
             && let Poll::Ready(res) = mining.poll_unpin(cx)
         {
-            let (result, backend, generation) = match res {
+            let (result, backend, generation, block_time) = match res {
                 Ok(output) => output,
                 Err(err) => panic!("miner task failed: {err}"),
             };
@@ -249,7 +254,7 @@ where
                     } else {
                         node_info!(%error, retry, "Failed to mine block");
                     }
-                    BlockProduction::Failed { generation, retry }
+                    BlockProduction::Failed { generation, retry, block_time }
                 }
             }));
         }
