@@ -39,10 +39,11 @@ use foundry_evm_networks::{
 use itertools::Itertools;
 use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
 use tempo_contracts::precompiles::{
-    CURRENT_COMMITTEE_ADDRESS, IAccountKeychain, IAddressRegistry, IConfigurableAccount,
-    ICurrentCommittee, IFeeManager, IGasBurn, INonce, IReceivePolicyGuard, ISignatureVerifier,
-    IStablecoinDEX, IStorageCredits, ITIP20, ITIP20ChannelReserve, ITIP20Factory, ITIP403Registry,
-    IValidatorConfig, PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, GAS_BURN_ADDRESS, IAccountKeychain, IAddressRegistry,
+    IConfigurableAccount, ICurrentCommittee, IFeeManager, IGasBurn, INonce, IReceivePolicyGuard,
+    ISignatureVerifier, IStablecoinDEX, IStorageCredits, ITIP20, ITIP20ChannelReserve,
+    ITIP20Factory, ITIP403Registry, IValidatorConfig, PATH_USD_ADDRESS,
+    RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
 
 #[cfg(feature = "base")]
@@ -419,7 +420,6 @@ impl CallTraceDecoder {
             ISignatureVerifier::abi::contract(),
             IReceivePolicyGuard::abi::contract(),
             IConfigurableAccount::abi::contract(),
-            IGasBurn::abi::contract(),
         ];
         let mut labels = HashMap::from_iter([
             (CHEATCODE_ADDRESS, "VM".to_string()),
@@ -474,7 +474,6 @@ impl CallTraceDecoder {
             .chain(ISignatureVerifier::abi::functions().into_values())
             .chain(IReceivePolicyGuard::abi::functions().into_values())
             .chain(IConfigurableAccount::abi::functions().into_values())
-            .chain(IGasBurn::abi::functions().into_values())
             .flatten()
             // The configurable account shim runs at every registered account's address, so its
             // functions cannot be scoped to one address. Its Tempo binding has no JSON ABI.
@@ -712,17 +711,30 @@ impl CallTraceDecoder {
         address: Address,
         selector: &Selector,
     ) -> Option<&[Function]> {
-        if self.is_current_committee_active(address) {
-            static FUNCTIONS: OnceLock<HashMap<Selector, Vec<Function>>> = OnceLock::new();
+        // These precompiles' selectors would shadow unrelated contracts' fallbacks if registered
+        // globally, so they only decode at their own address while active.
+        if self.is_current_committee_active(address) || self.is_gas_burn_active(address) {
+            static FUNCTIONS: OnceLock<HashMap<Address, HashMap<Selector, Vec<Function>>>> =
+                OnceLock::new();
             if let Some(functions) = FUNCTIONS
                 .get_or_init(|| {
-                    ICurrentCommittee::abi::functions()
-                        .into_values()
-                        .flatten()
-                        .map(|function| (function.selector(), vec![function]))
-                        .collect()
+                    [
+                        (CURRENT_COMMITTEE_ADDRESS, ICurrentCommittee::abi::functions()),
+                        (GAS_BURN_ADDRESS, IGasBurn::abi::functions()),
+                    ]
+                    .into_iter()
+                    .map(|(address, functions)| {
+                        let functions = functions
+                            .into_values()
+                            .flatten()
+                            .map(|function| (function.selector(), vec![function]))
+                            .collect();
+                        (address, functions)
+                    })
+                    .collect()
                 })
-                .get(selector)
+                .get(&address)
+                .and_then(|functions| functions.get(selector))
             {
                 return Some(functions);
             }
@@ -889,6 +901,16 @@ impl CallTraceDecoder {
                 .hardfork
                 .and_then(TempoHardfork::from_foundry_hardfork)
                 .is_some_and(|hardfork| hardfork.is_t8())
+            && precompiles::is_known_precompile(
+                address,
+                self.networks,
+                self.chain_id,
+                self.hardfork,
+            )
+    }
+
+    fn is_gas_burn_active(&self, address: Address) -> bool {
+        address == GAS_BURN_ADDRESS
             && precompiles::is_known_precompile(
                 address,
                 self.networks,
@@ -2027,10 +2049,9 @@ mod tests {
     use alloy_sol_types::{SolCall, SolError, SolEvent};
     use foundry_evm_core::{abi::Vm, precompiles::P256_VERIFY, tempo::TEMPO_PRECOMPILE_ADDRESSES};
     use tempo_contracts::precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, GAS_BURN_ADDRESS,
-        IConfigurableAccountShim, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
-        TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS,
-        VALIDATOR_CONFIG_V2_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccountShim,
+        SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
     };
 
     #[cfg(feature = "base")]
@@ -4897,7 +4918,7 @@ mod tests {
         let decoded = decoder
             .decode_function(&CallTrace {
                 address: GAS_BURN_ADDRESS,
-                data,
+                data: data.clone(),
                 success: true,
                 ..Default::default()
             })
@@ -4906,6 +4927,37 @@ mod tests {
         let call_data = decoded.call_data.expect("burnGas should decode");
         assert_eq!(call_data.signature, "burnGas(uint256)");
         assert_eq!(call_data.args, ["1000"]);
+
+        // Before T15 the address is not a precompile, so the selector must not decode there.
+        let t14 = CallTraceDecoderBuilder::new()
+            .with_chain_id(Some(4217))
+            .with_hardfork(Some(TempoHardfork::T14.into()))
+            .build();
+        let decoded = t14
+            .decode_function(&CallTrace {
+                address: GAS_BURN_ADDRESS,
+                data: data.clone(),
+                success: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(decoded.call_data.is_none(), "{:?}", decoded.call_data);
+
+        // A fallback-only contract elsewhere receives the raw calldata, not `burnGas` arguments.
+        let mut decoder = decoder;
+        let fallback_contract = Address::repeat_byte(0x42);
+        decoder.fallback_contracts.insert(fallback_contract, HashSet::default());
+        let decoded = decoder
+            .decode_function(&CallTrace {
+                address: fallback_contract,
+                data: data.clone(),
+                success: true,
+                ..Default::default()
+            })
+            .await;
+        let call_data = decoded.call_data.expect("fallback should decode");
+        assert_eq!(call_data.signature, "fallback()");
+        assert_eq!(call_data.args, [data.to_string()]);
     }
 
     #[test]
