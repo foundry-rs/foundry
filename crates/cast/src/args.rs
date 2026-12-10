@@ -212,9 +212,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             } else {
                 itertools::Either::Right(data.iter().map(String::as_str))
             };
-            let out = values.map(strip_0x).collect::<String>();
-            eyre::ensure!(hex::check_raw(&out), "invalid hex data: {out}");
-            eyre::ensure!(out.len().is_multiple_of(2), "odd number of digits: {out}");
+            let mut out = String::new();
+            for value in values {
+                let value = strip_0x(value);
+                eyre::ensure!(hex::check_raw(value), "invalid hex data: {value}");
+                eyre::ensure!(value.len().is_multiple_of(2), "odd number of digits: {value}");
+                out.push_str(value);
+            }
             print_scalar(format!("0x{out}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromBin) => {
