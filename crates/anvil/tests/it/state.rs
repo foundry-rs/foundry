@@ -843,6 +843,19 @@ async fn state_dump_is_deterministic() {
     assert_eq!(dump, loaded_api.anvil_dump_state(Some(true)).await.unwrap());
 }
 
+// Released versions require `traces` in every transaction of a dump.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_dump_writes_traces_for_older_versions() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let accounts = handle.dev_accounts().collect::<Vec<_>>();
+    let tx = TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::ONE);
+    let provider = handle.http_provider();
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+
+    let state = serde_json::to_value(api.serialized_state(false).await.unwrap()).unwrap();
+    assert_eq!(state["transactions"][0]["info"]["traces"], json!([]));
+}
+
 // <https://github.com/foundry-rs/foundry/issues/9053>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_load_state() {
