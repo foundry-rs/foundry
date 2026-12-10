@@ -342,6 +342,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             if !s.chars().all(|c| c.is_ascii_hexdigit()) {
                 eyre::bail!("input is not a valid hex");
             }
+            if s.len() % 2 != 0 {
+                eyre::bail!("odd number of digits: {s}");
+            }
 
             print_scalar(if right {
                 format!("0x{s:0<hex_len$}")
