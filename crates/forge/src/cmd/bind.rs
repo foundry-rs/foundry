@@ -300,8 +300,14 @@ impl BindArgs {
                 .any(|build| version.as_ref().build.as_str().ends_with(build.as_str()))
         });
         // A file whose only builds are a restriction compiler's, such as a library that only
-        // restricted files import, or a file built by the same compiler, takes that compiler.
-        for (source, entry) in &cache.files {
+        // restricted files import, or a file built by the same compiler, takes that compiler. A
+        // configured compiler still builds the project's own files.
+        let inputs = project.paths.input_files().into_iter().collect::<HashSet<_>>();
+        for (source, entry) in cache
+            .files
+            .iter()
+            .filter(|(source, _)| config.solc.is_none() || !inputs.contains(*source))
+        {
             let versions =
                 entry.artifacts.values().flat_map(|versions| versions.keys()).collect::<Vec<_>>();
             if let Some(build) = restricted.iter().find(|build| {

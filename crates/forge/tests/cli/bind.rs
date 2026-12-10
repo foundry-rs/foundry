@@ -1653,6 +1653,14 @@ fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
     });
     cmd.forge_fuse().args(["build", "--use"]).arg(&solar).assert_success();
     cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+    // Another compiler for the project's files doesn't accept their Solar builds.
+    cmd.forge_fuse()
+        .args(["bind", "--skip-build", "--overwrite", "--use", SOLC_VERSION])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: No cached artifact for [..]/src/A.sol:A with compiler [..] and profile `default`; run `forge build` first
+
+"#]]);
 
     // A library that only a file restricted to Solar imports doesn't make Solar a candidate for
     // the other files.
