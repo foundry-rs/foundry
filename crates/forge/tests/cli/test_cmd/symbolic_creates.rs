@@ -1222,6 +1222,24 @@ contract SymbolicCreate2Preimage is Test {
         }
         assert(a != b);
     }
+
+    function wide(bytes32 word) internal pure returns (bytes32) {
+        bytes memory copies = new bytes(32 * 24);
+        for (uint256 i; i < 24; ++i) {
+            assembly {
+                mstore(add(add(copies, 0x20), mul(i, 0x20)), word)
+            }
+        }
+        return keccak256(copies);
+    }
+
+    function checkWideHashes(bytes32 a, bytes32 b) public pure {
+        for (uint256 i; i < 5; ++i) {
+            a = wide(a);
+            b = wide(b);
+        }
+        assert(a != b);
+    }
 }
 "#,
     );
@@ -1230,7 +1248,7 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 20 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 21 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
@@ -1251,7 +1269,8 @@ Ran 20 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSize(uint256) ([METRICS])
 [PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
-Suite result: FAILED. 8 passed; 12 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
+Suite result: FAILED. 8 passed; 13 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -15,6 +15,8 @@ pub(crate) struct SymCx {
     concrete_keccak_addresses: HashMap<U256, U256>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
     pub(in crate::runtime::expr) word_eq_depth: usize,
+    /// How many more words of preimages the byte comparison in progress may compare as words.
+    pub(in crate::runtime::expr) word_eq_budget: usize,
     /// Storage-read `(address, key)` recorded for each initial symbolic storage symbol.
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
     /// Initial storage symbols of slots the backend has not loaded where, without a fork, it holds
@@ -57,6 +59,7 @@ impl SymCx {
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
             word_eq_depth: 0,
+            word_eq_budget: 0,
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
