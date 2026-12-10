@@ -2124,6 +2124,17 @@ fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
         .assert_success()
         .stdout_eq(format!("{}\n", solar.display()));
 
+    // Of two restrictions choosing different compilers, the first one applies.
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/New.sol", "compiler": "solc" },
+            { "paths": "src/New.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    assert!(!compiler("New").contains("solar"), "{}", compiler("New"));
+
     // A file pinned below Solar's version builds with the settings of the pinned version.
     prj.add_source("Pinned.sol", "pragma solidity =0.8.19; contract Pinned {}");
     prj.update_config(|config| {

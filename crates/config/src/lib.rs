@@ -2749,14 +2749,7 @@ impl Config {
         let (sources, _) = graph.into_sources();
 
         for res in &self.compilation_restrictions {
-            // Without a configured compiler the project already builds with solc releases, so a
-            // restriction to them selects nothing else and needs no tag to tell its builds apart.
-            let compiler = res
-                .compiler
-                .as_ref()
-                .filter(|solc| self.solc.is_some() || !restriction_selects_solc_releases(solc))
-                .map(restriction_build)
-                .transpose()?;
+            let compiler = res.compiler.as_ref().map(restriction_build).transpose()?;
             // A version names the solc release with exactly that version.
             let exact = match &res.compiler {
                 Some(SolcReq::Version(version)) => {
@@ -2793,6 +2786,17 @@ impl Config {
                     }
                 } else {
                     map.insert(source.clone(), res);
+                }
+            }
+        }
+
+        // Without a configured compiler the project already builds with solc releases, so a
+        // restriction to them needs no tag to tell its builds apart. Conflicting restrictions
+        // were detected above, so dropping it doesn't lose the choice.
+        if self.solc.is_none() {
+            for res in map.values_mut() {
+                if res.compiler.as_ref().is_some_and(|build| build.as_str() == SVM_BUILD) {
+                    res.compiler = None;
                 }
             }
         }

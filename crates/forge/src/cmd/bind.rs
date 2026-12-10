@@ -291,13 +291,27 @@ impl BindArgs {
         let mut files = Vec::new();
         let compiler = CachedCompiler::new(config, cache);
         let mut project = config.create_project_with_compiler(|| Ok(compiler), false, true)?;
-        // The builds of restriction compilers aren't candidates for the files they don't build.
+        // The builds of restriction compilers aren't candidates for the files they don't build,
+        // unless such a file has no other build, because the project's compiler is the same.
         let restricted =
             project.restrictions.values().filter_map(|r| r.compiler.clone()).collect::<Vec<_>>();
+        let restricted_build = |version: &Version| {
+            restricted.iter().any(|build| version.build.as_str().ends_with(build.as_str()))
+        };
+        let shared = cache
+            .files
+            .iter()
+            .filter(|(source, _)| {
+                project.restrictions.get(*source).is_none_or(|r| r.compiler.is_none())
+            })
+            .map(|(_, entry)| {
+                entry.artifacts.values().flat_map(|versions| versions.keys()).collect::<Vec<_>>()
+            })
+            .filter(|versions| versions.iter().all(|version| restricted_build(version)))
+            .flatten()
+            .collect::<HashSet<_>>();
         project.compiler.solc.retain(|version| {
-            !restricted
-                .iter()
-                .any(|build| version.as_ref().build.as_str().ends_with(build.as_str()))
+            !restricted_build(version.as_ref()) || shared.contains(version.as_ref())
         });
         project.update_output_selection(|selection| {
             *selection = OutputSelection::common_output_selection(["abi".to_string()]);

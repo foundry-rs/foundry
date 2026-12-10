@@ -1642,4 +1642,15 @@ fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
     });
     cmd.forge_fuse().arg("build").assert_success();
     cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+
+    // A file built by `--use solar` keeps its build when a restriction uses the same Solar.
+    prj.add_source("A.sol", "pragma solidity ^0.8.0; contract A {}");
+    prj.add_source("B.sol", "pragma solidity ^0.8.0; contract B {}");
+    prj.update_config(|config| {
+        config.solc = None;
+        config.compilation_restrictions =
+            serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": solar }])).unwrap();
+    });
+    cmd.forge_fuse().args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
 }
