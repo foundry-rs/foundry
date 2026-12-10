@@ -1241,9 +1241,10 @@ pub enum QuerySubcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// User-supplied channel salt. From T15, when the voucher signer (the authorized signer,
-        /// or else the payer) has a configuration commitment, the salt must be that commitment
-        /// (TIP-1166).
+        /// Channel salt, as passed to `open`. From T15, opening a channel requires the salt to be
+        /// the voucher signer's configuration commitment when it has one (the authorized signer,
+        /// or else the payer). For an existing channel, pass the salt it was opened with, even if
+        /// the signer's configuration changed since (TIP-1166).
         salt: B256,
 
         /// Optional relayer allowed to submit settlements for the payee.
