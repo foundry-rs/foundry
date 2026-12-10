@@ -24,8 +24,8 @@ const MAX_SHIFTED_WORDS: usize = 16;
 /// `address` argument word of `tx` at slope 1 or -1.
 ///
 /// `base` is the comparison log of `tx` run on the executor's current state. Each shifted run is a
-/// call that is not committed. Since that only drops EVM writes, a shifted run that reaches a
-/// cheatcode with effects outside the EVM is rejected there and yields no patches.
+/// call that is not committed. Since that only drops EVM writes, a shifted run skips cheatcodes
+/// with effects outside the EVM and yields no patches if it reached one.
 pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     tx: &BasicTxDetails,
@@ -40,7 +40,8 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
         return Vec::new();
     }
     let mut executor = executor.clone();
-    executor.inspector_mut().block_host_effects(true);
+    executor.inspector_mut().collect_failure_identity(true);
+    executor.inspector_mut().pause_failure_identity(true);
     let calldata = &tx.call_details.calldata;
     let mut patches = Vec::new();
     for &ValueWord { offset, max } in words.iter().take(MAX_SHIFTED_WORDS) {
@@ -50,17 +51,17 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
         let mut shifted_calldata = calldata.to_vec();
         shifted_calldata[offset..offset + 32]
             .copy_from_slice(&word.wrapping_add(delta).to_be_bytes::<32>());
-        let Ok(result) = executor.call_raw(
+        let result = executor.call_raw(
             tx.sender,
             tx.call_details.target,
             shifted_calldata.into(),
             tx.call_details.value.unwrap_or_default(),
-        ) else {
-            continue;
-        };
-        if result.cheatcodes.as_ref().is_some_and(|cheatcodes| cheatcodes.blocked_host_effect) {
+        );
+        // Take the flag even on error, so it does not drop the next probe.
+        if executor.inspector().take_skipped_host_effects() {
             continue;
         }
+        let Ok(result) = result else { continue };
         let shifted = result.evm_cmp_values.unwrap_or_default();
         patches.extend(solve(base, &shifted, offset, word, delta));
     }
