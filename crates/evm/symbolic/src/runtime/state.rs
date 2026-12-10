@@ -1180,12 +1180,18 @@ impl PathState {
         };
         // A concrete address names its own account, so the account created at a symbolic address
         // moves onto it, with every word that names it. Its code may run in a caller frame, which
-        // keeps its address, and state already at the concrete address would be lost.
+        // keeps its address, state already at the concrete address would be lost, and restoring
+        // an earlier snapshot would move it back while the path keeps the collision.
         let Some(alias) = self.world.placeholder_word(account) else { return Ok(()) };
         let to = word_to_address(value);
         if self.call_depth > 0 {
             return Err(SymbolicError::Unsupported(
                 "CREATE2 below the root frame colliding with a contract at a symbolic address",
+            ));
+        }
+        if self.world.has_snapshots() {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 after a state snapshot colliding with a contract at a symbolic address",
             ));
         }
         // An account the backend has not loaded yet, as on a fork, may still hold a balance.
@@ -3286,6 +3292,10 @@ impl SymbolicWorld {
 
     pub(crate) fn delete_snapshots(&mut self) {
         self.snapshots.clear();
+    }
+
+    pub(crate) fn has_snapshots(&self) -> bool {
+        !self.snapshots.is_empty()
     }
 
     /// Takes `other`'s snapshot registry; like Forge's backend, a failed call keeps the snapshots
