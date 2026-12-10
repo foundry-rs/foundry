@@ -493,13 +493,16 @@ impl ReadyTransactionMiner {
             Readiness::Pending => {}
         }
 
-        let transactions =
-            pool.ready_transactions().take(self.max_transactions).collect::<Vec<_>>();
+        let mut ready = pool.ready_transactions();
+        let transactions = ready.by_ref().take(self.max_transactions).collect::<Vec<_>>();
 
         // Whether ready txs left behind are worth another block is decided once this block is
-        // mined, see `Miner::retry_ready_transactions`. This selection also retries them.
+        // mined, see `Miner::retry_ready_transactions`. A selection of all ready txs also retries
+        // them, but one capped by `max_transactions` may leave the ones to retry out.
         self.readiness = Readiness::Idle;
-        self.retry = None;
+        if ready.next().is_none() {
+            self.retry = None;
+        }
 
         if transactions.is_empty() {
             return Poll::Pending;
@@ -554,6 +557,9 @@ impl fmt::Debug for ReadyTransactionMiner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+    use alloy_primitives::{Address, Signature, U256};
+    use anvil_core::eth::transaction::PendingTransaction;
     use futures::{channel::mpsc, future::poll_fn};
 
     fn with_fixed<R>(miner: &Miner<()>, f: impl FnOnce(&mut FixedBlockTimeMiner) -> R) -> R {
@@ -672,6 +678,32 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(miner.poll(&pool, &mut cx).is_pending());
         assert!(!retry_scheduled(&miner));
+    }
+
+    #[tokio::test]
+    async fn capped_selection_keeps_retry() {
+        let (mut tx, rx) = mpsc::channel(1);
+        let mut miner = Miner::new(MiningMode::instant(1, rx));
+        let pool = Arc::new(Pool::default());
+        for sender in 1..=2 {
+            let transaction = TxLegacy { value: U256::from(sender), ..Default::default() }
+                .into_signed(Signature::test_signature());
+            let transaction = PendingTransaction::with_impersonated(
+                TxEnvelope::Legacy(transaction),
+                Address::with_last_byte(sender),
+            );
+            pool.add_transaction(PoolTransaction::new(transaction)).unwrap();
+        }
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(miner.poll(&pool, &mut cx).is_ready());
+        miner.retry_ready_transactions(Duration::from_secs(60));
+
+        // The fresh transaction takes the only slot, so the transactions to retry may not run.
+        tx.try_send(TxHash::ZERO).unwrap();
+        assert!(miner.poll(&pool, &mut cx).is_ready());
+        let mode = miner.mode.read();
+        let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
+        assert!(auto.retry.is_some());
     }
 
     #[tokio::test]

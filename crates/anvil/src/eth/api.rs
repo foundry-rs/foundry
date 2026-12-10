@@ -409,7 +409,12 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_dropTransaction`
     pub async fn anvil_drop_transaction(&self, tx_hash: B256) -> Result<Option<B256>> {
         rpc_info!("anvil_dropTransaction");
-        Ok(self.pool.drop_transaction(tx_hash).map(|tx| tx.hash()))
+        let dropped = self.pool.drop_transaction(tx_hash).map(|tx| tx.hash());
+        // The dropped transaction may have kept ready ones out of earlier blocks.
+        if dropped.is_some() {
+            self.miner.retry_ready_transactions(Duration::ZERO);
+        }
+        Ok(dropped)
     }
 
     /// Removes all transactions from the pool
@@ -675,7 +680,10 @@ impl<N: Network> EthApi<N> {
 
     pub async fn anvil_remove_pool_transactions(&self, address: Address) -> Result<()> {
         rpc_info!("anvil_removePoolTransactions");
-        self.pool.remove_transactions_by_address(address);
+        // The removed transactions may have kept ready ones out of earlier blocks.
+        if !self.pool.remove_transactions_by_address(address).is_empty() {
+            self.miner.retry_ready_transactions(Duration::ZERO);
+        }
         Ok(())
     }
 

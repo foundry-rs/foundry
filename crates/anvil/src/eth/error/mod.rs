@@ -169,6 +169,11 @@ pub enum BlockchainError {
 impl BlockchainError {
     /// Whether a fork request failed in transport, so the same request may succeed later.
     pub(crate) fn is_fork_transport_error(&self) -> bool {
+        self.fork_request_error().is_some_and(is_transient_transport_error)
+    }
+
+    /// The error of a failed fork request.
+    pub(crate) fn fork_request_error(&self) -> Option<&TransportError> {
         let Self::DatabaseError(
             DatabaseError::GetAccount(_, err)
             | DatabaseError::GetStorage(_, _, err)
@@ -178,9 +183,9 @@ impl BlockchainError {
             | DatabaseError::AnyRequest(err),
         ) = self
         else {
-            return false;
+            return None;
         };
-        err.downcast_ref::<TransportError>().is_some_and(is_transient_transport_error)
+        err.downcast_ref()
     }
 }
 

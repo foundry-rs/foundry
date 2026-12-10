@@ -512,6 +512,20 @@ pub fn is_transient_transport_error(error: &TransportError) -> bool {
         .is_some_and(is_transient_transport_error)
 }
 
+/// Returns the status of a request that failed with an HTTP error, also after a retry layer gave
+/// up on it.
+///
+/// Report it instead of the error when the response body may echo secrets, such as an API key in
+/// the endpoint path.
+pub fn http_error_status(error: &TransportError) -> Option<u16> {
+    let kind = error.as_transport_err()?;
+    if let Some(http) = kind.as_http_error() {
+        return Some(http.status);
+    }
+    let TransportErrorKind::Custom(source) = kind else { return None };
+    source.source()?.downcast_ref::<TransportError>().and_then(http_error_status)
+}
+
 impl tower::Service<RequestPacket> for RuntimeTransport {
     type Response = ResponsePacket;
     type Error = TransportError;
@@ -865,6 +879,7 @@ mod tests {
             assert_eq!(is_transient_transport_error(&error), transient, "{status}");
             let exhausted = TransportErrorKind::custom(RetriesExhausted(error));
             assert_eq!(is_transient_transport_error(&exhausted), transient, "{status}");
+            assert_eq!(http_error_status(&exhausted), Some(status));
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::{
 };
 use alloy_consensus::TxReceipt;
 use alloy_network::Network;
+use foundry_common::provider::runtime_transport::http_error_status;
 use foundry_primitives::{FoundryReceiptEnvelope, FoundryTxEnvelope};
 use futures::{FutureExt, Stream, StreamExt};
 use std::{
@@ -239,7 +240,15 @@ where
                 Err(error) => {
                     pin.queued.clear();
                     let retry = error.is_fork_transport_error();
-                    node_info!(%error, retry, "Failed to mine block");
+                    // An upstream response may echo the fork URL, including an API key, so only
+                    // its HTTP status is shown by default.
+                    if let Some(fork_error) = error.fork_request_error() {
+                        let status = http_error_status(fork_error);
+                        node_info!(status, retry, "Failed to mine block: fork request failed");
+                        debug!(target: "miner", %error, "fork request failed");
+                    } else {
+                        node_info!(%error, retry, "Failed to mine block");
+                    }
                     BlockProduction::Failed { generation, retry }
                 }
             }));
