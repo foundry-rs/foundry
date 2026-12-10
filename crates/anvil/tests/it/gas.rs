@@ -1365,3 +1365,98 @@ async fn test_arbitrum_osaka_lifts_tx_gas_limit_cap() {
         assert!(receipt.status());
     }
 }
+
+// EIP-8037 headers report the larger of the block's regular and state gas, so a block holds
+// transactions whose receipt gas adds up to more than its gas limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_gas_limit(Some(400_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    // Each transfer creates an account: 21,000 regular gas and 183,600 state gas, so the third
+    // doesn't fit the 400,000 state gas left after two.
+    let transfers = handle
+        .dev_accounts()
+        .take(3)
+        .map(|from| {
+            TransactionRequest::default()
+                .from(from)
+                .to(Address::random())
+                .value(U256::ONE)
+                .gas_limit(204_600)
+        })
+        .collect::<Vec<_>>();
+    let simulated = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_simulateV1".into(),
+            (serde_json::json!({ "blockStateCalls": [{ "calls": transfers[..2] }] }),),
+        )
+        .await
+        .unwrap();
+    let mut hashes = Vec::new();
+    for transfer in transfers {
+        hashes.push(
+            *provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap().tx_hash(),
+        );
+    }
+    api.mine_one().await.unwrap();
+
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    assert_eq!(block.transactions.len(), 2);
+    assert_eq!(block.header.gas_used, 367_200);
+    api.mine_one().await.unwrap();
+    let mut blocks = Vec::new();
+    for hash in hashes {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert_eq!(receipt.gas_used(), 204_600);
+        blocks.push(receipt.block_number.unwrap());
+    }
+    blocks.sort_unstable();
+    assert_eq!(blocks, [block.header.number, block.header.number, block.header.number + 1]);
+    assert_eq!(simulated[0]["gasUsed"], serde_json::json!(U64::from(367_200)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn amsterdam_fee_history_rewards_cover_header_gas_above_receipts() {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+
+    // Sets slot 0 to 1 on deployment; the runtime clears it, which earns a refund.
+    let deploy = TransactionRequest::default()
+        .from(from)
+        .with_deploy_code(bytes!("60016000556004601160003960046000f35f5f5500"));
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(deploy))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let clear = TransactionRequest::default()
+        .from(from)
+        .to(receipt.contract_address.unwrap())
+        .gas_limit(100_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(clear))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    assert!(receipt.status());
+    assert!(block.header.gas_used > receipt.gas_used(), "the refund leaves header gas above it");
+    let fee_history =
+        provider.get_fee_history(1, BlockNumberOrTag::Latest, &[50.0, 100.0]).await.unwrap();
+    assert_eq!(fee_history.reward, Some(vec![vec![1_000_000_000, 1_000_000_000]]));
+}
