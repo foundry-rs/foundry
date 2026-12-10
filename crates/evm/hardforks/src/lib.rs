@@ -776,13 +776,14 @@ pub fn ethereum_hardfork_at(chain: Chain, timestamp: u64) -> Option<EthereumHard
 
 /// Returns the OP Stack hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
 ///
-/// Extends the schedules of `alloy-op-hardforks` with Superchain members that activate hardforks
-/// together with OP Mainnet, or with OP Sepolia for their testnets. Since Isthmus their
-/// activations match exactly; earlier ones were close to that schedule.
+/// Extends the schedules of `alloy-op-hardforks` with Superchain members, which activate hardforks
+/// together with OP Mainnet, or with OP Sepolia for their testnets, since Isthmus. Before Isthmus,
+/// members that activated hardforks on their own schedule use it.
 #[cfg(feature = "optimism")]
 pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
     OpHardfork::from_chain_and_timestamp(chain, timestamp).or_else(|| {
-        let superchain = match chain.named()? {
+        let named = chain.named()?;
+        let superchain = match named {
             NamedChain::Unichain
             | NamedChain::Ink
             | NamedChain::Soneium
@@ -795,8 +796,40 @@ pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
             | NamedChain::ZoraSepolia => Chain::optimism_sepolia(),
             _ => return None,
         };
-        OpHardfork::from_chain_and_timestamp(superchain, timestamp)
+        let fork = OpHardfork::from_chain_and_timestamp(superchain, timestamp)?;
+        if fork >= OpHardfork::Isthmus {
+            return Some(fork);
+        }
+        let own = superchain_pre_isthmus_schedule(named);
+        Some(own.iter().rev().find(|(_, at)| *at <= timestamp).map_or(fork, |(own, _)| *own))
     })
+}
+
+/// Pre-Isthmus activation timestamps of Superchain members whose schedule differed from OP
+/// Mainnet's or OP Sepolia's, from the superchain registry; empty for members that matched it.
+#[cfg(feature = "optimism")]
+const fn superchain_pre_isthmus_schedule(chain: NamedChain) -> &'static [(OpHardfork, u64)] {
+    match chain {
+        NamedChain::Ink => &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_742_396_400)],
+        NamedChain::Soneium => &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_738_573_200)],
+        NamedChain::UnichainSepolia => {
+            &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_734_559_200)]
+        }
+        NamedChain::SoneiumMinatoTestnet => &[
+            (OpHardfork::Ecotone, 0),
+            (OpHardfork::Granite, 1_730_106_000),
+            (OpHardfork::Holocene, 1_734_685_200),
+        ],
+        NamedChain::ModeSepolia => &[
+            (OpHardfork::Regolith, 0),
+            (OpHardfork::Canyon, 1_703_203_200),
+            (OpHardfork::Ecotone, 1_708_534_800),
+            (OpHardfork::Fjord, 1_716_998_400),
+            (OpHardfork::Granite, 1_723_478_400),
+            (OpHardfork::Holocene, 1_732_633_200),
+        ],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]
@@ -1389,6 +1422,17 @@ mod tests {
                     "{chain}"
                 );
             }
+
+            // Before Isthmus, members follow their own schedule where it differed.
+            let minato = Chain::from_named(NamedChain::SoneiumMinatoTestnet);
+            assert_eq!(op_hardfork_at(minato, 1_725_000_000), Some(OpHardfork::Ecotone));
+            assert_eq!(op_hardfork_at(minato, 1_730_106_000), Some(OpHardfork::Granite));
+            let ink = Chain::from_named(NamedChain::Ink);
+            assert_eq!(op_hardfork_at(ink, 1_740_000_000), Some(OpHardfork::Granite));
+            assert_eq!(op_hardfork_at(ink, 1_742_396_400), Some(OpHardfork::Holocene));
+            assert_eq!(op_hardfork_at(unichain, 1_740_000_000), Some(OpHardfork::Holocene));
+            let mode_sepolia = Chain::from_named(NamedChain::ModeSepolia);
+            assert_eq!(op_hardfork_at(mode_sepolia, 1_703_203_199), Some(OpHardfork::Regolith));
 
             // Other chains, including OP Stack chains on their own schedule, keep resolving to
             // nothing.
