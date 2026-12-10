@@ -27,7 +27,7 @@ use alloy_eips::{BlockId, eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_genesis::Genesis;
 use alloy_network::{AnyNetwork, AnyRpcBlock, BlockResponse, TransactionResponse};
 use alloy_primitives::{
-    Address, B256, BlockNumber, TxHash, U256, hex, keccak256, map::HashMap, utils::Unit,
+    Address, B256, BlockNumber, TxHash, U64, U256, hex, keccak256, map::HashMap, utils::Unit,
 };
 use alloy_provider::Provider;
 use alloy_rpc_types::anvil::{Metadata, NodeInfo};
@@ -277,7 +277,7 @@ pub struct NodeConfig {
     pub max_transactions: usize,
     /// Fork URLs for RPC calls. The first entry is the primary endpoint.
     /// When multiple URLs are provided, requests are distributed using
-    /// round-robin load balancing with retry-based failover.
+    /// round-robin load balancing with failover to the next endpoint.
     pub fork_urls: Vec<String>,
     /// pins the block number or transaction hash for the state fork
     pub fork_choice: Option<ForkChoice>,
@@ -1638,6 +1638,9 @@ impl NodeConfig {
 
         self.apply_tempo_fork_beneficiary_default(&mut evm_env);
 
+        // Tempo has sub-second blocks, so consecutive blocks may share a whole-second timestamp.
+        self.allow_equal_timestamps |= self.networks.is_tempo();
+
         let genesis = GenesisConfig {
             number: self.get_genesis_number(),
             timestamp: genesis_timestamp,
@@ -2523,6 +2526,11 @@ latest block number: {latest_block}"
             state_is_mutable,
             tempo_epoch_length,
             timestamp: block.header.timestamp(),
+            timestamp_millis_part: block
+                .other
+                .get_deserialized::<U64>("timestampMillisPart")
+                .and_then(Result::ok)
+                .map_or(0, |millis| millis.to()),
             base_fee: block.header.base_fee_per_gas().map(|g| g as u128),
             timeout: self.fork_request_timeout,
             retries: self.fork_request_retries,

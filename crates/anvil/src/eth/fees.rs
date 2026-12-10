@@ -570,8 +570,11 @@ fn reward_percentiles(
 
     for &percentile in percentiles {
         let target_gas = (percentile * block_gas_used / 100f64) as u64;
-        while target_gas > cumulative_gas {
-            let Some((tx_gas_used, effective_reward)) = transactions.next() else { return rewards };
+        // Like geth, percentiles past the transactions' gas take the last reward, since the
+        // header gas can exceed the receipts' total, e.g. under EIP-8037.
+        while target_gas > cumulative_gas
+            && let Some((tx_gas_used, effective_reward)) = transactions.next()
+        {
             cumulative_gas += tx_gas_used;
             current_reward = effective_reward;
         }
@@ -818,7 +821,7 @@ mod tests {
                         return Some(effective_reward);
                     }
                 }
-                None
+                transactions.last().map(|(_, effective_reward)| *effective_reward)
             })
             .collect()
     }
@@ -894,7 +897,10 @@ mod tests {
 
         let mut transactions = [(5, 1), (0, 2), (5, 3)];
         assert_reward_percentiles_match(&mut transactions, 1_000, &sampled);
-        assert_eq!(reward_percentiles(&transactions, 1_000f64, &sampled), [1, 1, 3]);
+        // Percentiles past the transactions' gas take the last reward.
+        let rewards = reward_percentiles(&transactions, 1_000f64, &sampled);
+        assert_eq!(&rewards[..2], &[1, 1]);
+        assert_eq!(&rewards[2..], &[3; 199]);
 
         let mut transactions = [(0, 10), (1, 20)];
         assert_reward_percentiles_match(&mut transactions, 1, &sampled);

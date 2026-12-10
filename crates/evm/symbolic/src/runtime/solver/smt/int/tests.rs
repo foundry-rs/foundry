@@ -125,6 +125,68 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
         let expr = cx.mk_expr_kind(SymExprKind::Not(x.clone()));
         cases.push(Case { expr, values: vec![(x.clone(), a)] });
     }
+    // Arithmetic and comparisons over sign-extended operands, as Solidity emits for `intN`, read
+    // their signed values: words around the bounds of `int24`, of `int248` and of a word.
+    let pow = |k: usize| U256::ONE << k;
+    let signed_words = [
+        U256::ZERO,
+        U256::ONE,
+        pow(23) - U256::ONE,
+        pow(23),
+        pow(247),
+        pow(255) - U256::ONE,
+        pow(255),
+        pow(255) + U256::ONE,
+        U256::MAX,
+    ];
+    let (one, zero) = (SymExpr::constant(&mut cx, U256::ONE), SymExpr::zero(&mut cx));
+    let compare = |cx: &mut SymCx, op, left: &SymExpr, right: &SymExpr| {
+        let cond = cx.mk_bool_kind(SymBoolExprKind::Cmp(op, left.clone(), right.clone()));
+        cx.mk_expr_kind(SymExprKind::Ite(cond, one.clone(), zero.clone()))
+    };
+    for &a in &signed_words {
+        for &b in &signed_words {
+            let pinned = vec![(x.clone(), a), (y.clone(), b)];
+            let constant = cx.mk_expr_kind(SymExprKind::Const(b));
+            for byte in [2u64, 30].map(U256::from) {
+                let sx = crate::runtime::evm::signextend_word(&mut cx, byte, x.clone());
+                let sy = crate::runtime::evm::signextend_word(&mut cx, byte, y.clone());
+                for (left, right) in [(&sx, &sy), (&sx, &constant), (&constant, &sy)] {
+                    for op in [SymCmpOp::Eq, SymCmpOp::Slt, SymCmpOp::Sgt] {
+                        let expr = compare(&mut cx, op, left, right);
+                        cases.push(Case { expr, values: pinned.clone() });
+                    }
+                    for op in ARITH_OPS {
+                        let expr =
+                            cx.mk_expr_kind(SymExprKind::BinOp(op, left.clone(), right.clone()));
+                        cases.push(Case { expr, values: pinned.clone() });
+                    }
+                }
+                // A sum, difference or product with a large constant must not claim a signed
+                // value that wrapped, which a signed comparison or division would then read.
+                for op in [SymBinOp::Add, SymBinOp::Sub, SymBinOp::Mul] {
+                    let value =
+                        cx.mk_expr_kind(SymExprKind::BinOp(op, sx.clone(), constant.clone()));
+                    let compared = compare(&mut cx, SymCmpOp::Slt, &value, &sy);
+                    let divided =
+                        cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::SDiv, value, sy.clone()));
+                    for expr in [compared, divided] {
+                        cases.push(Case { expr, values: pinned.clone() });
+                    }
+                }
+            }
+        }
+    }
+    // A counter that guarded writes build, `v = ite(y < i, v + 1, v)`, shares each step twice, so
+    // its signed view must be named rather than repeated.
+    let mut counter = zero.clone();
+    for i in 0..40u64 {
+        let bound = SymExpr::constant(&mut cx, U256::from(i));
+        let cond = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ult, y.clone(), bound));
+        let next = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, counter.clone(), one.clone()));
+        counter = cx.mk_expr_kind(SymExprKind::Ite(cond, next, counter));
+    }
+    cases.push(Case { expr: counter, values: vec![(y.clone(), U256::from(17))] });
     // Ternary operators over a smaller domain, with symbolic and constant moduli.
     let small = [0usize, 1, 3, 6, 8, 11].map(|index| words[index]);
     for &a in &small {
@@ -400,8 +462,19 @@ impl Generator<'_> {
                     SymBinOp::SDiv,
                     SymBinOp::SRem,
                 ]);
-                let (a, b) = (self.word(depth), self.word(depth));
-                let value = self.binop(op, a, b);
+                let (mut a, mut b) = (self.word(depth), self.word(depth));
+                // Signed division of sign-extended operands, often behind Solidity's zero check.
+                if matches!(op, SymBinOp::SDiv | SymBinOp::SRem) && self.rng.chance(50) {
+                    a = crate::runtime::evm::signextend_word(self.cx, byte, a);
+                    b = crate::runtime::evm::signextend_word(self.cx, byte, b);
+                }
+                let mut value = self.binop(op, a, b.clone());
+                if self.rng.chance(30) {
+                    let zero = self.constant(U256::ZERO);
+                    let is_zero =
+                        self.cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, b, zero.clone()));
+                    value = self.cx.mk_expr_kind(SymExprKind::Ite(is_zero, zero, value));
+                }
                 crate::runtime::evm::signextend_word(self.cx, byte, value)
             }
             4 => {

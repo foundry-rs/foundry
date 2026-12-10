@@ -398,6 +398,17 @@ fn to_utf8(cmd: _) {
         .args(["to-utf8", "0x547572626f44617070546f6f6c73"])
         .assert_success()
         .stdout_eq("TurboDappTools\n");
+    cmd.cast_fuse().args(["to-utf8"]).stdin("0x68656c6c6f\n").assert_success().stdout_eq("hello\n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin(" \t0x2068656c6c6f20\r\n")
+        .assert_success()
+        .stdout_eq(" hello \n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin("0xzz\n")
+        .assert_failure()
+        .stderr_eq("Error: invalid character 'z' at position 0\n");
 }
 
 #[casttest]
@@ -426,6 +437,14 @@ fn to_hexdata(cmd: _) {
     cmd.cast_fuse().args(["to-hexdata", "0xAB:cd:1"]).assert_success().stdout_eq("0xabcd1\n");
     cmd.cast_fuse().args(["to-hexdata", "0x01:zz"]).assert_failure().stderr_eq(str![[r#"
 Error: invalid hex data: 01zz
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x0x12"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 0x12
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x12:0x0x34"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 120x34
 
 "#]]);
 }

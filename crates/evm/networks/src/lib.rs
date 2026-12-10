@@ -28,10 +28,11 @@ use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use std::collections::BTreeMap;
 use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, ADDRESS_REGISTRY_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS,
-    CURRENT_COMMITTEE_ADDRESS, NONCE_PRECOMPILE_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS,
-    SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS, STORAGE_CREDITS_ADDRESS,
-    TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS,
-    TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
+    CURRENT_COMMITTEE_ADDRESS, GAS_BURN_ADDRESS, NONCE_PRECOMPILE_ADDRESS,
+    RECEIVE_POLICY_GUARD_ADDRESS, SIGNATURE_VERIFIER_ADDRESS, STABLECOIN_DEX_ADDRESS,
+    STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS,
+    TIP20_FACTORY_ADDRESS, TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS,
+    VALIDATOR_CONFIG_V2_ADDRESS,
 };
 
 #[cfg(feature = "base")]
@@ -44,7 +45,7 @@ use base_evm2::precompiles::{
 use foundry_evm_hardforks::BaseUpgrade;
 
 #[cfg(feature = "optimism")]
-use foundry_evm_hardforks::OpHardfork;
+use foundry_evm_hardforks::{OpHardfork, op_hardfork_at};
 
 #[cfg(feature = "monad")]
 use foundry_evm_hardforks::MonadHardfork;
@@ -75,6 +76,7 @@ pub const TEMPO_PRECOMPILES: &[(&str, Address)] = &[
     ("StorageCredits", STORAGE_CREDITS_ADDRESS),
     ("CurrentCommittee", CURRENT_COMMITTEE_ADDRESS),
     ("ConfigurableAccount", CONFIGURABLE_ACCOUNT_ADDRESS),
+    ("GasBurn", GAS_BURN_ADDRESS),
 ];
 
 #[cfg(feature = "monad")]
@@ -257,10 +259,7 @@ impl NetworkVariant {
                 TempoHardfork::from_chain_and_timestamp(chain_id, timestamp).map(Into::into)
             }
             #[cfg(feature = "optimism")]
-            Self::Optimism => {
-                OpHardfork::from_chain_and_timestamp(Chain::from_id(chain_id), timestamp)
-                    .map(Into::into)
-            }
+            Self::Optimism => op_hardfork_at(Chain::from_id(chain_id), timestamp).map(Into::into),
             #[cfg(feature = "monad")]
             Self::Monad => {
                 MonadHardfork::from_chain_and_timestamp(chain_id, timestamp).map(Into::into)
@@ -966,6 +965,8 @@ pub fn is_tempo_precompile_active_at(address: Address, hardfork: TempoHardfork) 
         hardfork.is_t7()
     } else if address == CONFIGURABLE_ACCOUNT_ADDRESS {
         hardfork.is_t14()
+    } else if address == GAS_BURN_ADDRESS {
+        hardfork.is_t15()
     } else if address == ADDRESS_REGISTRY_ADDRESS || address == SIGNATURE_VERIFIER_ADDRESS {
         hardfork.is_t3()
     } else {
