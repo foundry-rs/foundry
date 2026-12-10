@@ -272,6 +272,7 @@ impl VerifyBytecodeArgs {
                 else {
                     return Ok(());
                 };
+                let source_chain_id = verification.source_chain_id();
                 let context = replay_monad_block_transactions(
                     &verification.config,
                     verification.block.as_ref(),
@@ -279,6 +280,7 @@ impl VerifyBytecodeArgs {
                     verification.transaction.tx_hash(),
                     &mut verification.executor,
                     &verification.evm_env,
+                    source_chain_id,
                 )
                 .await?;
                 verification.finish(context).await
@@ -305,11 +307,13 @@ impl VerifyBytecodeArgs {
         else {
             return Ok(());
         };
+        let source_chain_id = verification.source_chain_id();
         let context = replay_block_transactions(
             verification.block.as_ref(),
             verification.transaction.tx_hash(),
             &mut verification.executor,
             &verification.evm_env,
+            source_chain_id,
             None,
         )?;
         verification.finish(context).await
@@ -877,6 +881,16 @@ struct RuntimeVerification<FEN: FoundryEvmNetwork> {
 }
 
 impl<FEN: FoundryEvmNetwork> RuntimeVerification<FEN> {
+    /// Chain the RPC endpoint serves, used to classify system senders during replay.
+    ///
+    /// The execution environment carries the configured chain, which can differ from the
+    /// endpoint's chain when it is overridden.
+    fn source_chain_id(&self) -> u64 {
+        self.endpoint_identity
+            .as_ref()
+            .map_or_else(|| self.evm_env.chain_id(), |identity| identity.source_chain_id)
+    }
+
     /// Deploys the local creation code in place of the creation transaction's, executing it with
     /// `ext` or extension state prepared for it, and compares the runtime code.
     async fn finish(self, ext: Option<ChainFor<FEN>>) -> Result<()> {
@@ -969,6 +983,7 @@ fn replay_block_transactions<FEN: FoundryEvmNetwork>(
     target_hash: B256,
     executor: &mut Executor<FEN>,
     evm_env: &EvmEnvFor<FEN>,
+    source_chain_id: u64,
     context: Option<&BlockContext<FEN>>,
 ) -> Result<Option<ChainFor<FEN>>> {
     let Some(block) = block else { return Ok(None) };
@@ -992,7 +1007,7 @@ fn replay_block_transactions<FEN: FoundryEvmNetwork>(
         if tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE) {
             continue;
         }
-        let replayed = if is_known_system_sender(tx.from(), Some(evm_env.chain_id())) {
+        let replayed = if is_known_system_sender(tx.from(), Some(source_chain_id)) {
             // Only canonical protocol transactions replay; other system envelopes have no native
             // representation.
             match TypesFor::<FEN>::tx_from_any_rpc(tx) {
@@ -1032,12 +1047,20 @@ async fn replay_monad_block_transactions(
     target_hash: B256,
     executor: &mut Executor<MonadEvmNetwork>,
     evm_env: &EvmEnvFor<MonadEvmNetwork>,
+    source_chain_id: u64,
 ) -> Result<Option<ChainFor<MonadEvmNetwork>>> {
     let block = block.ok_or_else(|| {
         eyre::eyre!("block {block_number} is required to reconstruct transaction context")
     })?;
     let context = monad_block_context(config, block).await?;
-    replay_block_transactions(Some(block), target_hash, executor, evm_env, Some(&context))
+    replay_block_transactions(
+        Some(block),
+        target_hash,
+        executor,
+        evm_env,
+        source_chain_id,
+        Some(&context),
+    )
 }
 
 /// Fetches the block context Monad needs to reconstruct replay ordering.
@@ -1114,10 +1137,50 @@ mod tests {
             replay_transaction(caller, 2, B256::with_last_byte(3), 0),
         ]);
 
-        replay_block_transactions(Some(&block), target, &mut executor, &env, None).unwrap();
+        replay_block_transactions(Some(&block), target, &mut executor, &env, env.chain_id(), None)
+            .unwrap();
 
         assert_eq!(executor.get_balance(recipient).unwrap(), U256::from(7));
         assert_eq!(executor.get_nonce(caller).unwrap(), 1);
+    }
+
+    #[test]
+    fn replay_classifies_system_senders_by_source_chain() {
+        // A HyperEVM spot token credit sender, with an envelope the replay cannot convert.
+        let sender = alloy_primitives::address!("0x20000000000000000000000000000000000000c8");
+        let caller = Address::with_last_byte(0x42);
+        let target = B256::with_last_byte(2);
+        // The execution environment keeps the configured chain, not the endpoint's.
+        let mut env = EvmOpts::default().local_evm_env::<EthEvmNetwork>();
+        env.block.gas_limit = U256::from(30_000_000);
+        assert!(!foundry_common::is_hyperliquid_chain(env.chain_id()));
+        let block = replay_block(vec![
+            replay_transaction(sender, 0, B256::with_last_byte(1), u8::MAX),
+            replay_transaction(caller, 0, target, 0),
+        ]);
+        let executor = || {
+            ExecutorBuilder::<EthEvmNetwork>::new().build(
+                env,
+                Default::default(),
+                Backend::spawn(None, env).unwrap(),
+                Default::default(),
+            )
+        };
+
+        // Served by HyperEVM: the credit is a system transaction and is skipped.
+        replay_block_transactions(Some(&block), target, &mut executor(), &env, 999, None).unwrap();
+        // Classified by the configured chain instead, the same sender is an ordinary account.
+        assert!(
+            replay_block_transactions(
+                Some(&block),
+                target,
+                &mut executor(),
+                &env,
+                env.chain_id(),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1142,6 +1205,7 @@ mod tests {
             B256::with_last_byte(1),
             &mut executor,
             &env,
+            env.chain_id(),
             None,
         )
         .unwrap_err();
@@ -1185,8 +1249,15 @@ mod tests {
         ]);
         let context = BlockContext::new(Vec::new(), Vec::new(), Vec::new());
 
-        replay_block_transactions(Some(&block), target, &mut executor, &env, Some(&context))
-            .unwrap();
+        replay_block_transactions(
+            Some(&block),
+            target,
+            &mut executor,
+            &env,
+            env.chain_id(),
+            Some(&context),
+        )
+        .unwrap();
 
         // Only the canonical snapshot ran: it advanced the protocol nonce and entered the epoch
         // boundary.
