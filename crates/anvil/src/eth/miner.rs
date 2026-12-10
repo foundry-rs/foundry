@@ -9,6 +9,7 @@ use futures::{
 };
 use parking_lot::{RawRwLock, RwLock, lock_api::RwLockWriteGuard};
 use std::{
+    collections::HashSet,
     fmt,
     marker::PhantomData,
     pin::Pin,
@@ -442,9 +443,10 @@ enum Readiness {
     Idle,
     /// Ready transactions may be waiting, so the next poll selects them.
     Pending,
-    /// Ready transactions were announced and are accumulated until the timer completes or a retry
-    /// is due.
-    Coalescing(Pin<Box<Sleep>>),
+    /// Ready transactions were announced and are accumulated until the timer completes, or until
+    /// a retry is due while a transaction not in the set is still ready. The set holds the
+    /// transactions announced during the window since a retry was last scheduled.
+    Coalescing(Pin<Box<Sleep>>, HashSet<TxHash>),
 }
 
 /// A miner that Listens for new ready transactions
@@ -459,7 +461,7 @@ pub struct ReadyTransactionMiner {
     coalesce_window: Duration,
     /// Selects ready transactions again once it completes, e.g. to retry skipped transactions or
     /// a failed block. Fresh ready transactions don't wait for it, and it doesn't wait for a
-    /// coalescing window.
+    /// coalescing window while transactions to retry are still ready.
     retry: Option<Pin<Box<Sleep>>>,
 }
 
@@ -471,24 +473,37 @@ impl ReadyTransactionMiner {
     ) -> Poll<Vec<Arc<PoolTransaction<T>>>> {
         // Arm the coalescing window only on fresh notifications to avoid delaying
         // consecutive chunks when draining a backlog larger than `max_transactions`.
-        if self.poll_notifications(cx)
-            && !matches!(self.readiness, Readiness::Coalescing(_))
-            && !self.coalesce_window.is_zero()
-        {
-            self.readiness =
-                Readiness::Coalescing(Box::pin(tokio::time::sleep(self.coalesce_window)));
+        let arrivals = self.poll_notifications(cx);
+        if !arrivals.is_empty() && !self.coalesce_window.is_zero() {
+            if let Readiness::Coalescing(_, announced) = &mut self.readiness {
+                announced.extend(arrivals);
+            } else {
+                self.readiness = Readiness::Coalescing(
+                    Box::pin(tokio::time::sleep(self.coalesce_window)),
+                    arrivals.into_iter().collect(),
+                );
+            }
         }
         if let Some(retry) = &mut self.retry
             && retry.as_mut().poll(cx).is_ready()
         {
-            // Transactions to retry may expire, so they don't wait for a coalescing window.
             self.retry = None;
-            self.readiness = Readiness::Pending;
+            // Transactions to retry may expire, so they don't wait for a coalescing window, but
+            // the window keeps grouping the ones announced during it when nothing else is ready.
+            let retry_ready = match &self.readiness {
+                Readiness::Coalescing(_, announced) => {
+                    pool.ready_transactions().any(|tx| !announced.contains(&tx.hash()))
+                }
+                Readiness::Idle | Readiness::Pending => true,
+            };
+            if retry_ready {
+                self.readiness = Readiness::Pending;
+            }
         }
 
         match &mut self.readiness {
             Readiness::Idle => return Poll::Pending,
-            Readiness::Coalescing(sleep) => {
+            Readiness::Coalescing(sleep, _) => {
                 if sleep.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
@@ -514,16 +529,16 @@ impl ReadyTransactionMiner {
         Poll::Ready(transactions)
     }
 
-    /// Drains ready notifications and reports whether any arrived.
-    fn poll_notifications(&mut self, cx: &mut Context<'_>) -> bool {
-        let mut saw_new_ready = false;
-        while let Poll::Ready(Some(_hash)) = self.rx.poll_next_unpin(cx) {
-            saw_new_ready = true;
+    /// Drains ready notifications and returns the announced hashes.
+    fn poll_notifications(&mut self, cx: &mut Context<'_>) -> Vec<TxHash> {
+        let mut arrivals = Vec::new();
+        while let Poll::Ready(Some(hash)) = self.rx.poll_next_unpin(cx) {
+            arrivals.push(hash);
         }
-        if saw_new_ready {
+        if !arrivals.is_empty() {
             self.mark_pending();
         }
-        saw_new_ready
+        arrivals
     }
 
     /// Makes the next poll select ready transactions, unless a coalescing window already will.
@@ -536,6 +551,10 @@ impl ReadyTransactionMiner {
     /// Selects ready transactions again after `delay`, unless a selection is already due or a
     /// retry is already scheduled.
     fn schedule_retry(&mut self, delay: Duration) {
+        // The transactions ready now are the ones to retry, even those announced in the window.
+        if let Readiness::Coalescing(_, announced) = &mut self.readiness {
+            announced.clear();
+        }
         if !matches!(self.readiness, Readiness::Pending) && self.retry.is_none() {
             self.retry = Some(Box::pin(tokio::time::sleep(delay)));
         }
@@ -543,7 +562,7 @@ impl ReadyTransactionMiner {
 
     /// Cancels an active coalescing window, so the next poll selects ready transactions at once.
     fn stop_coalescing(&mut self) {
-        if matches!(self.readiness, Readiness::Coalescing(_)) {
+        if matches!(self.readiness, Readiness::Coalescing(..)) {
             self.readiness = Readiness::Pending;
         }
     }
@@ -685,30 +704,50 @@ mod tests {
 
     #[tokio::test]
     async fn due_retry_does_not_wait_for_coalescing_window() {
-        // The retry is scheduled either before or during a window that ends long after it is due.
-        for retry_first in [true, false] {
+        let pool_transaction = |sender| {
+            let transaction = TxLegacy { value: U256::from(sender), ..Default::default() }
+                .into_signed(Signature::test_signature());
+            PoolTransaction::new(PendingTransaction::with_impersonated(
+                TxEnvelope::Legacy(transaction),
+                Address::with_last_byte(sender),
+            ))
+        };
+        // The retry is scheduled before or during a window that ends long after it is due, with
+        // or without a transaction left in the pool from before the window.
+        for (retry_first, deferred) in [(true, true), (false, true), (true, false), (false, false)]
+        {
             let (mut tx, rx) = mpsc::channel(1);
-            let mut miner = Miner::<()>::new(
+            let mut miner = Miner::new(
                 MiningMode::instant(1, rx).with_coalescing_window(Duration::from_secs(3600)),
             );
             let pool = Arc::new(Pool::default());
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-            assert!(miner.poll(&pool, &mut cx).is_pending());
+            if deferred {
+                pool.add_transaction(pool_transaction(1)).unwrap();
+                assert!(miner.poll(&pool, &mut cx).is_ready());
+            } else {
+                assert!(miner.poll(&pool, &mut cx).is_pending());
+            }
             if retry_first {
                 miner.retry_ready_transactions(Duration::from_millis(10));
             }
-            tx.try_send(TxHash::ZERO).unwrap();
+            let fresh = pool_transaction(2);
+            tx.try_send(fresh.hash()).unwrap();
+            pool.add_transaction(fresh).unwrap();
             assert!(miner.poll(&pool, &mut cx).is_pending());
             if !retry_first {
                 miner.retry_ready_transactions(Duration::from_millis(10));
                 assert!(miner.poll(&pool, &mut cx).is_pending());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(miner.poll(&pool, &mut cx).is_pending());
 
+            // Only a transaction to retry ends the window: one ready when the retry was scheduled
+            // or left from before the window, but not one that arrived after the retry was.
+            let ends_window = deferred || !retry_first;
+            assert_eq!(miner.poll(&pool, &mut cx).is_ready(), ends_window);
             let mode = miner.mode.read();
             let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
-            assert!(matches!(auto.readiness, Readiness::Idle), "retry waited for the window");
+            assert_eq!(matches!(auto.readiness, Readiness::Coalescing(..)), !ends_window);
             assert!(auto.retry.is_none());
         }
     }
@@ -779,7 +818,7 @@ mod tests {
                 if window.is_none_or(|window| window.is_zero()) {
                     assert!(matches!(auto.readiness, Readiness::Idle));
                 } else {
-                    assert!(matches!(auto.readiness, Readiness::Coalescing(_)));
+                    assert!(matches!(auto.readiness, Readiness::Coalescing(..)));
                 }
             }
         }
