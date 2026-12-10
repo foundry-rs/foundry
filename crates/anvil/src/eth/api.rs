@@ -158,6 +158,7 @@ type LifecycleTransition = BoxFuture<'static, ()>;
 
 #[derive(Clone, Copy)]
 struct TransactionFeeDefaults {
+    base_fee: u64,
     gas_price: u128,
     blob_gas_price: u128,
 }
@@ -4834,7 +4835,8 @@ impl EthApi<FoundryNetwork> {
             self.backend
                 .monad_rollback_fee_defaults(&common_block, self.lowest_suggestion_tip())
                 .await
-                .map(|(gas_price, blob_gas_price)| TransactionFeeDefaults {
+                .map(|(base_fee, gas_price, blob_gas_price)| TransactionFeeDefaults {
+                    base_fee,
                     gas_price,
                     blob_gas_price,
                 })
@@ -4848,6 +4850,7 @@ impl EthApi<FoundryNetwork> {
         let fee_defaults = fee_defaults.or_else(|| {
             let (base_fee, blob_fees) = self.backend.next_block_fees_after(&common_block.header);
             Some(TransactionFeeDefaults {
+                base_fee,
                 gas_price: self.gas_price_for_base_fee(base_fee),
                 blob_gas_price: self
                     .backend
@@ -5589,9 +5592,12 @@ impl EthApi<FoundryNetwork> {
                 || tx_type.is_celo()
             {
                 if request.max_fee_per_gas().is_none() {
-                    // A tip without a fee cap is paid on top of the default gas price.
+                    // A tip without a fee cap still covers the next base fee plus that tip.
                     let tip = request.max_priority_fee_per_gas().unwrap_or_default();
-                    request.set_max_fee_per_gas(gas_price().saturating_add(tip));
+                    let base_fee =
+                        fee_defaults.map_or_else(|| self.backend.base_fee(), |fees| fees.base_fee);
+                    let min_fee = u128::from(base_fee).saturating_add(tip);
+                    request.set_max_fee_per_gas(gas_price().max(min_fee));
                 }
                 request.max_priority_fee_per_gas().is_none().then(|| {
                     let tip = if self.backend.is_min_priority_fee_enforced() {

@@ -10495,6 +10495,19 @@ impl Backend<FoundryNetwork> {
                         }
                     }
 
+                    // A tip without a fee cap pays the block base fee plus the tip, as in a call.
+                    // Fill the cap before canonicalizing the request, which defaults it to zero.
+                    if request.gas_price.is_none()
+                        && request.max_fee_per_gas.is_none()
+                        && let Some(tip) = request.max_priority_fee_per_gas.filter(|tip| *tip > 0)
+                    {
+                        let max_fee = u128::from(block_env.basefee).saturating_add(tip);
+                        request.max_fee_per_gas = Some(max_fee);
+                        if let Some(parsed_request) = &mut parsed_request {
+                            parsed_request.as_mut().max_fee_per_gas = Some(max_fee);
+                        }
+                    }
+
                     if is_ethereum_request {
                         let mut canonical_request =
                             FoundryTransactionRequest::Ethereum(request.inner.clone());

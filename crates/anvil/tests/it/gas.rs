@@ -248,29 +248,41 @@ async fn tip_only_requests_estimate_and_send() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
     let from = handle.dev_wallets().next().unwrap().address();
-    // Above the suggested tip, so a fee cap filled without it would be too low.
-    let tip = 10_000_000_000u128;
-    let request = serde_json::json!({
-        "from": from,
-        "to": Address::random(),
-        "value": "0x1",
-        "maxPriorityFeePerGas": format!("{tip:#x}"),
-    });
+    // The suggested tip, then one above it that a fee cap filled without it would not cover. The
+    // order matters: the mined 10 gwei tip raises the next suggestion.
+    for tip in [1_000_000_000u128, 10_000_000_000] {
+        let request = serde_json::json!({
+            "from": from,
+            "to": Address::random(),
+            "value": "0x1",
+            "maxPriorityFeePerGas": format!("{tip:#x}"),
+        });
 
-    let gas = provider.raw_request::<_, U64>("eth_estimateGas".into(), (&request,)).await.unwrap();
-    assert_eq!(gas.to::<u64>(), GAS_TRANSFER);
+        let gas =
+            provider.raw_request::<_, U64>("eth_estimateGas".into(), (&request,)).await.unwrap();
+        assert_eq!(gas.to::<u64>(), GAS_TRANSFER);
 
-    let hash =
-        provider.raw_request::<_, B256>("eth_sendTransaction".into(), (&request,)).await.unwrap();
-    let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
-        .with_timeout(Some(Duration::from_secs(10)))
-        .get_receipt()
-        .await
-        .unwrap();
-    assert!(receipt.status());
-    let block = provider.get_block_by_number(receipt.block_number.unwrap().into()).await.unwrap();
-    let base_fee = block.unwrap().header.base_fee_per_gas.unwrap() as u128;
-    assert_eq!(receipt.effective_gas_price, base_fee + tip);
+        let hash = provider
+            .raw_request::<_, B256>("eth_sendTransaction".into(), (&request,))
+            .await
+            .unwrap();
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+            .with_timeout(Some(Duration::from_secs(10)))
+            .get_receipt()
+            .await
+            .unwrap();
+        assert!(receipt.status());
+        let block =
+            provider.get_block_by_number(receipt.block_number.unwrap().into()).await.unwrap();
+        let base_fee = block.unwrap().header.base_fee_per_gas.unwrap() as u128;
+        assert_eq!(receipt.effective_gas_price, base_fee + tip);
+        // The filled fee cap counts the tip once.
+        let tx = provider
+            .raw_request::<_, serde_json::Value>("eth_getTransactionByHash".into(), (hash,))
+            .await
+            .unwrap();
+        assert_eq!(tx["maxFeePerGas"], format!("{:#x}", base_fee + tip));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
