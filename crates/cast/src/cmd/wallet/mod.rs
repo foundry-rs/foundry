@@ -70,8 +70,9 @@ pub enum WalletSubcommands {
     /// RPC (`--rpc-url`, `ETH_RPC_URL` or `foundry.toml`) that serves a Tempo chain. The account is
     /// only created where the T14 hardfork is active: the RPC is asked when one is given,
     /// otherwise the compiled Tempo hardfork schedule is read for the chain. Without a Tempo
-    /// signal, or before T14, it creates a plain key (EOA). Pass `--eoa` to always create one: MPP
-    /// payment channels need an EOA.
+    /// signal, or before T14, it creates a plain key (EOA). Pass `--eoa` to always create one. On
+    /// T14 a configurable account cannot sign MPP payment-channel vouchers itself; from T15 it can
+    /// (TIP-1166).
     ///
     /// The account needs no saved configuration: it is recomputed from the key. A keystore is
     /// linked to its account in a `<keystore>.tempo-account` file next to it, so that
@@ -398,7 +399,9 @@ pub enum WalletSubcommands {
     /// Upgrade an EOA to a Tempo configurable account in place (TIP-1113).
     ///
     /// The account keeps its address, and its key can no longer sign for it: only the owners
-    /// can. This is irreversible, and the account can no longer act as an MPP voucher signer.
+    /// can. This is irreversible. On T14 the account can no longer sign MPP payment-channel
+    /// vouchers itself. From T15 it can, but channels it opened before the upgrade can no longer
+    /// be topped up, so close them first and reopen them afterwards (TIP-1166).
     ///
     /// Examples:
     /// - cast wallet upgrade --account dev (the account's key becomes its only owner)
