@@ -373,14 +373,14 @@ evm2-inspectors = { version = "1.0.0", features = [
 ] }
 evm2-macros = "1.0.0"
 # Tempo, using upstream reth and evm2.
-tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7", default-features = false }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7", default-features = false, features = [
+tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false, features = [
     "serde",
     "std",
 ] }
-tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7", default-features = false }
+tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
 # Must match tempoxyz/tempo's reth-evm rev.
-reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "f53574ac72c369c7d3f0a74c5e763722c6c6501c", features = [
+reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556", features = [
     "account-ext",
 ] }
 # Op and Base evm2 type families, on foundry-rs/evm2-networks at `b90cf83`.
@@ -390,28 +390,28 @@ base-evm2 = { git = "https://github.com/foundry-rs/evm2-networks", rev = "b90cf8
 monad-evm2 = { git = "https://github.com/category-labs/monad-alloy-evm2", rev = "95db06bd60922cfc01f712ec66be9327df3d7f33", default-features = false }
 
 ## alloy
-alloy-consensus = { version = "2.7.0", default-features = false }
-alloy-contract = { version = "2.7.0", default-features = false }
-alloy-eips = { version = "2.7.0", default-features = false }
-alloy-eip5792 = { version = "2.7.0", default-features = false }
-alloy-ens = { version = "2.7.0", default-features = false }
-alloy-genesis = { version = "2.7.0", default-features = false }
-alloy-json-rpc = { version = "2.7.0", default-features = false }
-alloy-network = { version = "2.7.0", default-features = false }
-alloy-provider = { version = "2.7.0", default-features = false, features = ["reqwest", "ws", "ipc", "pubsub", "trace-api", "txpool-api", "debug-api"] }
-alloy-pubsub = { version = "2.7.0", default-features = false }
-alloy-rpc-client = { version = "2.7.0", default-features = false }
-alloy-rpc-types = { version = "2.7.0", default-features = true }
-alloy-rpc-types-beacon = { version = "2.7.0", default-features = true }
-alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
-alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
-alloy-rpc-types-mev = { version = "2.7.0", default-features = false }
-alloy-serde = { version = "2.7.0", default-features = false }
-alloy-signer = { version = "2.7.0", default-features = false }
-alloy-signer-local = { version = "2.7.0", default-features = false }
-alloy-transport = { version = "2.7.0", default-features = false }
-alloy-transport-ipc = { version = "2.7.0", default-features = false }
-alloy-transport-ws = { version = "2.7.0", default-features = false }
+alloy-consensus = { version = "2.8.0", default-features = false }
+alloy-contract = { version = "2.8.0", default-features = false }
+alloy-eips = { version = "2.8.0", default-features = false }
+alloy-eip5792 = { version = "2.8.0", default-features = false }
+alloy-ens = { version = "2.8.0", default-features = false }
+alloy-genesis = { version = "2.8.0", default-features = false }
+alloy-json-rpc = { version = "2.8.0", default-features = false }
+alloy-network = { version = "2.8.0", default-features = false }
+alloy-provider = { version = "2.8.0", default-features = false, features = ["reqwest", "ws", "ipc", "pubsub", "trace-api", "txpool-api", "debug-api"] }
+alloy-pubsub = { version = "2.8.0", default-features = false }
+alloy-rpc-client = { version = "2.8.0", default-features = false }
+alloy-rpc-types = { version = "2.8.0", default-features = true }
+alloy-rpc-types-beacon = { version = "2.8.0", default-features = true }
+alloy-rpc-types-engine = { version = "2.8.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.8.0", default-features = false }
+alloy-rpc-types-mev = { version = "2.8.0", default-features = false }
+alloy-serde = { version = "2.8.0", default-features = false }
+alloy-signer = { version = "2.8.0", default-features = false }
+alloy-signer-local = { version = "2.8.0", default-features = false }
+alloy-transport = { version = "2.8.0", default-features = false }
+alloy-transport-ipc = { version = "2.8.0", default-features = false }
+alloy-transport-ws = { version = "2.8.0", default-features = false }
 alloy-hardforks = { version = "0.4.8", default-features = false }
 alloy-op-hardforks = { version = "0.5.0", default-features = false }
 
@@ -554,12 +554,12 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852
     "reqwest-rustls-tls",
     "ws",
 ] }
-tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7", default-features = false, features = [
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false, features = [
     "serde",
 ] }
-tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7", default-features = false }
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7" }
-tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "16e4740df51b6c2c588c482b86d2788c149e8fc7", default-features = false }
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a" }
+tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
 
 # Tempo consensus certificate primitives.
 commonware-codec = { version = "=2026.11.0", default-features = false }
