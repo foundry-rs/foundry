@@ -6587,6 +6587,41 @@ async fn test_fork_automine_retries_tx_after_upstream_account_error() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_fork_drops_unrelated_invalid_tx_after_deferred_fork_error() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let to = Address::random();
+    let (fork_url, fail_account) =
+        spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (from, other) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let transfer = |from, to, tip| {
+        WithOtherFields::new(
+            TransactionRequest::default()
+                .from(from)
+                .to(to)
+                .value(U256::from(1))
+                .gas_limit(21_000)
+                .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+                .max_priority_fee_per_gas(tip),
+        )
+    };
+    // The higher tip orders the deferred transaction first.
+    let deferred = *provider.send_transaction(transfer(from, to, 2)).await.unwrap().tx_hash();
+    let _ = provider.send_transaction(transfer(other, from, 1)).await.unwrap();
+    // The unrelated sender is drained after admission, so its transaction is invalid.
+    api.anvil_set_balance(other, U256::ZERO).await.unwrap();
+
+    fail_account.store(true, Ordering::SeqCst);
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+    assert!(provider.get_transaction_by_hash(deferred).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_fork_automine_skips_tx_when_upstream_rejects_account() {
     let (_origin_api, origin) = spawn(NodeConfig::test()).await;
     let to = Address::random();

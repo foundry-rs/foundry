@@ -634,6 +634,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         let mut blob_gas_used = 0u64;
         let mut unavailable_markers = HashSet::<TxMarker>::default();
         let mut fork_error = None;
+        // Senders of transactions deferred by a fork error.
+        let mut deferred_senders = HashSet::<Address>::default();
 
         for pool_tx in pool_transactions {
             let pending = &pool_tx.pending_transaction;
@@ -650,6 +652,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                     if err.is_fork_transport_error() {
                         not_yet_valid.push(pool_tx.clone());
+                        deferred_senders.insert(sender);
                         fork_error.get_or_insert(err);
                     }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
@@ -668,6 +671,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                             trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                             if err.is_fork_transport_error() {
                                 not_yet_valid.push(pool_tx.clone());
+                                deferred_senders.insert(sender);
                                 fork_error.get_or_insert(err);
                             }
                             unavailable_markers.extend(pool_tx.provides.iter().cloned());
@@ -740,9 +744,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 warn!(target: "backend", "Skipping invalid tx execution [{:?}] {}", pool_tx.hash(), err);
                 // An invalid transaction consumes no nonce, so its dependents cannot run either.
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
-                // It may only be invalid because a deferred transaction didn't run, e.g. one that
-                // funds its sender, so it is retried with it.
-                if fork_error.is_none() {
+                // It may only be invalid because a deferred transaction from its sender didn't
+                // run, so it is retried with it.
+                if !deferred_senders.contains(&sender) {
                     invalid.push(pool_tx.clone());
                 }
                 continue;
@@ -786,13 +790,14 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
-                        if fork_error.is_none() {
+                        if !deferred_senders.contains(&sender) {
                             invalid.push(pool_tx.clone());
                         }
                     } else {
                         trace!(target: "backend", ?err, "tx execution error, skipping {:?}", pool_tx.hash());
                         if err.is_fork_transport_error() {
                             not_yet_valid.push(pool_tx.clone());
+                            deferred_senders.insert(sender);
                             fork_error.get_or_insert(err);
                         }
                     }
