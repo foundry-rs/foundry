@@ -1242,8 +1242,9 @@ Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
 }
 
 // A merged ternary whose operands become fixed only after the merge, or under its own branch
-// condition, splits on its condition when it reaches an opcode that needs or benefits from a
-// concrete operand, such as `BLOBHASH`, a storage key, or a memory allocation length.
+// condition, splits on its condition when it reaches an opcode or cheatcode that needs or benefits
+// from a concrete operand, such as `BLOBHASH`, a storage key, a memory allocation length,
+// `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`.
 #[forgetest_init]
 fn post_merge_constrained_ternary_splits(prj: _, cmd: _) {
     skip_unless_z3!("post_merge_constrained_ternary_splits");
@@ -1251,7 +1252,15 @@ fn post_merge_constrained_ternary_splits(prj: _, cmd: _) {
     prj.add_test(
         "PostMergeTernary.t.sol",
         r#"
-contract PostMergeTernary {
+import "forge-std/Test.sol";
+
+interface SvmSized {
+    function createBytes(uint256 len, string calldata name) external returns (bytes memory);
+    function createString(uint256 len, string calldata name) external returns (string memory);
+}
+
+contract PostMergeTernary is Test {
+    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
     mapping(address => uint256) values;
 
     function checkPostMergeTernaryIndex(bool c, uint256 a, uint256 b) public view {
@@ -1291,6 +1300,40 @@ contract PostMergeTernary {
         uint256 v = values[key];
         if (x <= 5) assert(v == 0);
     }
+
+    function checkPostMergeSvmCreateBytesLength(bool c, uint256 n, uint256 m) public {
+        uint256 len = c ? n : m;
+        if (n != 2) return;
+        if (m != 3) return;
+        bytes memory data = SvmSized(SVM_ADDRESS).createBytes(len, "b");
+        assert(data.length == len);
+    }
+
+    function checkPostMergeSvmCreateStringLength(bool c, uint256 n, uint256 m) public {
+        uint256 len = c ? n : m;
+        if (n != 2) return;
+        if (m != 3) return;
+        string memory text = SvmSized(SVM_ADDRESS).createString(len, "s");
+        assert(bytes(text).length == len);
+    }
+
+    function checkPostMergeMockCallCallee(bool c, address a, address b) public {
+        address callee = c ? a : b;
+        if (a != address(0x1234)) return;
+        if (b != address(0x5678)) return;
+        vm.mockCall(callee, bytes(hex"11223344"), abi.encode(uint256(42)));
+        (bool ok, bytes memory ret) = callee.staticcall(hex"11223344");
+        assert(ok && abi.decode(ret, (uint256)) == 42);
+    }
+
+    function checkPostMergeMockCallRevertCallee(bool c, address a, address b) public {
+        address callee = c ? a : b;
+        if (a != address(0x1234)) return;
+        if (b != address(0x5678)) return;
+        vm.mockCallRevert(callee, bytes(hex"11223344"), bytes(hex"deadbeef"));
+        (bool ok,) = callee.staticcall(hex"11223344");
+        assert(!ok);
+    }
 }
 "#,
     );
@@ -1299,7 +1342,11 @@ contract PostMergeTernary {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/PostMergeTernary.t.sol:PostMergeTernary
+Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
+[PASS] checkPostMergeMockCallCallee(bool,address,address) ([METRICS])
+[PASS] checkPostMergeMockCallRevertCallee(bool,address,address) ([METRICS])
+[PASS] checkPostMergeSvmCreateBytesLength(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeSvmCreateStringLength(bool,uint256,uint256) ([METRICS])
 [PASS] checkPostMergeTernaryIndex(bool,uint256,uint256) ([METRICS])
 [PASS] checkPostMergeTernaryLength(bool,uint256,uint256) ([METRICS])
 [PASS] checkPostMergeTernaryStorageKey(bool,address,address) ([METRICS])

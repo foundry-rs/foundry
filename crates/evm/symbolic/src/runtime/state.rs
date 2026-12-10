@@ -669,14 +669,21 @@ impl PathState {
     }
 
     pub(crate) fn constrained_word(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
-        expr.as_const().or_else(|| {
+        let result = expr.as_const().or_else(|| {
             self.constraints
                 .iter()
                 .find_map(|constraint| {
                     constraint.forces_expr_const_with_context(expr, &self.constraints)
                 })
                 .or_else(|| self.constrained_expr_value(cx, expr))
-        })
+        });
+        if result.is_none()
+            && cx.is_recording_concrete_ite_split()
+            && let Some(cond) = self.concrete_ite_split(cx, expr)
+        {
+            cx.record_concrete_ite_split(cond);
+        }
+        result
     }
 
     /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.

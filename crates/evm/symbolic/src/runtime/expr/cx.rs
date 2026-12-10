@@ -21,6 +21,9 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Scoped recorder used during cheatcode dispatch to capture the first splittable `Ite`
+    /// condition encountered by `PathState::constrained_word`.
+    pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
 }
 
 struct SymCxCache {
@@ -55,6 +58,7 @@ impl SymCx {
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            pending_concrete_ite_split: None,
         }
     }
 
@@ -178,6 +182,44 @@ impl SymCx {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`.
+    pub(crate) fn start_recording_concrete_ite_split(&mut self) {
+        self.pending_concrete_ite_split = Some(None);
+    }
+
+    /// Stops recording and returns any captured `Ite` split condition.
+    pub(crate) const fn finish_recording_concrete_ite_split(&mut self) -> Option<SymBoolExpr> {
+        self.pending_concrete_ite_split.take().flatten()
+    }
+
+    /// Suspends recording while a nested frame executes, returning the saved recorder state.
+    pub(crate) const fn suspend_recording_concrete_ite_split(
+        &mut self,
+    ) -> Option<Option<SymBoolExpr>> {
+        self.pending_concrete_ite_split.take()
+    }
+
+    /// Restores a recorder state previously returned by
+    /// [`Self::suspend_recording_concrete_ite_split`].
+    pub(crate) fn restore_recording_concrete_ite_split(
+        &mut self,
+        saved: Option<Option<SymBoolExpr>>,
+    ) {
+        self.pending_concrete_ite_split = saved;
+    }
+
+    /// Returns whether recording is active and has not captured a split condition yet.
+    pub(in crate::runtime) const fn is_recording_concrete_ite_split(&self) -> bool {
+        matches!(self.pending_concrete_ite_split, Some(None))
+    }
+
+    /// Records the first splittable `Ite` condition encountered in the current scope.
+    pub(in crate::runtime) fn record_concrete_ite_split(&mut self, cond: SymBoolExpr) {
+        if let Some(slot @ None) = &mut self.pending_concrete_ite_split {
+            *slot = Some(cond);
+        }
     }
 }
 

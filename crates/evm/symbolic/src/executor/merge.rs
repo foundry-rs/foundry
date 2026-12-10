@@ -9,12 +9,6 @@
 //! the forked path the condition selects, so merging neither adds nor drops behaviors.
 
 use super::*;
-use foundry_cheatcodes_spec::Vm::{
-    addrCall, coinbaseCall, deleteSnapshotCall, deleteStateSnapshotCall, loadCall, randomInt_1Call,
-    randomUint_2Call, rememberKeyCall, revertToAndDeleteCall, revertToCall,
-    revertToStateAndDeleteCall, revertToStateCall, rollFork_0Call, rollFork_2Call, selectForkCall,
-    setBlockhashCall, setNonceCall, setNonceUnsafeCall, sign_1Call, signCompact_1Call, storeCall,
-};
 
 /// Maximum number of instructions run in each arm while looking for the join.
 const MAX_MERGE_ARM_STEPS: usize = 32;
@@ -378,94 +372,29 @@ impl SymbolicExecutor {
         true
     }
 
-    /// Forks a cheatcode `CALL`/`STATICCALL` when a concrete-requiring ABI word argument reduces
-    /// to constant arms under the current path constraints.
-    pub(super) fn split_cheatcode_ite_args(
+    /// Scans the 32-byte ABI words of a failed cheatcode call's input for an `Ite` whose arms
+    /// reduce to constants under `state.constraints`. Used as a fallback when a cheatcode handler
+    /// rejects an argument via `as_const_or` rather than `constrained_word`.
+    pub(super) fn split_call_input_ite_word(
         &mut self,
         state: &PathState,
-        worklist: &mut VecDeque<PathState>,
-        kind: CallKind,
-    ) -> Result<bool, SymbolicError> {
-        let has_value = matches!(kind, CallKind::Call | CallKind::CallCode);
-        let in_offset_idx = if has_value { 3 } else { 2 };
-        let Ok(target) = state.stack.peek(1) else { return Ok(false) };
-        let target = target.clone().address_operand(&mut self.cx);
-        let Some(to) = state.constrained_word(&mut self.cx, &target).map(word_to_address) else {
-            return Ok(false);
-        };
-        if to != CHEATCODE_ADDRESS && to != SYMBOLIC_VM_COMPAT_ADDRESS {
-            return Ok(false);
-        }
-        let Ok(in_offset) = state.stack.peek(in_offset_idx) else { return Ok(false) };
-        let Ok(in_size) = state.stack.peek(in_offset_idx + 1) else { return Ok(false) };
-        let Some(in_offset) = state.constrained_usize(&mut self.cx, in_offset) else {
-            return Ok(false);
-        };
-        let Some(in_size) = state.constrained_usize(&mut self.cx, in_size) else {
-            return Ok(false);
-        };
-        if in_size < 4 {
-            return Ok(false);
-        }
-        let selector_word = state.memory.read_bytes(&mut self.cx, in_offset, 4).right_aligned_word(
-            &mut self.cx,
-            0,
-            4,
-        );
-        let Some(selector) = state.constrained_word(&mut self.cx, &selector_word) else {
-            return Ok(false);
-        };
-        let selector: [u8; 4] = selector.to_be_bytes::<32>()[28..].try_into().unwrap();
-        let arg_indices = if to == CHEATCODE_ADDRESS {
-            match selector {
-                addrCall::SELECTOR
-                | rememberKeyCall::SELECTOR
-                | selectForkCall::SELECTOR
-                | rollFork_0Call::SELECTOR
-                | revertToCall::SELECTOR
-                | revertToStateCall::SELECTOR
-                | revertToAndDeleteCall::SELECTOR
-                | revertToStateAndDeleteCall::SELECTOR
-                | deleteSnapshotCall::SELECTOR
-                | deleteStateSnapshotCall::SELECTOR
-                | setBlockhashCall::SELECTOR
-                | coinbaseCall::SELECTOR
-                | randomUint_2Call::SELECTOR
-                | randomInt_1Call::SELECTOR => [0].as_slice(),
-                sign_1Call::SELECTOR
-                | signCompact_1Call::SELECTOR
-                | rollFork_2Call::SELECTOR
-                | loadCall::SELECTOR
-                | storeCall::SELECTOR => [0, 1].as_slice(),
-                setNonceCall::SELECTOR | setNonceUnsafeCall::SELECTOR => [1].as_slice(),
-                _ => [].as_slice(),
-            }
-        } else {
-            match SymbolicVmCheatcode::from_selector(selector) {
-                Some(
-                    SymbolicVmCheatcode::CreateUint
-                    | SymbolicVmCheatcode::CreateInt
-                    | SymbolicVmCheatcode::CreateBytes
-                    | SymbolicVmCheatcode::CreateAddress,
-                ) => [0].as_slice(),
-                _ => [].as_slice(),
-            }
-        };
-        let args_offset = in_offset + 4;
-        for &index in arg_indices {
-            let Some(end) = 4usize.checked_add((index + 1) * 32) else { continue };
-            if in_size < end {
-                continue;
-            }
-            let word = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index)?;
-            if state.constrained_word(&mut self.cx, &word).is_none()
+        in_offset: &SymExpr,
+        in_size: &BoundedCopySize,
+    ) -> Option<SymBoolExpr> {
+        let in_offset = state.constrained_usize(&mut self.cx, in_offset)?;
+        let (_, in_size, _) = in_size.parts(&mut self.cx);
+        let mut offset = in_offset.checked_add(4)?;
+        let end = in_offset.checked_add(in_size)?;
+        while offset.checked_add(32).is_some_and(|word_end| word_end <= end) {
+            if let Ok(word) = state.memory.load_word(&mut self.cx, offset)
+                && state.constrained_word(&mut self.cx, &word).is_none()
                 && let Some(cond) = state.concrete_ite_split(&mut self.cx, &word)
             {
-                self.fork_current_step_on_condition(state, worklist, cond);
-                return Ok(true);
+                return Some(cond);
             }
+            offset += 32;
         }
-        Ok(false)
+        None
     }
 
     fn stack_concrete_ite_split(
@@ -492,7 +421,7 @@ impl SymbolicExecutor {
             .is_some_and(|value| value.is_zero())
     }
 
-    fn fork_current_step_on_condition(
+    pub(super) fn fork_current_step_on_condition(
         &mut self,
         state: &PathState,
         worklist: &mut VecDeque<PathState>,

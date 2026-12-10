@@ -303,18 +303,23 @@ impl SymbolicExecutor {
         code: &SymCode,
         used_paths: usize,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
+        // Nested frames must not leak `constrained_word` split recordings into an outer cheatcode.
+        let saved_ite_split = self.cx.suspend_recording_concrete_ite_split();
         // Each nested frame recurses on the native stack, so grow it on demand.
-        stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
-            let mut worklist = VecDeque::from([initial]);
-            let mut deferred_worklist = VecDeque::new();
-            self.execute_call_path_batch(
-                executor,
-                code,
-                &mut worklist,
-                &mut deferred_worklist,
-                CallPathBudget::External(used_paths),
-            )
-        })
+        let result =
+            stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
+                let mut worklist = VecDeque::from([initial]);
+                let mut deferred_worklist = VecDeque::new();
+                self.execute_call_path_batch(
+                    executor,
+                    code,
+                    &mut worklist,
+                    &mut deferred_worklist,
+                    CallPathBudget::External(used_paths),
+                )
+            });
+        self.cx.restore_recording_concrete_ite_split(saved_ite_split);
+        result
     }
 
     /// Fails a CREATE before its frame runs, such as on an insufficient balance or an address
