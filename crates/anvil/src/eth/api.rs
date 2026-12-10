@@ -4794,7 +4794,9 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_reorg(&self, options: ReorgOptions) -> Result<()> {
         rpc_info!("anvil_reorg");
         let api = self.clone();
-        self.run_lifecycle_transition(async move { api.reorg(options).await }).await
+        self.run_lifecycle_transition(async move { api.reorg(options).await })
+            .await
+            .map_err(BlockchainError::redact_fork_request)
     }
 
     /// Reorgs the chain on the lifecycle task.
