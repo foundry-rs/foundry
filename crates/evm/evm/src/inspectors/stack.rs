@@ -960,15 +960,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
             .is_some_and(|trace| trace.take_skipped_host_effects())
     }
 
-    /// Set whether cheatcodes with effects outside the EVM are rejected, see
-    /// [`Cheatcodes::blocked_host_effect`].
-    #[inline]
-    pub fn block_host_effects(&mut self, yes: bool) {
-        if let Some(cheatcodes) = &mut self.cheatcodes {
-            cheatcodes.block_host_effects = yes;
-        }
-    }
-
     /// Set whether to record the failure provenance of each call, see
     /// [`RawCallResult::failure_provenance`](crate::executors::RawCallResult::failure_provenance).
     ///
