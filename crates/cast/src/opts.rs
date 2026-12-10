@@ -1242,8 +1242,8 @@ pub enum QuerySubcommand {
         token: NameOrAddress,
 
         /// User-supplied channel salt. From T15, when the voucher signer (the authorized signer,
-        /// or else the payer) is a configurable account, the salt must be its configuration
-        /// commitment (TIP-1166).
+        /// or else the payer) has a configuration commitment, the salt must be that commitment
+        /// (TIP-1166).
         salt: B256,
 
         /// Optional relayer allowed to submit settlements for the payee.
