@@ -58,7 +58,8 @@ impl SymbolicExecutor {
     fn record_setup_create2_preimages(&mut self, executor: &ExecutorView<'_>) {
         for (_, deployer, salt, initcode) in executor.setup_create2_deployments() {
             let salt = SymExpr::constant(&mut self.cx, (*salt).into());
-            concrete_initcode_create2_address_word(&mut self.cx, *deployer, salt, initcode);
+            let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
+            concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
         }
     }
 

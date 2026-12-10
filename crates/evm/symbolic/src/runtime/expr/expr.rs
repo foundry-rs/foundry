@@ -2700,17 +2700,23 @@ pub(crate) fn create2_address_word(
     initcode: &SymCode,
     exact_size: bool,
 ) -> Result<(SymExpr, Address), SymbolicError> {
+    // A creator at a symbolic address deploys from that address, not from its placeholder.
+    let deployer = state
+        .world
+        .placeholder_word(creator)
+        .unwrap_or_else(|| SymExpr::constant(cx, address_word(creator)));
     match initcode.concrete_bytes(cx, "symbolic CREATE2 initcode") {
-        Ok(initcode) => {
-            let word = concrete_initcode_create2_address_word(cx, creator, salt, &initcode);
+        // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
+        Ok(initcode) if exact_size => {
+            let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
             let address = state.world.symbolic_address_slot(word.clone());
             Ok((word, address))
         }
-        Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
+        Ok(_) | Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
             let initcode_bytes = initcode.read_byte_exprs(cx, 0, initcode.len());
             let word = if exact_size {
                 let init_code_hash = keccak_word(cx, initcode_bytes);
-                create2_hash_address_word(cx, creator, salt, &init_code_hash)
+                create2_hash_address_word(cx, &deployer, salt, &init_code_hash)
             } else {
                 symbolic_create2_address_word(
                     cx,
@@ -2731,7 +2737,7 @@ pub(crate) fn create2_address_word(
 /// hash and, for a concrete salt, of the address for comparisons.
 pub(crate) fn concrete_initcode_create2_address_word(
     cx: &mut SymCx,
-    creator: Address,
+    deployer: &SymExpr,
     salt: SymExpr,
     initcode: &[u8],
 ) -> SymExpr {
@@ -2741,7 +2747,7 @@ pub(crate) fn concrete_initcode_create2_address_word(
         cx.record_concrete_keccak_preimage(hash, bytes);
     }
     let init_code_hash = SymExpr::constant(cx, hash);
-    create2_hash_address_word(cx, creator, salt, &init_code_hash)
+    create2_hash_address_word(cx, deployer, salt, &init_code_hash)
 }
 
 pub(crate) fn compute_create2_address_word(
@@ -2759,7 +2765,8 @@ pub(crate) fn compute_create2_address_word(
         let salt = salt_concrete.map_or(salt, |salt| SymExpr::constant(cx, salt));
         let init_code_hash = init_code_hash_concrete
             .map_or(init_code_hash, |init_code_hash| SymExpr::constant(cx, init_code_hash));
-        return Ok(create2_hash_address_word(cx, deployer, salt, &init_code_hash));
+        let deployer = SymExpr::constant(cx, address_word(deployer));
+        return Ok(create2_hash_address_word(cx, &deployer, salt, &init_code_hash));
     }
 
     let deployer_identity = deployer_identity(deployer_concrete, &deployer);
@@ -2836,13 +2843,13 @@ pub(crate) fn symbolic_create2_address_word(
 /// hashes the same preimage and the Keccak equality rewrite relates both.
 fn create2_hash_address_word(
     cx: &mut SymCx,
-    deployer: Address,
+    deployer: &SymExpr,
     salt: SymExpr,
     init_code_hash: &SymExpr,
 ) -> SymExpr {
     let mut bytes = Vec::with_capacity(85);
     bytes.push(SymExpr::constant(cx, U256::from(0xff)));
-    bytes.extend(deployer.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))));
+    bytes.extend((12..32).map(|index| byte_expr(cx, index, deployer)));
     bytes.extend((0..32).map(|index| byte_expr(cx, index, &salt)));
     bytes.extend((0..32).map(|index| byte_expr(cx, index, init_code_hash)));
     let hash = keccak_word(cx, bytes);
