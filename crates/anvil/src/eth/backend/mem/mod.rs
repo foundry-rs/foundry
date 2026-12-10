@@ -50,7 +50,7 @@ use crate::{
             validate::TransactionValidator,
         },
         error::{BlockchainError, ErrDetail, InvalidTransactionError},
-        fees::{FeeDetails, FeeManager, FeeSnapshot, MIN_SUGGESTED_PRIORITY_FEE},
+        fees::{FeeDetails, FeeManager, FeeSnapshot},
         macros::node_info,
         pool::transactions::PoolTransaction,
         preserve_simulation_request_fields,
@@ -3464,12 +3464,7 @@ impl<N: Network> Backend<N> {
         block_env: BlockEnv,
         base_evm_env: Option<&EvmEnv>,
     ) -> (EvmEnv, CallFees) {
-        let FeeDetails {
-            gas_price,
-            max_fee_per_gas,
-            max_priority_fee_per_gas,
-            max_fee_per_blob_gas,
-        } = *fee_details;
+        let FeeDetails { max_priority_fee_per_gas, max_fee_per_blob_gas, .. } = *fee_details;
 
         let mut evm_env = base_evm_env.cloned().unwrap_or_else(|| self.evm_env.read().clone());
         evm_env.block_env = block_env;
@@ -3484,9 +3479,7 @@ impl<N: Network> Backend<N> {
         // Disable the nonce check.
         evm_env.cfg_env.disable_nonce_check = true;
 
-        let gas_price = gas_price.or(max_fee_per_gas).unwrap_or_else(|| {
-            self.fees().raw_gas_price().saturating_add(MIN_SUGGESTED_PRIORITY_FEE)
-        });
+        let gas_price = fee_details.call_gas_price(evm_env.block_env.basefee);
         // A zero-fee call runs with a zero base fee, as in geth's eth_call, so BASEFEE never
         // exceeds the price the call pays. A priced call keeps the base fee check, so a price
         // below the base fee is rejected as it is for a transaction.
@@ -10499,6 +10492,19 @@ impl Backend<FoundryNetwork> {
                         request.nonce = Some(nonce);
                         if let Some(parsed_request) = &mut parsed_request {
                             parsed_request.as_mut().nonce = Some(nonce);
+                        }
+                    }
+
+                    // A tip without a fee cap pays the block base fee plus the tip, as in a call.
+                    // Fill the cap before canonicalizing the request, which defaults it to zero.
+                    if request.gas_price.is_none()
+                        && request.max_fee_per_gas.is_none()
+                        && let Some(tip) = request.max_priority_fee_per_gas.filter(|tip| *tip > 0)
+                    {
+                        let max_fee = u128::from(block_env.basefee).saturating_add(tip);
+                        request.max_fee_per_gas = Some(max_fee);
+                        if let Some(parsed_request) = &mut parsed_request {
+                            parsed_request.as_mut().max_fee_per_gas = Some(max_fee);
                         }
                     }
 

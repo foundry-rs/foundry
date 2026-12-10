@@ -27,6 +27,7 @@ use anvil::{
 };
 use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
 use foundry_evm_networks::arbitrum;
+use std::time::Duration;
 
 const GAS_TRANSFER: u64 = 21_000;
 
@@ -224,7 +225,12 @@ async fn cap_only_calls_pay_the_base_fee() {
     let cap_only =
         TransactionRequest::default().from(from).to(contract).max_fee_per_gas(base_fee * 10);
     let tipped = cap_only.clone().max_priority_fee_per_gas(1);
-    for (request, expected) in [(cap_only, base_fee), (tipped, base_fee + 1)] {
+    // A tip without a fee cap pays the base fee plus the tip.
+    let tip_only =
+        TransactionRequest::default().from(from).to(contract).max_priority_fee_per_gas(1);
+    for (request, expected) in
+        [(cap_only, base_fee), (tipped, base_fee + 1), (tip_only, base_fee + 1)]
+    {
         let request = WithOtherFields::new(request);
         let output = provider.call(request.clone()).block(BlockId::latest()).await.unwrap();
         assert_eq!(U256::from_be_slice(&output), U256::from(expected));
@@ -234,6 +240,48 @@ async fn cap_only_calls_pay_the_base_fee() {
             .await
             .unwrap();
         assert_eq!(U256::from_be_slice(&traced.output), U256::from(expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tip_only_requests_estimate_and_send() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_wallets().next().unwrap().address();
+    // The suggested tip, then one above it that a fee cap filled without it would not cover. The
+    // order matters: the mined 10 gwei tip raises the next suggestion.
+    for tip in [1_000_000_000u128, 10_000_000_000] {
+        let request = serde_json::json!({
+            "from": from,
+            "to": Address::random(),
+            "value": "0x1",
+            "maxPriorityFeePerGas": format!("{tip:#x}"),
+        });
+
+        let gas =
+            provider.raw_request::<_, U64>("eth_estimateGas".into(), (&request,)).await.unwrap();
+        assert_eq!(gas.to::<u64>(), GAS_TRANSFER);
+
+        let hash = provider
+            .raw_request::<_, B256>("eth_sendTransaction".into(), (&request,))
+            .await
+            .unwrap();
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+            .with_timeout(Some(Duration::from_secs(10)))
+            .get_receipt()
+            .await
+            .unwrap();
+        assert!(receipt.status());
+        let block =
+            provider.get_block_by_number(receipt.block_number.unwrap().into()).await.unwrap();
+        let base_fee = block.unwrap().header.base_fee_per_gas.unwrap() as u128;
+        assert_eq!(receipt.effective_gas_price, base_fee + tip);
+        // The filled fee cap counts the tip once.
+        let tx = provider
+            .raw_request::<_, serde_json::Value>("eth_getTransactionByHash".into(), (hash,))
+            .await
+            .unwrap();
+        assert_eq!(tx["maxFeePerGas"], format!("{:#x}", base_fee + tip));
     }
 }
 
