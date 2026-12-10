@@ -681,10 +681,10 @@ fn pad(cmd: _) {
 #[casttest]
 fn pad_rejects_odd_length_hex(cmd: _) {
     for args in [
-        ["pad", "0x123", "--len", "32"],
-        ["pad", "123", "--len", "32"],
-        ["pad", "0x123", "--right"],
-        ["pad", "f", "--len", "1"],
+        &["pad", "0x123", "--len", "32"][..],
+        &["pad", "123", "--len", "32"][..],
+        &["pad", "0x123", "--right"][..],
+        &["pad", "f", "--len", "1"][..],
     ] {
         cmd.cast_fuse()
             .args(args)
