@@ -129,15 +129,12 @@ impl<T> Miner<T> {
             return;
         }
         // Selecting the candidate already made the miner idle, so keep any retry requested
-        // since then, e.g. by a block mined via `evm_mine` before this failure was processed. A
-        // retry keeps an armed timer, which a failed block time candidate in mixed mining may
-        // find.
+        // since then, e.g. by a block mined via `evm_mine` before this failure was processed.
         if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *mode {
-            if !retry {
+            if retry {
+                miner.schedule_retry(FAILED_BLOCK_RETRY_DELAY);
+            } else {
                 miner.stop_coalescing();
-            } else if matches!(miner.readiness, Readiness::Idle) {
-                miner.readiness =
-                    Readiness::Coalescing(Box::pin(tokio::time::sleep(FAILED_BLOCK_RETRY_DELAY)));
             }
         }
         match &mut *mode {
@@ -177,8 +174,8 @@ impl<T> Miner<T> {
         if let MiningMode::Auto(miner) | MiningMode::Mixed(miner, _) = &mut *self.mode.write() {
             if delay.is_zero() {
                 miner.mark_pending();
-            } else if matches!(miner.readiness, Readiness::Idle) {
-                miner.readiness = Readiness::Coalescing(Box::pin(tokio::time::sleep(delay)));
+            } else {
+                miner.schedule_retry(delay);
             }
             self.inner.wake();
         }
@@ -270,6 +267,7 @@ impl MiningMode {
             readiness: Readiness::Pending,
             rx: listener.fuse(),
             coalesce_window: INSTANT_COALESCE_WINDOW,
+            retry: None,
         })
     }
 
@@ -284,6 +282,7 @@ impl MiningMode {
                 readiness: Readiness::Pending,
                 rx: listener.fuse(),
                 coalesce_window: INSTANT_COALESCE_WINDOW,
+                retry: None,
             },
             FixedBlockTimeMiner::new(duration),
         )
@@ -438,11 +437,12 @@ impl Default for FixedBlockTimeMiner {
 
 /// Whether a [`ReadyTransactionMiner`] should select ready transactions.
 enum Readiness {
-    /// The last selection took the ready transactions and no new ones were announced since.
+    /// The last selection took the ready transactions and no new ones were announced since. A
+    /// retry may still be scheduled.
     Idle,
     /// Ready transactions may be waiting, so the next poll selects them.
     Pending,
-    /// Ready transactions were announced, or a failed block is retried, once the timer completes.
+    /// Ready transactions were announced and are accumulated until the timer completes.
     Coalescing(Pin<Box<Sleep>>),
 }
 
@@ -456,6 +456,9 @@ pub struct ReadyTransactionMiner {
     rx: Fuse<Receiver<TxHash>>,
     /// Delay for accumulating ready transactions; zero disables coalescing.
     coalesce_window: Duration,
+    /// Selects ready transactions again once it completes, e.g. to retry skipped transactions or
+    /// a failed block. Fresh ready transactions don't wait for it.
+    retry: Option<Pin<Box<Sleep>>>,
 }
 
 impl ReadyTransactionMiner {
@@ -473,6 +476,12 @@ impl ReadyTransactionMiner {
             self.readiness =
                 Readiness::Coalescing(Box::pin(tokio::time::sleep(self.coalesce_window)));
         }
+        if let Some(retry) = &mut self.retry
+            && retry.as_mut().poll(cx).is_ready()
+        {
+            self.retry = None;
+            self.mark_pending();
+        }
 
         match &mut self.readiness {
             Readiness::Idle => return Poll::Pending,
@@ -488,8 +497,9 @@ impl ReadyTransactionMiner {
             pool.ready_transactions().take(self.max_transactions).collect::<Vec<_>>();
 
         // Whether ready txs left behind are worth another block is decided once this block is
-        // mined, see `Miner::retry_ready_transactions`.
+        // mined, see `Miner::retry_ready_transactions`. This selection also retries them.
         self.readiness = Readiness::Idle;
+        self.retry = None;
 
         if transactions.is_empty() {
             return Poll::Pending;
@@ -514,6 +524,14 @@ impl ReadyTransactionMiner {
     fn mark_pending(&mut self) {
         if matches!(self.readiness, Readiness::Idle) {
             self.readiness = Readiness::Pending;
+        }
+    }
+
+    /// Selects ready transactions again after `delay`, unless a selection is already due or a
+    /// retry is already scheduled.
+    fn schedule_retry(&mut self, delay: Duration) {
+        if matches!(self.readiness, Readiness::Idle) && self.retry.is_none() {
+            self.retry = Some(Box::pin(tokio::time::sleep(delay)));
         }
     }
 
@@ -593,8 +611,7 @@ mod tests {
         let deadline = |miner: &Miner<()>| {
             let mode = miner.mode.read();
             let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
-            let Readiness::Coalescing(sleep) = &auto.readiness else { panic!("expected a delay") };
-            sleep.deadline()
+            auto.retry.as_ref().expect("expected a retry").deadline()
         };
 
         miner.retry_ready_transactions(Duration::from_secs(1));
@@ -623,15 +640,38 @@ mod tests {
 
             let mode = miner.mode.read();
             let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
-            match &auto.readiness {
-                Readiness::Coalescing(sleep) => {
-                    assert!(retry);
-                    assert!(sleep.deadline() > Instant::now());
-                }
-                Readiness::Idle => assert!(!retry),
-                Readiness::Pending => panic!("failed block retried at once"),
-            }
+            assert!(matches!(auto.readiness, Readiness::Idle), "failed block retried at once");
+            assert_eq!(auto.retry.is_some(), retry);
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_transaction_does_not_wait_for_retry() {
+        let (mut tx, rx) = mpsc::channel(1);
+        let mut miner = Miner::<()>::new(MiningMode::instant(1, rx));
+        let pool = Arc::new(Pool::default());
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(miner.poll(&pool, &mut cx).is_pending());
+        miner.retry_ready_transactions(Duration::from_secs(60));
+
+        tx.try_send(TxHash::ZERO).unwrap();
+        assert!(miner.poll(&pool, &mut cx).is_pending());
+
+        let retry_scheduled = |miner: &Miner<()>| {
+            let mode = miner.mode.read();
+            let MiningMode::Auto(auto) = &*mode else { panic!("expected auto mining") };
+            assert!(matches!(auto.readiness, Readiness::Idle));
+            auto.retry.is_some()
+        };
+        // The fresh transaction was selected at once, which also covered the retry.
+        assert!(!retry_scheduled(&miner));
+
+        // Without a new transaction, the retry still selects once its delay passes.
+        miner.retry_ready_transactions(Duration::from_millis(10));
+        assert!(retry_scheduled(&miner));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(miner.poll(&pool, &mut cx).is_pending());
+        assert!(!retry_scheduled(&miner));
     }
 
     #[tokio::test]
