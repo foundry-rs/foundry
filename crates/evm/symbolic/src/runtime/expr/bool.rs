@@ -416,20 +416,28 @@ impl SymBoolExpr {
 
     /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
     /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
-    /// preimage, which may compare by its own preimage in turn. That nesting is bounded, since a
-    /// preimage holding a hash twice compares it twice; deeper bytes compare one by one.
+    /// preimage, which may compare by its own preimage in turn. Since a preimage may hold a hash
+    /// many times, which compares it as many times, that nesting is bounded in depth and in the
+    /// words one comparison and those it nests compare; past either bound, bytes compare one by
+    /// one.
     fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
         const MAX_WORD_EQ_DEPTH: usize = 4;
+        const WORD_EQ_BUDGET: usize = 32;
+        if cx.word_eq_depth == 0 {
+            cx.word_eq_budget = WORD_EQ_BUDGET;
+        }
         let words = cx.word_eq_depth < MAX_WORD_EQ_DEPTH;
         cx.word_eq_depth += 1;
         let mut conditions = Vec::new();
         let mut index = 0;
         while index < left.len() {
             if words
+                && cx.word_eq_budget > 0
                 && left[index] != right[index]
                 && let Some(left) = SymExpr::word_of_bytes(cx, &left[index..])
                 && let Some(right) = SymExpr::word_of_bytes(cx, &right[index..])
             {
+                cx.word_eq_budget -= 1;
                 conditions.push(Self::eq(cx, left, right));
                 index += 32;
             } else {
