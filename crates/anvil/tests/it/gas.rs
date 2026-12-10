@@ -1415,3 +1415,42 @@ async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
     assert_eq!(block.header.gas_used, 367_200);
     assert_eq!(simulated[0]["gasUsed"], serde_json::json!(U64::from(367_200)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn amsterdam_fee_history_rewards_cover_header_gas_above_receipts() {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+
+    // Sets slot 0 to 1 on deployment; the runtime clears it, which earns a refund.
+    let deploy = TransactionRequest::default()
+        .from(from)
+        .with_deploy_code(bytes!("60016000556004601160003960046000f35f5f5500"));
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(deploy))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let clear = TransactionRequest::default()
+        .from(from)
+        .to(receipt.contract_address.unwrap())
+        .gas_limit(100_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(clear))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    assert!(receipt.status());
+    assert!(block.header.gas_used > receipt.gas_used(), "the refund leaves header gas above it");
+    let fee_history =
+        provider.get_fee_history(1, BlockNumberOrTag::Latest, &[50.0, 100.0]).await.unwrap();
+    assert_eq!(fee_history.reward, Some(vec![vec![1_000_000_000, 1_000_000_000]]));
+}
