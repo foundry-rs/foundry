@@ -1227,6 +1227,24 @@ contract SymbolicCreate2Preimage is Test {
         if (n == 1) assert(second != address(0));
     }
 
+    function checkCreateThenSymbolicSize(uint256 n) public {
+        new Tiny();
+        uint256 size = 1 + (n & 1);
+        assembly {
+            pop(create2(0, mload(0x40), size, 0))
+        }
+        assert(size < 3);
+    }
+
+    function checkSymbolicSizeThenCreate(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        assembly {
+            pop(create2(0, mload(0x40), size, 0))
+        }
+        new Tiny();
+        assert(size < 3);
+    }
+
     function checkBalanceReadBeforeCollision(bytes32 salt) public {
         bytes memory code = hex"00";
         address target = predictFrom(address(this), 0, keccak256(code));
@@ -1280,13 +1298,14 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 24 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 26 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkBalanceReadBeforeCollision(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
 [PASS] checkConcreteThenSymbolic(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteThenSymbolicCollides(uint256) ([METRICS])
+[PASS] checkCreateThenSymbolicSize(uint256) ([METRICS])
 [PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkFactoryChild(bytes32) ([METRICS])
@@ -1302,10 +1321,11 @@ Ran 24 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSize(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkSymbolicSizeThenCollides(uint256) ([METRICS])
+[PASS] checkSymbolicSizeThenCreate(uint256) ([METRICS])
 [PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
-Suite result: FAILED. 8 passed; 16 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 16 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

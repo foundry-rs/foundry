@@ -3022,7 +3022,19 @@ impl SymbolicWorld {
                 continue;
             }
             let word = self.symbolic_word_for_address(account);
-            if opaque(expr) || word.as_ref().is_some_and(opaque) {
+            let other = if opaque(expr) {
+                Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
+            } else if word.as_ref().is_some_and(opaque) {
+                Some(expr.as_const())
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                // A constant without a recorded preimage, such as a CREATE address, stays apart
+                // from a hashed address, as below.
+                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none()) {
+                    continue;
+                }
                 return Err(SymbolicError::Unsupported(
                     "CREATE2 address that may equal a created contract's address without a \
                      hashed preimage",
