@@ -1088,6 +1088,16 @@ contract Factory {
     }
 }
 
+contract CodeReader {
+    function read(address target) external view {
+        uint256 size = target.code.length;
+        assembly {
+            mstore(0, size)
+            revert(0, 32)
+        }
+    }
+}
+
 contract SymbolicCreate2Preimage is Test {
     function predictFrom(address deployer, bytes32 salt, bytes32 hash) internal pure returns (address) {
         return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), deployer, salt, hash)))));
@@ -1208,6 +1218,16 @@ contract SymbolicCreate2Preimage is Test {
         }
     }
 
+    function checkReadInRevertedCallBeforeCollision(bytes32 salt) public {
+        CodeReader reader = new CodeReader();
+        address target = predict(0, 1);
+        deploy(salt, 1);
+        (, bytes memory size) = address(reader).staticcall(abi.encodeCall(CodeReader.read, (target)));
+        uint256 before = abi.decode(size, (uint256));
+        deploy(0, 1);
+        if (salt == 0) assert(before != target.code.length);
+    }
+
     function checkSymbolicSize(uint256 n) public {
         uint256 size = 1 + (n & 1);
         address created;
@@ -1298,11 +1318,11 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 26 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 27 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkBalanceReadBeforeCollision(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
 [PASS] checkConcreteThenSymbolic(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteThenSymbolicCollides(uint256) ([METRICS])
 [PASS] checkCreateThenSymbolicSize(uint256) ([METRICS])
@@ -1315,17 +1335,18 @@ Ran 26 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkOtherSalt(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkReadInRevertedCallBeforeCollision(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkRestoredFailedDeployHasCode(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 [PASS] checkSameArgsCollide(uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSize(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkSymbolicSizeThenCollides(uint256) ([METRICS])
 [PASS] checkSymbolicSizeThenCreate(uint256) ([METRICS])
 [PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
-Suite result: FAILED. 10 passed; 16 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 17 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

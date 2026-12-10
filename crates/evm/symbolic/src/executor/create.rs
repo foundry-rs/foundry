@@ -199,10 +199,8 @@ impl SymbolicExecutor {
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
                 collides = true;
-                // The create itself reads the address, so ask the world from before it.
-                let known = state.world.knows_account(executor, created, account);
                 failure.world = failure_world.clone();
-                match failure.alias_collided_address(executor, &created_word, account, known) {
+                match failure.alias_collided_address(&created_word, account) {
                     Ok(()) => {
                         self.fail_create_before_frame(executor, &mut failure)?;
                         failures.push(failure);
