@@ -130,22 +130,35 @@ async fn test_load_state_continues_saved_timeline() {
     );
 }
 
-// A saved head in the past must not keep the reloaded chain behind the wall clock.
+// A node restarted from a saved head in the past resumes at the wall clock, while loading
+// state into a running node, or a dump without a head, keeps the chain's timeline.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_load_state_past_head_resumes_at_wall_clock() {
+async fn test_load_state_past_head_resumes_at_wall_clock_on_restart() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let (api, _handle) = spawn(NodeConfig::test().with_genesis_timestamp(Some(now - 7200))).await;
+    let config = || NodeConfig::test().with_genesis_timestamp(Some(now - 7200));
+    let latest_timestamp = async |api: &EthApi<FoundryNetwork>| {
+        api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.timestamp
+    };
+    let (api, _handle) = spawn(config()).await;
     api.evm_set_next_block_timestamp(now - 3600).unwrap();
     api.mine_one().await.unwrap();
     let state = api.serialized_state(false).await.unwrap();
+
+    assert!(api.anvil_load_state(serde_json::to_vec(&state).unwrap().into()).await.unwrap());
+    api.mine_one().await.unwrap();
+    assert!(latest_timestamp(&api).await < now - 3000);
+
+    let mut headless = state.clone();
+    headless.block = None;
+    let (api, _handle) = spawn(config().with_init_state(Some(headless))).await;
+    api.mine_one().await.unwrap();
+    assert!(latest_timestamp(&api).await < now - 3000);
 
     let before_load =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let (api, _handle) = spawn(NodeConfig::test().with_init_state(Some(state))).await;
     api.mine_one().await.unwrap();
-    let head = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.clone();
-    assert_eq!(head.number, 2);
-    assert!(head.timestamp >= before_load, "{} < {before_load}", head.timestamp);
+    assert!(latest_timestamp(&api).await >= before_load);
 }
 
 // Loading a state whose head has the same number as the fork block must keep the fork time
