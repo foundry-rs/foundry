@@ -187,7 +187,7 @@ impl FoundryHardfork {
             return Some(Self::Base(fork));
         }
         #[cfg(feature = "optimism")]
-        if let Some(fork) = OpHardfork::from_chain_and_timestamp(chain, timestamp) {
+        if let Some(fork) = op_hardfork_at(chain, timestamp) {
             return Some(Self::Optimism(fork));
         }
         if let Some(fork) = TempoHardfork::from_chain_and_timestamp(chain_id, timestamp) {
@@ -777,7 +777,9 @@ pub fn ethereum_hardfork_at(chain: Chain, timestamp: u64) -> Option<EthereumHard
 /// Returns the OP Stack hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
 ///
 /// Extends the schedules of `alloy-op-hardforks` with Superchain members that activate hardforks
-/// together with OP Mainnet, or with OP Sepolia for their testnets.
+/// together with OP Mainnet, or with OP Sepolia for their testnets, since Isthmus. Earlier
+/// timestamps resolve to `None`, since these chains activated earlier hardforks on their own
+/// schedules.
 #[cfg(feature = "optimism")]
 pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
     OpHardfork::from_chain_and_timestamp(chain, timestamp).or_else(|| {
@@ -795,6 +797,7 @@ pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
             _ => return None,
         };
         OpHardfork::from_chain_and_timestamp(superchain, timestamp)
+            .filter(|fork| *fork >= OpHardfork::Isthmus)
     })
 }
 
@@ -1362,12 +1365,27 @@ mod tests {
         fn superchain_members_follow_superchain_schedule() {
             let unichain = Chain::from_named(NamedChain::Unichain);
             let unichain_sepolia = Chain::from_named(NamedChain::UnichainSepolia);
-            for (chain, karst) in [
-                (unichain, alloy_op_hardforks::OP_MAINNET_KARST_TIMESTAMP),
-                (unichain_sepolia, alloy_op_hardforks::OP_SEPOLIA_KARST_TIMESTAMP),
+            for (chain, isthmus, karst) in [
+                (
+                    unichain,
+                    alloy_op_hardforks::OP_MAINNET_ISTHMUS_TIMESTAMP,
+                    alloy_op_hardforks::OP_MAINNET_KARST_TIMESTAMP,
+                ),
+                (
+                    unichain_sepolia,
+                    alloy_op_hardforks::OP_SEPOLIA_ISTHMUS_TIMESTAMP,
+                    alloy_op_hardforks::OP_SEPOLIA_KARST_TIMESTAMP,
+                ),
             ] {
+                assert_eq!(op_hardfork_at(chain, isthmus - 1), None, "{chain}");
+                assert_eq!(op_hardfork_at(chain, isthmus), Some(OpHardfork::Isthmus), "{chain}");
                 assert_eq!(op_hardfork_at(chain, karst - 1), Some(OpHardfork::Jovian), "{chain}");
                 assert_eq!(op_hardfork_at(chain, karst), Some(OpHardfork::Karst), "{chain}");
+                assert_eq!(
+                    FoundryHardfork::from_chain_and_timestamp(chain.id(), karst),
+                    Some(FoundryHardfork::Optimism(OpHardfork::Karst)),
+                    "{chain}"
+                );
             }
 
             // Other chains, including OP Stack chains on their own schedule, keep resolving to
