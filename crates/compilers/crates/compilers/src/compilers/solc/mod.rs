@@ -72,11 +72,14 @@ impl Compiler for SolcCompiler {
         input: &Self::Input,
         jobs: usize,
     ) -> Result<CompilerOutput<Self::CompilationError, Self::CompilerContract>> {
-        let mut solc = match self {
-            Self::Specific(solc) => solc.clone(),
+        let mut solc = match (self, crate::svm_untagged(&input.version)) {
+            // Files restricted to solc releases build with one from svm.
+            #[cfg(feature = "svm-solc")]
+            (_, Some(release)) => Solc::find_or_install(&release)?,
+            (Self::Specific(solc), _) => solc.clone(),
 
             #[cfg(feature = "svm-solc")]
-            Self::AutoDetect => Solc::find_or_install(&input.version)?,
+            (Self::AutoDetect, None) => Solc::find_or_install(&input.version)?,
         };
         solc.base_path.clone_from(&input.cli_settings.base_path);
         solc.allow_paths.clone_from(&input.cli_settings.allow_paths);
