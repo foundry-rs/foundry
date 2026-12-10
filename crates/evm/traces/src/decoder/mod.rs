@@ -40,7 +40,7 @@ use itertools::Itertools;
 use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
 use tempo_contracts::precompiles::{
     CURRENT_COMMITTEE_ADDRESS, IAccountKeychain, IAddressRegistry, IConfigurableAccount,
-    ICurrentCommittee, IFeeManager, INonce, IReceivePolicyGuard, ISignatureVerifier,
+    ICurrentCommittee, IFeeManager, IGasBurn, INonce, IReceivePolicyGuard, ISignatureVerifier,
     IStablecoinDEX, IStorageCredits, ITIP20, ITIP20ChannelReserve, ITIP20Factory, ITIP403Registry,
     IValidatorConfig, PATH_USD_ADDRESS, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
 };
@@ -419,6 +419,7 @@ impl CallTraceDecoder {
             ISignatureVerifier::abi::contract(),
             IReceivePolicyGuard::abi::contract(),
             IConfigurableAccount::abi::contract(),
+            IGasBurn::abi::contract(),
         ];
         let mut labels = HashMap::from_iter([
             (CHEATCODE_ADDRESS, "VM".to_string()),
@@ -473,6 +474,7 @@ impl CallTraceDecoder {
             .chain(ISignatureVerifier::abi::functions().into_values())
             .chain(IReceivePolicyGuard::abi::functions().into_values())
             .chain(IConfigurableAccount::abi::functions().into_values())
+            .chain(IGasBurn::abi::functions().into_values())
             .flatten()
             // The configurable account shim runs at every registered account's address, so its
             // functions cannot be scoped to one address. Its Tempo binding has no JSON ABI.
@@ -2025,9 +2027,10 @@ mod tests {
     use alloy_sol_types::{SolCall, SolError, SolEvent};
     use foundry_evm_core::{abi::Vm, precompiles::P256_VERIFY, tempo::TEMPO_PRECOMPILE_ADDRESSES};
     use tempo_contracts::precompiles::{
-        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccountShim,
-        SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
-        TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
+        ACCOUNT_KEYCHAIN_ADDRESS, CONFIGURABLE_ACCOUNT_ADDRESS, GAS_BURN_ADDRESS,
+        IConfigurableAccountShim, SIGNATURE_VERIFIER_ADDRESS, STORAGE_CREDITS_ADDRESS,
+        TIP_FEE_MANAGER_ADDRESS, TIP20_CHANNEL_RESERVE_ADDRESS, TIP20_FACTORY_ADDRESS,
+        VALIDATOR_CONFIG_V2_ADDRESS,
     };
 
     #[cfg(feature = "base")]
@@ -4255,6 +4258,12 @@ mod tests {
             Some(&"ConfigurableAccount".to_string())
         );
 
+        assert!(!labels_for_hardfork(TempoHardfork::T14).contains_key(&GAS_BURN_ADDRESS));
+        assert_eq!(
+            labels_for_hardfork(TempoHardfork::T15).get(&GAS_BURN_ADDRESS),
+            Some(&"GasBurn".to_string())
+        );
+
         let ethereum_labels = CallTraceDecoderBuilder::new()
             .with_execution_network(NetworkVariant::Ethereum)
             .with_chain_id(Some(4217))
@@ -4873,6 +4882,30 @@ mod tests {
             assert_eq!(params[0], ("account".to_string(), account.to_string()));
             assert_eq!(params.last().unwrap(), &("owners".to_string(), format!("[({owner}, 2)]")));
         }
+    }
+
+    #[tokio::test]
+    async fn test_t15_gas_burn_call_decodes() {
+        let decoder = CallTraceDecoderBuilder::new()
+            .with_chain_id(Some(4217))
+            .with_hardfork(Some(TempoHardfork::T15.into()))
+            .build();
+
+        // TIP-1189: `burnGas(uint256)` has selector `0x4ad5d16f`; the argument burns 1,000 gas.
+        let data =
+            bytes!("4ad5d16f00000000000000000000000000000000000000000000000000000000000003e8");
+        let decoded = decoder
+            .decode_function(&CallTrace {
+                address: GAS_BURN_ADDRESS,
+                data,
+                success: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(decoded.label.as_deref(), Some("GasBurn"));
+        let call_data = decoded.call_data.expect("burnGas should decode");
+        assert_eq!(call_data.signature, "burnGas(uint256)");
+        assert_eq!(call_data.args, ["1000"]);
     }
 
     #[test]
