@@ -1060,6 +1060,29 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_rejects_post_merge_difficulty_override_rpc() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let number = api.block_number().unwrap().to::<u64>() + 2;
+    let unfunded = Address::with_last_byte(0xaa);
+    // As in geth, the override is rejected before the first block's failing call runs.
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{"blockStateCalls": [
+            {"calls": [{"from": unfunded, "to": unfunded, "value": "0x1"}]},
+            {"blockOverrides": {"difficulty": "0x1"}}
+        ]}, "latest"]),
+    )
+    .await;
+
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        format!("block {number}: difficulty override is not allowed after the merge")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_scopes_block_overrides_and_derives_base_fee_rpc() {
     let config = NodeConfig::test()
         .with_hardfork(Some(EthereumHardfork::Cancun.into()))
