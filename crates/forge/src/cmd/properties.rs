@@ -624,7 +624,21 @@ impl Campaign<'_> {
                     }
                     sessions.push(session);
                 }
-                Err(error) => errors.push(format!("agent {id}: {error:#}")),
+                Err(error) => {
+                    errors.push(format!("agent {id}: {error:#}"));
+                    // Preserve the attempted agent in the report even when startup or
+                    // result collection fails before a Session can be returned.
+                    sessions.push(Session {
+                        id,
+                        exit: AgentExit::Failed(error.to_string()),
+                        usage: None,
+                        possible_bugs: vec![],
+                        rejected: vec![],
+                        kept: vec![],
+                        files: vec![],
+                        imports: BTreeMap::new(),
+                    });
+                }
             }
         }
         self.report(&sessions, &inputs, &fingerprint)?;
