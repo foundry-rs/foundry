@@ -3012,8 +3012,8 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
         let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
-        // Only a hashed address may equal a concrete address setup created.
-        if expr.address_keccak().is_some() {
+        // Only a symbolic address may equal a concrete address setup created.
+        if expr.as_const().is_none() {
             candidates
                 .extend(executor.setup_create2_deployments().iter().map(|(address, ..)| *address));
         }

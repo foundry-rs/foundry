@@ -1363,6 +1363,9 @@ contract SymbolicCreate2SetUp {
 
     function setUp() public {
         deploy(0, 1);
+        assembly {
+            pop(create2(0, mload(0x40), 1, 0))
+        }
     }
 
     function checkOtherSalt(bytes32 salt) public {
@@ -1386,6 +1389,15 @@ contract SymbolicCreate2SetUp {
 
     function checkArgCollides(uint256 x) public {
         assert(deploy(0, x) != address(0));
+    }
+
+    function checkSymbolicSizeSpendsValue(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        uint256 before = address(this).balance;
+        assembly {
+            pop(create2(1, mload(0x40), size, 0))
+        }
+        assert(address(this).balance == before - 1);
     }
 
     function checkNewCollides(bytes32 salt) public {
@@ -1412,14 +1424,15 @@ contract SymbolicCreate2SetUp {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 6 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2SetUp
+Ran 7 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2SetUp
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgCollides(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConstructorSaltCollides(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNewCollides(bytes32) ([METRICS])
 [PASS] checkOtherArg(uint256) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
-Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution [..]] checkSymbolicSizeSpendsValue(uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
