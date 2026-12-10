@@ -2162,7 +2162,7 @@ impl EthApi<FoundryNetwork> {
             state
         };
 
-        let gas_price = fees.gas_price.unwrap_or_default();
+        let gas_price = fees.call_gas_price(block_env.basefee);
         // Check transfer value before any fast path, and cap gas limit by sender balance when the
         // request has a non-zero gas price. Only enforce this for explicit senders: calls without
         // `from` historically estimate against the default caller and must not be capped by the
@@ -5588,10 +5588,11 @@ impl EthApi<FoundryNetwork> {
                 || tx_type.is_tempo()
                 || tx_type.is_celo()
             {
-                request
-                    .max_fee_per_gas()
-                    .is_none()
-                    .then(|| request.set_max_fee_per_gas(gas_price()));
+                if request.max_fee_per_gas().is_none() {
+                    // A tip without a fee cap is paid on top of the default gas price.
+                    let tip = request.max_priority_fee_per_gas().unwrap_or_default();
+                    request.set_max_fee_per_gas(gas_price().saturating_add(tip));
+                }
                 request.max_priority_fee_per_gas().is_none().then(|| {
                     let tip = if self.backend.is_min_priority_fee_enforced() {
                         MIN_SUGGESTED_PRIORITY_FEE
