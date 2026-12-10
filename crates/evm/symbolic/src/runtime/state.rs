@@ -1167,12 +1167,14 @@ impl PathState {
     }
 
     /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
-    /// name that account, as this path's constraints equate their addresses.
+    /// name that account, as this path's constraints equate their addresses. `known` says whether
+    /// the run knew the concrete address `word` before the CREATE2, as `knows_account` decides.
     pub(crate) fn alias_collided_address(
         &mut self,
         executor: &ExecutorView<'_>,
         word: &SymExpr,
         account: Address,
+        known: bool,
     ) -> Result<(), SymbolicError> {
         let Some(value) = word.as_const() else {
             self.world.alias_symbolic_address(word.clone(), account);
@@ -1202,6 +1204,12 @@ impl PathState {
         if self.world.representative_holds_state(to) || backend_state {
             return Err(SymbolicError::Unsupported(
                 "CREATE2 colliding with a contract at a symbolic address where state exists",
+            ));
+        }
+        // A read of the address, such as its balance, saw it without the account moving there.
+        if known {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 colliding with a contract at a symbolic address the run read before",
             ));
         }
         let words = self.world.words_aliased_to(account);
@@ -3005,14 +3013,23 @@ impl SymbolicWorld {
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
         let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
         candidates.sort();
+        // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
+        // size, may name any address, so a collision with it can be neither ruled out nor built.
+        let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
         let mut conditions = Vec::new();
         for account in candidates {
             if account == address || !self.has_code_or_nonce(cx, executor, account)? {
                 continue;
             }
-            let word = match self.symbolic_word_for_address(account) {
-                Some(word) if word.address_keccak().is_some() => word,
-                Some(_) => continue,
+            let word = self.symbolic_word_for_address(account);
+            if opaque(expr) || word.as_ref().is_some_and(opaque) {
+                return Err(SymbolicError::Unsupported(
+                    "CREATE2 address that may equal a created contract's address without a \
+                     hashed preimage",
+                ));
+            }
+            let word = match word {
+                Some(word) => word,
                 // Two constants are equal only as the same account, which is not a candidate.
                 None if expr.as_const().is_some() => continue,
                 None => SymExpr::constant(cx, address_word(account)),
