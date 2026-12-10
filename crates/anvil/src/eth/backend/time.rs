@@ -79,6 +79,14 @@ impl TimeManager {
         self.reset_timestamp(start_timestamp, true, None, None, 0, false);
     }
 
+    /// Resets the time manager to a head with the given timestamp, letting later blocks follow
+    /// the wall clock when the head is in the past.
+    pub(crate) fn reset_to_head(&self, head_timestamp: u64) {
+        let now = duration_since_unix_epoch().as_secs() as i128;
+        let offset = (head_timestamp as i128 - now).max(0);
+        self.reset_timestamp(head_timestamp, true, Some(offset), None, 0, false);
+    }
+
     /// Sets the current timestamp without changing when the current head was installed.
     ///
     /// The next block may use `timestamp` itself; later blocks strictly increase again.

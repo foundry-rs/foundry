@@ -9895,7 +9895,13 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
             *live_storage = storage;
         }
         if let Some(timestamp) = canonical_timestamp {
-            self.time.reset(timestamp);
+            // Without a fork, a saved head in the past resumes at the wall clock, as on a live
+            // node, while a future one keeps its lead.
+            if fork_head.is_none() {
+                self.time.reset_to_head(timestamp);
+            } else {
+                self.time.reset(timestamp);
+            }
         }
         if let Some(mut block_env) = block_env {
             // The node's `--gas-limit` or `--disable-block-gas-limit` replaces the saved limit.

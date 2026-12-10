@@ -130,6 +130,24 @@ async fn test_load_state_continues_saved_timeline() {
     );
 }
 
+// A saved head in the past must not keep the reloaded chain behind the wall clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_load_state_past_head_resumes_at_wall_clock() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let (api, _handle) = spawn(NodeConfig::test().with_genesis_timestamp(Some(now - 7200))).await;
+    api.evm_set_next_block_timestamp(now - 3600).unwrap();
+    api.mine_one().await.unwrap();
+    let state = api.serialized_state(false).await.unwrap();
+
+    let before_load =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let (api, _handle) = spawn(NodeConfig::test().with_init_state(Some(state))).await;
+    api.mine_one().await.unwrap();
+    let head = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.clone();
+    assert_eq!(head.number, 2);
+    assert!(head.timestamp >= before_load, "{} < {before_load}", head.timestamp);
+}
+
 // Loading a state whose head has the same number as the fork block must keep the fork time
 // anchor: the canonical head stays the fork block, so the saved timeline does not apply.
 #[tokio::test(flavor = "multi_thread")]
