@@ -1623,16 +1623,23 @@ Bindings have been generated to [..]
     assert_binding_bytecode(&binding, &artifact);
 }
 
-// A release built for a file restricted to solc releases isn't a default candidate, so
-// `forge bind --skip-build` selects the build of a file with the same pragma that isn't restricted.
+// `forge bind --skip-build` resolves each file to its cached build: the Solar build of `--use
+// solar`, and the solc release of a file restricted to solc releases, which isn't a candidate for a
+// file with the same pragma built by the configured compiler.
 #[forgetest]
 fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
+    prj.add_source("A.sol", "pragma solidity ^0.8.0; contract A {}");
+    let solar = prj.ensure_foundry_bin("solar");
+    cmd.args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build"]).assert_success();
+
     prj.add_source("A.sol", &format!("pragma solidity ={SOLC_VERSION}; contract A {{}}"));
     prj.add_source("B.sol", &format!("pragma solidity ={SOLC_VERSION}; contract B {{}}"));
     prj.update_config(|config| {
+        config.solc = Some(SolcReq::Version(SOLC_VERSION.parse().unwrap()));
         config.compilation_restrictions =
             serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": "solc" }])).unwrap();
     });
-    cmd.arg("build").assert_success();
-    cmd.forge_fuse().args(["bind", "--skip-build"]).assert_success();
+    cmd.forge_fuse().arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
 }

@@ -14,7 +14,7 @@ use foundry_test_utils::{
     foundry_compilers::PathStyle,
     rpc::next_etherscan_api_key,
     snapbox::IntoData,
-    util::{OTHER_SOLC_VERSION, OutputExt, read_string},
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
 };
 use std::{
     fs,
@@ -2139,7 +2139,8 @@ fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
 }
 
 // Verifying a target restricted to solc releases picks its own build, not the build of an importer
-// that isn't restricted and uses another profile.
+// that isn't restricted and uses another profile. The configured compiler reports the same
+// version, so the restriction builds the target apart from it.
 #[forgetest]
 fn verify_picks_restricted_target_build(prj: _, cmd: _) {
     prj.add_source("Target.sol", "pragma solidity =0.8.19; contract Target {}");
@@ -2148,6 +2149,7 @@ fn verify_picks_restricted_target_build(prj: _, cmd: _) {
         "pragma solidity =0.8.19; import \"./Target.sol\"; contract User {}",
     );
     prj.update_config(|config| {
+        config.solc = Some(SolcReq::Version("0.8.19".parse().unwrap()));
         config.additional_compiler_profiles = serde_json::from_value(serde_json::json!([
             { "name": "runs", "optimizer_runs": 999 }
         ]))
@@ -2173,6 +2175,67 @@ fn verify_picks_restricted_target_build(prj: _, cmd: _) {
         .assert_success();
     let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
     assert_eq!(input["settings"]["optimizer"]["runs"], 200);
+}
+
+// Without a configured compiler, solc releases already build the project, so a restriction to them
+// builds its file together with the others: shared imports get one artifact and one version.
+#[forgetest]
+fn restriction_to_solc_shares_auto_detected_build(prj: _, cmd: _) {
+    prj.add_source("Lib.sol", &format!("pragma solidity ={SOLC_VERSION}; contract Lib {{}}"));
+    for name in ["A", "B"] {
+        prj.add_source(
+            &format!("{name}.sol"),
+            &format!("pragma solidity ={SOLC_VERSION}; import \"./Lib.sol\"; contract {name} {{}}"),
+        );
+    }
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(
+            serde_json::json!([{ "paths": "src/B.sol", "compiler": "solc" }]),
+        )
+        .unwrap();
+    });
+
+    cmd.arg("build").assert_success();
+    assert!(prj.artifacts().join("Lib.sol/Lib.json").exists());
+    cmd.forge_fuse()
+        .args(["compiler", "resolve"])
+        .assert_success()
+        .stdout_eq(format!("Solidity:\n- {SOLC_VERSION}\n\n"));
+}
+
+// Named verification of an unrestricted target selects its own cached build: the Solar build of
+// `--use solar`, even when a restriction names that Solar, and otherwise not the build of an
+// importer restricted to Solar.
+#[forgetest]
+fn verify_selects_cached_use_solar_build(prj: _, cmd: _) {
+    prj.add_source("Counter.sol", "pragma solidity ^0.8.0; contract Counter {}");
+    let solar = prj.ensure_foundry_bin("solar");
+    let verify = [
+        "verify-contract",
+        "0x0000000000000000000000000000000000000001",
+        "src/Counter.sol:Counter",
+        "--show-standard-json-input",
+    ];
+
+    cmd.args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+
+    prj.add_test("Counter.t.sol", "pragma solidity ^0.8.0; contract CounterTest {}");
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "test/**", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().args(["build", "--force", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+
+    prj.add_test(
+        "Counter.t.sol",
+        "pragma solidity ^0.8.0; import \"../src/Counter.sol\"; contract CounterTest {}",
+    );
+    cmd.forge_fuse().args(["build", "--force"]).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
 }
 
 // A `solar:<version>` pin builds with the release installed in `~/.foundry/solar`, and

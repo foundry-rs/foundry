@@ -846,7 +846,7 @@ impl VerifyArgs {
                     .artifacts
                     .get(&contract.name)
                     .map(|artifacts| {
-                        artifacts
+                        let matching = artifacts
                             .keys()
                             .filter(|v| match &compiler {
                                 Some(build) => v.build.as_str().ends_with(build.as_str()),
@@ -854,7 +854,14 @@ impl VerifyArgs {
                                     .iter()
                                     .any(|build| v.build.as_str().ends_with(build.as_str())),
                             })
-                            .collect::<HashSet<_>>()
+                            .collect::<HashSet<_>>();
+                        // A build with `--use` of a restriction's compiler is the only build of
+                        // an unrestricted target.
+                        if matching.is_empty() && compiler.is_none() {
+                            artifacts.keys().collect()
+                        } else {
+                            matching
+                        }
                     })
                     .unwrap_or_default();
 

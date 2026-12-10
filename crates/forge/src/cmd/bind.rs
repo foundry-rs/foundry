@@ -291,6 +291,14 @@ impl BindArgs {
         let mut files = Vec::new();
         let compiler = CachedCompiler::new(config, cache);
         let mut project = config.create_project_with_compiler(|| Ok(compiler), false, true)?;
+        // The builds of restriction compilers aren't candidates for the files they don't build.
+        let restricted =
+            project.restrictions.values().filter_map(|r| r.compiler.clone()).collect::<Vec<_>>();
+        project.compiler.solc.retain(|version| {
+            !restricted
+                .iter()
+                .any(|build| version.as_ref().build.as_str().ends_with(build.as_str()))
+        });
         project.update_output_selection(|selection| {
             *selection = OutputSelection::common_output_selection(["abi".to_string()]);
         });
@@ -675,13 +683,7 @@ impl CachedCompiler {
             ))]
         } else {
             // Cached bindings must not change when another compiler is installed after the build.
-            // Auto-detected releases have no build metadata, unlike the compilers of restricted
-            // files.
-            cached_solc
-                .iter()
-                .filter(|version| version.as_ref().build.is_empty())
-                .cloned()
-                .collect()
+            cached_solc.clone()
         };
         let mut vyper_unknown = false;
         let vyper = if let Ok(Some(compiler)) = config.vyper_compiler() {
