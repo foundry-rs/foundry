@@ -28,8 +28,9 @@
 //! enclosing call reverts.
 
 use super::{
-    AcceptedView, BackingDb, EvmEnv, ForkInfo, ForkPosition, ForkRegistry, FoundryEvmExt,
-    FoundryEvmFactory, FoundryExecutionHooks, LifecycleSnapshot, Parked, StoredExt, evm_env,
+    AcceptedView, BackingDb, EvmEnv, ForkInfo, ForkPosition, ForkRegistry, FoundryDatabase,
+    FoundryEvmExt, FoundryEvmFactory, FoundryExecutionHooks, LifecycleSnapshot, Parked, StoredExt,
+    evm_env,
 };
 use crate::{
     backend::{RevertStateSnapshotAction, transaction_error},
@@ -656,6 +657,39 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         overlay.cache = cache;
         overlay.db = Box::new(context.db.clone_backing());
         self.sync_database_policy(evm);
+    }
+
+    /// Gives the active context's accepted state its own copy of each contract's code, and every
+    /// context's backing database its own code map.
+    ///
+    /// A clone of the lifecycle shares the code of its contracts, so the clones that run on other
+    /// threads write the same refcounts on every frame, which bounces the cache line the
+    /// interpreter reads the code through between cores. The accepted state of inactive forks
+    /// stays shared, since copying it would copy the whole state of forks a clone may never
+    /// select.
+    pub fn unshare_code(&mut self) {
+        let ForkRegistry { local, forks, .. } = &mut self.forks;
+        for context in iter::once(local).chain(forks.values_mut().map(|entry| &mut entry.context)) {
+            context.db.unshare_code();
+        }
+        let Some(cache) = &mut self.active_mut().cache else { return };
+        let cache = Arc::make_mut(cache);
+        // Copies by the code they replace, so that code shared within the state stays shared. Codes
+        // sliced from one buffer share its pointer, so the length and hash tell them apart.
+        let mut copies = HashMap::<(*const u8, usize, B256), Bytecode>::default();
+        let mut unshare = |code: &mut Bytecode| {
+            *code = copies
+                .entry((code.bytes_slice().as_ptr(), code.len(), code.hash_slow()))
+                .or_insert_with(|| unshared_code(code))
+                .clone();
+        };
+        cache.contracts.values_mut().for_each(&mut unshare);
+        cache
+            .accounts
+            .values_mut()
+            .flatten()
+            .filter_map(|info| info.code.as_mut())
+            .for_each(&mut unshare);
     }
 
     /// Registers a fork without selecting it and returns its local fork ID.
@@ -2093,4 +2127,17 @@ fn apply_account(
 /// Returns the accounts `state` loaded with their loaded slots.
 fn loaded_slots(state: &State<'_>) -> Vec<(Address, Vec<U256>)> {
     state.loaded_accounts().map(|(address, slots)| (*address, slots.copied().collect())).collect()
+}
+
+/// Returns a copy of `code`, with the same hash, that shares no allocation with it.
+fn unshared_code(code: &Bytecode) -> Bytecode {
+    if code.is_empty() {
+        return code.clone();
+    }
+    let copy = match code.eip7702_address() {
+        Some(address) => Bytecode::new_eip7702(address),
+        None => Bytecode::new_legacy(code.original_byte_slice().to_vec().into()),
+    };
+    copy.seed_hash(code.hash_slow());
+    copy
 }
