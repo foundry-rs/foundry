@@ -777,9 +777,8 @@ pub fn ethereum_hardfork_at(chain: Chain, timestamp: u64) -> Option<EthereumHard
 /// Returns the OP Stack hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
 ///
 /// Extends the schedules of `alloy-op-hardforks` with Superchain members that activate hardforks
-/// together with OP Mainnet, or with OP Sepolia for their testnets, since Isthmus. Earlier
-/// timestamps resolve to `None`, since these chains activated earlier hardforks on their own
-/// schedules.
+/// together with OP Mainnet, or with OP Sepolia for their testnets. Since Isthmus their
+/// activations match exactly; earlier ones were close to that schedule.
 #[cfg(feature = "optimism")]
 pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
     OpHardfork::from_chain_and_timestamp(chain, timestamp).or_else(|| {
@@ -797,7 +796,6 @@ pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
             _ => return None,
         };
         OpHardfork::from_chain_and_timestamp(superchain, timestamp)
-            .filter(|fork| *fork >= OpHardfork::Isthmus)
     })
 }
 
@@ -1377,7 +1375,11 @@ mod tests {
                     alloy_op_hardforks::OP_SEPOLIA_KARST_TIMESTAMP,
                 ),
             ] {
-                assert_eq!(op_hardfork_at(chain, isthmus - 1), None, "{chain}");
+                assert_eq!(
+                    op_hardfork_at(chain, isthmus - 1),
+                    Some(OpHardfork::Holocene),
+                    "{chain}"
+                );
                 assert_eq!(op_hardfork_at(chain, isthmus), Some(OpHardfork::Isthmus), "{chain}");
                 assert_eq!(op_hardfork_at(chain, karst - 1), Some(OpHardfork::Jovian), "{chain}");
                 assert_eq!(op_hardfork_at(chain, karst), Some(OpHardfork::Karst), "{chain}");
