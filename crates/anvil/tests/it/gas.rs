@@ -1365,3 +1365,53 @@ async fn test_arbitrum_osaka_lifts_tx_gas_limit_cap() {
         assert!(receipt.status());
     }
 }
+
+// EIP-8037 headers report the larger of the block's regular and state gas, so a block holds
+// transactions whose receipt gas adds up to more than its gas limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_gas_limit(Some(400_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    // Each transfer creates an account: 21,000 regular gas and 183,600 state gas.
+    let transfers = handle
+        .dev_accounts()
+        .take(2)
+        .map(|from| {
+            TransactionRequest::default()
+                .from(from)
+                .to(Address::random())
+                .value(U256::ONE)
+                .gas_limit(204_600)
+        })
+        .collect::<Vec<_>>();
+    let simulated = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_simulateV1".into(),
+            (serde_json::json!({ "blockStateCalls": [{ "calls": transfers }] }),),
+        )
+        .await
+        .unwrap();
+    let mut hashes = Vec::new();
+    for transfer in transfers {
+        hashes.push(
+            *provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap().tx_hash(),
+        );
+    }
+    api.mine_one().await.unwrap();
+
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    assert_eq!(block.transactions.len(), 2);
+    for hash in hashes {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert_eq!(receipt.gas_used(), 204_600);
+    }
+    assert_eq!(block.header.gas_used, 367_200);
+    assert_eq!(simulated[0]["gasUsed"], serde_json::json!(U64::from(367_200)));
+}

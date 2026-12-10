@@ -226,8 +226,14 @@ pub struct AnvilBlockExecutor<'a, N: AnvilEvmNetwork> {
     ethereum_transitions: Option<EthereumBlockTransitions>,
     /// Receipts of executed transactions.
     pub(crate) receipts: Vec<FoundryReceiptEnvelope>,
-    /// Total gas used by transactions in this block.
+    /// Gas charged to the transactions in this block, as their receipts report it.
     pub(crate) gas_used: u64,
+    /// Whether the block budgets regular and state gas separately (EIP-8037).
+    separate_block_gas: bool,
+    /// Regular gas used by the block, budgeted separately from state gas under EIP-8037.
+    block_regular_gas_used: u64,
+    /// State gas used by the block (EIP-8037).
+    block_state_gas_used: u64,
     /// Blob gas used by the block.
     pub(crate) blob_gas_used: u64,
     /// Whether blob gas is accounted (Cancun and later).
@@ -275,6 +281,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             ethereum_transitions,
             receipts: Vec::new(),
             gas_used: 0,
+            // Tempo also charges EIP-8037 state gas but budgets its blocks by regular gas, so this
+            // follows the Ethereum hardfork instead of the EVM feature.
+            separate_block_gas: ethereum_transitions
+                .is_some_and(|transitions| transitions.hardfork >= EthereumHardfork::Amsterdam),
+            block_regular_gas_used: 0,
+            block_state_gas_used: 0,
             blob_gas_used: 0,
             is_cancun,
             max_blob_gas_per_block: u64::MAX,
@@ -407,9 +419,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         context: &TxContext,
         inspector_config: &InspectorTxConfig,
     ) -> Result<ExecResult, BlockchainError> {
-        let block_available_gas =
-            self.evm.block().gas_limit.saturating_to::<u64>().saturating_sub(self.gas_used);
-        if tx.gas_limit() > block_available_gas {
+        if let Some(block_available_gas) = self.unavailable_block_gas(tx.gas_limit()) {
             return Err(InvalidTransactionError::GasTooHigh(crate::eth::error::ErrDetail {
                 detail: format!(
                     "transaction gas limit {} exceeds available block gas {block_available_gas}",
@@ -472,6 +482,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
         let gas_used = result.ext.charged_gas;
         self.gas_used += gas_used;
+        self.block_regular_gas_used += result.execution_gas_spent();
+        self.block_state_gas_used += result.state_gas_spent();
         if self.is_cancun {
             self.blob_gas_used = self.blob_gas_used.saturating_add(blob_gas_used);
         }
@@ -576,7 +588,13 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             BlockExecutionResult {
                 receipts: self.receipts,
                 requests,
-                gas_used: self.gas_used,
+                // EIP-8037 headers report the larger of regular and state gas, while receipts keep
+                // the gas charged to each transaction.
+                gas_used: if self.separate_block_gas {
+                    self.block_regular_gas_used.max(self.block_state_gas_used)
+                } else {
+                    self.gas_used
+                },
                 blob_gas_used: self.blob_gas_used,
             },
             self.state,
@@ -602,7 +620,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         context: &mut dyn FnMut(&PoolTransaction<FoundryTxEnvelope>) -> TxContext,
         rollback_context: &mut dyn FnMut(),
     ) -> ExecutedPoolTransactions<FoundryTxEnvelope> {
-        let gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
         let timestamp = self.evm.block().timestamp;
 
         let mut included = Vec::new();
@@ -671,9 +688,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             }
 
             // Gas limit checks.
-            let cumulative_gas = self.receipts.last().map(|r| r.cumulative_gas_used()).unwrap_or(0);
-            let max_block_gas = cumulative_gas.saturating_add(pending.transaction.gas_limit());
-            if !gas_config.disable_block_gas_limit && max_block_gas > gas_limit {
+            if !gas_config.disable_block_gas_limit
+                && self.unavailable_block_gas(pending.transaction.gas_limit()).is_some()
+            {
                 trace!(target: "backend", tx_gas_limit = %pending.transaction.gas_limit(), tx_hash = ?pool_tx.hash(), "block gas limit exhausting, skipping transaction");
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
                 continue;
@@ -759,6 +776,27 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             not_yet_valid,
             tx_info,
             txs: transactions,
+        }
+    }
+
+    /// Returns the block gas left for a transaction with `gas_limit` if the transaction doesn't
+    /// fit in it.
+    ///
+    /// Under EIP-8037 the regular gas a transaction can use, capped by the transaction gas limit
+    /// cap, must fit the block's remaining regular gas and its whole gas limit the remaining state
+    /// gas.
+    fn unavailable_block_gas(&self, gas_limit: u64) -> Option<u64> {
+        let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
+        if !self.separate_block_gas {
+            let available = block_gas_limit.saturating_sub(self.gas_used);
+            return (gas_limit > available).then_some(available);
+        }
+        let regular_available = block_gas_limit.saturating_sub(self.block_regular_gas_used);
+        let state_available = block_gas_limit.saturating_sub(self.block_state_gas_used);
+        if gas_limit.min(self.evm.version().tx_gas_limit_cap) > regular_available {
+            Some(regular_available)
+        } else {
+            (gas_limit > state_available).then_some(state_available)
         }
     }
 }
