@@ -291,28 +291,33 @@ impl BindArgs {
         let mut files = Vec::new();
         let compiler = CachedCompiler::new(config, cache);
         let mut project = config.create_project_with_compiler(|| Ok(compiler), false, true)?;
-        // The builds of restriction compilers aren't candidates for the files they don't build,
-        // unless such a file has no other build, because the project's compiler is the same.
+        // The builds of restriction compilers aren't candidates for the files they don't build.
         let restricted =
             project.restrictions.values().filter_map(|r| r.compiler.clone()).collect::<Vec<_>>();
-        let restricted_build = |version: &Version| {
-            restricted.iter().any(|build| version.build.as_str().ends_with(build.as_str()))
-        };
-        let shared = cache
-            .files
-            .iter()
-            .filter(|(source, _)| {
-                project.restrictions.get(*source).is_none_or(|r| r.compiler.is_none())
-            })
-            .map(|(_, entry)| {
-                entry.artifacts.values().flat_map(|versions| versions.keys()).collect::<Vec<_>>()
-            })
-            .filter(|versions| versions.iter().all(|version| restricted_build(version)))
-            .flatten()
-            .collect::<HashSet<_>>();
         project.compiler.solc.retain(|version| {
-            !restricted_build(version.as_ref()) || shared.contains(version.as_ref())
+            !restricted
+                .iter()
+                .any(|build| version.as_ref().build.as_str().ends_with(build.as_str()))
         });
+        // A file whose only builds are a restriction compiler's, such as a library that only
+        // restricted files import, or a file built by the same compiler, takes that compiler.
+        for (source, entry) in &cache.files {
+            let versions =
+                entry.artifacts.values().flat_map(|versions| versions.keys()).collect::<Vec<_>>();
+            if let Some(build) = restricted.iter().find(|build| {
+                !versions.is_empty()
+                    && versions
+                        .iter()
+                        .all(|version| version.build.as_str().ends_with(build.as_str()))
+            }) {
+                project
+                    .restrictions
+                    .entry(source.clone())
+                    .or_default()
+                    .compiler
+                    .get_or_insert_with(|| build.clone());
+            }
+        }
         project.update_output_selection(|selection| {
             *selection = OutputSelection::common_output_selection(["abi".to_string()]);
         });

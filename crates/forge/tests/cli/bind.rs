@@ -1653,4 +1653,12 @@ fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
     });
     cmd.forge_fuse().args(["build", "--use"]).arg(&solar).assert_success();
     cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+
+    // A library that only a file restricted to Solar imports doesn't make Solar a candidate for
+    // the other files.
+    prj.add_lib("L.sol", "pragma solidity ^0.8.0; contract L {}");
+    prj.add_source("Other.sol", "pragma solidity ^0.8.0; contract Other {}");
+    prj.add_source("B.sol", "pragma solidity ^0.8.0; import \"../lib/L.sol\"; contract B is L {}");
+    cmd.forge_fuse().arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
 }
