@@ -181,47 +181,47 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        // A hashed or concrete address collides with another account the run created only when
-        // the address words are equal, which compares their preimages. Each collision fails on
-        // its own path, where the address names the account already there.
-        if created_word.address_keccak().is_some() || created_word.as_const().is_some() {
-            let collisions = failure_world.hashed_address_collisions(
-                &mut self.cx,
-                executor,
-                &created_word,
-                created,
-            )?;
-            let mut failures = Vec::new();
-            let mut collides = false;
-            let mut success_constraints = state.constraints.clone();
-            for (collision, account) in collisions {
-                success_constraints.push(collision.clone().not(&mut self.cx));
-                let mut failure = state.clone();
-                failure.constraints.push(collision);
-                if self.is_sat_with_state(state, &failure.constraints)? {
-                    collides = true;
-                    failure.world = failure_world.clone();
-                    match failure.alias_collided_address(executor, &created_word, account) {
-                        Ok(()) => {
-                            self.fail_create_before_frame(executor, &mut failure)?;
-                            failures.push(failure);
-                        }
-                        // Only this collision path is beyond the model.
-                        Err(SymbolicError::Unsupported(reason)) => self.defer_incomplete(reason),
-                        Err(err) => return Err(err),
+        // An address collides with another account the run created only when the address words
+        // are equal, which compares their preimages. Each collision fails on its own path, where
+        // the address names the account already there.
+        let collisions = failure_world.hashed_address_collisions(
+            &mut self.cx,
+            executor,
+            &created_word,
+            created,
+        )?;
+        let mut failures = Vec::new();
+        let mut collides = false;
+        let mut success_constraints = state.constraints.clone();
+        for (collision, account) in collisions {
+            success_constraints.push(collision.clone().not(&mut self.cx));
+            let mut failure = state.clone();
+            failure.constraints.push(collision);
+            if self.is_sat_with_state(state, &failure.constraints)? {
+                collides = true;
+                // The create itself reads the address, so ask the world from before it.
+                let known = state.world.knows_account(executor, created, account);
+                failure.world = failure_world.clone();
+                match failure.alias_collided_address(executor, &created_word, account, known) {
+                    Ok(()) => {
+                        self.fail_create_before_frame(executor, &mut failure)?;
+                        failures.push(failure);
                     }
+                    // Only this collision path is beyond the model.
+                    Err(SymbolicError::Unsupported(reason)) => self.defer_incomplete(reason),
+                    Err(err) => return Err(err),
                 }
             }
-            if collides && !self.is_sat_with_state(state, &success_constraints)? {
-                // Every path collides, and a deferred one leaves nothing to continue.
-                let Some(failure) = failures.pop() else { return Ok(StepOutcome::Forked) };
-                *state = failure;
-                worklist.extend(failures);
-                return Ok(StepOutcome::Continue);
-            }
-            worklist.extend(failures);
-            state.constraints = success_constraints;
         }
+        if collides && !self.is_sat_with_state(state, &success_constraints)? {
+            // Every path collides, and a deferred one leaves nothing to continue.
+            let Some(failure) = failures.pop() else { return Ok(StepOutcome::Forked) };
+            *state = failure;
+            worklist.extend(failures);
+            return Ok(StepOutcome::Continue);
+        }
+        worklist.extend(failures);
+        state.constraints = success_constraints;
 
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);

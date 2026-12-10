@@ -128,10 +128,7 @@ impl SymCx {
     }
 
     /// Returns a recorded concrete hash whose low 160 bits are `address`.
-    pub(in crate::runtime::expr) fn concrete_keccak_with_address(
-        &self,
-        address: U256,
-    ) -> Option<U256> {
+    pub(in crate::runtime) fn concrete_keccak_with_address(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_addresses.get(&address).copied()
     }
 
