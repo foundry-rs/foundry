@@ -99,6 +99,33 @@ fn rejected(prj: &TestProject) -> String {
         .join("\n")
 }
 
+// The executable resolves successfully, but cannot launch because it is not executable.
+#[forgetest_init]
+fn properties_reports_agent_launch_failures(prj: _, cmd: _) {
+    use alloy_primitives::{U256, keccak256};
+
+    prj.add_source("Fee.sol", FEE);
+    let args = properties_args(&prj, "exit 0");
+    fs::set_permissions(prj.root().join("agent.sh"), fs::Permissions::from_mode(0o644))
+        .unwrap();
+    cmd.args(args).args(["--agents", "2", "--target", "src/Fee.sol"]).assert_failure();
+
+    let report = report(&prj);
+    let runs = report["agent_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    for (i, run) in runs.iter().enumerate() {
+        let id = i + 1;
+        let seed: U256 =
+            keccak256([U256::from(0x5eed_u64).to_be_bytes::<32>(), U256::from(id).to_be_bytes()].concat())
+                .into();
+        assert_eq!(run["agent"], id);
+        assert_eq!(run["seed"], format!("{seed:#x}"));
+        assert_eq!(run["exit"], "failed");
+        assert_eq!(run["candidate_files"], 0);
+        assert!(run["usage"].is_null());
+    }
+}
+
 // Three agents run in parallel, each in one session in its own copy of the project. Forge reports
 // a possible bug only when two agents agree on its root cause, keeps the other failures in the
 // report file, keeps one copy of identical passing files, and sums the usage that agents report.
