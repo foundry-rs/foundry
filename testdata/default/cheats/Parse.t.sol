@@ -110,4 +110,30 @@ contract ParseTest is Test {
             )
         );
     }
+
+    // A digit-only string is decimal, so a failure must not be reported as a missing hex prefix.
+    function testParseErrorDecimalTooLarge() public {
+        string memory twoPow256 = "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        string memory twoPow255 = "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+
+        assertParseError(abi.encodeCall(vm.parseUint, (twoPow256)), "too large");
+        assertParseError(abi.encodeCall(vm.parseInt, (twoPow255)), "too large");
+        assertParseError(
+            abi.encodeWithSignature("parseJsonUint(string,string)", string.concat('{"a":"', twoPow256, '"}'), ".a"),
+            "too large"
+        );
+        assertParseError(abi.encodeCall(vm.parseUint, ("")), "expected at least one digit");
+    }
+
+    function assertParseError(bytes memory call, string memory expected) internal {
+        (bool success, bytes memory data) = address(vm).call(call);
+        assertTrue(!success);
+        string memory reason = abi.decode(this.stripSelector(data), (string));
+        assertTrue(vm.contains(reason, expected), reason);
+        assertTrue(!vm.contains(reason, "missing hex prefix"), reason);
+    }
+
+    function stripSelector(bytes calldata data) external pure returns (bytes memory) {
+        return data[4:];
+    }
 }
