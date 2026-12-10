@@ -287,9 +287,11 @@ struct StorageHookInspectorState {
 pub struct GasMetering {
     /// True if gas metering is paused.
     pub paused: bool,
-    /// True if gas metering was resumed or reset during the test.
-    /// Used to reconcile gas when frame ends (if spent less than refunded).
-    pub touched: bool,
+    /// Set when gas metering is resumed or reset, to the depth of the cheatcode call. The frames
+    /// below this depth were live at that point, so their gas no longer covers all the refunds
+    /// they can collect, and their gas is reconciled when they end (if spent less than refunded).
+    /// A frame that starts at or above this depth is metered normally.
+    pub touched_depth: Option<usize>,
     /// True if gas metering should be reset to frame limit.
     pub reset: bool,
     /// Stores paused gas frames.
@@ -339,21 +341,40 @@ impl GasMetering {
         self.recording = false;
     }
 
-    /// Resume paused gas metering.
-    pub fn resume(&mut self) {
+    /// Resume paused gas metering from a cheatcode call at `depth`.
+    pub fn resume(&mut self, depth: usize) {
         if self.paused {
             self.paused = false;
-            self.touched = true;
+            self.touch(depth);
         }
         self.paused_frames.clear();
     }
 
-    /// Reset gas to limit.
-    pub fn reset(&mut self) {
+    /// Reset gas to limit from a cheatcode call at `depth`.
+    pub fn reset(&mut self, depth: usize) {
         self.paused = false;
-        self.touched = true;
+        self.touch(depth);
         self.reset = true;
         self.paused_frames.clear();
+    }
+
+    /// Marks the frames below `depth` for the refund check.
+    fn touch(&mut self, depth: usize) {
+        self.touched_depth = Some(self.touched_depth.map_or(depth, |touched| touched.max(depth)));
+    }
+
+    /// Returns true if the frame at `depth` was live when gas metering was resumed or reset.
+    fn is_touched(&self, depth: usize) -> bool {
+        self.touched_depth.is_some_and(|touched| depth < touched)
+    }
+
+    /// A frame starting at `depth` means that every frame at or above `depth` has ended.
+    const fn frame_start(&mut self, depth: usize) {
+        if let Some(touched) = self.touched_depth
+            && depth < touched
+        {
+            self.touched_depth = Some(depth);
+        }
     }
 
     /// Preserves the receipt gas of an isolated transaction for gas snapshots.
@@ -2103,7 +2124,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
         let mut steps = OpcodeSet::EMPTY;
         // After a resume or reset, the gas check runs when a frame returns or reverts.
-        if self.gas_metering.touched {
+        if self.gas_metering.touched_depth.is_some() {
             steps = steps.union(FRAME_END_OPCODES);
         }
         if self.recorded_account_diffs_stack.is_some() {
@@ -2173,6 +2194,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if let Some(block) = self.block.take() {
             interp.host().set_block(block);
         }
+
+        self.gas_metering.frame_start(usize::from(interp.message().depth));
 
         // Record gas for current frame.
         if self.gas_metering.paused {
@@ -2377,7 +2400,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.meter_gas_end(interp);
         }
 
-        if self.gas_metering.touched {
+        if self.gas_metering.is_touched(usize::from(interp.message().depth)) {
             self.meter_gas_check(interp);
         }
 
@@ -3375,8 +3398,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // the halting instruction, its gas stays as the protocol leaves it.
         if interp.result().is_err_and(|stop| !stop.is_halt()) {
             // Reset gas if spent is less than refunded.
-            // This can happen if gas was paused / resumed or reset.
+            // This can happen in a frame that was live while gas was paused / resumed or reset.
+            // A frame that starts later can spend less than its refund in the EVM too, so it is not
+            // checked.
             // https://github.com/foundry-rs/foundry/issues/4370
+            // https://github.com/foundry-rs/foundry/issues/19148
             let gas = interp.gas();
             if gas.spent() < u64::try_from(gas.refunded()).unwrap_or_default() {
                 interp.set_gas(Gas::new_with_execution_gas_and_reservoir(
@@ -4432,6 +4458,30 @@ mod tests {
     }
 
     #[test]
+    fn gas_metering_checks_frames_live_at_resume() {
+        let mut gas = GasMetering::default();
+        gas.resume(2);
+        assert_eq!(gas.touched_depth, None);
+
+        // Resumed by the frame at depth 1, through a cheatcode call at depth 2.
+        gas.paused = true;
+        gas.resume(2);
+        assert!(gas.is_touched(0) && gas.is_touched(1) && !gas.is_touched(2));
+
+        // A frame that starts after the resume is not checked.
+        gas.frame_start(2);
+        assert!(gas.is_touched(1) && !gas.is_touched(2));
+
+        // A frame that starts at depth 1 means that the resuming frame ended.
+        gas.frame_start(1);
+        assert!(gas.is_touched(0) && !gas.is_touched(1));
+
+        // A reset from a deeper frame checks it and the frames below it.
+        gas.reset(3);
+        assert!(gas.is_touched(2) && !gas.is_touched(3));
+    }
+
+    #[test]
     fn active_cheatcode_state_enables_opcode_hooks() {
         let mut cheats = Cheatcodes::<EthEvmNetwork>::new(Arc::default());
 
@@ -4439,10 +4489,10 @@ mod tests {
         assert_eq!(cheats.steps(), [op::SLOAD, op::SSTORE].into_iter().collect());
 
         cheats.recording_accesses = false;
-        cheats.gas_metering.touched = true;
+        cheats.gas_metering.touched_depth = Some(1);
         assert_eq!(cheats.steps(), opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]));
 
-        cheats.gas_metering.touched = false;
+        cheats.gas_metering.touched_depth = None;
         cheats.recorded_account_diffs_stack = Some(Vec::new());
         assert_eq!(
             cheats.steps(),

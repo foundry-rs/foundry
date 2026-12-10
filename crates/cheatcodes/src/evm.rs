@@ -577,7 +577,7 @@ impl Cheatcode for pauseGasMeteringCall {
 impl Cheatcode for resumeGasMeteringCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        ccx.state.gas_metering.resume();
+        ccx.state.gas_metering.resume(ccx.depth);
         Ok(Default::default())
     }
 }
@@ -585,7 +585,7 @@ impl Cheatcode for resumeGasMeteringCall {
 impl Cheatcode for resetGasMeteringCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        ccx.state.gas_metering.reset();
+        ccx.state.gas_metering.reset(ccx.depth);
         Ok(Default::default())
     }
 }
