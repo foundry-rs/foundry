@@ -679,6 +679,25 @@ fn pad(cmd: _) {
 }
 
 #[casttest]
+fn pad_rejects_odd_length_hex(cmd: _) {
+    for args in [
+        ["pad", "0x123", "--len", "32"],
+        ["pad", "123", "--len", "32"],
+        ["pad", "0x123", "--right"],
+        ["pad", "f", "--len", "1"],
+    ] {
+        cmd.cast_fuse()
+            .args(args)
+            .assert_failure()
+            .stderr_eq(if args[1] == "f" {
+                "Error: odd number of digits: f\n"
+            } else {
+                "Error: odd number of digits: 123\n"
+            });
+    }
+}
+
+#[casttest]
 fn pad_overflow(cmd: _) {
     cmd.args(["pad", "abcd", "--len", "32768"])
         .assert_failure()
