@@ -74,7 +74,7 @@ use foundry_test_utils::rpc::{
     spawn_rpc_proxy_canned_method, spawn_rpc_proxy_mapping_method,
     spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
 };
-use futures::StreamExt;
+use futures::{StreamExt, future};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -10535,6 +10535,44 @@ async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
 
     for hash in [high, low] {
         assert!(provider.get_transaction_receipt(hash).await.unwrap().unwrap().status());
+    }
+}
+
+// A nonce filled by the node on a 2D nonce key continues after the pooled transactions on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_send_transaction_fills_2d_nonce_after_pooled_txs() {
+    for no_mining in [true, false] {
+        let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(no_mining)).await;
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        let request = serde_json::json!({
+            "from": from,
+            "type": "0x76",
+            "nonceKey": U256::from(0x57),
+            "calls": [{"to": Address::random(), "value": "0x0", "input": "0x"}],
+        });
+        let send = || provider.raw_request::<_, B256>("eth_sendTransaction".into(), (&request,));
+        let hashes = future::try_join_all((0..3).map(|_| send())).await.unwrap();
+        if no_mining {
+            api.mine_one().await.unwrap();
+        }
+
+        let mut nonces = Vec::new();
+        for hash in hashes {
+            let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+                .with_timeout(Some(Duration::from_secs(10)))
+                .get_receipt()
+                .await
+                .unwrap();
+            assert!(receipt.status());
+            let tx = provider
+                .raw_request::<_, serde_json::Value>("eth_getTransactionByHash".into(), (hash,))
+                .await
+                .unwrap();
+            nonces.push(tx["nonce"].as_str().unwrap().to_string());
+        }
+        nonces.sort_unstable();
+        assert_eq!(nonces, ["0x0", "0x1", "0x2"]);
     }
 }
 
