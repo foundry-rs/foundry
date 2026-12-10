@@ -1106,52 +1106,102 @@ impl PathState {
             } else {
                 Some(account)
             };
-            if self.persistent_accounts.remove(&representative)
-                && let Some(to) = to
+            self.settle_alias(&word, representative, to, account)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the alias of the word `word`, which names `account` on this path: the state written
+    /// on its `representative` account moves onto `to`, or is dropped without it.
+    fn settle_alias(
+        &mut self,
+        word: &SymExpr,
+        representative: Address,
+        to: Option<Address>,
+        account: Address,
+    ) -> Result<(), SymbolicError> {
+        if self.persistent_accounts.remove(&representative)
+            && let Some(to) = to
+        {
+            self.persistent_accounts.insert(to);
+        }
+        // A failed frame replays these writes on a world that may not know the alias, so they
+        // follow the state. A dropped write becomes a no-op in place, since frames replay from
+        // their index into the list. A write before a snapshot restore is not in the state
+        // the settle moves or drops, yet a failed frame still replays it, so it moves onto
+        // the account unless a guarded write may also have reached the account.
+        let last_restore = self
+            .persistent_writes
+            .iter()
+            .rposition(|write| matches!(write, PersistentWrite::Restore));
+        let guarded = self.world.is_guarded_at_all(word, account);
+        for (index, write) in self.persistent_writes.iter_mut().enumerate() {
+            if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
+                write
+                && *address == representative
             {
-                self.persistent_accounts.insert(to);
-            }
-            // A failed frame replays these writes on a world that may not know the alias, so they
-            // follow the state. A dropped write becomes a no-op in place, since frames replay from
-            // their index into the list. A write before a snapshot restore is not in the state
-            // the settle moves or drops, yet a failed frame still replays it, so it moves onto
-            // the account unless a guarded write may also have reached the account.
-            let last_restore = self
-                .persistent_writes
-                .iter()
-                .rposition(|write| matches!(write, PersistentWrite::Restore));
-            let guarded = self.world.is_guarded_at_all(&word, account);
-            for (index, write) in self.persistent_writes.iter_mut().enumerate() {
-                if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
-                    write
-                    && *address == representative
-                {
-                    let restored = last_restore.is_some_and(|restore| index < restore);
-                    match to {
-                        Some(to) => *address = to,
-                        None if restored && guarded => {
-                            return Err(SymbolicError::Unsupported(
-                                "symbolic address fixed after a snapshot restore undid state \
-                                 written through it",
-                            ));
-                        }
-                        None if restored => *address = account,
-                        None => *write = PersistentWrite::Nonce(representative, 0),
+                let restored = last_restore.is_some_and(|restore| index < restore);
+                match to {
+                    Some(to) => *address = to,
+                    None if restored && guarded => {
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic address fixed after a snapshot restore undid state \
+                             written through it",
+                        ));
                     }
+                    None if restored => *address = account,
+                    None => *write = PersistentWrite::Nonce(representative, 0),
                 }
             }
-            self.world.settle_symbolic_address(&word, representative, to);
-            let frame = &mut self.frame;
-            for frame_address in [
-                &mut frame.address,
-                &mut frame.storage_address,
-                &mut frame.caller,
-                &mut self.origin,
-            ] {
-                if *frame_address == representative {
-                    *frame_address = account;
-                }
+        }
+        self.world.settle_symbolic_address(word, representative, to);
+        let frame = &mut self.frame;
+        for frame_address in
+            [&mut frame.address, &mut frame.storage_address, &mut frame.caller, &mut self.origin]
+        {
+            if *frame_address == representative {
+                *frame_address = account;
             }
+        }
+        Ok(())
+    }
+
+    /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
+    /// name that account, as this path's constraints equate their addresses.
+    pub(crate) fn alias_collided_address(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+        account: Address,
+    ) -> Result<(), SymbolicError> {
+        let Some(value) = word.as_const() else {
+            self.world.alias_symbolic_address(word.clone(), account);
+            return Ok(());
+        };
+        // A concrete address names its own account, so the account created at a symbolic address
+        // moves onto it, with every word that names it. Its code may run in a caller frame, which
+        // keeps its address, and state already at the concrete address would be lost.
+        let Some(alias) = self.world.placeholder_word(account) else { return Ok(()) };
+        let to = word_to_address(value);
+        if self.call_depth > 0 {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 below the root frame colliding with a contract at a symbolic address",
+            ));
+        }
+        // An account the backend has not loaded yet, as on a fork, may still hold a balance.
+        let backend_state = executor.account_addresses.contains(&to)
+            || executor.backend.basic(to).map_or(true, |account| {
+                account.is_some_and(|account| !account.balance.is_zero() || account.nonce != 0)
+            });
+        if self.world.representative_holds_state(to) || backend_state {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 colliding with a contract at a symbolic address where state exists",
+            ));
+        }
+        let words = self.world.words_aliased_to(account);
+        self.settle_alias(&alias, account, Some(to), to)?;
+        for word in words {
+            self.world.alias_symbolic_address(word, to);
         }
         Ok(())
     }
@@ -2902,7 +2952,7 @@ impl SymbolicWorld {
             .is_some_and(|(_, representative)| self.written_code.contains(&representative))
     }
 
-    fn representative_holds_state(&self, representative: Address) -> bool {
+    pub(crate) fn representative_holds_state(&self, representative: Address) -> bool {
         self.balances.contains_key(&representative)
             || self.nonces.contains_key(&representative)
             || self.written_code.contains(&representative)
@@ -2936,17 +2986,17 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns the condition under which the address word `expr`, the low 160 bits of a Keccak
-    /// hash or a constant, names another account the run created, other than `address`: one at
-    /// the low 160 bits of a hash, or one at a concrete address whose hash preimage the run
-    /// recorded.
-    pub(crate) fn hashed_address_collision(
+    /// Returns each other account the run created, other than `address`, with the condition under
+    /// which the address word `expr`, the low 160 bits of a Keccak hash or a constant, names it:
+    /// one at the low 160 bits of a hash, or one at a concrete address whose hash preimage the
+    /// run recorded.
+    pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         expr: &SymExpr,
         address: Address,
-    ) -> Result<SymBoolExpr, SymbolicError> {
+    ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
         let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
         candidates.sort();
         let mut conditions = Vec::new();
@@ -2968,11 +3018,11 @@ impl SymbolicWorld {
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
                     if left.address_keccak().is_some() || right.address_keccak().is_some()
             );
-            if !unresolved {
-                conditions.push(condition);
+            if !unresolved && condition.as_const() != Some(false) {
+                conditions.push((condition, account));
             }
         }
-        Ok(SymBoolExpr::or(cx, conditions))
+        Ok(conditions)
     }
 
     /// Returns whether the guarded cheatcode writes through the aliased word `expr` wrote
@@ -3151,10 +3201,33 @@ impl SymbolicWorld {
         }
     }
 
-    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+    /// Returns the address word that `address` is the placeholder account of, as for a contract
+    /// created at a symbolic address.
+    pub(crate) fn placeholder_word(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address && word.representative_symbolic_address() == address)
+                .then(|| word.clone())
+        })
+    }
+
+    /// Returns every address word aliased to the account at `address`.
+    pub(crate) fn words_aliased_to(&self, address: Address) -> Vec<SymExpr> {
         self.symbolic_address_aliases
             .iter()
-            .find_map(|(word, slot)| (*slot == address).then(|| word.clone()))
+            .filter(|(_, slot)| **slot == address)
+            .map(|(word, _)| word.clone())
+            .collect()
+    }
+
+    /// Returns the address word the account at `address` stands for. The word of a CREATE2 that
+    /// collided with an account names it too, but the account stands for its own word.
+    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address
+                && (word.address_keccak().is_none()
+                    || word.representative_symbolic_address() == address))
+                .then(|| word.clone())
+        })
     }
 
     /// Returns the condition under which `expr` denotes the account at `address`. A

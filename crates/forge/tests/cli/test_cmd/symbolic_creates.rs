@@ -1070,7 +1070,29 @@ contract Child {
     }
 }
 
+contract Tiny {
+    constructor() {
+        assembly {
+            mstore8(0, 0xfe)
+            return(0, 1)
+        }
+    }
+}
+
+contract Factory {
+    function make(bytes32 salt) external returns (address created) {
+        bytes memory code = type(Tiny).creationCode;
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+}
+
 contract SymbolicCreate2Preimage is Test {
+    function predictFrom(address deployer, bytes32 salt, bytes32 hash) internal pure returns (address) {
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), deployer, salt, hash)))));
+    }
+
     function predict(bytes32 salt, uint256 x) internal view returns (address) {
         bytes32 hash = keccak256(abi.encodePacked(type(Child).creationCode, abi.encode(x)));
         return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, hash)))));
@@ -1155,6 +1177,51 @@ contract SymbolicCreate2Preimage is Test {
         address computed = vm.computeCreate2Address(0, hash, address(this));
         assert(deploy(salt, 1) != computed);
     }
+
+    function checkFailedDeployHasCode(bytes32 x, bytes32 y) public {
+        address first = deploy(x, 1);
+        if (deploy(y, 1) == address(0)) {
+            assert(predict(y, 1).code.length == 0 || first == address(0));
+        }
+    }
+
+    function checkFailedDeployKeepsCode(bytes32 x, bytes32 y) public {
+        address first = deploy(x, 1);
+        if (deploy(y, 1) == address(0)) {
+            assert(predict(y, 1) == first && first.code.length > 0);
+        }
+    }
+
+    function checkConcreteFailedDeployHasCode(bytes32 x) public {
+        deploy(x, 1);
+        if (deploy(0, 1) == address(0)) {
+            assert(predict(0, 1).code.length == 0);
+        }
+    }
+
+    function checkSymbolicSize(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        address created;
+        assembly {
+            created := create2(0, mload(0x40), size, 0)
+        }
+        assert(created != predictFrom(address(this), 0, keccak256(hex"00")));
+    }
+
+    function checkFactoryChild(bytes32 salt) public {
+        Factory factory = new Factory{salt: salt}();
+        address child = factory.make(bytes32(uint256(1)));
+        address predicted = predictFrom(address(this), bytes32(uint256(7)), keccak256(type(Factory).creationCode));
+        assert(child != predictFrom(predicted, bytes32(uint256(1)), keccak256(type(Tiny).creationCode)));
+    }
+
+    function checkNestedHashes(bytes32 a, bytes32 b) public pure {
+        for (uint256 i; i < 24; ++i) {
+            a = keccak256(abi.encode(a, a));
+            b = keccak256(abi.encode(b, b));
+        }
+        assert(a != b);
+    }
 }
 "#,
     );
@@ -1163,22 +1230,28 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 14 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 20 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
 [PASS] checkConcreteThenSymbolic(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteThenSymbolicCollides(uint256) ([METRICS])
 [PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkFactoryChild(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
+[PASS] checkFailedDeployKeepsCode(bytes32,bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNestedHashes(bytes32,bytes32) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 [PASS] checkSameArgsCollide(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSize(uint256) ([METRICS])
 [PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
-Suite result: FAILED. 7 passed; 7 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 12 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
