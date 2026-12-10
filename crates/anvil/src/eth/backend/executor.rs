@@ -638,17 +638,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         for pool_tx in pool_transactions {
             let pending = &pool_tx.pending_transaction;
             let sender = *pending.sender();
-            // An expired transaction is invalid even when a fork error deferred an earlier one,
-            // since running that one can't reopen its validity window.
-            if let FoundryTxEnvelope::Tempo(aa_tx) = pending.transaction.as_ref()
-                && let Some(valid_before) = aa_tx.tx().valid_before
-                && U256::from(valid_before.get()) <= timestamp
-            {
-                warn!(target: "backend", "Skipping expired tx [{:?}]", pool_tx.hash());
-                invalid.push(pool_tx.clone());
-                unavailable_markers.extend(pool_tx.provides.iter().cloned());
-                continue;
-            }
             if pool_tx.requires.iter().any(|marker| unavailable_markers.contains(marker)) {
                 trace!(target: "backend", "[{:?}] dependency was not included, skipping transaction", pool_tx.hash());
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
@@ -697,6 +686,15 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             if state_nonce.is_some_and(|nonce| transaction.nonce() < nonce) {
                 warn!(target: "backend", "Skipping stale tx [{:?}]", pool_tx.hash());
                 stale.push(pool_tx.clone());
+                continue;
+            }
+
+            // An expired transaction is invalid even when a fork error deferred an earlier one,
+            // since running that one can't reopen its validity window.
+            if is_expired(transaction, timestamp) {
+                warn!(target: "backend", "Skipping expired tx [{:?}]", pool_tx.hash());
+                invalid.push(pool_tx.clone());
+                unavailable_markers.extend(pool_tx.provides.iter().cloned());
                 continue;
             }
 
@@ -832,6 +830,21 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         } else {
             (gas_limit > state_available).then_some(state_available)
         }
+    }
+}
+
+/// Returns whether the validity window of `transaction` closed before a block at `timestamp`.
+fn is_expired(transaction: &FoundryTxEnvelope, timestamp: U256) -> bool {
+    match transaction {
+        FoundryTxEnvelope::Tempo(tx) => tx
+            .tx()
+            .valid_before
+            .is_some_and(|valid_before| U256::from(valid_before.get()) <= timestamp),
+        #[cfg(feature = "base")]
+        FoundryTxEnvelope::Eip8130(tx) => {
+            tx.tx().is_expired_at(timestamp.saturating_to::<u64>().saturating_mul(1_000))
+        }
+        _ => false,
     }
 }
 

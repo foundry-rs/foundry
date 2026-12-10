@@ -105,6 +105,7 @@ impl<N: Network> Backend<N> {
         )
         .and_then(|mut executed| validate_system_transactions(&transactions, &mut executed.pool))
         .map_err(|err| {
+            let err = err.redact_fork_request();
             db_err(format!(
                 "Denim system deposits fail on this fork; its L1Block likely predates Jovian (fork \
                  at or after the Jovian upgrade, or use an earlier --hardfork): {err}"

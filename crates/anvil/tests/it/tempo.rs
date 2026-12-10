@@ -10648,3 +10648,36 @@ async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
     assert_eq!((status.pending, status.queued), (1, 0));
     assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
 }
+
+/// An expired transaction whose nonce is already used is stale, so its successor still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_expired_stale_tx_does_not_hold_back_successor() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let from = handle.dev_accounts().next().unwrap();
+    let valid_before =
+        provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.timestamp + 100;
+    let send = |nonce: u64, valid_before: Option<u64>| {
+        provider.raw_request::<_, B256>(
+            "eth_sendTransaction".into(),
+            (serde_json::json!({
+                "from": from,
+                "type": "0x76",
+                "nonce": U256::from(nonce),
+                "gas": "0x1e8480",
+                "validBefore": valid_before,
+                "calls": [tempo_transfer(Address::random(), U256::from(1))],
+            }),),
+        )
+    };
+    send(0, Some(valid_before)).await.unwrap();
+    let successor = send(1, None).await.unwrap();
+
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
+    assert!(receipt.status());
+}

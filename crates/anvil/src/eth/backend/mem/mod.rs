@@ -7638,7 +7638,8 @@ where
         base::validate_system_transactions(
             &pool_transactions[..system_transaction_count],
             &mut pool_result,
-        )?;
+        )
+        .map_err(BlockchainError::redact_fork_request)?;
 
         cache_db.commit(&state);
 
