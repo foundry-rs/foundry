@@ -680,7 +680,7 @@ Error: [..] is already a configurable account
 }
 
 /// From T15 (TIP-1166) the account can sign vouchers again, so `cast wallet upgrade` warns only
-/// that channels opened before the upgrade can no longer be topped up.
+/// that channels it signs vouchers for can no longer be topped up after the upgrade.
 #[casttest]
 async fn tempo_t15_wallet_upgrade_warns_about_open_channels(cmd: _) {
     let (_api, handle) =
