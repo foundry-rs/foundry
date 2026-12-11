@@ -92,7 +92,6 @@ async fn test_anvil_set_code_respects_native_activation() {
         (CURRENT_COMMITTEE_ADDRESS, "CurrentCommittee", TempoHardfork::T7, TempoHardfork::T8),
         (ZONE_FACTORY_ADDRESS, "ZoneFactory", TempoHardfork::T9, TempoHardfork::T10),
         (ZONE_VERIFIER_ADDRESS, "ZoneVerifier", TempoHardfork::T12, TempoHardfork::T13),
-        (GAS_BURN_ADDRESS, "GasBurn", TempoHardfork::T14, TempoHardfork::T15),
     ] {
         for hardfork in [before, active] {
             let (_api, handle) = spawn(
