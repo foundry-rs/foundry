@@ -804,6 +804,43 @@ async fn test_tempo_fork_funds_dev_account_fee_tokens() {
     }
 }
 
+/// Funding dev accounts on a Tempo fork keeps the supply cap headroom of the forked token, so
+/// mints still succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_fork_funding_keeps_supply_cap_headroom() {
+    let (source_api, source_handle) = spawn(NodeConfig::test_tempo()).await;
+    // Drained on the source, so the fork tops it up in AlphaUSD.
+    let from = source_handle.dev_accounts().next().unwrap();
+    source_api.anvil_deal_tip20(from, ALPHA_USD, U256::ZERO).await.unwrap();
+    let source = source_handle.http_provider();
+    let supply = IERC20::new(ALPHA_USD, &source).totalSupply().call().await.unwrap();
+    let headroom = U256::from(2_000_000);
+    let cap_slot = TIP20Token::from_address_unchecked(ALPHA_USD).supply_cap.slot();
+    source_api.anvil_set_storage_at(ALPHA_USD, cap_slot, (supply + headroom).into()).await.unwrap();
+    source_api.mine_one().await.unwrap();
+
+    let (fork_api, fork_handle) = spawn(
+        NodeConfig::test_tempo()
+            .with_eth_rpc_url(Some(source_handle.http_endpoint()))
+            .with_fork_block_number(Some(1u64)),
+    )
+    .await;
+    let provider = fork_handle.http_provider();
+    let token = IERC20::new(ALPHA_USD, &provider);
+    let fork_headroom = async || {
+        let cap = provider.get_storage_at(ALPHA_USD, cap_slot).await.unwrap();
+        cap - token.totalSupply().call().await.unwrap()
+    };
+    assert_eq!(token.balanceOf(from).call().await.unwrap(), U256::from(u64::MAX));
+    assert_eq!(fork_headroom().await, headroom);
+
+    let mint = ITIP20T5Rpc::mintCall { to: Address::random(), amount: U256::from(1_000_000) };
+    let request =
+        TransactionRequest::default().from(TEMPO_ADMIN).to(ALPHA_USD).with_input(mint.abi_encode());
+    provider.call(WithOtherFields::new(request)).await.unwrap();
+    fork_api.anvil_set_fee_amm_liquidity(PATH_USD, ALPHA_USD, U256::from(1_000_000)).await.unwrap();
+}
+
 /// Fork funding keeps pre-T8 reward accounting consistent, so an account opted into rewards can
 /// still pay fees.
 #[tokio::test(flavor = "multi_thread")]
