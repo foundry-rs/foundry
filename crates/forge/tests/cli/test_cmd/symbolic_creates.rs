@@ -1507,6 +1507,11 @@ contract SymbolicCreate2SetUp {
     function testFuzzSaltCollides(bytes32 salt) public {
         assert(deploy(salt, 1) != address(0));
     }
+
+    /// forge-config: default.symbolic.use_fuzz_corpus = true
+    function testInlineSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
 }
 "#,
     );
@@ -1547,6 +1552,21 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
     .stdout_eq(str![[r#"
 ...
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] testFuzzSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // So do fuzz tests that only their own inline config runs symbolically.
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--match-contract",
+        "SymbolicCreate2SetUp",
+        "--match-test",
+        "testInline",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] testInlineSaltCollides(bytes32) ([METRICS])
 ...
 "#]]);
 }

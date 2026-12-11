@@ -479,6 +479,8 @@ pub struct ContractRunner<'a, FEN: FoundryEvmNetwork> {
     mcr: &'a MultiContractRunner<FEN>,
     /// Number of matching invariant campaign anchors in the current test pass.
     num_invariant_campaign_anchors: usize,
+    /// Whether setup records its CREATE2 deployments, which only symbolic execution reads.
+    record_create2_deployments: bool,
 }
 
 pub(crate) struct ContractRunnerContext<'a> {
@@ -516,6 +518,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             tcfg,
             mcr,
             num_invariant_campaign_anchors: context.num_invariant_campaign_anchors,
+            record_create2_deployments: false,
         }
     }
 
@@ -537,10 +540,9 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     /// the `setUp` function on the test contract.
     pub fn setup(&mut self, call_setup: bool) -> TestSetup {
         self.executor.set_collect_setup_storage(true);
-        // Symbolic execution compares CREATE2 addresses with the deployments setup made. Every
-        // mode that runs it, such as symbolic fuzz corpus seeding, relies on them.
+        // Symbolic execution compares CREATE2 addresses with the deployments setup made.
         if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
-            cheats.core.record_create2_deployments = true;
+            cheats.core.record_create2_deployments = self.record_create2_deployments;
         }
         let result = self._setup(call_setup);
         if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
@@ -990,6 +992,37 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             }
         }
 
+        // Recording keeps each distinct initcode, so only a suite whose selected tests may run
+        // symbolic execution records the deployments.
+        let symbolic_modes = |symbolic: &SymbolicConfig| {
+            symbolic.enabled
+                || symbolic.seed_corpus
+                || symbolic.use_fuzz_corpus
+                || symbolic.use_fuzz_frontiers
+                || symbolic.check_invariant_frontiers
+                || symbolic.live
+        };
+        let record_create2_deployments = self.mcr.tcfg.symbolic_artifact_replay.is_some()
+            || selected_functions.iter().any(|func| {
+                match test_matcher.test_function_kind(
+                    self.name,
+                    func,
+                    generated_symbolic_regression,
+                ) {
+                    TestFunctionKind::SymbolicTest => true,
+                    // A function's inline config can turn on a symbolic mode for it alone.
+                    TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest => {
+                        if self.mcr.inline_config.contains_function(self.name, &func.name) {
+                            self.inline_config(Some(func))
+                                .is_ok_and(|config| symbolic_modes(&config.symbolic))
+                        } else {
+                            symbolic_modes(&self.config.symbolic)
+                        }
+                    }
+                    _ => false,
+                }
+            });
+
         // Invariant testing requires tracing to figure out what contracts were created.
         // For regular test runs we disable debug-level setup traces as an optimization.
         // In `forge test --debug`, keep setup traces in debug mode so setup failures are
@@ -1007,6 +1040,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             prev_tracer
         });
 
+        self.record_create2_deployments = record_create2_deployments;
         let setup_time = Instant::now();
         let mut setup = self.setup(call_setup);
         debug!("finished setting up in {:?}", setup_time.elapsed());
@@ -5815,7 +5849,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 let executor = self.executor.to_mut();
                 executor.set_collect_setup_storage(true);
                 if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
-                    cheats.core.record_create2_deployments = true;
+                    cheats.core.record_create2_deployments = self.cr.record_create2_deployments;
                 }
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);
