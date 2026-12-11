@@ -11195,6 +11195,26 @@ impl Backend<FoundryNetwork> {
         .await
     }
 
+    /// Sets an allowance if the address is a deployed TIP-20 token (Tempo-only).
+    pub async fn try_set_tip20_allowance(
+        &self,
+        owner: Address,
+        spender: Address,
+        token_address: Address,
+        amount: U256,
+    ) -> DatabaseResult<bool> {
+        self.with_tempo_storage(|| {
+            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
+                return Ok(false);
+            }
+
+            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
+            token.allowances[owner][spender].write(amount).map_err(tempo_db_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// Mints the testnet faucet tokens to `address`, like `tempo_fundAddress` (Tempo-only).
     pub async fn fund_tempo_faucet_account(&self, address: Address) -> DatabaseResult<()> {
         self.with_tempo_storage(|| {

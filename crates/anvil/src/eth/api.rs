@@ -4738,6 +4738,12 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<()> {
         rpc_info!("anvil_setERC20Allowance");
 
+        if self.backend.is_tempo()
+            && self.backend.try_set_tip20_allowance(owner, spender, token_address, amount).await?
+        {
+            return Ok(());
+        }
+
         sol! {
             #[sol(rpc)]
             contract IERC20 {

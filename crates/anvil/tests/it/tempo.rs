@@ -1102,6 +1102,26 @@ async fn test_anvil_deal_erc20_supports_tip20() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_anvil_set_erc20_allowance_supports_tip20() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let (owner, spender) = (Address::random(), Address::random());
+    let token = IERC20::new(ALPHA_USD, &provider);
+
+    for amount in [1234, 56] {
+        provider
+            .raw_request::<_, ()>(
+                "anvil_setERC20Allowance".into(),
+                (owner, spender, ALPHA_USD, U256::from(amount)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.allowance(owner, spender).call().await.unwrap(), U256::from(amount));
+    }
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_anvil_deal_tip20_rejects_invalid_token() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
     let provider = handle.http_provider();
