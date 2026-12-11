@@ -50,14 +50,14 @@ use crate::{
             validate::TransactionValidator,
         },
         error::{BlockchainError, ErrDetail, InvalidTransactionError},
-        fees::{FeeDetails, FeeManager, FeeSnapshot, MIN_SUGGESTED_PRIORITY_FEE},
+        fees::{FeeDetails, FeeManager, FeeSnapshot},
         macros::node_info,
         pool::transactions::PoolTransaction,
         preserve_simulation_request_fields,
         tempo_simulate::{TempoSimulateV1Response, tip20_targets, transferred_tip20s},
     },
     mem::{
-        inspector::{AnvilInspector, InspectorTxConfig},
+        inspector::{AnvilInspector, InspectorTxConfig, TxOutput},
         storage::{BlockchainStorage, InMemoryBlockStates, MinedBlockOutcome},
     },
 };
@@ -593,6 +593,8 @@ struct ExecutedBlock {
     result: BlockExecutionResult,
     state: BlockStateAccumulator,
     bal: Option<BlockAccessList>,
+    /// Output of the transactions that [`InspectorTxConfig::defer_output`] kept for the caller.
+    output: Vec<TxOutput>,
 }
 
 /// Deposit fields of an OP-stack call request.
@@ -2086,6 +2088,7 @@ impl<N: Network> Backend<N> {
             print_traces: self.print_traces,
             print_logs: self.print_logs,
             call_trace_decoder: self.call_trace_decoder(),
+            defer_output: false,
         }
     }
 
@@ -3374,8 +3377,9 @@ impl<N: Network> Backend<N> {
                     }
                 },
             );
+            let output = executor.inspector.take_deferred_output();
             let (result, state, bal) = executor.finish()?;
-            Ok(ExecutedBlock { pool, result, state, bal })
+            Ok(ExecutedBlock { pool, result, state, bal, output })
         })
     }
 
@@ -3456,12 +3460,7 @@ impl<N: Network> Backend<N> {
         block_env: BlockEnv,
         base_evm_env: Option<&EvmEnv>,
     ) -> (EvmEnv, CallFees) {
-        let FeeDetails {
-            gas_price,
-            max_fee_per_gas,
-            max_priority_fee_per_gas,
-            max_fee_per_blob_gas,
-        } = *fee_details;
+        let FeeDetails { max_priority_fee_per_gas, max_fee_per_blob_gas, .. } = *fee_details;
 
         let mut evm_env = base_evm_env.cloned().unwrap_or_else(|| self.evm_env.read().clone());
         evm_env.block_env = block_env;
@@ -3476,9 +3475,7 @@ impl<N: Network> Backend<N> {
         // Disable the nonce check.
         evm_env.cfg_env.disable_nonce_check = true;
 
-        let gas_price = gas_price.or(max_fee_per_gas).unwrap_or_else(|| {
-            self.fees().raw_gas_price().saturating_add(MIN_SUGGESTED_PRIORITY_FEE)
-        });
+        let gas_price = fee_details.call_gas_price(evm_env.block_env.basefee);
         // A zero-fee call runs with a zero base fee, as in geth's eth_call, so BASEFEE never
         // exceeds the price the call pays. A priced call keeps the base fee check, so a price
         // below the base fee is rejected as it is for a transaction.
@@ -6580,12 +6577,16 @@ where
     }
 
     /// Mines a new block while the caller holds the mining lock.
+    ///
+    /// With `retry_deferred`, a block whose pool transactions a fork error all deferred fails
+    /// with that error instead of being mined empty.
     pub(crate) async fn mine_block_locked(
         &self,
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
         pin_timestamp: bool,
+        retry_deferred: bool,
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
-        self.do_mine_block_locked(pool_transactions, pin_timestamp, None).await
+        self.do_mine_block_locked(pool_transactions, pin_timestamp, retry_deferred, None).await
     }
 
     /// Replays a transaction-hash fork prefix before the live pool and miner are created.
@@ -7038,17 +7039,19 @@ where
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
         let _mining_guard = self.mining.lock().await;
-        self.do_mine_block_locked(pool_transactions, false, None).await
+        self.do_mine_block_locked(pool_transactions, false, false, None).await
     }
 
     /// Mines a block while the caller holds the mining lock.
     ///
     /// `replaced_block` is the hash of the block a reorg replaces at this height. It salts the
-    /// derived `prevrandao`, so the new block never equals the one it replaces.
+    /// derived `prevrandao`, so the new block never equals the one it replaces. See
+    /// [`Self::mine_block_locked`] for `retry_deferred`.
     async fn do_mine_block_locked(
         &self,
         pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
         pin_timestamp: bool,
+        retry_deferred: bool,
         replaced_block: Option<B256>,
     ) -> Result<MinedBlockOutcome<FoundryTxEnvelope>, BlockchainError> {
         trace!(target: "backend", "creating new block with {} transactions", pool_transactions.len());
@@ -7158,14 +7161,19 @@ where
                 #[cfg(not(feature = "base"))]
                 let protocol_transactions = pool_transactions;
 
-                let inspector_tx_config = self.inspector_tx_config();
+                // Transactions print their output once the block is committed, so a failed block
+                // that is mined again doesn't print it twice.
+                let inspector_tx_config =
+                    InspectorTxConfig { defer_output: true, ..self.inspector_tx_config() };
                 let gas_config = self.pool_tx_gas_config(&mining_evm_env);
 
+                #[cfg_attr(not(feature = "base"), allow(unused_mut))]
                 let ExecutedBlock {
-                    pool: pool_result,
+                    pool: mut pool_result,
                     result: block_result,
                     state: block_state,
                     bal: block_access_list,
+                    output,
                 } = self.execute_with_block_executor(
                     &**db,
                     &mining_evm_env,
@@ -7186,7 +7194,7 @@ where
                 #[cfg(feature = "base")]
                 base::validate_system_transactions(
                     &protocol_transactions[..system_transaction_count],
-                    &pool_result,
+                    &mut pool_result,
                 )?;
 
                 #[cfg_attr(not(feature = "base"), allow(unused_mut))]
@@ -7197,6 +7205,17 @@ where
                 included.drain(..system_transaction_count);
                 let stale = pool_result.stale;
                 let invalid = pool_result.invalid;
+                // A block that would neither include nor drop a pool transaction because a fork
+                // error deferred them would only be empty, so auto mining fails it like a block
+                // hitting that error and retries.
+                if retry_deferred
+                    && included.is_empty()
+                    && stale.is_empty()
+                    && invalid.is_empty()
+                    && let Some(err) = pool_result.fork_error
+                {
+                    return Err(err);
+                }
                 let not_yet_valid = pool_result.not_yet_valid;
 
                 let account_nonces = block_state
@@ -7231,6 +7250,7 @@ where
                 // The database guard protects the prepared consensus state until publication.
                 // Keep the expensive execution commit and state root outside the storage lock.
                 db.commit(&block_state);
+                output.iter().for_each(TxOutput::print);
                 #[cfg(test)]
                 if let Some(hook) = self.mining_state_root_hook.lock().as_ref() {
                     hook();
@@ -7492,7 +7512,8 @@ where
         for i in 0..depth {
             let to_be_mined = tx_pairs.get(&i).cloned().unwrap_or_else(Vec::new);
             let replaced_block = replaced_blocks.get(i as usize).copied();
-            let outcome = self.do_mine_block_locked(to_be_mined, false, replaced_block).await?;
+            let outcome =
+                self.do_mine_block_locked(to_be_mined, false, false, replaced_block).await?;
             node_info!(
                 "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
                 outcome.block_number,
@@ -7595,7 +7616,8 @@ where
         };
         let gas_config = self.pool_tx_gas_config(&evm_env);
 
-        let ExecutedBlock { pool: pool_result, result: block_result, state, .. } = self
+        #[cfg_attr(not(feature = "base"), allow(unused_mut))]
+        let ExecutedBlock { pool: mut pool_result, result: block_result, state, .. } = self
             .execute_with_block_executor(
                 &cache_db,
                 &evm_env,
@@ -7618,8 +7640,9 @@ where
         #[cfg(feature = "base")]
         base::validate_system_transactions(
             &pool_transactions[..system_transaction_count],
-            &pool_result,
-        )?;
+            &mut pool_result,
+        )
+        .map_err(BlockchainError::redact_fork_request)?;
 
         cache_db.commit(&state);
 
@@ -10494,6 +10517,19 @@ impl Backend<FoundryNetwork> {
                         }
                     }
 
+                    // A tip without a fee cap pays the block base fee plus the tip, as in a call.
+                    // Fill the cap before canonicalizing the request, which defaults it to zero.
+                    if request.gas_price.is_none()
+                        && request.max_fee_per_gas.is_none()
+                        && let Some(tip) = request.max_priority_fee_per_gas.filter(|tip| *tip > 0)
+                    {
+                        let max_fee = u128::from(block_env.basefee).saturating_add(tip);
+                        request.max_fee_per_gas = Some(max_fee);
+                        if let Some(parsed_request) = &mut parsed_request {
+                            parsed_request.as_mut().max_fee_per_gas = Some(max_fee);
+                        }
+                    }
+
                     if is_ethereum_request {
                         let mut canonical_request =
                             FoundryTransactionRequest::Ethereum(request.inner.clone());
@@ -11146,6 +11182,26 @@ impl Backend<FoundryNetwork> {
 
             let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
             token.balances[address].write(balance).map_err(tempo_db_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Sets an allowance if the address is a deployed TIP-20 token (Tempo-only).
+    pub async fn try_set_tip20_allowance(
+        &self,
+        owner: Address,
+        spender: Address,
+        token_address: Address,
+        amount: U256,
+    ) -> DatabaseResult<bool> {
+        self.with_tempo_storage(|| {
+            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
+                return Ok(false);
+            }
+
+            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
+            token.allowances[owner][spender].write(amount).map_err(tempo_db_err)?;
             Ok(true)
         })
         .await

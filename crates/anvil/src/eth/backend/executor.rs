@@ -194,13 +194,16 @@ pub struct ExecutedPoolTransactions<T> {
     pub stale: Vec<Arc<PoolTransaction<T>>>,
     /// Transactions that failed validation.
     pub invalid: Vec<Arc<PoolTransaction<T>>>,
-    /// Transactions skipped because they're not yet valid (e.g., valid_after in the future).
-    /// These remain in the pool and should be retried later.
+    /// Transactions skipped because they're not yet valid (e.g., valid_after in the future), or
+    /// because a fork read failed in transport. These remain in the pool and should be retried
+    /// later.
     pub not_yet_valid: Vec<Arc<PoolTransaction<T>>>,
     /// Per-transaction execution info.
     pub tx_info: Vec<TransactionInfo>,
     /// The raw pending transactions that were included (in order).
     pub txs: Vec<MaybeImpersonatedTransaction<T>>,
+    /// The first fork transport error that put a transaction in `not_yet_valid`.
+    pub fork_error: Option<BlockchainError>,
 }
 
 /// Gas-related configuration for pool transaction execution.
@@ -226,8 +229,14 @@ pub struct AnvilBlockExecutor<'a, N: AnvilEvmNetwork> {
     ethereum_transitions: Option<EthereumBlockTransitions>,
     /// Receipts of executed transactions.
     pub(crate) receipts: Vec<FoundryReceiptEnvelope>,
-    /// Total gas used by transactions in this block.
+    /// Gas charged to the transactions in this block, as their receipts report it.
     pub(crate) gas_used: u64,
+    /// Whether the block budgets regular and state gas separately (EIP-8037).
+    separate_block_gas: bool,
+    /// Regular gas used by the block, budgeted separately from state gas under EIP-8037.
+    block_regular_gas_used: u64,
+    /// State gas used by the block (EIP-8037).
+    block_state_gas_used: u64,
     /// Blob gas used by the block.
     pub(crate) blob_gas_used: u64,
     /// Whether blob gas is accounted (Cancun and later).
@@ -275,6 +284,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             ethereum_transitions,
             receipts: Vec::new(),
             gas_used: 0,
+            // Tempo also charges EIP-8037 state gas but budgets its blocks by regular gas, so this
+            // follows the Ethereum hardfork instead of the EVM feature.
+            separate_block_gas: ethereum_transitions
+                .is_some_and(|transitions| transitions.hardfork >= EthereumHardfork::Amsterdam),
+            block_regular_gas_used: 0,
+            block_state_gas_used: 0,
             blob_gas_used: 0,
             is_cancun,
             max_blob_gas_per_block: u64::MAX,
@@ -407,9 +422,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         context: &TxContext,
         inspector_config: &InspectorTxConfig,
     ) -> Result<ExecResult, BlockchainError> {
-        let block_available_gas =
-            self.evm.block().gas_limit.saturating_to::<u64>().saturating_sub(self.gas_used);
-        if tx.gas_limit() > block_available_gas {
+        if let Some(block_available_gas) = self.unavailable_block_gas(tx.gas_limit()) {
             return Err(InvalidTransactionError::GasTooHigh(crate::eth::error::ErrDetail {
                 detail: format!(
                     "transaction gas limit {} exceeds available block gas {block_available_gas}",
@@ -472,6 +485,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
         let gas_used = result.ext.charged_gas;
         self.gas_used += gas_used;
+        self.block_regular_gas_used += result.execution_gas_spent();
+        self.block_state_gas_used += result.state_gas_spent();
         if self.is_cancun {
             self.blob_gas_used = self.blob_gas_used.saturating_add(blob_gas_used);
         }
@@ -576,7 +591,13 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             BlockExecutionResult {
                 receipts: self.receipts,
                 requests,
-                gas_used: self.gas_used,
+                // EIP-8037 headers report the larger of regular and state gas, while receipts keep
+                // the gas charged to each transaction.
+                gas_used: if self.separate_block_gas {
+                    self.block_regular_gas_used.max(self.block_state_gas_used)
+                } else {
+                    self.gas_used
+                },
                 blob_gas_used: self.blob_gas_used,
             },
             self.state,
@@ -602,7 +623,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         context: &mut dyn FnMut(&PoolTransaction<FoundryTxEnvelope>) -> TxContext,
         rollback_context: &mut dyn FnMut(),
     ) -> ExecutedPoolTransactions<FoundryTxEnvelope> {
-        let gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
         let timestamp = self.evm.block().timestamp;
 
         let mut included = Vec::new();
@@ -613,6 +633,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         let mut transactions = Vec::new();
         let mut blob_gas_used = 0u64;
         let mut unavailable_markers = HashSet::<TxMarker>::default();
+        let mut fork_error = None;
+        // Senders of transactions deferred by a fork error.
+        let mut deferred_senders = HashSet::<Address>::default();
 
         for pool_tx in pool_transactions {
             let pending = &pool_tx.pending_transaction;
@@ -627,6 +650,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 Ok(account) => account,
                 Err(err) => {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
+                    if err.is_fork_transport_error() {
+                        not_yet_valid.push(pool_tx.clone());
+                        deferred_senders.insert(sender);
+                        fork_error.get_or_insert(err);
+                    }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
                 }
@@ -641,6 +669,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                         Ok(nonce) => Some(nonce.saturating_to::<u64>()),
                         Err(err) => {
                             trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
+                            if err.is_fork_transport_error() {
+                                not_yet_valid.push(pool_tx.clone());
+                                deferred_senders.insert(sender);
+                                fork_error.get_or_insert(err);
+                            }
                             unavailable_markers.extend(pool_tx.provides.iter().cloned());
                             continue;
                         }
@@ -660,6 +693,15 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 continue;
             }
 
+            // An expired transaction is invalid even when a fork error deferred an earlier one,
+            // since running that one can't reopen its validity window.
+            if is_expired(transaction, timestamp) {
+                warn!(target: "backend", "Skipping expired tx [{:?}]", pool_tx.hash());
+                invalid.push(pool_tx.clone());
+                unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                continue;
+            }
+
             if let FoundryTxEnvelope::Tempo(aa_tx) = transaction
                 && let Some(valid_after) = aa_tx.tx().valid_after
                 && U256::from(valid_after.get()) > timestamp
@@ -671,9 +713,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             }
 
             // Gas limit checks.
-            let cumulative_gas = self.receipts.last().map(|r| r.cumulative_gas_used()).unwrap_or(0);
-            let max_block_gas = cumulative_gas.saturating_add(pending.transaction.gas_limit());
-            if !gas_config.disable_block_gas_limit && max_block_gas > gas_limit {
+            if !gas_config.disable_block_gas_limit
+                && self.unavailable_block_gas(pending.transaction.gas_limit()).is_some()
+            {
                 trace!(target: "backend", tx_gas_limit = %pending.transaction.gas_limit(), tx_hash = ?pool_tx.hash(), "block gas limit exhausting, skipping transaction");
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
                 continue;
@@ -702,7 +744,11 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 warn!(target: "backend", "Skipping invalid tx execution [{:?}] {}", pool_tx.hash(), err);
                 // An invalid transaction consumes no nonce, so its dependents cannot run either.
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
-                invalid.push(pool_tx.clone());
+                // It may only be invalid because a deferred transaction from its sender didn't
+                // run, so it is retried with it.
+                if !deferred_senders.contains(&sender) {
+                    invalid.push(pool_tx.clone());
+                }
                 continue;
             }
 
@@ -744,9 +790,16 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
-                        invalid.push(pool_tx.clone());
+                        if !deferred_senders.contains(&sender) {
+                            invalid.push(pool_tx.clone());
+                        }
                     } else {
                         trace!(target: "backend", ?err, "tx execution error, skipping {:?}", pool_tx.hash());
+                        if err.is_fork_transport_error() {
+                            not_yet_valid.push(pool_tx.clone());
+                            deferred_senders.insert(sender);
+                            fork_error.get_or_insert(err);
+                        }
                     }
                 }
             }
@@ -759,7 +812,44 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             not_yet_valid,
             tx_info,
             txs: transactions,
+            fork_error,
         }
+    }
+
+    /// Returns the block gas left for a transaction with `gas_limit` if the transaction doesn't
+    /// fit in it.
+    ///
+    /// Under EIP-8037 the regular gas a transaction can use, capped by the transaction gas limit
+    /// cap, must fit the block's remaining regular gas and its whole gas limit the remaining state
+    /// gas.
+    fn unavailable_block_gas(&self, gas_limit: u64) -> Option<u64> {
+        let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
+        if !self.separate_block_gas {
+            let available = block_gas_limit.saturating_sub(self.gas_used);
+            return (gas_limit > available).then_some(available);
+        }
+        let regular_available = block_gas_limit.saturating_sub(self.block_regular_gas_used);
+        let state_available = block_gas_limit.saturating_sub(self.block_state_gas_used);
+        if gas_limit.min(self.evm.version().tx_gas_limit_cap) > regular_available {
+            Some(regular_available)
+        } else {
+            (gas_limit > state_available).then_some(state_available)
+        }
+    }
+}
+
+/// Returns whether the validity window of `transaction` closed before a block at `timestamp`.
+fn is_expired(transaction: &FoundryTxEnvelope, timestamp: U256) -> bool {
+    match transaction {
+        FoundryTxEnvelope::Tempo(tx) => tx
+            .tx()
+            .valid_before
+            .is_some_and(|valid_before| U256::from(valid_before.get()) <= timestamp),
+        #[cfg(feature = "base")]
+        FoundryTxEnvelope::Eip8130(tx) => {
+            tx.tx().is_expired_at(timestamp.saturating_to::<u64>().saturating_mul(1_000))
+        }
+        _ => false,
     }
 }
 
@@ -899,6 +989,7 @@ mod tests {
             print_logs: false,
             print_traces: false,
             call_trace_decoder: Default::default(),
+            defer_output: false,
         };
         let mut included = 0;
         for Transfer { from_second_account, self_transfer, amount, future_nonce } in transfers {

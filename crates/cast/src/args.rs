@@ -176,7 +176,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(String::from_utf8(bytes).unwrap())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToUtf8 { hexdata }) => {
-            let bytes = hex::decode(stdin::unwrap(hexdata, false)?)?;
+            let bytes = hex::decode(stdin::unwrap(hexdata, false)?.trim())?;
             print_scalar(String::from_utf8_lossy(&bytes).into_owned())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
@@ -312,6 +312,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let s = strip_0x(&s);
             if s.len() > 64 {
                 eyre::bail!("string >32 bytes");
+            }
+            if !s.len().is_multiple_of(2) {
+                eyre::bail!("odd number of digits");
             }
 
             let padded = format!("{s:0<64}");

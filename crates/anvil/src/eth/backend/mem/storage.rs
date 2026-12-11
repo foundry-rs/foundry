@@ -637,8 +637,9 @@ pub struct MinedBlockOutcome<T> {
     /// All transactions that were attempted to be included but were invalid at the time of
     /// execution
     pub invalid: Vec<Arc<PoolTransaction<T>>>,
-    /// Transactions skipped because they're not yet valid (e.g., valid_after in the future).
-    /// These remain in the pool and should be retried later.
+    /// Transactions skipped because they're not yet valid (e.g., valid_after in the future), or
+    /// because a fork read failed in transport. These remain in the pool and should be retried
+    /// later.
     pub not_yet_valid: Vec<Arc<PoolTransaction<T>>>,
     /// Nonces of the accounts that the block changed.
     pub account_nonces: AddressMap<u64>,

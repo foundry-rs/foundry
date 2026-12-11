@@ -186,7 +186,7 @@ impl TestProject {
         let paths = pretty_err(name, style.paths(root.path()));
         // Forge discovers Vyper from the fixture's sources when the test runs. Probing it here
         // would launch Python for each empty CLI project under nextest.
-        let compiler = MultiCompiler { solc: Some(SolcCompiler::AutoDetect), vyper: None };
+        let compiler = MultiCompiler::new(Some(SolcCompiler::AutoDetect), None).unwrap();
         let project = pretty_err(name, Project::builder().paths(paths).build(compiler));
         Self::with_project(pretty_err(name, TempProject::create_new(root, project)))
     }
