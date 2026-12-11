@@ -12,7 +12,7 @@ use foundry_compilers::{
     multi::{MultiCompilerLanguage, MultiCompilerParser},
     solc::{SolcLanguage, SolcVersionedInput},
 };
-use foundry_config::Config;
+use foundry_config::{Config, filter::GlobMatcher};
 use itertools::Itertools;
 use path_slash::PathExt;
 use rayon::prelude::*;
@@ -238,6 +238,12 @@ impl BindJsonArgs {
             let mut pcx = compiler.parse();
             configure_pcx_from_solc(&mut pcx, &project.paths, &input, false);
 
+            // Source paths are absolute; also match globs written relative to the project root.
+            let matches = |matcher: &GlobMatcher, path: &Path| {
+                matcher.is_match(path)
+                    || path.strip_prefix(root).is_ok_and(|path| matcher.is_match(path))
+            };
+
             let mut target_files = HashSet::new();
             for (path, source) in &input.input.sources {
                 if include.is_empty() {
@@ -246,12 +252,12 @@ impl BindJsonArgs {
                         continue;
                     }
                 } else {
-                    if !include.iter().any(|matcher| matcher.is_match(path)) {
+                    if !include.iter().any(|matcher| matches(matcher, path)) {
                         continue;
                     }
                 }
 
-                if exclude.iter().any(|matcher| matcher.is_match(path)) {
+                if exclude.iter().any(|matcher| matches(matcher, path)) {
                     continue;
                 }
 
