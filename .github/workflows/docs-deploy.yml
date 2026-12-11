@@ -1,0 +1,28 @@
+# Publishes the workspace documentation to GitHub Pages from master. CI builds the same docs on
+# every PR and push; publishing runs here so a slow GitHub Pages deployment does not fail CI.
+
+name: docs deploy
+
+permissions: {}
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# Only the newest master docs matter, and GitHub Pages rejects a deployment while another one is
+# in progress, so a new push replaces the run in flight.
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    if: github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/docs.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    with:
+      deploy: true
