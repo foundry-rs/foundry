@@ -903,8 +903,17 @@ pub(crate) fn private_key_signer(private_key: U256) -> Result<PrivateKeySigner, 
         .map_err(|_| SymbolicError::Unsupported("symbolic private key parse"))
 }
 
-pub(crate) fn private_key_address(private_key: U256) -> Result<Address, SymbolicError> {
-    Ok(private_key_signer(private_key)?.address())
+/// Returns the address of `private_key` and records its public key as the preimage of the hash
+/// the address is cut from, so the address compares with other hashed addresses.
+pub(crate) fn private_key_address(
+    cx: &mut SymCx,
+    private_key: U256,
+) -> Result<Address, SymbolicError> {
+    let signer = private_key_signer(private_key)?;
+    let public_key =
+        signer.public_key().iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
+    keccak_word(cx, public_key);
+    Ok(signer.address())
 }
 
 pub(crate) fn sign_hash_words(

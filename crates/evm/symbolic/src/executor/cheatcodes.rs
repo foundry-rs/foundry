@@ -1780,7 +1780,7 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.addr",
                 )?;
-                let address = private_key_address(private_key)?;
+                let address = private_key_address(&mut self.cx, private_key)?;
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
             }
@@ -1851,7 +1851,7 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.rememberKey",
                 )?;
-                let address = private_key_address(private_key)?;
+                let address = private_key_address(&mut self.cx, private_key)?;
                 state.wallets.insert(address);
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
@@ -1902,7 +1902,7 @@ impl SymbolicExecutor {
                     } else {
                         derive_private_key::<English>(&mnemonic, &path, index)?
                     };
-                    let address = private_key_address(private_key)?;
+                    let address = private_key_address(&mut self.cx, private_key)?;
                     state.wallets.insert(address);
                     addresses.push(DynSolValue::Address(address));
                 }

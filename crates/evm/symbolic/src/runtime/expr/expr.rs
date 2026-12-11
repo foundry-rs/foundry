@@ -2690,15 +2690,15 @@ pub(crate) fn symbolic_hash_word_with_len(
     SymExpr::hash_symbol(cx, name, algorithm, identity)
 }
 
-/// Returns the CREATE2 address of `initcode`. `exact_size` says whether `initcode` holds exactly
-/// the bytes the address hashes, rather than bytes padded up to a symbolic size's bound.
+/// Returns the CREATE2 address of `initcode`. `size` is the symbolic size of an `initcode` padded
+/// up to its bound, or `None` when `initcode` holds exactly the bytes the address hashes.
 pub(crate) fn create2_address_word(
     cx: &mut SymCx,
     state: &mut PathState,
     creator: Address,
     salt: SymExpr,
     initcode: &SymCode,
-    exact_size: bool,
+    size: Option<&SymExpr>,
 ) -> Result<(SymExpr, Address), SymbolicError> {
     // A creator at a symbolic address deploys from that address, not from its placeholder.
     let deployer = state
@@ -2707,24 +2707,28 @@ pub(crate) fn create2_address_word(
         .unwrap_or_else(|| SymExpr::constant(cx, address_word(creator)));
     match initcode.concrete_bytes(cx, "symbolic CREATE2 initcode") {
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
-        Ok(initcode) if exact_size => {
+        Ok(initcode) if size.is_none() => {
             let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
             let address = state.world.symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Ok(_) | Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
             let initcode_bytes = initcode.read_byte_exprs(cx, 0, initcode.len());
-            let word = if exact_size {
-                let init_code_hash = keccak_word(cx, initcode_bytes);
-                create2_hash_address_word(cx, &deployer, salt, &init_code_hash)
-            } else {
+            let word = if let Some(size) = size {
+                // Padded bytes of different sizes can be equal, so the size is part of the
+                // identity.
+                let identity =
+                    ExpressionDigests::identity(std::iter::once(size).chain(&initcode_bytes));
                 symbolic_create2_address_word(
                     cx,
                     state,
                     format!("address:{creator:?}"),
                     salt,
-                    format!("initcode:{:?}", ExpressionDigests::identity(&initcode_bytes)),
+                    format!("initcode:{identity:?}"),
                 )
+            } else {
+                let init_code_hash = keccak_word(cx, initcode_bytes);
+                create2_hash_address_word(cx, &deployer, salt, &init_code_hash)
             };
             let address = state.world.symbolic_address_slot(word.clone());
             Ok((word, address))

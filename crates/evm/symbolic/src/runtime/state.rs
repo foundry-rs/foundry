@@ -1106,116 +1106,71 @@ impl PathState {
             } else {
                 Some(account)
             };
-            self.settle_alias(&word, representative, to, account)?;
-        }
-        Ok(())
-    }
-
-    /// Ends the alias of the word `word`, which names `account` on this path: the state written
-    /// on its `representative` account moves onto `to`, or is dropped without it.
-    fn settle_alias(
-        &mut self,
-        word: &SymExpr,
-        representative: Address,
-        to: Option<Address>,
-        account: Address,
-    ) -> Result<(), SymbolicError> {
-        if self.persistent_accounts.remove(&representative)
-            && let Some(to) = to
-        {
-            self.persistent_accounts.insert(to);
-        }
-        // A failed frame replays these writes on a world that may not know the alias, so they
-        // follow the state. A dropped write becomes a no-op in place, since frames replay from
-        // their index into the list. A write before a snapshot restore is not in the state
-        // the settle moves or drops, yet a failed frame still replays it, so it moves onto
-        // the account unless a guarded write may also have reached the account.
-        let last_restore = self
-            .persistent_writes
-            .iter()
-            .rposition(|write| matches!(write, PersistentWrite::Restore));
-        let guarded = self.world.is_guarded_at_all(word, account);
-        for (index, write) in self.persistent_writes.iter_mut().enumerate() {
-            if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
-                write
-                && *address == representative
+            if self.persistent_accounts.remove(&representative)
+                && let Some(to) = to
             {
-                let restored = last_restore.is_some_and(|restore| index < restore);
-                match to {
-                    Some(to) => *address = to,
-                    None if restored && guarded => {
-                        return Err(SymbolicError::Unsupported(
-                            "symbolic address fixed after a snapshot restore undid state \
-                             written through it",
-                        ));
+                self.persistent_accounts.insert(to);
+            }
+            // A failed frame replays these writes on a world that may not know the alias, so they
+            // follow the state. A dropped write becomes a no-op in place, since frames replay from
+            // their index into the list. A write before a snapshot restore is not in the state
+            // the settle moves or drops, yet a failed frame still replays it, so it moves onto
+            // the account unless a guarded write may also have reached the account.
+            let last_restore = self
+                .persistent_writes
+                .iter()
+                .rposition(|write| matches!(write, PersistentWrite::Restore));
+            let guarded = self.world.is_guarded_at_all(&word, account);
+            for (index, write) in self.persistent_writes.iter_mut().enumerate() {
+                if let PersistentWrite::Balance { address, .. } | PersistentWrite::Nonce(address, _) =
+                    write
+                    && *address == representative
+                {
+                    let restored = last_restore.is_some_and(|restore| index < restore);
+                    match to {
+                        Some(to) => *address = to,
+                        None if restored && guarded => {
+                            return Err(SymbolicError::Unsupported(
+                                "symbolic address fixed after a snapshot restore undid state \
+                                 written through it",
+                            ));
+                        }
+                        None if restored => *address = account,
+                        None => *write = PersistentWrite::Nonce(representative, 0),
                     }
-                    None if restored => *address = account,
-                    None => *write = PersistentWrite::Nonce(representative, 0),
                 }
             }
-        }
-        self.world.settle_symbolic_address(word, representative, to);
-        let frame = &mut self.frame;
-        for frame_address in
-            [&mut frame.address, &mut frame.storage_address, &mut frame.caller, &mut self.origin]
-        {
-            if *frame_address == representative {
-                *frame_address = account;
+            self.world.settle_symbolic_address(&word, representative, to);
+            let frame = &mut self.frame;
+            for frame_address in [
+                &mut frame.address,
+                &mut frame.storage_address,
+                &mut frame.caller,
+                &mut self.origin,
+            ] {
+                if *frame_address == representative {
+                    *frame_address = account;
+                }
             }
         }
         Ok(())
     }
 
     /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
-    /// name that account, as this path's constraints equate their addresses. `known` says whether
-    /// the run knew the concrete address `word` before the CREATE2, as `knows_account` decides.
+    /// name that account, as this path's constraints equate their addresses.
     pub(crate) fn alias_collided_address(
         &mut self,
-        executor: &ExecutorView<'_>,
         word: &SymExpr,
         account: Address,
-        known: bool,
     ) -> Result<(), SymbolicError> {
-        let Some(value) = word.as_const() else {
+        if word.as_const().is_none() {
             self.world.alias_symbolic_address(word.clone(), account);
-            return Ok(());
-        };
-        // A concrete address names its own account, so the account created at a symbolic address
-        // moves onto it, with every word that names it. Its code may run in a caller frame, which
-        // keeps its address, state already at the concrete address would be lost, and restoring
-        // an earlier snapshot would move it back while the path keeps the collision.
-        let Some(alias) = self.world.placeholder_word(account) else { return Ok(()) };
-        let to = word_to_address(value);
-        if self.call_depth > 0 {
+        } else if self.world.placeholder_word(account).is_some() {
+            // A concrete address names its own account, so the contract would have to move off
+            // its placeholder, and reads of the concrete address may already have seen it empty.
             return Err(SymbolicError::Unsupported(
-                "CREATE2 below the root frame colliding with a contract at a symbolic address",
+                "CREATE2 at a concrete address colliding with a contract at a symbolic address",
             ));
-        }
-        if self.world.has_snapshots() {
-            return Err(SymbolicError::Unsupported(
-                "CREATE2 after a state snapshot colliding with a contract at a symbolic address",
-            ));
-        }
-        // An account the backend has not loaded yet, as on a fork, may still hold a balance.
-        let backend_state = executor.account_addresses.contains(&to)
-            || executor.backend.basic(to).map_or(true, |account| {
-                account.is_some_and(|account| !account.balance.is_zero() || account.nonce != 0)
-            });
-        if self.world.representative_holds_state(to) || backend_state {
-            return Err(SymbolicError::Unsupported(
-                "CREATE2 colliding with a contract at a symbolic address where state exists",
-            ));
-        }
-        // A read of the address, such as its balance, saw it without the account moving there.
-        if known {
-            return Err(SymbolicError::Unsupported(
-                "CREATE2 colliding with a contract at a symbolic address the run read before",
-            ));
-        }
-        let words = self.world.words_aliased_to(account);
-        self.settle_alias(&alias, account, Some(to), to)?;
-        for word in words {
-            self.world.alias_symbolic_address(word, to);
         }
         Ok(())
     }
@@ -2966,7 +2921,7 @@ impl SymbolicWorld {
             .is_some_and(|(_, representative)| self.written_code.contains(&representative))
     }
 
-    pub(crate) fn representative_holds_state(&self, representative: Address) -> bool {
+    fn representative_holds_state(&self, representative: Address) -> bool {
         self.balances.contains_key(&representative)
             || self.nonces.contains_key(&representative)
             || self.written_code.contains(&representative)
@@ -3000,10 +2955,10 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns each other account the run or a CREATE2 in setup created, other than `address`,
-    /// with the condition under which the address word `expr`, the low 160 bits of a Keccak hash
-    /// or a constant, names it: one at the low 160 bits of a hash, or one at a concrete address
-    /// whose hash preimage the run recorded.
+    /// Returns each other account the run created or gave code, a nonce, or a balance, or a
+    /// CREATE2 in setup created, other than `address`, with the condition under which the address
+    /// word `expr`, the low 160 bits of a Keccak hash or a constant, names it: one at the low 160
+    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded.
     pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
@@ -3011,7 +2966,15 @@ impl SymbolicWorld {
         expr: &SymExpr,
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
-        let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
+        let mut candidates = self
+            .created_accounts
+            .iter()
+            .chain(&self.written_code)
+            .chain(self.nonces.keys())
+            .chain(self.balances.keys())
+            .copied()
+            .collect::<Vec<_>>();
         // Only a symbolic address may equal a concrete address setup created.
         if expr.as_const().is_none() {
             candidates
@@ -3022,12 +2985,29 @@ impl SymbolicWorld {
         // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
         // size, may name any address, so a collision with it can be neither ruled out nor built.
         let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
+        const UNHASHED_COLLISION: SymbolicError = SymbolicError::Unsupported(
+            "CREATE2 address that may equal an account's address without a hashed preimage",
+        );
         let mut conditions = Vec::new();
         for account in candidates {
-            if account == address || !self.has_code_or_nonce(cx, executor, account)? {
+            let funded = self
+                .balances
+                .get(&account)
+                .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
+            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
                 continue;
             }
             let word = self.symbolic_word_for_address(account);
+            // An account that was empty before the run and that the run did not create got its
+            // state at an address the test chose, which may be the very address a hash names
+            // without the run recording its preimage.
+            let chosen = word.is_none()
+                && !self.created_accounts.contains(&account)
+                && executor
+                    .backend
+                    .basic(account)
+                    .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                    .is_none_or(|info| info.is_empty());
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
             } else if word.as_ref().is_some_and(opaque) {
@@ -3038,13 +3018,12 @@ impl SymbolicWorld {
             if let Some(other) = other {
                 // A constant without a recorded preimage, such as a CREATE address, stays apart
                 // from a hashed address, as below.
-                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none()) {
+                if !chosen
+                    && other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                {
                     continue;
                 }
-                return Err(SymbolicError::Unsupported(
-                    "CREATE2 address that may equal a created contract's address without a \
-                     hashed preimage",
-                ));
+                return Err(UNHASHED_COLLISION);
             }
             let word = match word {
                 Some(word) => word,
@@ -3059,6 +3038,9 @@ impl SymbolicWorld {
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
                     if left.address_keccak().is_some() || right.address_keccak().is_some()
             );
+            if unresolved && chosen {
+                return Err(UNHASHED_COLLISION);
+            }
             if !unresolved && condition.as_const() != Some(false) {
                 conditions.push((condition, account));
             }
@@ -3327,10 +3309,6 @@ impl SymbolicWorld {
 
     pub(crate) fn delete_snapshots(&mut self) {
         self.snapshots.clear();
-    }
-
-    pub(crate) fn has_snapshots(&self) -> bool {
-        !self.snapshots.is_empty()
     }
 
     /// Takes `other`'s snapshot registry; like Forge's backend, a failed call keeps the snapshots
