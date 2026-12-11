@@ -20,7 +20,7 @@ use tempo_contracts::{
         IZoneFactory, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS, ZONE_FACTORY_ADDRESS,
         ZONE_PORTAL_PREFIX,
     },
-    zones::ZoneDepositAddress,
+    zones::{ZoneDepositAddress, ZonePortal},
 };
 use tempo_primitives::TempoAddressExt;
 
@@ -293,13 +293,23 @@ async fn validate(
     let sender = sender.resolve(&provider).await?;
     let receiver = receiver.resolve(&provider).await?;
     // From T15, TIP-20 transfers route a TIP-1094 zone deposit address to its zone's portal, so
-    // the receive policy applies to the portal.
+    // the receive policy applies to the portal. Before T15 the address is an ordinary receiver,
+    // which is also how it is validated when the RPC does not report its hardfork.
     let effective_receiver = if let Some(deposit) = ZoneDepositAddress::decode(&receiver)
-        && is_tempo_hardfork_active(&provider, TempoHardfork::T15).await?
-    {
+        && is_tempo_hardfork_active(&provider, TempoHardfork::T15).await.unwrap_or_else(|err| {
+            let _ = sh_warn!(
+                "could not determine the RPC's Tempo hardfork ({err}); validating {receiver} as \
+                 an ordinary receiver, which is only correct before T15"
+            );
+            false
+        }) {
         let next_zone_id =
             IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider).nextZoneId().call().await?;
-        zone_deposit_portal(deposit, next_zone_id)?
+        let portal = zone_deposit_portal(deposit, next_zone_id)?;
+        let minimum_version =
+            ZonePortal::new(portal, &provider).minimumAddressVersion().call().await?;
+        ensure_deposit_version_accepted(deposit, minimum_version)?;
+        portal
     } else {
         IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &provider)
             .resolveRecipient(receiver)
@@ -380,6 +390,18 @@ fn zone_deposit_portal(deposit: ZoneDepositAddress, next_zone_id: u32) -> Result
     portal[..12].copy_from_slice(ZONE_PORTAL_PREFIX.as_slice());
     portal[12..].copy_from_slice(&u64::from(deposit.zone_id).to_be_bytes());
     Ok(Address::from(portal))
+}
+
+/// Fails as the portal's `depositVirtual` does, rolling back the transfer, when the deposit
+/// address's key version is below the portal's `minimum_version`.
+fn ensure_deposit_version_accepted(deposit: ZoneDepositAddress, minimum_version: u8) -> Result<()> {
+    ensure!(
+        deposit.version >= minimum_version,
+        "transfers to {} revert with AddressVersionRetired({})",
+        deposit.encode(),
+        deposit.version
+    );
+    Ok(())
 }
 
 fn decode_receipt(receipt: Bytes) -> Result<()> {
@@ -762,6 +784,13 @@ mod tests {
                 "transfers to {} revert with ZoneUnregistered(0)",
                 address!("0x00000000fcfcfcfcfcfcfcfcfc015a951fcc7419")
             )
+        );
+
+        // The portal accepts versions at or above its minimum, so retiring version 1 rejects it.
+        ensure_deposit_version_accepted(deposit, 1).unwrap();
+        assert_eq!(
+            ensure_deposit_version_accepted(deposit, 2).unwrap_err().to_string(),
+            format!("transfers to {deposit_receiver} revert with AddressVersionRetired(1)")
         );
     }
 
