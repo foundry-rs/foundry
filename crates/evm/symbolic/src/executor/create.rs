@@ -147,6 +147,17 @@ impl SymbolicExecutor {
             ),
         };
         let nonce = state.world.nonce(executor, creator)?;
+        if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
+            return Ok(StepOutcome::Continue);
+        }
+
+        // EIP-2681: a creator nonce at `u64::MAX` fails the create after the balance check.
+        if nonce == u64::MAX {
+            self.fail_create_before_frame(executor, state)?;
+            return Ok(StepOutcome::Continue);
+        }
+
+        // A create that fails before this point leaves no address behind.
         let (created_word, created) = match kind {
             CreateKind::Create => {
                 let address = creator.create(nonce);
@@ -158,19 +169,12 @@ impl SymbolicExecutor {
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
-                matches!(size, BoundedCopySize::Concrete(_)),
+                match &size {
+                    BoundedCopySize::Concrete(_) => None,
+                    BoundedCopySize::Symbolic { size, .. } => Some(size),
+                },
             )?,
         };
-
-        if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
-            return Ok(StepOutcome::Continue);
-        }
-
-        // EIP-2681: a creator nonce at `u64::MAX` fails the create after the balance check.
-        if nonce == u64::MAX {
-            self.fail_create_before_frame(executor, state)?;
-            return Ok(StepOutcome::Continue);
-        }
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;

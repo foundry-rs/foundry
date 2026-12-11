@@ -2955,10 +2955,10 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns each other account the run created, other than `address`, with the condition under
-    /// which the address word `expr`, the low 160 bits of a Keccak hash or a constant, names it:
-    /// one at the low 160 bits of a hash, or one at a concrete address whose hash preimage the
-    /// run recorded.
+    /// Returns each other account the run created or gave code or a nonce, other than `address`,
+    /// with the condition under which the address word `expr`, the low 160 bits of a Keccak hash or
+    /// a constant, names it: one at the low 160 bits of a hash, or one at a concrete address whose
+    /// hash preimage the run recorded.
     pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
@@ -2966,8 +2966,16 @@ impl SymbolicWorld {
         expr: &SymExpr,
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
-        let mut candidates = self.created_accounts.iter().copied().collect::<Vec<_>>();
+        // Accounts the test gave code or a nonce, as with `vm.etch`, are taken too.
+        let mut candidates = self
+            .created_accounts
+            .iter()
+            .chain(&self.written_code)
+            .chain(self.nonces.keys())
+            .copied()
+            .collect::<Vec<_>>();
         candidates.sort();
+        candidates.dedup();
         // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
         // size, may name any address, so a collision with it can be neither ruled out nor built.
         let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
