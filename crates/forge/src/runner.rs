@@ -870,6 +870,33 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         )
     }
 
+    /// Returns whether `func` of `kind` may run symbolic execution, which reads the CREATE2
+    /// deployments setup made.
+    fn may_run_symbolically(&self, func: &Function, kind: TestFunctionKind) -> bool {
+        let symbolic_modes = |symbolic: &SymbolicConfig| {
+            symbolic.enabled
+                || symbolic.seed_corpus
+                || symbolic.use_fuzz_corpus
+                || symbolic.use_fuzz_frontiers
+                || symbolic.check_invariant_frontiers
+                || symbolic.live
+        };
+        self.mcr.tcfg.symbolic_artifact_replay.is_some()
+            || match kind {
+                TestFunctionKind::SymbolicTest => true,
+                // A function's inline config can turn on a symbolic mode for it alone.
+                TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest => {
+                    if self.mcr.inline_config.contains_function(self.name, &func.name) {
+                        self.inline_config(Some(func))
+                            .is_ok_and(|config| symbolic_modes(&config.symbolic))
+                    } else {
+                        symbolic_modes(&self.config.symbolic)
+                    }
+                }
+                _ => false,
+            }
+    }
+
     /// Returns the test functions selected by `filter` that run in the current network pass.
     fn matching_test_functions(
         &self,
@@ -994,34 +1021,11 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
 
         // Recording keeps each distinct initcode, so only a suite whose selected tests may run
         // symbolic execution records the deployments.
-        let symbolic_modes = |symbolic: &SymbolicConfig| {
-            symbolic.enabled
-                || symbolic.seed_corpus
-                || symbolic.use_fuzz_corpus
-                || symbolic.use_fuzz_frontiers
-                || symbolic.check_invariant_frontiers
-                || symbolic.live
-        };
-        let record_create2_deployments = self.mcr.tcfg.symbolic_artifact_replay.is_some()
-            || selected_functions.iter().any(|func| {
-                match test_matcher.test_function_kind(
-                    self.name,
-                    func,
-                    generated_symbolic_regression,
-                ) {
-                    TestFunctionKind::SymbolicTest => true,
-                    // A function's inline config can turn on a symbolic mode for it alone.
-                    TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest => {
-                        if self.mcr.inline_config.contains_function(self.name, &func.name) {
-                            self.inline_config(Some(func))
-                                .is_ok_and(|config| symbolic_modes(&config.symbolic))
-                        } else {
-                            symbolic_modes(&self.config.symbolic)
-                        }
-                    }
-                    _ => false,
-                }
-            });
+        let record_create2_deployments = selected_functions.iter().any(|func| {
+            let kind =
+                test_matcher.test_function_kind(self.name, func, generated_symbolic_regression);
+            self.may_run_symbolically(func, kind)
+        });
 
         // Invariant testing requires tracing to figure out what contracts were created.
         // For regular test runs we disable debug-level setup traces as an optimization.
@@ -5840,6 +5844,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         // Apply before test configured functions (if any).
         if self.cr.contract.abi.functions().any(|func| func.name.is_before_test_setup()) {
+            // `beforeTestSetup` only changes this test's state, so only a test that may run
+            // symbolically records its CREATE2 deployments.
+            let generated = is_generated_symbolic_regression_contract(&self.cr.contract.abi);
+            let kind = self.cr.test_matcher().test_function_kind(self.cr.name, func, generated);
+            let record_create2_deployments = self.cr.may_run_symbolically(func, kind);
             for calldata in self.executor.call_sol_default(
                 address,
                 &ITest::beforeTestSetupCall { testSelector: func.selector() },
@@ -5849,7 +5858,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 let executor = self.executor.to_mut();
                 executor.set_collect_setup_storage(true);
                 if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
-                    cheats.core.record_create2_deployments = self.cr.record_create2_deployments;
+                    cheats.core.record_create2_deployments = record_create2_deployments;
                 }
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);
