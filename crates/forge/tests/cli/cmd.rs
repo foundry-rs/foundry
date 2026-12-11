@@ -16,6 +16,7 @@ use foundry_test_utils::{
     snapbox::IntoData,
     util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
 };
+use path_slash::PathBufExt;
 use std::{
     fs,
     path::Path,
@@ -2091,7 +2092,7 @@ fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
     cmd.forge_fuse()
         .args(["compiler", "resolve", "--path", "--skip", "New"])
         .assert_success()
-        .stdout_eq(format!("{}\n", solc.solc.display()));
+        .stdout_eq(format!("{}\n", solc.solc.to_slash_lossy()));
     let verify = [
         "verify-contract",
         "0x0000000000000000000000000000000000000001",
@@ -2122,7 +2123,7 @@ fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
     cmd.forge_fuse()
         .args(["compiler", "resolve", "--path", "--skip", "Old"])
         .assert_success()
-        .stdout_eq(format!("{}\n", solar.display()));
+        .stdout_eq(format!("{}\n", solar.to_slash_lossy()));
 
     // Of two restrictions choosing different compilers, the first one applies.
     prj.update_config(|config| {
