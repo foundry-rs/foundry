@@ -6,10 +6,14 @@ use crate::{
 use alloy_ens::NameOrAddress;
 use alloy_primitives::{Address, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
+use alloy_transport::TransportError;
 use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr, ensure};
 use foundry_cli::opts::RpcOpts;
-use foundry_common::{provider::RetryProvider, tempo::is_tempo_hardfork_active};
+use foundry_common::{
+    provider::{RetryProvider, is_rpc_method_not_found},
+    tempo::is_tempo_hardfork_active,
+};
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use serde_json::{Value, json};
 use std::str::FromStr;
@@ -67,6 +71,10 @@ pub enum ReceivePolicySubcommand {
     },
 
     /// Validate whether an inbound TIP-20 transfer or mint would be credited or held.
+    ///
+    /// From T15, a transfer to a TIP-1094 zone deposit address is checked against its zone's
+    /// portal. A mint to a zone deposit address reverts with `InvalidRecipient` instead, which
+    /// this command does not report.
     Validate {
         /// TIP-20 token address.
         #[arg(value_parser = NameOrAddress::from_str)]
@@ -295,14 +303,23 @@ async fn validate(
     // From T15, TIP-20 transfers route a TIP-1094 zone deposit address to its zone's portal, so
     // the receive policy applies to the portal. Before T15 the address is an ordinary receiver,
     // which is also how it is validated when the RPC does not report its hardfork.
-    let effective_receiver = if let Some(deposit) = ZoneDepositAddress::decode(&receiver)
-        && is_tempo_hardfork_active(&provider, TempoHardfork::T15).await.unwrap_or_else(|err| {
-            let _ = sh_warn!(
-                "could not determine the RPC's Tempo hardfork ({err}); validating {receiver} as \
-                 an ordinary receiver, which is only correct before T15"
-            );
-            false
-        }) {
+    let deposit = match ZoneDepositAddress::decode(&receiver) {
+        Some(deposit) => match is_tempo_hardfork_active(&provider, TempoHardfork::T15).await {
+            Ok(active) => active.then_some(deposit),
+            Err(err)
+                if err.downcast_ref::<TransportError>().is_some_and(is_rpc_method_not_found) =>
+            {
+                sh_warn!(
+                    "the RPC does not report its Tempo hardfork; validating {receiver} as an \
+                     ordinary receiver, which is only correct before T15"
+                )?;
+                None
+            }
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    let effective_receiver = if let Some(deposit) = deposit {
         let next_zone_id =
             IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider).nextZoneId().call().await?;
         let portal = zone_deposit_portal(deposit, next_zone_id)?;
