@@ -3217,6 +3217,13 @@ impl SymbolicWorld {
                 SymExpr::zero(cx)
             } else {
                 let name = symbolic_storage_symbol(cx, address, key);
+                // Without a fork the backend holds all storage, so the slot holds zero, unless the
+                // account is a symbolic address's representative, which stands for another account.
+                if executor.active_fork_id.is_none()
+                    && self.symbolic_word_for_address(address).is_none()
+                {
+                    cx.record_unloaded_storage(name);
+                }
                 SymExpr::get_var(cx, name)
             };
             for (slot, slot_value) in executor.backend.storage_slots(address) {

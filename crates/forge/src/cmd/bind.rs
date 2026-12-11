@@ -19,7 +19,7 @@ use foundry_compilers::{
 use foundry_config::{Config, impl_figment_convert};
 use heck::ToSnakeCase;
 use regex::Regex;
-use semver::Version;
+use semver::{BuildMetadata, Version};
 use solar::ast::{Item, ItemKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -291,6 +291,39 @@ impl BindArgs {
         let mut files = Vec::new();
         let compiler = CachedCompiler::new(config, cache);
         let mut project = config.create_project_with_compiler(|| Ok(compiler), false, true)?;
+        // The builds of restriction compilers aren't candidates for the files they don't build.
+        let restricted =
+            project.restrictions.values().filter_map(|r| r.compiler.clone()).collect::<Vec<_>>();
+        project.compiler.solc.retain(|version| {
+            !restricted
+                .iter()
+                .any(|build| version.as_ref().build.as_str().ends_with(build.as_str()))
+        });
+        // A file whose only builds are a restriction compiler's, such as a library that only
+        // restricted files import, or a file built by the same compiler, takes that compiler. A
+        // configured compiler still builds the project's own files.
+        let inputs = project.paths.input_files().into_iter().collect::<HashSet<_>>();
+        for (source, entry) in cache
+            .files
+            .iter()
+            .filter(|(source, _)| config.solc.is_none() || !inputs.contains(*source))
+        {
+            let versions =
+                entry.artifacts.values().flat_map(|versions| versions.keys()).collect::<Vec<_>>();
+            if let Some(build) = restricted.iter().find(|build| {
+                !versions.is_empty()
+                    && versions
+                        .iter()
+                        .all(|version| version.build.as_str().ends_with(build.as_str()))
+            }) {
+                project
+                    .restrictions
+                    .entry(source.clone())
+                    .or_default()
+                    .compiler
+                    .get_or_insert_with(|| build.clone());
+            }
+        }
         project.update_output_selection(|selection| {
             *selection = OutputSelection::common_output_selection(["abi".to_string()]);
         });
@@ -643,6 +676,7 @@ fn binding_name(name: &str) -> String {
 #[derive(Clone)]
 struct CachedCompiler {
     solc: Vec<CompilerVersion>,
+    cached_solc: Vec<CompilerVersion>,
     vyper: Vec<CompilerVersion>,
     solc_unknown: bool,
     vyper_unknown: bool,
@@ -665,6 +699,7 @@ impl CachedCompiler {
         };
         let solc_version = config.solc.as_ref().map(|request| request.try_version());
         let solc_unknown = matches!(solc_version, Some(Err(_)));
+        let cached_solc = cached_versions(false);
         let solc = if let Some(Ok(version)) = solc_version {
             vec![CompilerVersion::Installed(Version::new(
                 version.major,
@@ -673,7 +708,7 @@ impl CachedCompiler {
             ))]
         } else {
             // Cached bindings must not change when another compiler is installed after the build.
-            cached_versions(false)
+            cached_solc.clone()
         };
         let mut vyper_unknown = false;
         let vyper = if let Ok(Some(compiler)) = config.vyper_compiler() {
@@ -682,7 +717,7 @@ impl CachedCompiler {
             vyper_unknown = true;
             cached_versions(true)
         };
-        Self { solc, vyper, solc_unknown, vyper_unknown }
+        Self { solc, cached_solc, vyper, solc_unknown, vyper_unknown }
     }
 }
 
@@ -706,5 +741,20 @@ impl Compiler for CachedCompiler {
 
     fn available_versions(&self, language: &Self::Language) -> Vec<CompilerVersion> {
         if language.is_solc() { self.solc.clone() } else { self.vyper.clone() }
+    }
+
+    fn restricted_versions(
+        &self,
+        language: &Self::Language,
+        build: &BuildMetadata,
+    ) -> Vec<CompilerVersion> {
+        if !language.is_solc() {
+            return self.vyper.clone();
+        }
+        self.cached_solc
+            .iter()
+            .filter(|version| version.as_ref().build.as_str().ends_with(build.as_str()))
+            .cloned()
+            .collect()
     }
 }

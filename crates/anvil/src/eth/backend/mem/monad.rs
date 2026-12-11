@@ -416,7 +416,7 @@ impl<N: Network> Backend<N> {
         &self,
         common_block: &Block,
         suggested_tip: u128,
-    ) -> Option<(u128, u128)> {
+    ) -> Option<(u64, u128, u128)> {
         let profile = self.prepare_monad_rollback_profile(common_block).await?;
         let gas_price = if profile.fees.is_eip1559() {
             let base_fee = profile.fees.base_fee() as u128;
@@ -428,7 +428,11 @@ impl<N: Network> Backend<N> {
         } else {
             profile.fees.raw_gas_price()
         };
-        Some((gas_price, profile.fees.get_next_block_blob_base_fee_per_gas()))
+        Some((
+            profile.fees.base_fee(),
+            gas_price,
+            profile.fees.get_next_block_blob_base_fee_per_gas(),
+        ))
     }
 
     /// Rewinds state and publishes the Monad profile selected for the retained block.

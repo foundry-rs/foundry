@@ -5,6 +5,7 @@
 use crate::{
     DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
     provider::{
+        json_rpc_error_code,
         mpp::transport::{LazyMppHttpTransport, lazy_mpp_ws_connect},
         redact_url,
     },
@@ -451,12 +452,17 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
     let safe_endpoint = redact_url(endpoint.as_str());
 
     let mut message = String::new();
+    let mut transient = false;
     let mut error: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
     while let Some(source) = error {
         if !message.is_empty() {
             message.push_str(": ");
         }
         message.push_str(&source.to_string());
+        if let Some(error) = source.downcast_ref::<reqwest::Error>() {
+            transient |=
+                error.is_connect() || error.is_timeout() || error.is_request() || error.is_body();
+        }
         error = source.source();
     }
     let message = HTTP_URL_RE.replace_all(&message, |captures: &Captures<'_>| {
@@ -470,7 +476,54 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
             candidate.to_owned()
         }
     });
-    TransportErrorKind::custom_str(&message)
+    TransportErrorKind::custom(RedactedHttpError { message: message.into_owned(), transient })
+}
+
+/// An HTTP transport error without its source, which could reveal the endpoint.
+#[derive(Debug, Error)]
+#[error("{message}")]
+struct RedactedHttpError {
+    message: String,
+    /// Whether the connection failed, closed before the response was read, or timed out, so the
+    /// request may succeed later.
+    transient: bool,
+}
+
+/// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
+/// server error, a timeout or rate limit, or a connection that failed or closed before the
+/// response was read.
+///
+/// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
+/// client rejects, such as a disallowed redirect, are not transient.
+pub fn is_transient_transport_error(error: &TransportError) -> bool {
+    let Some(kind) = error.as_transport_err() else { return false };
+    if let Some(http) = kind.as_http_error() {
+        return (http.status >= 500 || matches!(http.status, 408 | 429))
+            && json_rpc_error_code(error).is_none();
+    }
+    let TransportErrorKind::Custom(source) = kind else { return false };
+    if let Some(error) = source.downcast_ref::<RedactedHttpError>() {
+        return error.transient;
+    }
+    // A retry layer that ran out of retries wraps the last error.
+    source
+        .source()
+        .and_then(|source| source.downcast_ref::<TransportError>())
+        .is_some_and(is_transient_transport_error)
+}
+
+/// Returns the status of a request that failed with an HTTP error, also after a retry layer gave
+/// up on it.
+///
+/// Report it instead of the error when the response body may echo secrets, such as an API key in
+/// the endpoint path.
+pub fn http_error_status(error: &TransportError) -> Option<u16> {
+    let kind = error.as_transport_err()?;
+    if let Some(http) = kind.as_http_error() {
+        return Some(http.status);
+    }
+    let TransportErrorKind::Custom(source) = kind else { return None };
+    source.source()?.downcast_ref::<TransportError>().and_then(http_error_status)
 }
 
 impl tower::Service<RequestPacket> for RuntimeTransport {
@@ -550,6 +603,11 @@ mod tests {
     use serde_json::{Value, json};
     use std::{io, time::Duration};
     use tokio::{runtime::Builder, sync::Notify, time::timeout};
+
+    /// Wraps the last error like a retry layer that ran out of retries.
+    #[derive(Debug, Error)]
+    #[error("max retries exceeded")]
+    struct RetriesExhausted(#[source] TransportError);
 
     #[derive(Debug, Error)]
     #[error("request to https://example.com/private-api-key failed")]
@@ -748,6 +806,80 @@ mod tests {
             let error = transport.reqwest_headers().unwrap_err().to_string();
 
             assert_eq!(error, expected, "for {header:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_transient_transport_errors() {
+        let request = || -> RequestPacket {
+            Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap().into()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
+        assert!(is_transient_transport_error(&refused.unwrap_err()));
+
+        // A server that closes the connection before it responds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await.unwrap());
+            }
+        });
+        let dropped = RuntimeTransportBuilder::new(url).build().request(request()).await;
+        server.abort();
+        assert!(is_transient_transport_error(&dropped.unwrap_err()));
+
+        // A server that closes the connection while it sends the response body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{",
+                )
+                .await;
+            }
+        });
+        let truncated = RuntimeTransportBuilder::new(url).build().request(request()).await;
+        server.abort();
+        assert!(is_transient_transport_error(&truncated.unwrap_err()));
+
+        // A cross-origin redirect is refused while custom headers are set.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let router = Router::new().route(
+            "/",
+            post(|| async { axum::response::Redirect::temporary("http://localhost:1/") }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let transport =
+            RuntimeTransportBuilder::new(url).with_headers(vec!["x-test: 1".to_string()]).build();
+        let redirected = transport.request(request()).await;
+        server.abort();
+        assert!(!is_transient_transport_error(&redirected.unwrap_err()));
+
+        let error_response =
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing trie node"}}"#;
+        for (status, body, transient) in [
+            (502, "bad gateway", true),
+            (408, "", true),
+            (429, "", true),
+            (403, "", false),
+            (500, error_response, false),
+        ] {
+            let error = TransportErrorKind::http_error(status, body.to_string());
+            assert_eq!(is_transient_transport_error(&error), transient, "{status}");
+            let exhausted = TransportErrorKind::custom(RetriesExhausted(error));
+            assert_eq!(is_transient_transport_error(&exhausted), transient, "{status}");
+            assert_eq!(http_error_status(&exhausted), Some(status));
         }
     }
 }

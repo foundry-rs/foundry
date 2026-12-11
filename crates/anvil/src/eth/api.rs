@@ -60,7 +60,7 @@ use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
     map::{AddressSet, B256Set, HashMap, HashSet},
 };
-use alloy_rlp::{Encodable, Header, PayloadView};
+use alloy_rlp::{EMPTY_STRING_CODE, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
     AccessListResult, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
     EIP1186AccountProofResponse, EIP1186StorageProof, FeeHistory, Filter, FilteredParams, Index,
@@ -124,7 +124,10 @@ use tempo_evm::account_access_gas;
 use tempo_hardfork::{TempoHardfork, gas_params};
 use tempo_primitives::{
     AASigned, TEMPO_TX_TYPE_ID,
-    transaction::{FEE_PAYER_SIGNATURE_MARKER, calc_gas_balance_spending},
+    transaction::{
+        FEE_PAYER_SIGNATURE_MARKER, calc_gas_balance_spending,
+        tempo_transaction::FEE_PAYER_SIGNATURE_MAGIC_BYTE,
+    },
 };
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, unbounded_channel},
@@ -155,6 +158,7 @@ type LifecycleTransition = BoxFuture<'static, ()>;
 
 #[derive(Clone, Copy)]
 struct TransactionFeeDefaults {
+    base_fee: u64,
     gas_price: u128,
     blob_gas_price: u128,
 }
@@ -406,7 +410,12 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_dropTransaction`
     pub async fn anvil_drop_transaction(&self, tx_hash: B256) -> Result<Option<B256>> {
         rpc_info!("anvil_dropTransaction");
-        Ok(self.pool.drop_transaction(tx_hash).map(|tx| tx.hash()))
+        let dropped = self.pool.drop_transaction(tx_hash).map(|tx| tx.hash());
+        // The dropped transaction may have kept ready ones out of earlier blocks.
+        if dropped.is_some() {
+            self.miner.retry_ready_transactions(Duration::ZERO);
+        }
+        Ok(dropped)
     }
 
     /// Removes all transactions from the pool
@@ -672,7 +681,10 @@ impl<N: Network> EthApi<N> {
 
     pub async fn anvil_remove_pool_transactions(&self, address: Address) -> Result<()> {
         rpc_info!("anvil_removePoolTransactions");
-        self.pool.remove_transactions_by_address(address);
+        // The removed transactions may have kept ready ones out of earlier blocks.
+        if !self.pool.remove_transactions_by_address(address).is_empty() {
+            self.miner.retry_ready_transactions(Duration::ZERO);
+        }
         Ok(())
     }
 
@@ -2159,7 +2171,7 @@ impl EthApi<FoundryNetwork> {
             state
         };
 
-        let gas_price = fees.gas_price.unwrap_or_default();
+        let gas_price = fees.call_gas_price(block_env.basefee);
         // Check transfer value before any fast path, and cap gas limit by sender balance when the
         // request has a non-zero gas price. Only enforce this for explicit senders: calls without
         // `from` historically estimate against the default caller and must not be capped by the
@@ -3469,9 +3481,10 @@ impl EthApi<FoundryNetwork> {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
 
-        // Built-in Tempo fee payer: raw transactions submitted in the fee payer service encoding
-        // or carrying the sponsorship placeholder ask the node to sponsor them before submission
-        // (the sign-and-relay mode of the fee payer service contract).
+        // Built-in Tempo fee payer: raw transactions submitted in the fee payer service encoding,
+        // in ox's `0x78` fee payer format or carrying the sponsorship placeholder ask the node to
+        // sponsor them before submission (the sign-and-relay mode of the fee payer service
+        // contract).
         let service_encoded = if self.backend.is_tempo() {
             normalize_fee_payer_service_encoding(tx.as_ref())
         } else {
@@ -3590,8 +3603,8 @@ impl EthApi<FoundryNetwork> {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
 
-        // Fee payer service clients submit the request in the service encoding, which carries a
-        // `0x00` placeholder in the fee payer signature field.
+        // Fee payer service clients submit the request in the service encoding (a `0x00`
+        // placeholder in the fee payer signature field) or in ox's `0x78` fee payer format.
         let service_encoded = normalize_fee_payer_service_encoding(tx.as_ref());
         let data = service_encoded.as_deref().unwrap_or(tx.as_ref());
 
@@ -4725,6 +4738,12 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<()> {
         rpc_info!("anvil_setERC20Allowance");
 
+        if self.backend.is_tempo()
+            && self.backend.try_set_tip20_allowance(owner, spender, token_address, amount).await?
+        {
+            return Ok(());
+        }
+
         sol! {
             #[sol(rpc)]
             contract IERC20 {
@@ -4782,7 +4801,9 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_reorg(&self, options: ReorgOptions) -> Result<()> {
         rpc_info!("anvil_reorg");
         let api = self.clone();
-        self.run_lifecycle_transition(async move { api.reorg(options).await }).await
+        self.run_lifecycle_transition(async move { api.reorg(options).await })
+            .await
+            .map_err(BlockchainError::redact_fork_request)
     }
 
     /// Reorgs the chain on the lifecycle task.
@@ -4830,7 +4851,8 @@ impl EthApi<FoundryNetwork> {
             self.backend
                 .monad_rollback_fee_defaults(&common_block, self.lowest_suggestion_tip())
                 .await
-                .map(|(gas_price, blob_gas_price)| TransactionFeeDefaults {
+                .map(|(base_fee, gas_price, blob_gas_price)| TransactionFeeDefaults {
+                    base_fee,
                     gas_price,
                     blob_gas_price,
                 })
@@ -4844,6 +4866,7 @@ impl EthApi<FoundryNetwork> {
         let fee_defaults = fee_defaults.or_else(|| {
             let (base_fee, blob_fees) = self.backend.next_block_fees_after(&common_block.header);
             Some(TransactionFeeDefaults {
+                base_fee,
                 gas_price: self.gas_price_for_base_fee(base_fee),
                 blob_gas_price: self
                     .backend
@@ -5438,11 +5461,15 @@ impl EthApi<FoundryNetwork> {
     /// Mines exactly one block while the caller holds the mining lock.
     async fn mine_one_locked(&self, pin_timestamp: bool) -> Result<()> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
-        let outcome = self.backend.mine_block_locked(transactions, pin_timestamp).await?;
+        let outcome = self
+            .backend
+            .mine_block_locked(transactions, pin_timestamp, false)
+            .await
+            .map_err(BlockchainError::redact_fork_request)?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
-        if self.pool.on_mined_block(outcome) {
-            self.miner.retry_ready_transactions();
+        if let Some(delay) = self.pool.on_mined_block(outcome) {
+            self.miner.retry_ready_transactions(delay);
         }
         Ok(())
     }
@@ -5584,10 +5611,14 @@ impl EthApi<FoundryNetwork> {
                 || tx_type.is_tempo()
                 || tx_type.is_celo()
             {
-                request
-                    .max_fee_per_gas()
-                    .is_none()
-                    .then(|| request.set_max_fee_per_gas(gas_price()));
+                if request.max_fee_per_gas().is_none() {
+                    // A tip without a fee cap still covers the next base fee plus that tip.
+                    let tip = request.max_priority_fee_per_gas().unwrap_or_default();
+                    let base_fee =
+                        fee_defaults.map_or_else(|| self.backend.base_fee(), |fees| fees.base_fee);
+                    let min_fee = u128::from(base_fee).saturating_add(tip);
+                    request.set_max_fee_per_gas(gas_price().max(min_fee));
+                }
                 request.max_priority_fee_per_gas().is_none().then(|| {
                     let tip = if self.backend.is_min_priority_fee_enforced() {
                         MIN_SUGGESTED_PRIORITY_FEE
@@ -5955,8 +5986,24 @@ impl EthApi<FoundryNetwork> {
             if let Some(nonce) = request.nonce() {
                 return Ok(nonce);
             }
+            // Continue after the ready transactions on this nonce lane, as Tempo does. Read the
+            // pool before the state: mining commits the state before it prunes the pool, so the
+            // latest transaction is always seen in one of them.
+            let pool_nonce = self
+                .pool
+                .ready_transactions()
+                .filter_map(|tx| {
+                    let nonce = tx.pending_transaction.nonce();
+                    (tx.provides == [tempo_nonce_marker(from, nonce_key, nonce)]).then_some(nonce)
+                })
+                .max();
             let nonce = self.backend.tempo_nonce(from, nonce_key, None).await?;
-            return Ok(nonce);
+            return match pool_nonce {
+                Some(pool_nonce) if pool_nonce >= nonce => pool_nonce
+                    .checked_add(1)
+                    .ok_or_else(|| InvalidTransactionError::NonceMaxValue.into()),
+                _ => Ok(nonce),
+            };
         }
         self.request_nonce(request.as_ref(), from).await
     }
@@ -6166,13 +6213,15 @@ fn eip8130_replay_marker(replay_id: B256) -> TxMarker {
 ///
 /// Fee payer service clients submit sponsorship requests with a `0x00` placeholder in the fee
 /// payer signature field (and the fee token left empty for the sponsor to fill), which the
-/// standard envelope decoder rejects. The placeholder is rewritten to the standard encoding of
+/// standard envelope decoder rejects. Clients built on ox, such as viem's relay transport, instead
+/// send the fee payer format: the `0x78` type byte with the sender address (or the `0x00`
+/// placeholder) in that field. Either is rewritten to the standard `0x76` encoding with
 /// [`FEE_PAYER_SIGNATURE_MARKER`], preserving the sponsored signing state the sender committed
-/// to. Returns the normalized raw transaction when the input carries the placeholder and `None`
-/// for any other encoding.
+/// to. Returns the normalized raw transaction when the input is in one of these encodings and
+/// `None` for any other encoding.
 fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Vec<u8>> {
-    let (tx_type, mut encoded_fields) = raw.split_first()?;
-    if *tx_type != TEMPO_TX_TYPE_ID {
+    let (&tx_type, mut encoded_fields) = raw.split_first()?;
+    if tx_type != TEMPO_TX_TYPE_ID && tx_type != FEE_PAYER_SIGNATURE_MAGIC_BYTE {
         return None;
     }
     let PayloadView::List(fields) = Header::decode_raw(&mut encoded_fields).ok()? else {
@@ -6181,8 +6230,15 @@ fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Vec<u8>> {
     if !encoded_fields.is_empty() {
         return None;
     }
-    // The fee payer signature is the twelfth field of a Tempo AA transaction.
-    if fields.get(11).is_none_or(|field| *field != [0x00]) {
+    // The fee payer signature is the twelfth field of a Tempo AA transaction. The fee payer format
+    // may carry the sender address there, encoded as a 20-byte string.
+    let is_sponsorship_request = |field: &[u8]| {
+        field == [0x00]
+            || (tx_type == FEE_PAYER_SIGNATURE_MAGIC_BYTE
+                && field.len() == 21
+                && field[0] == EMPTY_STRING_CODE + 20)
+    };
+    if fields.get(11).is_none_or(|field| !is_sponsorship_request(field)) {
         return None;
     }
 

@@ -2652,6 +2652,34 @@ async fn test_simulate_validation_defaults_base_fee_to_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_tip_only_call_pays_base_fee_plus_tip() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let sender = handle.dev_accounts().next().unwrap();
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "blockOverrides": {"baseFeePerGas": "0x9"},
+                "calls": [{
+                    "from": sender,
+                    "to": address!("0xc100000000000000000000000000000000000000"),
+                    "value": "0x1",
+                    "maxPriorityFeePerGas": "0x2"
+                }]
+            }],
+            "validation": true,
+            "returnFullTransactions": true
+        }, "latest"]),
+    )
+    .await;
+
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(response["result"][0]["calls"][0]["status"], "0x1");
+    assert_eq!(response["result"][0]["transactions"][0]["maxFeePerGas"], "0xb");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_transfer_traces_do_not_change_header_bloom() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let sender = handle.dev_accounts().next().unwrap();

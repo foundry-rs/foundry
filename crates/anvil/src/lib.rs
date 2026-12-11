@@ -148,7 +148,13 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
     let (backend, fork_transaction_replay) = config.setup::<FoundryNetwork>().await?;
 
     if let Some(state) = init_state {
+        let has_head = state.block.is_some();
         backend.load_state(state).await.wrap_err("failed to load init state")?;
+        // A node restarted from a saved head in the past resumes at the wall clock, as a live
+        // node does after downtime, while a head in the future keeps its lead.
+        if has_head && !backend.is_fork() {
+            backend.time().catch_up_to_wall_clock();
+        }
     }
 
     if let Some(replay) = fork_transaction_replay {

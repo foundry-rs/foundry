@@ -19,7 +19,9 @@ use alloy_provider::{
 };
 use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_transport::{
-    TransportError, TransportFut, layers::RetryBackoffLayer, utils::guess_local_url,
+    TransportError, TransportFut,
+    layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy},
+    utils::guess_local_url,
 };
 use eyre::{Result, WrapErr};
 use foundry_config::Config;
@@ -68,8 +70,11 @@ pub type RetryProviderWithSigner<N = AnyNetwork, W = EthereumWallet> = FillProvi
 
 /// A round-robin transport that distributes requests across multiple transports.
 ///
-/// Each request is sent to exactly one transport, rotating through the list.
-/// Failover on error is handled by the retry layer above this service.
+/// Each request starts at the next transport in the rotation. When a transport fails to deliver
+/// it, the request moves on to the following one, and the last error is returned once every
+/// transport has failed. Responses and client errors (4xx other than 429) that carry a JSON-RPC
+/// error code are returned as they arrive.
+/// Since a failed request may have reached its endpoint, use it only for idempotent requests.
 #[derive(Clone)]
 pub struct RoundRobinService<S> {
     transports: Arc<Vec<S>>,
@@ -110,9 +115,45 @@ where
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let transports = self.transports.clone();
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % transports.len();
-        let mut transport = transports[idx].clone();
-        transport.call(req)
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % transports.len();
+        Box::pin(async move {
+            let mut last_error = None;
+            for offset in 0..transports.len() {
+                let idx = (start + offset) % transports.len();
+                let mut transport = transports[idx].clone();
+                match transport.call(req.clone()).await {
+                    Ok(response) => return Ok(response),
+                    // An endpoint that rejected the request with a JSON-RPC error delivered it,
+                    // unless it is rate limited or failing itself.
+                    Err(error)
+                        if json_rpc_error_code(&error).is_some()
+                            && error
+                                .as_transport_err()
+                                .and_then(|error| error.as_http_error())
+                                .is_none_or(|error| error.status < 500 && error.status != 429) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        // The error can echo the endpoint's URL, so log only its HTTP status.
+                        let status = error
+                            .as_transport_err()
+                            .and_then(|error| error.as_http_error())
+                            .map(|error| error.status);
+                        debug!(target: "provider", idx, ?status, "transport failed, trying the next one");
+                        // Keep a retryable error over a later one that isn't, so the retry layer
+                        // still backs off when every endpoint fails.
+                        let policy = RateLimitRetryPolicy::default();
+                        if last_error.as_ref().is_none_or(|last| {
+                            !policy.should_retry(last) || policy.should_retry(&error)
+                        }) {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(last_error.expect("RoundRobinService has at least one transport"))
+        })
     }
 }
 
@@ -429,10 +470,10 @@ impl<N: Network> ProviderBuilder<N> {
 impl<N: Network> ProviderBuilder<N> {
     /// Constructs a `RetryProvider` backed by multiple URLs using round-robin load balancing.
     ///
-    /// Each request is sent to exactly one transport, rotating through the list via
-    /// [`RoundRobinService`]. There is no health scoring or endpoint deprioritization.
-    /// On failure, the `RetryBackoffLayer` retries the request, which naturally hits
-    /// the next transport in the rotation.
+    /// Each request starts at the next transport in the rotation via [`RoundRobinService`] and
+    /// moves on to the following ones when a transport fails to deliver it. There is no health
+    /// scoring or endpoint deprioritization. The `RetryBackoffLayer` above retries rate-limited
+    /// or temporarily unavailable requests with backoff.
     pub fn build_fallback(self, urls: Vec<String>) -> Result<RetryProvider<N>> {
         let Self {
             chain,
@@ -698,7 +739,8 @@ fn resolve_path(path: &Path) -> Result<PathBuf, ()> {
 
 #[cfg(test)]
 mod tests {
-    use alloy_json_rpc::ErrorPayload;
+    use alloy_json_rpc::{ErrorPayload, Id, Request};
+    use alloy_transport::TransportErrorKind;
 
     use super::*;
 
@@ -854,5 +896,77 @@ mod tests {
         let default = local.client().poll_interval();
         set_chain_poll_interval(&local, NamedChain::Tempo as u64);
         assert_eq!(local.client().poll_interval(), default);
+    }
+
+    #[tokio::test]
+    async fn round_robin_fails_over_until_an_endpoint_answers() {
+        // A transport that counts its calls and fails, with an HTTP status and a JSON-RPC error
+        // body, a gateway's error for 401, or without either.
+        fn endpoint(
+            status: Option<u16>,
+            calls: Arc<AtomicUsize>,
+        ) -> impl Service<
+            RequestPacket,
+            Response = ResponsePacket,
+            Error = TransportError,
+            Future = TransportFut<'static>,
+        > + Clone
+        + Send
+        + Sync
+        + 'static {
+            tower::service_fn(move |_: RequestPacket| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    Err(match status {
+                        // A gateway's own error, which is not a JSON-RPC response.
+                        Some(401) => TransportErrorKind::http_error(
+                            401,
+                            r#"{"status":401,"code":401,"title":"Unauthorized"}"#.to_string(),
+                        ),
+                        Some(status) => TransportErrorKind::http_error(
+                            status,
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":-{status},"message":"no"}}}}"#
+                            ),
+                        ),
+                        None => TransportErrorKind::custom_str("refused"),
+                    })
+                }) as TransportFut<'static>
+            })
+        }
+
+        let request = RequestPacket::Single(
+            Request::new("eth_chainId", Id::Number(0), ()).serialize().unwrap(),
+        );
+
+        // The first request fails over to the rejecting endpoint, and the second starts there and
+        // keeps its error code without trying the refusing endpoint.
+        let refused_calls = Arc::new(AtomicUsize::new(0));
+        let mut service = RoundRobinService::new(vec![
+            endpoint(None, refused_calls.clone()),
+            endpoint(Some(403), Arc::new(AtomicUsize::new(0))),
+        ]);
+        for _ in 0..2 {
+            let error = service.call(request.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), Some(-403));
+        }
+        assert_eq!(refused_calls.load(Ordering::Relaxed), 1);
+
+        // A server error moves on even with a JSON-RPC error body, and so does a gateway error.
+        for status in [500, 401] {
+            let mut service = RoundRobinService::new(vec![
+                endpoint(Some(status), Arc::new(AtomicUsize::new(0))),
+                endpoint(Some(403), Arc::new(AtomicUsize::new(0))),
+            ]);
+            let error = service.call(request.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), Some(-403), "status {status}");
+        }
+
+        // A rate limit outlives a later connection error, so the retry layer backs off.
+        let mut service = RoundRobinService::new(vec![
+            endpoint(Some(429), Arc::new(AtomicUsize::new(0))),
+            endpoint(None, Arc::new(AtomicUsize::new(0))),
+        ]);
+        assert_eq!(service.call(request).await.unwrap_err().error_code(), Some(-429));
     }
 }
