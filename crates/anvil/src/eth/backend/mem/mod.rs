@@ -10296,6 +10296,20 @@ impl Backend<FoundryNetwork> {
             let mut parent_blob_gas_used = base_blob_gas_used;
             let mut rpc_gas_budget = SIMULATE_GAS_CAP;
 
+            // A post-merge block has zero difficulty, so, as in geth, an override of it is
+            // rejected before any block is executed.
+            if is_merge
+                && !is_arbitrum(self.protocol_chain_id())
+                && let Some(number) = block_state_calls.iter().find_map(|block| {
+                    let overrides = block.block_overrides.as_ref()?;
+                    overrides.difficulty.and(overrides.number)
+                })
+            {
+                return Err(BlockchainError::RpcError(RpcError::invalid_params(format!(
+                    "block {number}: difficulty override is not allowed after the merge"
+                ))));
+            }
+
             // execute the blocks
             for block in block_state_calls {
                 let SimBlock { block_overrides, state_overrides, calls } = block;
