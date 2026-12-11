@@ -71,8 +71,9 @@ use foundry_primitives::{
     FoundryNetwork, FoundryReceiptEnvelope, FoundryTxEnvelope, TempoTransactionRequest,
 };
 use foundry_test_utils::rpc::{
-    spawn_rpc_proxy_canned_method, spawn_rpc_proxy_mapping_method,
-    spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
+    spawn_rpc_proxy_canned_method, spawn_rpc_proxy_failing_method_when_enabled,
+    spawn_rpc_proxy_mapping_method, spawn_rpc_proxy_method_not_found_before,
+    spawn_rpc_proxy_rejecting_method_after,
 };
 use futures::StreamExt;
 use serde::Deserialize;
@@ -10578,4 +10579,105 @@ async fn test_tempo_t15_gas_burn_high_level_call() {
         let result = handle.http_provider().call(WithOtherFields::new(tx)).await;
         assert_eq!(result.is_ok(), active, "{hardfork:?}: {result:?}");
     }
+}
+
+/// A fork error that defers one transaction doesn't keep an expired transaction from another
+/// sender in the pool, since running the deferred one can't reopen its validity window.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
+    let (_source_api, source_handle) = spawn(NodeConfig::test_tempo()).await;
+    let source = source_handle.http_provider();
+    let deployer = source_handle.dev_accounts().next().unwrap();
+    let deploy = TransactionRequest::default()
+        .with_from(deployer)
+        .with_deploy_code(bytes!("6003600c60003960036000f3425400"))
+        .with_gas_limit(10_000_000);
+    let reader = source
+        .send_transaction(WithOtherFields::new(deploy))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .contract_address
+        .unwrap();
+
+    let (fork_url, fail_storage) = spawn_rpc_proxy_failing_method_when_enabled(
+        source_handle.http_endpoint(),
+        "eth_getStorageAt",
+    )
+    .await;
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let accounts = provider.get_accounts().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let valid_before =
+        provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.timestamp + 100;
+    let send = |request| provider.raw_request::<_, B256>("eth_sendTransaction".into(), (request,));
+
+    let expiring = send(serde_json::json!({
+        "from": accounts[1],
+        "type": "0x76",
+        "gas": "0x1e8480",
+        "maxFeePerGas": gas_price * 2,
+        "maxPriorityFeePerGas": gas_price,
+        "validBefore": valid_before,
+        "calls": [tempo_transfer(Address::random(), U256::from(1))],
+    }))
+    .await
+    .unwrap();
+    // This transaction reads a storage slot named by the block timestamp, which fails upstream
+    // while mining, and pays more, so it runs first.
+    send(serde_json::json!({
+        "from": accounts[0],
+        "type": "0x76",
+        "gas": "0x1e8480",
+        "maxFeePerGas": gas_price * 20,
+        "maxPriorityFeePerGas": gas_price * 10,
+        "calls": [Call { to: TxKind::Call(reader), value: U256::ZERO, input: Bytes::new() }],
+    }))
+    .await
+    .unwrap();
+
+    fail_storage.store(true, Ordering::SeqCst);
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (1, 0));
+    assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
+}
+
+/// An expired transaction whose nonce is already used is stale, so its successor still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_expired_stale_tx_does_not_hold_back_successor() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let from = handle.dev_accounts().next().unwrap();
+    let valid_before =
+        provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.timestamp + 100;
+    let send = |nonce: u64, valid_before: Option<u64>| {
+        provider.raw_request::<_, B256>(
+            "eth_sendTransaction".into(),
+            (serde_json::json!({
+                "from": from,
+                "type": "0x76",
+                "nonce": U256::from(nonce),
+                "gas": "0x1e8480",
+                "validBefore": valid_before,
+                "calls": [tempo_transfer(Address::random(), U256::from(1))],
+            }),),
+        )
+    };
+    send(0, Some(valid_before)).await.unwrap();
+    let successor = send(1, None).await.unwrap();
+
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
+    assert!(receipt.status());
 }

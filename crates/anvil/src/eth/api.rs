@@ -410,7 +410,12 @@ impl<N: Network> EthApi<N> {
     /// Handler for RPC call: `anvil_dropTransaction`
     pub async fn anvil_drop_transaction(&self, tx_hash: B256) -> Result<Option<B256>> {
         rpc_info!("anvil_dropTransaction");
-        Ok(self.pool.drop_transaction(tx_hash).map(|tx| tx.hash()))
+        let dropped = self.pool.drop_transaction(tx_hash).map(|tx| tx.hash());
+        // The dropped transaction may have kept ready ones out of earlier blocks.
+        if dropped.is_some() {
+            self.miner.retry_ready_transactions(Duration::ZERO);
+        }
+        Ok(dropped)
     }
 
     /// Removes all transactions from the pool
@@ -676,7 +681,10 @@ impl<N: Network> EthApi<N> {
 
     pub async fn anvil_remove_pool_transactions(&self, address: Address) -> Result<()> {
         rpc_info!("anvil_removePoolTransactions");
-        self.pool.remove_transactions_by_address(address);
+        // The removed transactions may have kept ready ones out of earlier blocks.
+        if !self.pool.remove_transactions_by_address(address).is_empty() {
+            self.miner.retry_ready_transactions(Duration::ZERO);
+        }
         Ok(())
     }
 
@@ -4787,7 +4795,9 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_reorg(&self, options: ReorgOptions) -> Result<()> {
         rpc_info!("anvil_reorg");
         let api = self.clone();
-        self.run_lifecycle_transition(async move { api.reorg(options).await }).await
+        self.run_lifecycle_transition(async move { api.reorg(options).await })
+            .await
+            .map_err(BlockchainError::redact_fork_request)
     }
 
     /// Reorgs the chain on the lifecycle task.
@@ -5445,11 +5455,15 @@ impl EthApi<FoundryNetwork> {
     /// Mines exactly one block while the caller holds the mining lock.
     async fn mine_one_locked(&self, pin_timestamp: bool) -> Result<()> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
-        let outcome = self.backend.mine_block_locked(transactions, pin_timestamp).await?;
+        let outcome = self
+            .backend
+            .mine_block_locked(transactions, pin_timestamp, false)
+            .await
+            .map_err(BlockchainError::redact_fork_request)?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
-        if self.pool.on_mined_block(outcome) {
-            self.miner.retry_ready_transactions();
+        if let Some(delay) = self.pool.on_mined_block(outcome) {
+            self.miner.retry_ready_transactions(delay);
         }
         Ok(())
     }
