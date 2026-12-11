@@ -1,6 +1,3 @@
-# Publishes the workspace documentation to GitHub Pages from master. CI builds the same docs on
-# every PR and push; publishing runs here so a slow GitHub Pages deployment does not fail CI.
-
 name: docs deploy
 
 permissions: {}
@@ -10,8 +7,6 @@ on:
     branches: [master]
   workflow_dispatch:
 
-# Only the newest master docs matter, and GitHub Pages rejects a deployment while another one is
-# in progress, so a new push replaces the run in flight.
 concurrency:
   group: github-pages
   cancel-in-progress: true
@@ -26,8 +21,7 @@ jobs:
     with:
       deploy: true
 
-  # Kept out of docs.yml: GitHub checks a reusable workflow's job permissions before its `if:`, so
-  # a deploy job there would need every caller, including CI, to grant `pages: write`.
+  # Not in docs.yml, so CI's call to it needs no `pages: write`.
   deploy:
     needs: [docs]
     runs-on: depot-ubuntu-latest
