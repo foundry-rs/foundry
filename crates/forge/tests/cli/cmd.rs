@@ -2123,7 +2123,7 @@ fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
     cmd.forge_fuse()
         .args(["compiler", "resolve", "--path", "--skip", "Old"])
         .assert_success()
-        .stdout_eq(format!("{}\n", solar.display()));
+        .stdout_eq(format!("{}\n", solar.to_slash_lossy()));
 
     // Of two restrictions choosing different compilers, the first one applies.
     prj.update_config(|config| {
