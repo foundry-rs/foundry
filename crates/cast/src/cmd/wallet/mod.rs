@@ -399,9 +399,11 @@ pub enum WalletSubcommands {
     /// Upgrade an EOA to a Tempo configurable account in place (TIP-1113).
     ///
     /// The account keeps its address, and its key can no longer sign for it: only the owners
-    /// can. This is irreversible. On T14 the account can no longer sign MPP payment-channel
-    /// vouchers itself. From T15 it can, but channels it signs vouchers for can no longer be
-    /// topped up after the upgrade, so close them first and reopen them afterwards (TIP-1166).
+    /// can. This is irreversible. Close the MPP payment channels it signs vouchers for first:
+    /// until they close, the old key can still sign vouchers for their deposits, and topping them
+    /// up reverts with RootKeyRetired. On T14 the account cannot open new channels as their
+    /// voucher signer; from T15 it can, with its configuration commitment as the salt
+    /// (TIP-1166).
     ///
     /// Examples:
     /// - cast wallet upgrade --account dev (the account's key becomes its only owner)

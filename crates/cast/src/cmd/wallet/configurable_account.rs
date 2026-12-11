@@ -479,22 +479,26 @@ impl UpgradeArgs {
         for owner in &config.owners {
             sh_status!("  Owner:     {} (weight {})", owner.owner, owner.weight)?;
         }
-        // TIP-1166 lets configurable accounts sign payment-channel vouchers from T15.
-        let channels = if active_tempo_hardfork(&provider)
-            .await
-            .is_ok_and(|hardfork| hardfork >= TempoHardfork::T15)
-        {
-            "Close the payment channels it signs vouchers for first: topping them up after the \
-             upgrade reverts with RootKeyRetired. Reopen them afterwards with the account's \
-             configuration commitment as the salt."
-        } else {
-            "The account can also no longer sign MPP payment-channel vouchers itself: opening or \
-             topping up a channel it signs for reverts with RootKeyRetired. Use a separate key as \
-             the channel's authorized signer."
+        // TIP-1166 lets configurable accounts open payment channels as voucher signers from T15.
+        let reopen = match active_tempo_hardfork(&provider).await {
+            Ok(hardfork) if hardfork >= TempoHardfork::T15 => {
+                "Reopen them afterwards with the account's configuration commitment as the salt."
+            }
+            Ok(_) => {
+                "Before T15 the account cannot open channels as their voucher signer: use a \
+                 separate key as the channel's authorized signer."
+            }
+            Err(_) => {
+                "From T15, reopen them with the account's configuration commitment as the salt; \
+                 before T15 the account cannot open channels as their voucher signer, so use a \
+                 separate key as the channel's authorized signer."
+            }
         };
         sh_warn!(
             "The upgrade is irreversible: the key of {account} can no longer sign for it, only \
-             its owners can. {channels}"
+             its owners can. Close the payment channels it signs vouchers for first: until they \
+             close, the old key can still sign vouchers for their deposits, and topping them up \
+             reverts with RootKeyRetired. {reopen}"
         )?;
         if !force {
             if shell::is_quiet() {
