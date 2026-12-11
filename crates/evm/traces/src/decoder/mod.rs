@@ -909,8 +909,14 @@ impl CallTraceDecoder {
             )
     }
 
+    /// Like [`Self::is_current_committee_active`], requires a known Tempo hardfork: without one,
+    /// `is_known_precompile` accepts every Tempo precompile address, including GasBurn before T15.
     fn is_gas_burn_active(&self, address: Address) -> bool {
         address == GAS_BURN_ADDRESS
+            && self
+                .hardfork
+                .and_then(TempoHardfork::from_foundry_hardfork)
+                .is_some_and(|hardfork| hardfork.is_t15())
             && precompiles::is_known_precompile(
                 address,
                 self.networks,
@@ -4934,6 +4940,19 @@ mod tests {
             .with_hardfork(Some(TempoHardfork::T14.into()))
             .build();
         let decoded = t14
+            .decode_function(&CallTrace {
+                address: GAS_BURN_ADDRESS,
+                data: data.clone(),
+                success: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(decoded.call_data.is_none(), "{:?}", decoded.call_data);
+
+        // With only a Tempo chain ID, the hardfork is unknown, so a historical pre-T15 frame at
+        // this address must stay raw too.
+        let chain_only = CallTraceDecoderBuilder::new().with_chain_id(Some(4217)).build();
+        let decoded = chain_only
             .decode_function(&CallTrace {
                 address: GAS_BURN_ADDRESS,
                 data: data.clone(),
