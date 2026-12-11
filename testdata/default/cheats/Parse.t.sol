@@ -115,25 +115,43 @@ contract ParseTest is Test {
     function testParseErrorDecimalTooLarge() public {
         string memory twoPow256 = "115792089237316195423570985008687907853269984665640564039457584007913129639936";
         string memory twoPow255 = "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+        string memory uintTooLarge = string.concat(
+            "failed parsing \"",
+            twoPow256,
+            "\" as type `uint256`: parser error:\n",
+            twoPow256,
+            "\n                                                                              ^\nthe value is too large to fit the target type"
+        );
 
-        assertParseError(abi.encodeCall(vm.parseUint, (twoPow256)), "too large");
-        assertParseError(abi.encodeCall(vm.parseInt, (twoPow255)), "too large");
+        assertParseError(abi.encodeCall(vm.parseUint, (twoPow256)), string.concat("vm.parseUint: ", uintTooLarge));
+        assertParseError(
+            abi.encodeCall(vm.parseInt, (twoPow255)),
+            string.concat(
+                "vm.parseInt: failed parsing \"",
+                twoPow255,
+                "\" as type `int256`: parser error:\n",
+                twoPow255,
+                "\n^\nnumber too large to fit in target type"
+            )
+        );
+        // Both a JSON string and a JSON number reach the same parser.
         assertParseError(
             abi.encodeWithSignature("parseJsonUint(string,string)", string.concat('{"a":"', twoPow256, '"}'), ".a"),
-            "too large"
+            string.concat("vm.parseJsonUint: ", uintTooLarge)
         );
-        assertParseError(abi.encodeCall(vm.parseUint, ("")), "expected at least one digit");
+        assertParseError(
+            abi.encodeWithSignature("parseJsonUint(string,string)", string.concat('{"a":', twoPow256, "}"), ".a"),
+            string.concat("vm.parseJsonUint: ", uintTooLarge)
+        );
+        assertParseError(
+            abi.encodeCall(vm.parseUint, ("")),
+            "vm.parseUint: failed parsing \"\" as type `uint256`: parser error:\n\n^\nexpected at least one digit"
+        );
     }
 
     function assertParseError(bytes memory call, string memory expected) internal {
         (bool success, bytes memory data) = address(vm).call(call);
         assertTrue(!success);
-        string memory reason = abi.decode(this.stripSelector(data), (string));
-        assertTrue(vm.contains(reason, expected), reason);
-        assertTrue(!vm.contains(reason, "missing hex prefix"), reason);
-    }
-
-    function stripSelector(bytes calldata data) external pure returns (bytes memory) {
-        return data[4:];
+        assertEq(data, abi.encodeWithSignature("CheatcodeError(string)", expected));
     }
 }
