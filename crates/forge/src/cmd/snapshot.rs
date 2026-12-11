@@ -25,7 +25,15 @@ use yansi::Paint;
 /// A regex that matches a basic snapshot entry like
 /// `Test:testDeposit() (gas: 58804)`
 pub static RE_BASIC_SNAPSHOT_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<file>.*):(?P<sig>(\w+)\s*\((.*?)\))\s*\(((gas:)?\s*(?P<gas>\d+)|(runs:\s*(?P<runs>\d+),\s*μ:\s*(?P<avg>\d+),\s*~:\s*(?P<med>\d+))|(runs:\s*(?P<invruns>\d+),\s*calls:\s*(?P<calls>\d+),\s*reverts:\s*(?P<reverts>\d+)))\)").unwrap()
+    Regex::new(concat!(
+        r"(?P<file>.*):(?P<sig>(\w+)\s*\((.*?)\))\s*\((",
+        r"(gas:)?\s*(?P<gas>\d+)",
+        r"|(runs:\s*(?P<runs>\d+),\s*μ:\s*(?P<avg>\d+),\s*~:\s*(?P<med>\d+))",
+        r"|(runs:\s*(?P<invruns>\d+),\s*calls:\s*(?P<calls>\d+),\s*reverts:\s*(?P<reverts>\d+))",
+        r"|best:\s*(?P<best>-?\d+),\s*runs:\s*(?P<opt_runs>\d+),\s*calls:\s*(?P<opt_calls>\d+)",
+        r")\)",
+    ))
+    .unwrap()
 });
 
 /// CLI arguments for `forge snapshot`.
@@ -283,6 +291,7 @@ fn expand_invariant_snapshot_entries(test: SuiteTestResult) -> Vec<SuiteTestResu
 ///   `<signature>(gas:? 40181)` for normal tests
 ///   `<signature>(runs: 256, μ: 40181, ~: 40181)` for fuzz tests
 ///   `<signature>(runs: 256, calls: 40181, reverts: 40181)` for invariant tests
+///   `<signature>(best: -2, runs: 1, calls: 2)` for optimization invariant tests
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GasSnapshotEntry {
     /// The artifact ID when the contract name and signature collide, otherwise the contract name.
@@ -323,6 +332,14 @@ impl FromStr for GasSnapshotEntry {
                 median_gas: parse_snapshot_value(med.as_str(), "median gas")?,
                 mean_gas: parse_snapshot_value(avg.as_str(), "mean gas")?,
                 failed_corpus_replays: 0,
+            }
+        } else if let Some(best) = cap.name("best") {
+            TestKindReport::Invariant {
+                runs: parse_snapshot_value(&cap["opt_runs"], "runs")?,
+                calls: parse_snapshot_value(&cap["opt_calls"], "calls")?,
+                reverts: 0,
+                failed_corpus_replays: 0,
+                optimization_best_value: Some(parse_snapshot_value(best.as_str(), "best")?),
             }
         } else {
             let runs = cap
@@ -658,6 +675,7 @@ fn within_tolerance(source_gas: u64, target_gas: u64, tolerance_pct: Option<u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::I256;
 
     #[test]
     fn test_tolerance() {
@@ -745,6 +763,22 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn round_trips_optimization_invariant_snapshot() {
+        for best in [I256::MIN, I256::ZERO, I256::MAX] {
+            let report = TestKindReport::Invariant {
+                runs: 1,
+                calls: 2,
+                reverts: 0,
+                failed_corpus_replays: 0,
+                optimization_best_value: Some(best),
+            };
+            let entry =
+                format!("Test:invariant_score() {report}").parse::<GasSnapshotEntry>().unwrap();
+            assert_eq!(entry.gas_used, report);
+        }
     }
 
     #[test]
