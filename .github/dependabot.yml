@@ -58,6 +58,10 @@ updates:
       default-days: 7
     commit-message:
       prefix: chore(deps)
+    # accounts 1.x is the Tempo ID SDK, which has no `Provider` export.
+    ignore:
+      - dependency-name: accounts
+        update-types: ["version-update:semver-major"]
     open-pull-requests-limit: 1
     groups:
       npm-weekly:
