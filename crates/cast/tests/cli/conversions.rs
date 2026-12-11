@@ -706,6 +706,20 @@ fn pad_preserves_odd_length_left_padding(cmd: _) {
 }
 
 #[casttest]
+fn pad_odd_length_from_stdin(cmd: _) {
+    cmd.cast_fuse()
+        .args(["pad", "--len", "20"])
+        .stdin("0x100\n")
+        .assert_success()
+        .stdout_eq("0x0000000000000000000000000000000000000100\n");
+    cmd.cast_fuse()
+        .args(["pad", "--len", "20", "--right"])
+        .stdin("0x100\n")
+        .assert_failure()
+        .stderr_eq("Error: odd number of digits: 100\n");
+}
+
+#[casttest]
 fn pad_preserves_byte_aligned_right_padding(cmd: _) {
     for (input, len, expected) in [
         ("0x", "0", "0x\n"),
