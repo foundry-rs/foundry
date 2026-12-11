@@ -191,7 +191,7 @@ jobs:
       - name: Run Moderato MPP e2e test
         if: |
           !cancelled() && steps.build.outcome == 'success' &&
-          (github.event_name != 'workflow_dispatch' ||
+          (github.event_name == 'push' || github.event_name == 'pull_request' ||
           inputs.mpp == 'moderato' ||
           inputs.mpp == 'all')
         env:
@@ -231,7 +231,7 @@ jobs:
   tempo-consensus-compat:
     name: Native Tempo certificate compatibility
     # PRs and pushes run these integration tests in the ordinary nextest matrix.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.network != 'none')
     runs-on: depot-ubuntu-latest-16
     timeout-minutes: 60
     permissions:
