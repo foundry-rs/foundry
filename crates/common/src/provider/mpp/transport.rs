@@ -50,10 +50,16 @@ impl LazyMppHttpTransport {
     pub fn lazy(
         client: reqwest::Client,
         url: Url,
-        headers: reqwest::header::HeaderMap,
+        mut headers: reqwest::header::HeaderMap,
         payments: bool,
     ) -> Self {
         let provider = LazyAccountsProvider::new(url.to_string(), payments);
+        // MPP only pays a 402 answering a request that carries `Accept-Payment`.
+        if let Some(accept) = provider.accept_payment_header()
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&accept)
+        {
+            headers.entry("accept-payment").or_insert(value);
+        }
         Self(
             MppHttpTransport::new(client, url, provider)
                 .with_headers(headers)
@@ -721,5 +727,44 @@ mod tests {
             resolved.unwrap().autoswap().unwrap().candidates(),
             vec![crate::tempo::PATH_USD_ADDRESS]
         );
+    }
+
+    #[tokio::test]
+    async fn requests_opt_into_payment_only_when_payments_are_enabled() {
+        for (payments, expected) in
+            [(true, Some("tempo/session, tempo/charge;q=0.5")), (false, None)]
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let seen = Arc::new(Mutex::new(None));
+            let router = axum::Router::new().route(
+                "/",
+                axum::routing::post({
+                    let seen = seen.clone();
+                    move |headers: reqwest::header::HeaderMap| async move {
+                        *seen.lock().unwrap() = Some(
+                            headers
+                                .get("accept-payment")
+                                .map(|value| value.to_str().unwrap().to_owned()),
+                        );
+                        axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"}))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let mut transport = LazyMppHttpTransport::lazy(
+                reqwest::Client::new(),
+                url,
+                reqwest::header::HeaderMap::new(),
+                payments,
+            );
+            let request =
+                alloy_json_rpc::Request::new("eth_chainId", 1u64.into(), ()).serialize().unwrap();
+            transport.call(request.into()).await.unwrap();
+            server.abort();
+
+            assert_eq!(seen.lock().unwrap().take().unwrap().as_deref(), expected);
+        }
     }
 }
