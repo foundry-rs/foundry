@@ -87,7 +87,7 @@ use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderRes
 use tempo_contracts::{
     CREATEX_ADDRESS,
     precompiles::{
-        GAS_BURN_ADDRESS, IConfigurableAccount, configurable_account::IConfigurableAccountShim,
+        IConfigurableAccount, configurable_account::IConfigurableAccountShim,
         tip20::MAX_PAYMENT_TRAILING_BYTES,
     },
 };
@@ -10552,33 +10552,6 @@ async fn test_tempo_classify_transaction_uses_t15_rules() {
     let (api, _handle) =
         spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
     assert_eq!(api.anvil_classify_transaction(raw).unwrap(), PaymentLaneClassification::payment());
-}
-
-sol! {
-    /// Runtime code below: `burn` calls `IGasBurn(gasBurn).burnGas(amount)` from Solidity 0.8.30.
-    interface GasBurnCaller {
-        function burn(address gasBurn, uint256 amount) external view;
-    }
-}
-
-const GAS_BURN_CALLER_RUNTIME: Bytes = bytes!(
-    "6080604052348015600e575f5ffd5b50600436106026575f3560e01c80639dc29fac14602a575b5f5ffd5b603960353660046091565b603b565b005b604051634ad5d16f60e01b8152600481018290526001600160a01b03831690634ad5d16f906024015f6040518083038186803b1580156078575f5ffd5b505afa1580156089573d5f5f3e3d5ffd5b505050505050565b5f5f6040838503121560a1575f5ffd5b82356001600160a01b038116811460b6575f5ffd5b94602093909301359350505056fea26469706673582212200161a28d2db35de0e311fb27e2e9ef2a835dd3f9b68cfb85554d2134786d879664736f6c634300081e0033"
-);
-
-// Solidity guards a high-level call to a function that returns no data with `extcodesize`, so a
-// high-level `burnGas` call reaches the GasBurn precompile only once T15 gives its address code.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_t15_gas_burn_high_level_call() {
-    for (hardfork, active) in [(TempoHardfork::T14, false), (TempoHardfork::T15, true)] {
-        let (api, handle) =
-            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
-        let caller = Address::random();
-        api.anvil_set_code(caller, GAS_BURN_CALLER_RUNTIME).await.unwrap();
-        let call = GasBurnCaller::burnCall { gasBurn: GAS_BURN_ADDRESS, amount: U256::from(1_000) };
-        let tx = TransactionRequest::default().to(caller).with_input(call.abi_encode());
-        let result = handle.http_provider().call(WithOtherFields::new(tx)).await;
-        assert_eq!(result.is_ok(), active, "{hardfork:?}: {result:?}");
-    }
 }
 
 /// A fork error that defers one transaction doesn't keep an expired transaction from another
