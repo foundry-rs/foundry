@@ -1213,6 +1213,7 @@ impl SymbolicExecutor {
                 if state.world.extcode(&mut self.cx, executor, address)?.is_empty() {
                     let code = SymCode::concrete(&mut self.cx, vec![0]);
                     state.world.install_code(address, code);
+                    state.world.mark_test_account(address);
                 }
             }
             // A symbolic callee may be codeless, and that check would prune a path Forge runs.
@@ -2051,6 +2052,7 @@ impl SymbolicExecutor {
                     }
                 }
                 state.world.install_code(target, code);
+                state.world.mark_test_account(target);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getCodeCall::SELECTOR | getDeployedCodeCall::SELECTOR => {
@@ -2110,6 +2112,7 @@ impl SymbolicExecutor {
                     return Ok(CheatcodeOutcome::Failure);
                 }
                 state.set_persistent_nonce(executor, target, nonce)?;
+                state.world.mark_test_account(target);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             resetNonceCall::SELECTOR => {
@@ -2141,6 +2144,7 @@ impl SymbolicExecutor {
                 };
                 let nonce = if is_eoa { 0 } else { 1 };
                 state.set_persistent_nonce(executor, target, nonce)?;
+                state.world.mark_test_account(target);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             allowCheatcodesCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),

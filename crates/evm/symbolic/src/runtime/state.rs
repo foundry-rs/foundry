@@ -2418,6 +2418,8 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose code was ever written during the run, which a snapshot restore does not
     /// clear, since a read made while the code was in place may still be held in a local.
     code_write_history: HashSet<Address>,
+    /// Accounts the test gave code or a nonce through cheatcodes, at addresses it chose.
+    test_accounts: HashSet<Address>,
     existing_accounts: HashSet<Address>,
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
@@ -2979,12 +2981,18 @@ impl SymbolicWorld {
         // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
         // size, may name any address, so a collision with it can be neither ruled out nor built.
         let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
+        const UNHASHED_COLLISION: SymbolicError = SymbolicError::Unsupported(
+            "CREATE2 address that may equal an account's address without a hashed preimage",
+        );
         let mut conditions = Vec::new();
         for account in candidates {
             if account == address || !self.has_code_or_nonce(cx, executor, account)? {
                 continue;
             }
             let word = self.symbolic_word_for_address(account);
+            // The test may have put code or a nonce at the very address a hash names, as at a
+            // hard-coded address, without the run recording its preimage.
+            let chosen = word.is_none() && self.test_accounts.contains(&account);
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
             } else if word.as_ref().is_some_and(opaque) {
@@ -2995,13 +3003,12 @@ impl SymbolicWorld {
             if let Some(other) = other {
                 // A constant without a recorded preimage, such as a CREATE address, stays apart
                 // from a hashed address, as below.
-                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none()) {
+                if !chosen
+                    && other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                {
                     continue;
                 }
-                return Err(SymbolicError::Unsupported(
-                    "CREATE2 address that may equal a created contract's address without a \
-                     hashed preimage",
-                ));
+                return Err(UNHASHED_COLLISION);
             }
             let word = match word {
                 Some(word) => word,
@@ -3016,6 +3023,9 @@ impl SymbolicWorld {
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
                     if left.address_keccak().is_some() || right.address_keccak().is_some()
             );
+            if unresolved && chosen {
+                return Err(UNHASHED_COLLISION);
+            }
             if !unresolved && condition.as_const() != Some(false) {
                 conditions.push((condition, account));
             }
@@ -4094,6 +4104,13 @@ impl SymbolicWorld {
         state.code_write_history.insert(address);
         state.existing_accounts.insert(address);
         state.destroyed_accounts.remove(&address);
+    }
+
+    /// Records that the test gave `address` code or a nonce through a cheatcode.
+    pub(crate) fn mark_test_account(&mut self, address: Address) {
+        if !self.test_accounts.contains(&address) {
+            Arc::make_mut(&mut self.state).test_accounts.insert(address);
+        }
     }
 
     /// Implements legacy `SELFDESTRUCT` semantics: the balance moves at once, and the account
