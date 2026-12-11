@@ -100,6 +100,16 @@ impl SymbolicExecutor {
 
         size.expand_memory(&mut self.cx, &mut state.memory, offset.clone());
 
+        // Forge sends such a CREATE2 to the CREATE2 factory as a call, which this does not model.
+        if matches!(kind, CreateKind::Create2)
+            && executor.always_use_create_2_factory
+            && (state.call_depth == 0 || state.prank.has_active())
+        {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 through the CREATE2 factory with `always_use_create_2_factory`",
+            ));
+        }
+
         // Like Forge, a prank sets the creator: the constructor's `msg.sender`, the account whose
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
