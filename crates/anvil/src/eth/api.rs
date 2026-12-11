@@ -5980,8 +5980,24 @@ impl EthApi<FoundryNetwork> {
             if let Some(nonce) = request.nonce() {
                 return Ok(nonce);
             }
+            // Continue after the ready transactions on this nonce lane, as Tempo does. Read the
+            // pool before the state: mining commits the state before it prunes the pool, so the
+            // latest transaction is always seen in one of them.
+            let pool_nonce = self
+                .pool
+                .ready_transactions()
+                .filter_map(|tx| {
+                    let nonce = tx.pending_transaction.nonce();
+                    (tx.provides == [tempo_nonce_marker(from, nonce_key, nonce)]).then_some(nonce)
+                })
+                .max();
             let nonce = self.backend.tempo_nonce(from, nonce_key, None).await?;
-            return Ok(nonce);
+            return match pool_nonce {
+                Some(pool_nonce) if pool_nonce >= nonce => pool_nonce
+                    .checked_add(1)
+                    .ok_or_else(|| InvalidTransactionError::NonceMaxValue.into()),
+                _ => Ok(nonce),
+            };
         }
         self.request_nonce(request.as_ref(), from).await
     }
