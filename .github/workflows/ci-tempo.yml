@@ -170,7 +170,6 @@ jobs:
           TEMPO_HOME: ${{ runner.temp }}/tempo-wallet
         run: ./.github/scripts/tempo-wallet.sh
 
-      # The MPP steps run after a failed Tempo check too, so one failure does not hide the other.
       - name: Restore bounded NanoUSD wallet
         id: mpp-wallet
         if: |
@@ -205,7 +204,6 @@ jobs:
           TEMPO_RPC_URL: https://rpc.moderato.tempo.xyz
           MPP_TOKEN: "0x20c0000000000000000000000000000000000000"
         run: |
-          # Without pipefail the pipeline below reports tee's status, so a failing script passed.
           set -o pipefail
           for attempt in 1 2 3; do
             export TEMPO_HOME="${TEMPO_HOME_BASE}-${attempt}"
