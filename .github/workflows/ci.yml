@@ -202,7 +202,8 @@ jobs:
       - run: cargo fmt --all --check
 
   forge-fmt:
-    runs-on: depot-ubuntu-latest
+    # Builds forge to format the fixtures, which took up to 11 minutes on the default runner.
+    runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
       id-token: write
