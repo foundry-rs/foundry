@@ -6,10 +6,6 @@ permissions: {}
 
 on:
   workflow_call:
-    inputs:
-      profile:
-        required: true
-        type: string
     secrets:
       ETHERSCAN_API_KEY:
         required: false
@@ -52,7 +48,6 @@ jobs:
         id: gen
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PROFILE: ${{ inputs.profile }}
         shell: bash
         run: |
           output=$(python3 .github/scripts/matrices.py)
