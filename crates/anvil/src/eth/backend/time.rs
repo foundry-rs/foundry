@@ -79,6 +79,16 @@ impl TimeManager {
         self.reset_timestamp(start_timestamp, true, None, None, 0, false);
     }
 
+    /// Lets later blocks follow the wall clock when the current time is behind it, keeping the
+    /// last timestamp.
+    pub(crate) fn catch_up_to_wall_clock(&self) {
+        let mut state = self.state.write();
+        if state.offset < 0 {
+            state.offset = 0;
+            state.offset_reset_generation = state.offset_reset_generation.wrapping_add(1);
+        }
+    }
+
     /// Sets the current timestamp without changing when the current head was installed.
     ///
     /// The next block may use `timestamp` itself; later blocks strictly increase again.

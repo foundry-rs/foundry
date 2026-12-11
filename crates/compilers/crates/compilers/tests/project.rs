@@ -3,7 +3,7 @@
 use alloy_primitives::{Address, Bytes};
 use foundry_compilers::{
     Artifact, ConfigurableArtifacts, ExtraOutputFiles, ExtraOutputValues, Graph, Project,
-    ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig, RestrictionsWithVersion,
+    ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig, RestrictionsWithVersion, SVM_BUILD,
     TestFileFilter, Updates, apply_updates,
     buildinfo::{BuildInfo, SourceEdit},
     cache::{CompilerCache, SOLIDITY_FILES_CACHE_FILENAME},
@@ -31,7 +31,7 @@ use foundry_compilers_core::{
     error::{Result, SolcError},
     utils::{self, RuntimeOrHandle, canonicalize},
 };
-use semver::Version;
+use semver::{BuildMetadata, Version};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -340,6 +340,7 @@ fn abi_cache_rejects_normal_artifacts_without_abi() {
                         ..Default::default()
                     },
                     version: None,
+                    compiler: None,
                 },
             );
         }
@@ -589,6 +590,7 @@ fn abi_cache_preserves_cached_profiles_during_partial_compilation() {
                 ..Default::default()
             },
             version: None,
+            compiler: None,
         },
     );
     ProjectCompiler::with_sources(project.project(), Source::read_all([&simple]).unwrap())
@@ -707,6 +709,7 @@ fn preprocessor_state_replaces_only_compiled_profile() {
                 ..Default::default()
             },
             version: None,
+            compiler: None,
         },
     );
 
@@ -806,6 +809,7 @@ fn retired_profile_drops_native_dependency_context() {
                 ..Default::default()
             },
             version: None,
+            compiler: None,
         },
     );
 
@@ -2644,6 +2648,7 @@ contract A is Base {}
                 ..Default::default()
             },
             version: None,
+            compiler: None,
         },
     );
 
@@ -4474,6 +4479,78 @@ fn solar_resolves_mixed_exact_pragmas() {
     assert!(graph.into_sources_by_version(tmp.project()).is_err());
 }
 
+// A file restricted to another compiler resolves to its versions, and its imports build with it
+// and on their own with the project's compiler.
+#[test]
+fn restricted_files_resolve_with_their_compiler() {
+    let solar = Solc::new_with_version(
+        "/nonexistent/solar",
+        Version::parse("0.8.30+commit.3a70399.solar.0.2.0").unwrap(),
+    );
+    let resolve = |tmp: &TempProject<MultiCompiler>| {
+        let graph = Graph::<MultiCompilerParser>::resolve(tmp.paths()).unwrap();
+        let resolved = graph.into_sources_by_version(tmp.project()).unwrap();
+        let mut versions = resolved
+            .sources
+            .into_values()
+            .flatten()
+            .flat_map(|(version, sources, _)| {
+                sources.into_iter().map(move |(path, _)| {
+                    format!("{} {version}", path.file_stem().unwrap().to_string_lossy())
+                })
+            })
+            .collect::<Vec<_>>();
+        versions.sort();
+        versions
+    };
+    let restrict = |tmp: &mut TempProject<MultiCompiler>, path, build: &BuildMetadata| {
+        let restriction =
+            RestrictionsWithVersion { compiler: Some(build.clone()), ..Default::default() };
+        tmp.project_mut().restrictions.insert(path, restriction);
+    };
+
+    let svm = BuildMetadata::new(SVM_BUILD).unwrap();
+
+    // Solar builds the project, and solc releases build the files restricted to them.
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.add_source("Lib", "pragma solidity >=0.7.6; library Lib {}").unwrap();
+    let old = tmp.add_source("Old", "pragma solidity =0.7.6; import \"./Lib.sol\";").unwrap();
+    tmp.add_source("Range", "pragma solidity >=0.7.6 <0.8.19; contract Range {}").unwrap();
+    tmp.project_mut().compiler.solc = Some(SolcCompiler::Specific(solar.clone()));
+    restrict(&mut tmp, old, &svm);
+    assert_eq!(
+        resolve(&tmp),
+        [
+            "Lib 0.7.6+svm",
+            "Lib 0.8.30+commit.3a70399.solar.0.2.0",
+            "Old 0.7.6+svm",
+            "Range 0.8.18+commit.3a70399.solar.0.2.0",
+        ]
+    );
+
+    // A solc release builds a restricted file apart from a configured compiler of its version.
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.add_source("A", "pragma solidity =0.7.6; contract A {}").unwrap();
+    let b = tmp.add_source("B", "pragma solidity =0.7.6; contract B {}").unwrap();
+    let custom = Solc::new_with_version("/nonexistent/solc", Version::new(0, 7, 6));
+    tmp.project_mut().compiler.solc = Some(SolcCompiler::Specific(custom));
+    restrict(&mut tmp, b, &svm);
+    assert_eq!(resolve(&tmp), ["A 0.7.6", "B 0.7.6+svm"]);
+
+    // Solc releases build the project, and Solar builds the files restricted to it.
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.add_source("Pinned", "pragma solidity =0.8.19; contract Pinned {}").unwrap();
+    let test = tmp.add_source("Test", "pragma solidity ^0.8.0; contract Test {}").unwrap();
+    restrict(&mut tmp, test, &BuildMetadata::new("solar.0.2.0").unwrap());
+    tmp.project_mut().compiler.restricted_solc.push(solar);
+    assert_eq!(resolve(&tmp), ["Pinned 0.8.19", "Test 0.8.30+commit.3a70399.solar.0.2.0"]);
+
+    // Files restricted to another compiler don't need the project's.
+    fs::remove_file(tmp.paths().sources.join("Pinned.sol")).unwrap();
+    tmp.project_mut().compiler.solc = None;
+    assert_eq!(resolve(&tmp), ["Test 0.8.30+commit.3a70399.solar.0.2.0"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn switching_from_solc_to_solar_recompiles() {
@@ -4880,6 +4957,7 @@ fn selecting_instrumented_profile_recompiles_artifactless_files(
                 ..Default::default()
             },
             version: None,
+            compiler: None,
         },
     );
     assert!(compiles_free(&tmp));
@@ -6448,6 +6526,7 @@ fn test_deterministic_metadata() {
             Solc::find_svm_installed_version(&Version::new(0, 8, 18)).unwrap().unwrap(),
         )),
         vyper: None,
+        restricted_solc: Vec::new(),
     };
     let paths = ProjectPathsConfig::builder().root(root).build().unwrap();
     let project = Project::builder().paths(paths).build(compiler).unwrap();
@@ -6576,8 +6655,11 @@ fn test_can_compile_multi() {
         solc: Default::default(),
     };
 
-    let compiler =
-        MultiCompiler { solc: Some(SolcCompiler::default()), vyper: Some(VYPER.clone()) };
+    let compiler = MultiCompiler {
+        solc: Some(SolcCompiler::default()),
+        vyper: Some(VYPER.clone()),
+        restricted_solc: Vec::new(),
+    };
 
     let project = ProjectBuilder::<MultiCompiler>::new(Default::default())
         .settings(settings)
@@ -6675,6 +6757,7 @@ contract SimpleContract {}
             ..Default::default()
         },
         version: None,
+        compiler: None,
     };
 
     // Restrict compiling Cancun contract to Cancun EVM version
@@ -7208,6 +7291,7 @@ contract Simple {
             ..Default::default()
         },
         version: None,
+        compiler: None,
     };
     project.project_mut().restrictions.insert(optimized_path, optimized_restriction);
 

@@ -11,6 +11,9 @@ use anvil_rpc::{
     response::ResponseResult,
 };
 use evm2::{interpreter::InstrStop, registry::HandlerError};
+use foundry_common::provider::runtime_transport::{
+    http_error_status, is_transient_transport_error,
+};
 use foundry_evm_core::decode::RevertDecoder;
 use foundry_fork_db::DatabaseError;
 use serde::Serialize;
@@ -163,6 +166,38 @@ pub enum BlockchainError {
     Eip8130TransactionRejected(String),
     #[error("filter not found")]
     FilterNotFound,
+}
+
+impl BlockchainError {
+    /// Whether a fork request failed in transport, so the same request may succeed later.
+    pub(crate) fn is_fork_transport_error(&self) -> bool {
+        self.fork_request_error().is_some_and(is_transient_transport_error)
+    }
+
+    /// Replaces a fork request that failed with an HTTP error by its status, since the response
+    /// body may echo the fork URL, including an API key.
+    pub(crate) fn redact_fork_request(self) -> Self {
+        match self.fork_request_error().and_then(http_error_status) {
+            Some(status) => Self::Message(format!("fork request failed with HTTP {status}")),
+            None => self,
+        }
+    }
+
+    /// The error of a failed fork request.
+    pub(crate) fn fork_request_error(&self) -> Option<&TransportError> {
+        let Self::DatabaseError(
+            DatabaseError::GetAccount(_, err)
+            | DatabaseError::GetStorage(_, _, err)
+            | DatabaseError::GetBlockHash(_, err)
+            | DatabaseError::GetFullBlock(_, err)
+            | DatabaseError::GetTransaction(_, err)
+            | DatabaseError::AnyRequest(err),
+        ) = self
+        else {
+            return None;
+        };
+        err.downcast_ref()
+    }
 }
 
 impl From<eyre::Report> for BlockchainError {

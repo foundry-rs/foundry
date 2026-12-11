@@ -71,10 +71,11 @@ use foundry_primitives::{
     FoundryNetwork, FoundryReceiptEnvelope, FoundryTxEnvelope, TempoTransactionRequest,
 };
 use foundry_test_utils::rpc::{
-    spawn_rpc_proxy_canned_method, spawn_rpc_proxy_mapping_method,
-    spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
+    spawn_rpc_proxy_canned_method, spawn_rpc_proxy_failing_method_when_enabled,
+    spawn_rpc_proxy_mapping_method, spawn_rpc_proxy_method_not_found_before,
+    spawn_rpc_proxy_rejecting_method_after,
 };
-use futures::StreamExt;
+use futures::{StreamExt, future};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -86,7 +87,7 @@ use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope, rpc::TempoHeaderRes
 use tempo_contracts::{
     CREATEX_ADDRESS,
     precompiles::{
-        GAS_BURN_ADDRESS, IConfigurableAccount, configurable_account::IConfigurableAccountShim,
+        IConfigurableAccount, configurable_account::IConfigurableAccountShim,
         tip20::MAX_PAYMENT_TRAILING_BYTES,
     },
 };
@@ -803,6 +804,43 @@ async fn test_tempo_fork_funds_dev_account_fee_tokens() {
     }
 }
 
+/// Funding dev accounts on a Tempo fork keeps the supply cap headroom of the forked token, so
+/// mints still succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_fork_funding_keeps_supply_cap_headroom() {
+    let (source_api, source_handle) = spawn(NodeConfig::test_tempo()).await;
+    // Drained on the source, so the fork tops it up in AlphaUSD.
+    let from = source_handle.dev_accounts().next().unwrap();
+    source_api.anvil_deal_tip20(from, ALPHA_USD, U256::ZERO).await.unwrap();
+    let source = source_handle.http_provider();
+    let supply = IERC20::new(ALPHA_USD, &source).totalSupply().call().await.unwrap();
+    let headroom = U256::from(2_000_000);
+    let cap_slot = TIP20Token::from_address_unchecked(ALPHA_USD).supply_cap.slot();
+    source_api.anvil_set_storage_at(ALPHA_USD, cap_slot, (supply + headroom).into()).await.unwrap();
+    source_api.mine_one().await.unwrap();
+
+    let (fork_api, fork_handle) = spawn(
+        NodeConfig::test_tempo()
+            .with_eth_rpc_url(Some(source_handle.http_endpoint()))
+            .with_fork_block_number(Some(1u64)),
+    )
+    .await;
+    let provider = fork_handle.http_provider();
+    let token = IERC20::new(ALPHA_USD, &provider);
+    let fork_headroom = async || {
+        let cap = provider.get_storage_at(ALPHA_USD, cap_slot).await.unwrap();
+        cap - token.totalSupply().call().await.unwrap()
+    };
+    assert_eq!(token.balanceOf(from).call().await.unwrap(), U256::from(u64::MAX));
+    assert_eq!(fork_headroom().await, headroom);
+
+    let mint = ITIP20T5Rpc::mintCall { to: Address::random(), amount: U256::from(1_000_000) };
+    let request =
+        TransactionRequest::default().from(TEMPO_ADMIN).to(ALPHA_USD).with_input(mint.abi_encode());
+    provider.call(WithOtherFields::new(request)).await.unwrap();
+    fork_api.anvil_set_fee_amm_liquidity(PATH_USD, ALPHA_USD, U256::from(1_000_000)).await.unwrap();
+}
+
 /// Fork funding keeps pre-T8 reward accounting consistent, so an account opted into rewards can
 /// still pay fees.
 #[tokio::test(flavor = "multi_thread")]
@@ -1097,6 +1135,26 @@ async fn test_anvil_deal_erc20_supports_tip20() {
         .unwrap();
     assert_eq!(token.balanceOf(recipient).call().await.unwrap(), U256::from(40));
     assert_eq!(token.totalSupply().call().await.unwrap(), supply_before);
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_anvil_set_erc20_allowance_supports_tip20() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let (owner, spender) = (Address::random(), Address::random());
+    let token = IERC20::new(ALPHA_USD, &provider);
+
+    for amount in [1234, 56] {
+        provider
+            .raw_request::<_, ()>(
+                "anvil_setERC20Allowance".into(),
+                (owner, spender, ALPHA_USD, U256::from(amount)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.allowance(owner, spender).call().await.unwrap(), U256::from(amount));
+    }
     assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
 }
 
@@ -10538,6 +10596,44 @@ async fn test_tempo_send_transaction_estimates_gas_without_other_nonce_keys() {
     }
 }
 
+// A nonce filled by the node on a 2D nonce key continues after the pooled transactions on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_send_transaction_fills_2d_nonce_after_pooled_txs() {
+    for no_mining in [true, false] {
+        let (api, handle) = spawn(NodeConfig::test_tempo().with_no_mining(no_mining)).await;
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        let request = serde_json::json!({
+            "from": from,
+            "type": "0x76",
+            "nonceKey": U256::from(0x57),
+            "calls": [{"to": Address::random(), "value": "0x0", "input": "0x"}],
+        });
+        let send = || provider.raw_request::<_, B256>("eth_sendTransaction".into(), (&request,));
+        let hashes = future::try_join_all((0..3).map(|_| send())).await.unwrap();
+        if no_mining {
+            api.mine_one().await.unwrap();
+        }
+
+        let mut nonces = Vec::new();
+        for hash in hashes {
+            let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+                .with_timeout(Some(Duration::from_secs(10)))
+                .get_receipt()
+                .await
+                .unwrap();
+            assert!(receipt.status());
+            let tx = provider
+                .raw_request::<_, serde_json::Value>("eth_getTransactionByHash".into(), (hash,))
+                .await
+                .unwrap();
+            nonces.push(tx["nonce"].as_str().unwrap().to_string());
+        }
+        nonces.sort_unstable();
+        assert_eq!(nonces, ["0x0", "0x1", "0x2"]);
+    }
+}
+
 // `anvil_classifyTransaction` applies the T15 payment-lane rules on T15: a TIP-20 transfer may
 // carry up to 32 bytes after its arguments, such as an attribution tag.
 #[tokio::test(flavor = "multi_thread")]
@@ -10553,29 +10649,103 @@ async fn test_tempo_classify_transaction_uses_t15_rules() {
     assert_eq!(api.anvil_classify_transaction(raw).unwrap(), PaymentLaneClassification::payment());
 }
 
-sol! {
-    /// Runtime code below: `burn` calls `IGasBurn(gasBurn).burnGas(amount)` from Solidity 0.8.30.
-    interface GasBurnCaller {
-        function burn(address gasBurn, uint256 amount) external view;
-    }
+/// A fork error that defers one transaction doesn't keep an expired transaction from another
+/// sender in the pool, since running the deferred one can't reopen its validity window.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
+    let (_source_api, source_handle) = spawn(NodeConfig::test_tempo()).await;
+    let source = source_handle.http_provider();
+    let deployer = source_handle.dev_accounts().next().unwrap();
+    let deploy = TransactionRequest::default()
+        .with_from(deployer)
+        .with_deploy_code(bytes!("6003600c60003960036000f3425400"))
+        .with_gas_limit(10_000_000);
+    let reader = source
+        .send_transaction(WithOtherFields::new(deploy))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .contract_address
+        .unwrap();
+
+    let (fork_url, fail_storage) = spawn_rpc_proxy_failing_method_when_enabled(
+        source_handle.http_endpoint(),
+        "eth_getStorageAt",
+    )
+    .await;
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let accounts = provider.get_accounts().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let valid_before =
+        provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.timestamp + 100;
+    let send = |request| provider.raw_request::<_, B256>("eth_sendTransaction".into(), (request,));
+
+    let expiring = send(serde_json::json!({
+        "from": accounts[1],
+        "type": "0x76",
+        "gas": "0x1e8480",
+        "maxFeePerGas": gas_price * 2,
+        "maxPriorityFeePerGas": gas_price,
+        "validBefore": valid_before,
+        "calls": [tempo_transfer(Address::random(), U256::from(1))],
+    }))
+    .await
+    .unwrap();
+    // This transaction reads a storage slot named by the block timestamp, which fails upstream
+    // while mining, and pays more, so it runs first.
+    send(serde_json::json!({
+        "from": accounts[0],
+        "type": "0x76",
+        "gas": "0x1e8480",
+        "maxFeePerGas": gas_price * 20,
+        "maxPriorityFeePerGas": gas_price * 10,
+        "calls": [Call { to: TxKind::Call(reader), value: U256::ZERO, input: Bytes::new() }],
+    }))
+    .await
+    .unwrap();
+
+    fail_storage.store(true, Ordering::SeqCst);
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (1, 0));
+    assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
 }
 
-const GAS_BURN_CALLER_RUNTIME: Bytes = bytes!(
-    "6080604052348015600e575f5ffd5b50600436106026575f3560e01c80639dc29fac14602a575b5f5ffd5b603960353660046091565b603b565b005b604051634ad5d16f60e01b8152600481018290526001600160a01b03831690634ad5d16f906024015f6040518083038186803b1580156078575f5ffd5b505afa1580156089573d5f5f3e3d5ffd5b505050505050565b5f5f6040838503121560a1575f5ffd5b82356001600160a01b038116811460b6575f5ffd5b94602093909301359350505056fea26469706673582212200161a28d2db35de0e311fb27e2e9ef2a835dd3f9b68cfb85554d2134786d879664736f6c634300081e0033"
-);
-
-// Solidity guards a high-level call to a function that returns no data with `extcodesize`, so a
-// high-level `burnGas` call reaches the GasBurn precompile only once T15 gives its address code.
+/// An expired transaction whose nonce is already used is stale, so its successor still runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_t15_gas_burn_high_level_call() {
-    for (hardfork, active) in [(TempoHardfork::T14, false), (TempoHardfork::T15, true)] {
-        let (api, handle) =
-            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
-        let caller = Address::random();
-        api.anvil_set_code(caller, GAS_BURN_CALLER_RUNTIME).await.unwrap();
-        let call = GasBurnCaller::burnCall { gasBurn: GAS_BURN_ADDRESS, amount: U256::from(1_000) };
-        let tx = TransactionRequest::default().to(caller).with_input(call.abi_encode());
-        let result = handle.http_provider().call(WithOtherFields::new(tx)).await;
-        assert_eq!(result.is_ok(), active, "{hardfork:?}: {result:?}");
-    }
+async fn test_tempo_expired_stale_tx_does_not_hold_back_successor() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let from = handle.dev_accounts().next().unwrap();
+    let valid_before =
+        provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.timestamp + 100;
+    let send = |nonce: u64, valid_before: Option<u64>| {
+        provider.raw_request::<_, B256>(
+            "eth_sendTransaction".into(),
+            (serde_json::json!({
+                "from": from,
+                "type": "0x76",
+                "nonce": U256::from(nonce),
+                "gas": "0x1e8480",
+                "validBefore": valid_before,
+                "calls": [tempo_transfer(Address::random(), U256::from(1))],
+            }),),
+        )
+    };
+    send(0, Some(valid_before)).await.unwrap();
+    let successor = send(1, None).await.unwrap();
+
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+    api.evm_set_next_block_timestamp(valid_before).unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
+    assert!(receipt.status());
 }

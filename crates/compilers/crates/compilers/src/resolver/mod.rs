@@ -874,7 +874,13 @@ impl<P: SourceParser> Graph<P> {
                 all_versions.retain(|v| v.is_installed());
             }
 
-            if all_versions.is_empty() && !nodes.is_empty() {
+            // A file restricted to another compiler takes its versions, while its imports build
+            // with whichever compiler builds the file.
+            let restricted_compiler =
+                |idx: usize| project.restrictions.get(&self.node(idx).path)?.compiler.as_ref();
+            if all_versions.is_empty()
+                && nodes.iter().any(|idx| restricted_compiler(*idx).is_none())
+            {
                 let reason = if downloadable {
                     "no compiler is installed and offline mode prevents downloading one. \
                      Build once without offline mode, or configure the path to a local compiler."
@@ -890,9 +896,27 @@ impl<P: SourceParser> Graph<P> {
 
             // stores all files and the versions they're compatible with
             let mut all_candidates = Vec::with_capacity(self.edges.num_input_files);
+            let restricted_versions = nodes
+                .iter()
+                .filter_map(|idx| restricted_compiler(*idx))
+                .map(|build| {
+                    let mut versions = project.compiler.restricted_versions(&language, build);
+                    if project.offline {
+                        versions.retain(|v| v.is_installed());
+                    }
+                    (build, versions)
+                })
+                .collect::<HashMap<_, _>>();
             // walking through the node's dep tree and filtering the versions along the way
             for idx in nodes {
-                let mut candidates = all_versions.iter().collect::<Vec<_>>();
+                let versions = restricted_compiler(idx)
+                    .map_or(&all_versions, |build| &restricted_versions[build]);
+                if versions.is_empty() {
+                    let f = utils::source_name(&self.node(idx).path, &self.root).display();
+                    errors.push(format!("{f}: no version of its restricted compiler is available"));
+                    continue;
+                }
+                let mut candidates = versions.iter().collect::<Vec<_>>();
                 // remove all incompatible versions from the candidates list by checking the node
                 // and all its imports
                 if let Err(err) = self.retain_compatible_versions(idx, &mut candidates, project) {

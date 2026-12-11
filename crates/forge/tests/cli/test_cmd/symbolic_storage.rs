@@ -3168,6 +3168,7 @@ fn symbolic_keeps_cached_artifacts_of_other_profiles(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "test/Cancun.t.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: None,
             bytecode_hash: None,
             min_optimizer_runs: None,
