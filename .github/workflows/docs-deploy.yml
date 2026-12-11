@@ -5,7 +5,6 @@ permissions: {}
 on:
   push:
     branches: [master]
-  workflow_dispatch:
 
 concurrency:
   group: github-pages
@@ -13,7 +12,6 @@ concurrency:
 
 jobs:
   docs:
-    if: github.ref == 'refs/heads/master'
     uses: ./.github/workflows/docs.yml
     permissions:
       contents: read
