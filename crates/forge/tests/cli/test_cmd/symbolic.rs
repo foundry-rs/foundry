@@ -18508,6 +18508,15 @@ contract SymbolicIntegerEncoding {
         require(spacing > 0);
         assert(tick / spacing * spacing == tick);
     }
+
+    // Linear, but plain z3 takes seconds to refute `c < a - b` with `a - c < b` over 256 bits.
+    function checkGuardedDifferences(uint256 a, uint256 b, uint256 c) public pure {
+        require(a >= b && a >= c);
+        unchecked {
+            require(c < a - b);
+            assert(a - c >= b);
+        }
+    }
 }
 "#,
     );
@@ -18525,6 +18534,7 @@ contract SymbolicIntegerEncoding {
             "checkConstantProduct(uint112,uint112,uint112)",
             "checkTickMultiple(int24,int24)",
             "checkTickCompress(int24,int24)",
+            "checkGuardedDifferences(uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             let stats = &result["symbolic"]["solver"]["stats"];

@@ -1041,8 +1041,8 @@ impl SmtLibSubprocessSolver {
         if model {
             smt.push_str("(get-model)\n");
         }
+        let nonlinear = has_nonlinear_arithmetic(smt_constraints);
         let int_smt = if self.race_int_encoding
-            && has_nonlinear_arithmetic(smt_constraints)
             && let Some(racer) = int_racer()
         {
             self.int_query(cx, racer.smt_timeout, timeout, &vars, smt_constraints, model)
@@ -1051,10 +1051,14 @@ impl SmtLibSubprocessSolver {
             None
         };
         // Race z3 on the integer query first and the configured solver on the bit-vector query
-        // next.
+        // next, or, without nonlinear arithmetic, the bit-vector query first.
         let raced = int_smt.is_some();
         if let Some((racer, _)) = &int_smt {
-            commands.insert(0, (*racer).clone());
+            if nonlinear {
+                commands.insert(0, (*racer).clone());
+            } else {
+                commands.push((*racer).clone());
+            }
             self.int_encoding_races += 1;
         }
         let int_smt = int_smt.map(|(_, int_smt)| int_smt);
@@ -1102,7 +1106,7 @@ impl SmtLibSubprocessSolver {
         if raced {
             if result.summaries.iter().any(|summary| {
                 summary.winner
-                    && summary.index == Some(0)
+                    && summary.index.is_some_and(|index| commands[index].int_encoding)
                     && summary.outcome == SolverOutcome::Unsat
             }) {
                 self.int_encoding_unsat += 1;
@@ -1738,6 +1742,9 @@ fn run_solver_commands(
         let mut saw_unsat = false;
         let mut saw_invalid_sat_model = false;
         let mut errors = Vec::new();
+        // The first invalid model's error, and how many later ones repeated it.
+        let mut invalid_model = None::<SymbolicError>;
+        let mut repeated_invalid_models = 0;
         let mut decisive = None;
         let mut summaries = Vec::new();
         let mut delivered = Vec::new();
@@ -1829,6 +1836,13 @@ fn run_solver_commands(
                         );
                         saw_invalid_sat_model = true;
                         errors.push(format!("{display}: {err}"));
+                        match &invalid_model {
+                            Some(first) if first.to_string() == err.to_string() => {
+                                repeated_invalid_models += 1;
+                            }
+                            Some(_) => {}
+                            None => invalid_model = Some(err),
+                        }
                         continue;
                     }
                     summaries.push(
@@ -1913,7 +1927,17 @@ fn run_solver_commands(
         let output = if let Some(output) = decisive {
             Ok(output)
         } else if saw_invalid_sat_model {
-            Err(SymbolicError::Solver(errors.join("; ")))
+            // One message serves when several solvers' models failed the same check and nothing
+            // else went wrong.
+            match invalid_model {
+                Some(err)
+                    if repeated_invalid_models > 0
+                        && repeated_invalid_models + 1 == errors.len() =>
+                {
+                    Err(err)
+                }
+                _ => Err(SymbolicError::Solver(errors.join("; "))),
+            }
         } else if saw_unsat {
             Ok("unsat\n".to_string())
         } else if saw_unknown {
