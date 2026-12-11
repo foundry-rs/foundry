@@ -92,7 +92,6 @@ jobs:
       fail-fast: false
       matrix:
         target: ["x86_64-apple-darwin", "aarch64-apple-darwin"]
-        # The oldest supported Xcode. CI's touch-id-link job builds with the latest one on master.
         toolchain:
           - { xcode: "16.0", os: "macos-15" }
     steps:

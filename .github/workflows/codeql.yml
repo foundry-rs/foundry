@@ -1,5 +1,3 @@
-# Scans the repository's TypeScript and JavaScript: the browser wallet app and the VS Code
-# extension.
 name: CodeQL
 
 permissions: {}
