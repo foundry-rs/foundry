@@ -1035,7 +1035,7 @@ impl SmtLibSubprocessSolver {
         if model {
             body.push_str("(get-model)\n");
         }
-        let bv_query = |timeout_ms: Option<u64>| {
+        let bv_query = |timeout_ms: Option<u32>| {
             let mut smt = String::with_capacity(64 + body.len());
             smt.push_str("(set-logic QF_BV)\n");
             if let Some(timeout_ms) = timeout_ms {
@@ -1044,9 +1044,8 @@ impl SmtLibSubprocessSolver {
             smt.push_str(&body);
             smt
         };
-        let timeout_ms = timeout
-            .filter(|timeout| *timeout > 0)
-            .map(|timeout| u64::from(timeout).saturating_mul(1000));
+        let timeout_ms =
+            timeout.filter(|timeout| *timeout > 0).map(|timeout| timeout.saturating_mul(1000));
         let smt =
             bv_query(timeout_ms.filter(|_| commands.iter().all(|command| command.smt_timeout)));
         let z3_session = matches!(
@@ -1122,7 +1121,13 @@ impl SmtLibSubprocessSolver {
                 let output = self.query_z3(&commands[0], texts[0], timeout).into_result();
                 SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
             }
-            _ => run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced),
+            // The race gets only what the capped attempt left of the query's timeout.
+            _ => {
+                let timeout = timeout.filter(|timeout| *timeout > 0).map(|timeout| {
+                    Duration::from_secs(timeout.into()).saturating_sub(started.elapsed())
+                });
+                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+            }
         };
         result.delivered.extend(capped_bytes);
         // Count only the queries that solvers received: an integer query that wins before the
@@ -1213,6 +1218,7 @@ impl SmtLibSubprocessSolver {
                 Err(err) => return SolverProcessOutcome::Error(err),
             },
         };
+        let started = Instant::now();
         let outcome = session.query(command, smt, timeout);
         match outcome {
             output @ SolverProcessOutcome::Output(_) => {
@@ -1221,6 +1227,10 @@ impl SmtLibSubprocessSolver {
             }
             SolverProcessOutcome::Error(_) => {
                 drop(session);
+                // The fresh process gets only what the session left of the timeout.
+                let timeout = timeout.filter(|seconds| *seconds > 0).map(|seconds| {
+                    Duration::from_secs(seconds.into()).saturating_sub(started.elapsed())
+                });
                 run_solver_process(command, smt, timeout, &AtomicBool::new(false)).0
             }
             other => other,
@@ -1748,7 +1758,7 @@ fn run_solver_commands(
     cx: &SymCx,
     commands: &[SolverCommand],
     texts: &[&str],
-    timeout: Option<u32>,
+    timeout: Option<Duration>,
     model_constraints: Option<&[SymBoolExpr]>,
     first_unsat: bool,
 ) -> SolverCommandRun {
@@ -1797,10 +1807,18 @@ fn run_solver_commands(
                     .is_some_and(|solver| solver.launch_after <= now || (running == 0 && !launched))
                 {
                     let solver = pending.pop_front().expect("pending solver exists");
+                    let started_after = started_at.elapsed();
+                    // A staged solver gets only what is left of the query's timeout, and none
+                    // starts once it is spent.
+                    let timeout = timeout.map(|timeout| timeout.saturating_sub(started_after));
+                    if timeout.is_some_and(|timeout| timeout.is_zero()) {
+                        summaries.push(summary_for_unstarted_solver(solver));
+                        saw_unknown = true;
+                        continue;
+                    }
                     let smt = texts[solver.index];
                     let tx = tx.clone();
                     let cancel = Arc::clone(&cancel);
-                    let started_after = started_at.elapsed();
                     running += 1;
                     launched = true;
                     scope.spawn(move || {
@@ -2228,7 +2246,7 @@ fn spawn_solver_process(command: &SolverCommand) -> Result<SolverChild, String> 
 fn run_solver_process(
     command: &SolverCommand,
     smt: &str,
-    timeout: Option<u32>,
+    timeout: Option<Duration>,
     cancel: &AtomicBool,
 ) -> (SolverProcessOutcome, bool) {
     let mut child = match spawn_solver_process(command) {
@@ -2245,8 +2263,6 @@ fn run_solver_process(
     }
 
     let started_at = Instant::now();
-    let timeout =
-        timeout.filter(|seconds| *seconds > 0).map(|seconds| Duration::from_secs(seconds.into()));
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             return (SolverProcessOutcome::Cancelled, true);
