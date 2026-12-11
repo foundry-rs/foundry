@@ -19,6 +19,7 @@ on:
           - devnet
           - mainnet
           - all
+          - none
       scripts:
         description: "Which scripts to run"
         required: false
@@ -28,6 +29,16 @@ on:
           - check
           - deploy
           - both
+      mpp:
+        description: "Tempo network for the MPP e2e test"
+        required: false
+        type: choice
+        default: "moderato"
+        options:
+          - moderato
+          - mainnet
+          - all
+          - none
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -69,6 +80,7 @@ jobs:
 
       # Build and install binaries
       - name: Build and install Foundry binaries
+        id: build
         run: |
           cargo build --profile dev --locked --bin forge --bin cast --bin anvil --bin chisel
           echo "${{ github.workspace }}/target/debug" >> "$GITHUB_PATH"
@@ -76,7 +88,7 @@ jobs:
       # PRs and pushes already replay the canaries in the nextest matrix (test.yml); the nightly
       # run keeps them checked against upstream Tempo changes between PRs.
       - name: Replay Tempo transaction canaries
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.network != 'none')
         env:
           TEMPO_MAINNET_RPC_URL: ${{ secrets.TEMPO_MAINNET_RPC_URL }}
           TEMPO_TESTNET_RPC_URL: ${{ secrets.TEMPO_TESTNET_RPC_URL }}
@@ -94,6 +106,7 @@ jobs:
           cargo test --locked -p forge --test cli tempo_proofs::native::tempo_proofs_native_fork -- --ignored --exact --nocapture
 
       - name: Check Tempo fork schedule compatibility
+        if: inputs.network != 'none'
         env:
           TEMPO_MAINNET_RPC_URL: ${{ secrets.TEMPO_MAINNET_RPC_URL }}
           TEMPO_TESTNET_RPC_URL: ${{ secrets.TEMPO_TESTNET_RPC_URL }}
@@ -157,10 +170,67 @@ jobs:
           TEMPO_HOME: ${{ runner.temp }}/tempo-wallet
         run: ./.github/scripts/tempo-wallet.sh
 
+      - name: Restore bounded NanoUSD wallet
+        id: mpp-wallet
+        if: |
+          !cancelled() && steps.build.outcome == 'success' &&
+          github.event_name == 'workflow_dispatch' &&
+          (inputs.mpp == 'mainnet' || inputs.mpp == 'all')
+        env:
+          TEMPO_ACCOUNTS_STORE_JSON_B64: ${{ secrets.TEMPO_ACCOUNTS_STORE_JSON_B64 }}
+          TEMPO_HOME: ${{ runner.temp }}/tempo-mpp-mainnet
+        run: |
+          if [ -z "$TEMPO_ACCOUNTS_STORE_JSON_B64" ]; then
+            echo "TEMPO_ACCOUNTS_STORE_JSON_B64 is not configured"
+            exit 1
+          fi
+          mkdir -p "$TEMPO_HOME/wallet"
+          printf '%s' "$TEMPO_ACCOUNTS_STORE_JSON_B64" | base64 --decode > "$TEMPO_HOME/wallet/store.json"
+          chmod 600 "$TEMPO_HOME/wallet/store.json"
+
+      - name: Run Moderato MPP e2e test
+        if: |
+          !cancelled() && steps.build.outcome == 'success' &&
+          (github.event_name == 'push' || github.event_name == 'pull_request' ||
+          inputs.mpp == 'moderato' ||
+          inputs.mpp == 'all')
+        env:
+          MPP_API_KEY: ${{ secrets.MPP_API_KEY }}
+          MPP_ALLOW_API_KEY: "1"
+          TEMPO_HOME_BASE: ${{ runner.temp }}/tempo-mpp-moderato
+          TEMPO_AUTO_FUND: "1"
+          TEMPO_ROTATE_WALLET: "1"
+          MPP_RPC_URL: https://rpc.mpp.moderato.tempo.xyz
+          TEMPO_RPC_URL: https://rpc.moderato.tempo.xyz
+          MPP_TOKEN: "0x20c0000000000000000000000000000000000000"
+        run: |
+          for attempt in 1 2 3; do
+            export TEMPO_HOME="${TEMPO_HOME_BASE}-${attempt}"
+            log="${RUNNER_TEMP}/tempo-mpp-${attempt}.log"
+            if ./.github/scripts/tempo-mpp.sh "$(which cast | xargs dirname)" 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if ! grep -Eq 'HTTP error 402|replaced reusable channel|did not reuse channel' "$log"; then
+              exit 1
+            fi
+            echo "Transient MPP gateway failure on attempt ${attempt}/3"
+          done
+          exit 1
+
+      - name: Run mainnet MPP e2e test
+        if: |
+          !cancelled() && steps.mpp-wallet.outcome == 'success'
+        env:
+          TEMPO_HOME: ${{ runner.temp }}/tempo-mpp-mainnet
+          MPP_RPC_URL: https://rpc.mpp.tempo.xyz
+          TEMPO_RPC_URL: https://rpc.tempo.xyz
+          MPP_TOKEN: "0x20c0000000000000000000008b4c619d2eedec7a"
+        run: ./.github/scripts/tempo-mpp.sh "$(which cast | xargs dirname)"
+
   tempo-consensus-compat:
     name: Native Tempo certificate compatibility
     # PRs and pushes run these integration tests in the ordinary nextest matrix.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.network != 'none')
     runs-on: depot-ubuntu-latest-16
     timeout-minutes: 60
     permissions:
