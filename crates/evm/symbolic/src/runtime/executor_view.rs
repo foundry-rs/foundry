@@ -74,8 +74,8 @@ pub struct ExecutorView<'a> {
     pub(crate) block: ExecutorBlock,
     pub(crate) gas_price: u128,
     pub(crate) isolate: bool,
-    /// Whether Forge routes a CREATE2 issued by the test, or under a prank, through the CREATE2
-    /// factory.
+    /// Forge's `always_use_create_2_factory` setting, which routes a CREATE2 from a root frame, or
+    /// from a frame with a prank at its own depth, through the CREATE2 factory.
     pub(crate) always_use_create_2_factory: bool,
     /// Whether `vm.expectRevert` may be satisfied by an internal call below the next call.
     pub(crate) internal_expect_revert: bool,

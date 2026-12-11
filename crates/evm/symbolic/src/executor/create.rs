@@ -100,7 +100,9 @@ impl SymbolicExecutor {
 
         size.expand_memory(&mut self.cx, &mut state.memory, offset.clone());
 
-        // Forge sends such a CREATE2 to the CREATE2 factory as a call, which this does not model.
+        // With `always_use_create_2_factory`, Forge sends a CREATE2 from a root frame, or from a
+        // frame with a prank at its own depth, to the CREATE2 factory as a call, which this does
+        // not model.
         if matches!(kind, CreateKind::Create2)
             && executor.always_use_create_2_factory
             && (state.call_depth == 0 || state.prank.has_active())

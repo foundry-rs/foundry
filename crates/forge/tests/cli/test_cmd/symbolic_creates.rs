@@ -1940,6 +1940,16 @@ contract SymbolicCreate2Factory is Test {
         assertEq(deployer.deploy(salt), predicted);
     }
 
+    // The test's own persistent prank does not route a CREATE2 one level deeper.
+    function checkStartPrankedContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        vm.startPrank(address(0xBEEF));
+        assertEq(deployer.deploy(salt), predicted);
+        vm.stopPrank();
+    }
+
     // A prank set by the deployer applies to its CREATE2, which is routed.
     function checkContractPrank(bytes32 salt) public {
         Deployer deployer = new Deployer();
@@ -1969,13 +1979,14 @@ contract SymbolicCreate2Factory is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicCreate2Factory.t.sol:SymbolicCreate2Factory
+Ran 6 tests for test/SymbolicCreate2Factory.t.sol:SymbolicCreate2Factory
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkContractPrank(bytes32) ([METRICS])
 [PASS] checkFromContract(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkFromTest(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: prank left active by a returning frame with `always_use_create_2_factory`] checkLeakedPrank(bytes32) ([METRICS])
 [PASS] checkPrankedContract(bytes32) ([METRICS])
-Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+[PASS] checkStartPrankedContract(bytes32) ([METRICS])
+Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
