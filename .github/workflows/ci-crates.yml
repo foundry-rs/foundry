@@ -94,6 +94,7 @@ jobs:
         target: ["x86_64-apple-darwin", "aarch64-apple-darwin"]
         toolchain:
           - { xcode: "16.0", os: "macos-15" }
+          - { xcode: "latest", os: "macos-latest" }
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@2ab28a31ae569be9f780c7675b684471060afa40
@@ -101,6 +102,7 @@ jobs:
         with:
           persist-credentials: false
       - name: pin oldest supported Xcode
+        if: matrix.toolchain.xcode != 'latest'
         run: |
           app="/Applications/Xcode_${{ matrix.toolchain.xcode }}.app"
           if [ ! -d "$app" ]; then
