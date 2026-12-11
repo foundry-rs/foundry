@@ -2418,8 +2418,6 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose code was ever written during the run, which a snapshot restore does not
     /// clear, since a read made while the code was in place may still be held in a local.
     code_write_history: HashSet<Address>,
-    /// Accounts the test gave code or a nonce through cheatcodes, at addresses it chose.
-    test_accounts: HashSet<Address>,
     existing_accounts: HashSet<Address>,
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
@@ -2957,10 +2955,10 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns each other account the run created or gave code or a nonce, other than `address`,
-    /// with the condition under which the address word `expr`, the low 160 bits of a Keccak hash or
-    /// a constant, names it: one at the low 160 bits of a hash, or one at a concrete address whose
-    /// hash preimage the run recorded.
+    /// Returns each other account the run created or gave code, a nonce, or a balance, other than
+    /// `address`, with the condition under which the address word `expr`, the low 160 bits of a
+    /// Keccak hash or a constant, names it: one at the low 160 bits of a hash, or one at a concrete
+    /// address whose hash preimage the run recorded.
     pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
@@ -2968,12 +2966,13 @@ impl SymbolicWorld {
         expr: &SymExpr,
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
-        // Accounts the test gave code or a nonce, as with `vm.etch`, are taken too.
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
         let mut candidates = self
             .created_accounts
             .iter()
             .chain(&self.written_code)
             .chain(self.nonces.keys())
+            .chain(self.balances.keys())
             .copied()
             .collect::<Vec<_>>();
         candidates.sort();
@@ -2986,13 +2985,24 @@ impl SymbolicWorld {
         );
         let mut conditions = Vec::new();
         for account in candidates {
-            if account == address || !self.has_code_or_nonce(cx, executor, account)? {
+            let funded = self
+                .balances
+                .get(&account)
+                .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
+            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
                 continue;
             }
             let word = self.symbolic_word_for_address(account);
-            // The test may have put code or a nonce at the very address a hash names, as at a
-            // hard-coded address, without the run recording its preimage.
-            let chosen = word.is_none() && self.test_accounts.contains(&account);
+            // An account that was empty before the run and that the run did not create got its
+            // state at an address the test chose, which may be the very address a hash names
+            // without the run recording its preimage.
+            let chosen = word.is_none()
+                && !self.created_accounts.contains(&account)
+                && executor
+                    .backend
+                    .basic(account)
+                    .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                    .is_none_or(|info| info.is_empty());
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
             } else if word.as_ref().is_some_and(opaque) {
@@ -4104,13 +4114,6 @@ impl SymbolicWorld {
         state.code_write_history.insert(address);
         state.existing_accounts.insert(address);
         state.destroyed_accounts.remove(&address);
-    }
-
-    /// Records that the test gave `address` code or a nonce through a cheatcode.
-    pub(crate) fn mark_test_account(&mut self, address: Address) {
-        if !self.test_accounts.contains(&address) {
-            Arc::make_mut(&mut self.state).test_accounts.insert(address);
-        }
     }
 
     /// Implements legacy `SELFDESTRUCT` semantics: the balance moves at once, and the account

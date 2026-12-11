@@ -202,6 +202,12 @@ impl SymbolicExecutor {
             let mut failure = state.clone();
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
+                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
+                // the created account does not model.
+                if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
+                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    continue;
+                }
                 collides = true;
                 failure.world = failure_world.clone();
                 match failure.alias_collided_address(&created_word, account) {

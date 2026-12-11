@@ -1308,10 +1308,16 @@ contract SymbolicCreate2Preimage is Test {
         assert(deployZero(salt) != address(0));
     }
 
-    function checkPrankedCreateThenSalt(bytes32 salt) public {
-        vm.prank(address(0x1234));
+    function checkPrankedLiteral(bytes32 salt) public {
+        vm.prank(0xB6ac711727C87eFBd2a2D758EC270f92344Bf941);
         new Tiny();
         assert(deployZero(salt) != address(0));
+    }
+
+    function checkFundedTarget(uint256 x) public {
+        vm.deal(predict(0, 0), 7);
+        deploy(0, x);
+        assert(predict(0, x).balance == 0);
     }
 
     function checkNoncedTarget(uint256 x) public {
@@ -1372,7 +1378,7 @@ contract SymbolicCreate2Preimage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 34 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+Ran 35 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkBalanceReadBeforeCollision(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
@@ -1387,11 +1393,12 @@ Ran 34 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: incomplete symbolic execution [..]] checkFactoryChild(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
 [PASS] checkFailedDeployKeepsCode(bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkFundedTarget(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNestedHashes(bytes32,bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkNoncedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoncedTarget(uint256) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
-[PASS] checkPrankedCreateThenSalt(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkPrankedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
 [PASS] checkPredicted(bytes32,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkReadInRevertedCallBeforeCollision(bytes32) ([METRICS])
@@ -1407,7 +1414,7 @@ Ran 34 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [FAIL: incomplete symbolic execution [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkUnderfundedKeepsCode(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
-Suite result: FAILED. 11 passed; 23 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 25 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
