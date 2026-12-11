@@ -22,7 +22,23 @@ jobs:
     uses: ./.github/workflows/docs.yml
     permissions:
       contents: read
-      pages: write
       id-token: write
     with:
       deploy: true
+
+  # Kept out of docs.yml: GitHub checks a reusable workflow's job permissions before its `if:`, so
+  # a deploy job there would need every caller, including CI, to grant `pages: write`.
+  deploy:
+    needs: [docs]
+    runs-on: depot-ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
