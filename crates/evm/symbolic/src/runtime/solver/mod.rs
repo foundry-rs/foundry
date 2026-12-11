@@ -835,9 +835,26 @@ impl SmtLibSubprocessSolver {
             }
         }
         if !plan.has_unresolved_aliases() {
-            let output = self.query_normalized(cx, &working_smt, false, None)?;
+            // A model of a satisfiable branch saves solving it again when the path asks for one.
+            // z3 answers `unsat` before it fails the model request, which the solver tolerates.
+            let want_model = self
+                .commands()?
+                .iter()
+                .all(|command| command.program == "z3" && command.args == ["-in", "-smt2"]);
+            let output = self.query_normalized(cx, &working_smt, want_model, None)?;
             return match output.lines().next().unwrap_or_default().trim() {
                 "sat" => {
+                    if want_model
+                        && let Ok(mut model) =
+                            parse_model_for_plan(cx, &output, constraints, &working_smt, &plan)
+                    {
+                        plan.expand_model(&mut model);
+                        if eval_model_constraints(constraints, &model)
+                            && model_storage_consistent(cx, smt_constraints, &model)
+                        {
+                            self.cache_model_result(cache_key.clone(), model);
+                        }
+                    }
                     self.cache_sat_result(cache_key, true);
                     Ok(BranchFeasibility::Sat)
                 }
