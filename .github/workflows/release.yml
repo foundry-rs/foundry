@@ -694,7 +694,6 @@ jobs:
       release,
       publish-nightly,
     ]
-    # A job that hits its timeout ends as cancelled, which failure() does not report.
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     permissions:
       contents: read
