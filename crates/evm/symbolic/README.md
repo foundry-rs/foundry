@@ -874,9 +874,9 @@ and quotients that bit-blasting times out on, and lose on most other queries.
 So for a query that multiplies, divides, or takes a remainder between symbolic
 words or uses `addmod` or `mulmod`, the integer query starts first and the
 configured solver's bit-vector query shortly after; for any other query, the
-bit-vector query starts first and the integer query shortly after, which rescues
-linear queries that bit-blasting is slow on, such as comparisons of differences
-of 256-bit words. The first `sat` or `unsat`
+integer query starts only once the bit-vector query has run for a short time
+without an answer, which rescues linear queries that bit-blasting is slow on,
+such as comparisons of differences of 256-bit words. The first `sat` or `unsat`
 wins and cancels the other, after validating any model it returns, and an
 `unsat` after an invalid integer model fails the query. The race uses `z3` from `PATH`, is skipped when `z3` is
 not installed, and is ignored with `symbolic.solver_command` or

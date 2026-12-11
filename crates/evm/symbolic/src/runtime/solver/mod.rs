@@ -1025,22 +1025,36 @@ impl SmtLibSubprocessSolver {
         let mut commands =
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
-        let mut smt = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
-        smt.push_str("(set-logic QF_BV)\n");
-        if commands.iter().all(|command| command.smt_timeout)
-            && let Some(timeout) = timeout.filter(|timeout| *timeout > 0)
-        {
-            let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
-        }
+        let mut body = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
         for &var in &vars {
             let name = cx.symbol_name(var);
-            let _ = writeln!(smt, "(declare-fun {name} () (_ BitVec 256))");
+            let _ = writeln!(body, "(declare-fun {name} () (_ BitVec 256))");
         }
-        write_smt_assertions(cx, &mut smt, smt_constraints)?;
-        smt.push_str("(check-sat)\n");
+        write_smt_assertions(cx, &mut body, smt_constraints)?;
+        body.push_str("(check-sat)\n");
         if model {
-            smt.push_str("(get-model)\n");
+            body.push_str("(get-model)\n");
         }
+        let bv_query = |timeout_ms: Option<u64>| {
+            let mut smt = String::with_capacity(64 + body.len());
+            smt.push_str("(set-logic QF_BV)\n");
+            if let Some(timeout_ms) = timeout_ms {
+                let _ = writeln!(smt, "(set-option :timeout {timeout_ms})");
+            }
+            smt.push_str(&body);
+            smt
+        };
+        let timeout_ms = timeout
+            .filter(|timeout| *timeout > 0)
+            .map(|timeout| u64::from(timeout).saturating_mul(1000));
+        let smt =
+            bv_query(timeout_ms.filter(|_| commands.iter().all(|command| command.smt_timeout)));
+        let z3_session = matches!(
+            commands.as_slice(),
+            [command] if command.smt_timeout
+                && command.program == "z3"
+                && command.args == ["-in", "-smt2"]
+        );
         let nonlinear = has_nonlinear_arithmetic(smt_constraints);
         let int_smt = if self.race_int_encoding
             && let Some(racer) = int_racer()
@@ -1051,15 +1065,16 @@ impl SmtLibSubprocessSolver {
             None
         };
         // Race z3 on the integer query first and the configured solver on the bit-vector query
-        // next, or, without nonlinear arithmetic, the bit-vector query first.
+        // next. Without nonlinear arithmetic, the bit-vector query usually wins quickly, so the
+        // z3 session first gets a short try alone, and a portfolio starts it first.
         let raced = int_smt.is_some();
+        let session_first = raced && !nonlinear && z3_session;
         if let Some((racer, _)) = &int_smt {
-            if nonlinear {
+            if nonlinear || session_first {
                 commands.insert(0, (*racer).clone());
             } else {
                 commands.push((*racer).clone());
             }
-            self.int_encoding_races += 1;
         }
         let int_smt = int_smt.map(|(_, int_smt)| int_smt);
         self.smt_build_time += build_started.elapsed();
@@ -1082,16 +1097,34 @@ impl SmtLibSubprocessSolver {
             .collect::<Vec<_>>();
 
         let started = Instant::now();
-        let result = if let [command] = commands.as_slice()
-            && command.smt_timeout
-            && command.program == "z3"
-            && command.args == ["-in", "-smt2"]
-        {
-            let output = self.query_z3(command, texts[0], timeout).into_result();
-            SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
-        } else {
-            run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+        let mut first_try = None;
+        let mut capped_bytes = None;
+        if session_first {
+            let capped = bv_query(Some(LINEAR_SESSION_TIMEOUT_MS));
+            // z3 enforces the timeout itself; the wall-clock limit only bounds an overshoot.
+            let outcome = self.query_z3(&commands[1], &capped, Some(1));
+            if !matches!(outcome, SolverProcessOutcome::Error(_)) {
+                capped_bytes = Some(capped.len());
+            }
+            if let SolverProcessOutcome::Output(output) = outcome {
+                first_try = Some(output);
+            }
+        }
+        let mut result = match first_try {
+            Some(output) if output.lines().next().is_some_and(|line| line.trim() != "unknown") => {
+                SolverCommandRun {
+                    output: Ok(output),
+                    summaries: Vec::new(),
+                    delivered: Vec::new(),
+                }
+            }
+            _ if z3_session && !raced => {
+                let output = self.query_z3(&commands[0], texts[0], timeout).into_result();
+                SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
+            }
+            _ => run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced),
         };
+        result.delivered.extend(capped_bytes);
         // Count only the queries that solvers received: an integer query that wins before the
         // staged bit-vector launch is the only one sent, and a solver that fails to start gets
         // none.
@@ -1104,6 +1137,12 @@ impl SmtLibSubprocessSolver {
         self.solver_time += query_time;
         self.smt_max_query_time = self.smt_max_query_time.max(query_time);
         if raced {
+            if result.summaries.iter().any(|summary| {
+                summary.index.is_some_and(|index| commands[index].int_encoding)
+                    && summary.started_after.is_some()
+            }) {
+                self.int_encoding_races += 1;
+            }
             if result.summaries.iter().any(|summary| {
                 summary.winner
                     && summary.index.is_some_and(|index| commands[index].int_encoding)
@@ -2113,7 +2152,8 @@ impl Z3Session {
     ) -> SolverProcessOutcome {
         if let Err(err) = self
             .stdin
-            .write_all(b"(reset)\n")
+            // `(reset)` keeps options, so clear a timeout an earlier query set.
+            .write_all(b"(reset)\n(set-option :timeout 0)\n")
             .and_then(|_| self.stdin.write_all(smt.as_bytes()))
             .and_then(|_| writeln!(self.stdin, "(echo \"{Z3_QUERY_END}\")"))
             .and_then(|_| self.stdin.flush())

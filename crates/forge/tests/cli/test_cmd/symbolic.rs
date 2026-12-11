@@ -18563,8 +18563,8 @@ contract SymbolicIntegerEncoding {
 }
 
 // The race skips queries the integer encoding cannot express, such as a product masked by a
-// symbolic word, a configured portfolio, which keeps its own policy, and `integer_encoding =
-// "off"`.
+// symbolic word, a linear query z3 decides quickly on bit-vectors, a configured portfolio, which
+// keeps its own policy, and `integer_encoding = "off"`.
 #[forgetest_init]
 fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_integer_encoding_skips_unencodable_queries_and_portfolios");
@@ -18580,6 +18580,12 @@ contract SymbolicIntegerSkips {
     function checkScaledResidue(uint64 x, uint64 y) public pure {
         require(x > 1e6 && y > 1e6);
         assert(uint256(x) * y % 1000003 != 999999);
+    }
+
+    function checkCheapLinear(uint256 x, uint256 y, uint256 z) public pure {
+        unchecked {
+            if (x + y == z + 7) assert(z + 7 - y == x);
+        }
     }
 }
 "#,
@@ -18607,6 +18613,11 @@ contract SymbolicIntegerSkips {
         let stats = &masked["symbolic"]["solver"]["stats"];
         assert_eq!(masked["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {masked}");
         assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {masked}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let linear = json_test_result(&output, "checkCheapLinear(uint256,uint256,uint256)");
+        let stats = &linear["symbolic"]["solver"]["stats"];
+        assert_eq!(linear["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {linear}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {linear}");
         assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
         let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
         let stats = &residue["symbolic"]["solver"]["stats"];

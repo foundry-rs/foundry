@@ -200,11 +200,11 @@ pub struct SymbolicConfig {
     /// - `off`: queries go only to the configured solver.
     /// - `auto`: a query that the integer encoding covers also goes to z3 on that encoding. For a
     ///   query that multiplies, divides or takes a remainder between symbolic values or uses
-    ///   `addmod` or `mulmod`, the integer query starts first; for any other query, it starts
-    ///   shortly after the bit-vector query, so a query the configured solver answers quickly does
-    ///   not wait for it. The first `sat` or `unsat` answer wins and cancels the other solver,
-    ///   after validating any model it returns; when an integer model fails validation and the
-    ///   bit-vector query is `unsat`, the query fails instead.
+    ///   `addmod` or `mulmod`, the integer query starts first; for any other query, it starts only
+    ///   once the bit-vector query has run for a short time without an answer, so a query the
+    ///   configured solver answers quickly never waits for it. The first `sat` or `unsat` answer
+    ///   wins and cancels the other solver, after validating any model it returns; when an integer
+    ///   model fails validation and the bit-vector query is `unsat`, the query fails instead.
     ///
     /// The integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping
     /// operators reduce modulo `2^256`, so both queries have the same answers and models. Integer
