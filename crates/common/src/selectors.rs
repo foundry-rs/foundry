@@ -4,7 +4,7 @@
 
 use crate::{abi::abi_decode_calldata, provider::runtime_transport::RuntimeTransportBuilder};
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{B256, Selector, map::HashMap};
+use alloy_primitives::{B256, Selector, hex, map::HashMap};
 use eyre::Context;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -228,6 +228,9 @@ impl OpenChainClient {
                 calldata.len()
             );
         }
+        if !hex::check_raw(calldata) {
+            eyre::bail!("Invalid hex calldata");
+        }
 
         let mut sigs = self.decode_function_selector(calldata[..8].parse()?).await?;
         // Retain only signatures that can be decoded.
@@ -263,7 +266,11 @@ impl OpenChainClient {
         offline: bool,
     ) -> eyre::Result<PossibleSigs> {
         let mut possible_info = PossibleSigs::new();
-        let calldata = calldata.as_ref().trim_start_matches("0x");
+        let calldata = calldata.as_ref();
+        let calldata = calldata.strip_prefix("0x").unwrap_or(calldata);
+        if !hex::check_raw(calldata) {
+            eyre::bail!("Invalid hex calldata");
+        }
 
         let selector =
             calldata.get(..8).ok_or_else(|| eyre::eyre!("calldata cannot be less that 4 bytes"))?;
@@ -812,5 +819,35 @@ mod tests {
         assert!(!client.is_spurious());
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pretty_calldata_rejects_non_hex_and_utf8_without_panicking() {
+        let client = OpenChainClient::new().expect("client must build");
+
+        // Multi-byte UTF-8 spanning the 64-byte word boundary previously panicked when slicing.
+        let utf8_word_boundary = format!("0x12345678{}é{}", "a".repeat(63), "a".repeat(63));
+        assert!(client.pretty_calldata(&utf8_word_boundary, true).await.is_err());
+
+        // Non-hex ASCII input should be rejected in offline mode as well.
+        let non_hex = format!("0xzzzzzzzz{}", "z".repeat(64));
+        assert!(client.pretty_calldata(&non_hex, true).await.is_err());
+
+        // Repeated 0x prefixes should be rejected rather than silently stripped.
+        assert!(client.pretty_calldata("0x0x12345678", true).await.is_err());
+
+        // Valid hex calldata still decodes into selector and 32-byte words.
+        let word = "0".repeat(64);
+        let valid = client.pretty_calldata(format!("0x12345678{word}"), true).await.unwrap();
+        assert!(matches!(&valid.method, SelectorOrSig::Selector(s) if s == "12345678"));
+        assert_eq!(valid.data, vec![word]);
+    }
+
+    #[tokio::test]
+    async fn decode_calldata_rejects_utf8_without_panicking() {
+        let client = OpenChainClient::new().expect("client must build");
+
+        // Multi-byte UTF-8 spanning byte index 8 previously panicked on `&calldata[..8]`.
+        assert!(client.decode_calldata("0x1234567é").await.is_err());
     }
 }
