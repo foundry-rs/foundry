@@ -503,19 +503,34 @@ async fn test_simulate_v1_validates_precompile_moves_rpc() {
             }}]}, "latest"]),
             -32000,
         ),
-        (
-            json!([{"blockStateCalls": [{"stateOverrides": {
-                precompile_one: {"movePrecompileToAddress": destination},
-                precompile_two: {"movePrecompileToAddress": destination}
-            }}]}, "latest"]),
-            -38023,
-        ),
     ];
 
     for (params, expected_code) in cases {
         let response = rpc_request(&endpoint, "eth_simulateV1", params).await;
         assert_eq!(response["error"]["code"], expected_code, "{response}");
     }
+
+    // Moving two precompiles to the same destination is allowed, as in geth: the higher source
+    // (SHA-256) is served there and no longer at its own address.
+    let response = rpc_request(
+        &endpoint,
+        "eth_simulateV1",
+        json!([{"blockStateCalls": [{
+            "stateOverrides": {
+                precompile_one: {"movePrecompileToAddress": destination},
+                precompile_two: {"movePrecompileToAddress": destination}
+            },
+            "calls": [{"to": destination}, {"to": precompile_two}]
+        }]}, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+    let calls = &response["result"][0]["calls"];
+    assert_eq!(
+        calls[0]["returnData"],
+        "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(calls[1]["returnData"], "0x");
 
     let (_, handle) =
         spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Homestead.into()))).await;

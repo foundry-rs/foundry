@@ -3166,19 +3166,11 @@ impl<N: Network> Backend<N> {
                 ));
             }
         }
-        let mut destinations = Vec::with_capacity(moves.len());
-        for (_, destination) in &moves {
-            if destinations.contains(destination) {
-                return Err(simulate_rpc_error(
-                    -38023,
-                    format!("multiple precompiles moved to {destination}"),
-                ));
-            }
-            destinations.push(*destination);
-        }
-        // As in geth, a precompile cannot move to an address that has its own override.
-        if let Some(destination) = destinations.iter().find(|destination| {
-            state_overrides.is_some_and(|overrides| overrides.contains_key(*destination))
+        // As in geth, a precompile cannot move to an address that has its own override. Several
+        // precompiles may move to the same destination; as `moves` is sorted by source, the
+        // highest source is served there, like geth's in-order application.
+        if let Some((_, destination)) = moves.iter().find(|(_, destination)| {
+            state_overrides.is_some_and(|overrides| overrides.contains_key(destination))
         }) {
             return Err(simulate_rpc_error(
                 -32000,
