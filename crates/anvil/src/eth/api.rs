@@ -3991,26 +3991,12 @@ impl EthApi<FoundryNetwork> {
                     apply_state_overrides(state_override, &mut cache_db)?;
                 }
 
-                let (_, _, _, access_list) =
+                let (exit, gas_used, access_list) =
                     self.backend.build_access_list_with_state_and_context(
-                        &cache_db,
-                        request.clone(),
-                        FeeDetails::zero(),
-                        block_env.clone(),
-                        monad_context.clone(),
-                    )?;
-
-                // Re-execute with the access list applied to get the post-AL gas usage.
-                // EVM failures (including reverts) are surfaced in the result's `error`
-                // field per the execution-apis `eth_createAccessList` spec, so callers
-                // can still inspect the traced slots when execution fails.
-                let CallOutcome { exit, gas_used, .. } =
-                    self.backend.call_with_state_typed_access_list(
                         &cache_db,
                         typed_request,
                         FeeDetails::zero(),
                         block_env,
-                        access_list.clone(),
                         monad_context,
                     )?;
 

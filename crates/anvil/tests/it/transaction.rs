@@ -1658,6 +1658,42 @@ async fn test_tx_access_list() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn access_list_converges_when_gas_changes_the_storage_slot() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()))).await;
+    let provider = handle.http_provider();
+    let target = Address::random();
+    // Read slot 0 above 77,000 remaining gas, slot 1 above 73,800, and slot 2 otherwise.
+    // Each replay reads only one slot, so the earlier slots must survive subsequent passes.
+    api.anvil_set_code(
+        target,
+        bytes!("5a8062012cc89011601d57620120489011601857600254005b600154005b60005400"),
+    )
+    .await
+    .unwrap();
+    let mut tx = WithOtherFields::new(
+        TransactionRequest::default()
+            .from(handle.dev_accounts().next().unwrap())
+            .to(target)
+            .gas_limit(100_000),
+    );
+
+    let result = provider.create_access_list(&tx).await.unwrap();
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.access_list,
+        AccessList(vec![AccessListItem {
+            address: target,
+            storage_keys: vec![B256::ZERO, B256::with_last_byte(1), B256::with_last_byte(2)],
+        }])
+    );
+    tx.access_list = Some(result.access_list);
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(result.gas_used, U256::from(receipt.gas_used()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn can_create_access_list_with_state_override() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
