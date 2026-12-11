@@ -19,6 +19,7 @@ on:
           - devnet
           - mainnet
           - all
+          - none
       scripts:
         description: "Which scripts to run"
         required: false
@@ -37,6 +38,7 @@ on:
           - moderato
           - mainnet
           - all
+          - none
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -78,6 +80,7 @@ jobs:
 
       # Build and install binaries
       - name: Build and install Foundry binaries
+        id: build
         run: |
           cargo build --profile dev --locked --bin forge --bin cast --bin anvil --bin chisel
           echo "${{ github.workspace }}/target/debug" >> "$GITHUB_PATH"
@@ -166,8 +169,11 @@ jobs:
           TEMPO_HOME: ${{ runner.temp }}/tempo-wallet
         run: ./.github/scripts/tempo-wallet.sh
 
+      # The MPP steps run after a failed Tempo check too, so one failure does not hide the other.
       - name: Restore bounded NanoUSD wallet
+        id: mpp-wallet
         if: |
+          !cancelled() && steps.build.outcome == 'success' &&
           github.event_name == 'workflow_dispatch' &&
           (inputs.mpp == 'mainnet' || inputs.mpp == 'all')
         env:
@@ -184,9 +190,10 @@ jobs:
 
       - name: Run Moderato MPP e2e test
         if: |
-          github.event_name != 'workflow_dispatch' ||
+          !cancelled() && steps.build.outcome == 'success' &&
+          (github.event_name != 'workflow_dispatch' ||
           inputs.mpp == 'moderato' ||
-          inputs.mpp == 'all'
+          inputs.mpp == 'all')
         env:
           MPP_API_KEY: ${{ secrets.MPP_API_KEY }}
           MPP_ALLOW_API_KEY: "1"
@@ -214,8 +221,7 @@ jobs:
 
       - name: Run mainnet MPP e2e test
         if: |
-          github.event_name == 'workflow_dispatch' &&
-          (inputs.mpp == 'mainnet' || inputs.mpp == 'all')
+          !cancelled() && steps.mpp-wallet.outcome == 'success'
         env:
           TEMPO_HOME: ${{ runner.temp }}/tempo-mpp-mainnet
           MPP_RPC_URL: https://rpc.mpp.tempo.xyz
