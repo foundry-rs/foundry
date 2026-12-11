@@ -180,7 +180,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use storage::{Blockchain, DEFAULT_HISTORY_LIMIT, MinedTransaction};
 use tempo_alloy::rpc::{ConfigurableAccountSimulationSpec, PrimitiveSignatureType};
@@ -4163,9 +4163,9 @@ impl<N: Network> Backend<N> {
         &self,
         state: &dyn DatabaseRef,
         request: FoundryTransactionRequest,
-        fee_details: FeeDetails,
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
+        deadline: Instant,
     ) -> Result<(InstrStop, u64, AccessList), BlockchainError>
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
@@ -4173,7 +4173,7 @@ impl<N: Network> Backend<N> {
         let block_fees = (block_env.basefee, block_env.blob_excess_gas_and_price);
         let initial = request.as_ref().access_list.clone().unwrap_or_default();
         let PreparedCall { mut evm_env, mut tx, .. } =
-            self.prepare_typed_call_env(state, request, fee_details, block_env)?;
+            self.prepare_typed_call_env(state, request, FeeDetails::zero(), block_env)?;
         Self::use_block_fees(&mut evm_env, &mut tx, block_fees);
         let mut inspector = (
             AccessListInspector::new(initial)
@@ -4183,7 +4183,7 @@ impl<N: Network> Backend<N> {
         let mut applied = None;
         // Warming one slot can change the path and expose another. Keep the collector across
         // replays so slots from earlier paths survive, but start each execution at the same state.
-        loop {
+        while Instant::now() < deadline {
             let executed = self.transact_call_with_inspector_ref(
                 state,
                 &evm_env,
@@ -4199,6 +4199,9 @@ impl<N: Network> Backend<N> {
                 access_list
             };
             if applied.as_ref() == Some(&access_list) {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 inspector.1.print_logs();
                 return Ok((executed.result.stop, executed.result.tx_gas_used(), access_list));
             }
@@ -4208,6 +4211,12 @@ impl<N: Network> Backend<N> {
                 inspector.1 = AnvilInspector::default().with_log_collector();
             }
         }
+        Err(RpcError {
+            code: ErrorCode::ServerError(-32002),
+            message: "request timed out".into(),
+            data: None,
+        }
+        .into())
     }
 
     /// Restores the block's base and blob base fees that a zero-fee call env clears. Like geth,

@@ -118,7 +118,10 @@ use futures::{
     future::BoxFuture,
 };
 use parking_lot::{Mutex, RwLock};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tempo_alloy::rpc::{ForkInfo, ForkSchedule};
 use tempo_evm::account_access_gas;
 use tempo_hardfork::{TempoHardfork, gas_params};
@@ -3953,7 +3956,11 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult> {
+        // Bound local replay while it holds the block state, using geth's default HTTP timeout.
+        const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+
         rpc_info!("eth_createAccessList");
+        let deadline = Instant::now() + REPLAY_TIMEOUT;
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
@@ -3995,9 +4002,9 @@ impl EthApi<FoundryNetwork> {
                     self.backend.build_access_list_with_state_and_context(
                         &cache_db,
                         typed_request,
-                        FeeDetails::zero(),
                         block_env,
                         monad_context,
+                        deadline,
                     )?;
 
                 Ok(AccessListResult {
@@ -6714,5 +6721,27 @@ mod tests {
         drop(db);
         let error = tokio::time::timeout(Duration::from_secs(5), write).await.unwrap().unwrap_err();
         assert!(matches!(error, BlockchainError::RpcError(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn access_list_replay_rejects_expired_deadline() {
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let error = api
+            .backend
+            .with_database_at_and_context(None, |state, block, context| {
+                api.backend.build_access_list_with_state_and_context(
+                    &*state,
+                    TransactionRequest::default().to(Address::ZERO).into(),
+                    block,
+                    context,
+                    Instant::now(),
+                )
+            })
+            .await
+            .unwrap_err();
+
+        let BlockchainError::RpcError(error) = error else { panic!("{error}") };
+        assert_eq!(error.code, ErrorCode::ServerError(-32002));
+        assert_eq!(error.message, "request timed out");
     }
 }
