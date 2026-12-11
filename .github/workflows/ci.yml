@@ -22,8 +22,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    with:
-      profile: default
     secrets:
       ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
       ARBITRUM_RPC: ${{ secrets.ARBITRUM_RPC }}
