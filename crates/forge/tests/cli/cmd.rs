@@ -1838,6 +1838,65 @@ OptimizeTest:test_unit() (gas: [..])"#]]
     cmd.forge_fuse().args(["snapshot", "--check", "--match-test", "test_unit"]).assert_success();
 }
 
+// Failed corpus replays depend on the local corpus, so they must not reach the snapshot file.
+#[forgetest_init]
+fn snapshot_omits_failed_corpus_replays(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 2;
+        config.invariant.depth = 5;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    let add_test = |selector: &str| {
+        prj.add_test(
+            "CorpusSnapshot.t.sol",
+            &format!(
+                r#"
+import {{Test}} from "forge-std/Test.sol";
+
+contract Target {{
+    function touch() external {{}}
+    function other() external {{}}
+}}
+
+contract CorpusSnapshotTest is Test {{
+    Target target;
+
+    function setUp() public {{
+        target = new Target();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = Target.{selector}.selector;
+        targetSelector(FuzzSelector({{addr: address(target), selectors: selectors}}));
+    }}
+
+    function invariant_ok() public pure {{}}
+}}
+"#
+            ),
+        );
+    };
+
+    add_test("touch");
+    cmd.args(["test", "--mc", "CorpusSnapshotTest"]).assert_success();
+
+    // Changing the selector makes the persisted corpus entries fail to replay.
+    add_test("other");
+    cmd.forge_fuse().args(["snapshot", "--mc", "CorpusSnapshotTest"]).assert_success().stdout_eq(
+        str![[r#"
+...
+[PASS] invariant_ok() (runs: 2, calls: 10, reverts: 0, failed corpus replays: [..])
+...
+"#]],
+    );
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str!["CorpusSnapshotTest:invariant_ok() (runs: 2, calls: 10, reverts: 0)"]
+    );
+    cmd.forge_fuse().args(["snapshot", "--mc", "CorpusSnapshotTest", "--check"]).assert_success();
+}
+
 // tests that `forge snapshot --diff` keeps per-test diff rows on stdout but moves summary to stderr
 #[forgetest]
 fn snapshot_diff_summary_on_stderr(prj: _, cmd: _) {

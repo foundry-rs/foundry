@@ -31,7 +31,8 @@ pub static RE_BASIC_SNAPSHOT_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
         r"|(runs:\s*(?P<runs>\d+),\s*μ:\s*(?P<avg>\d+),\s*~:\s*(?P<med>\d+))",
         r"|(runs:\s*(?P<invruns>\d+),\s*calls:\s*(?P<calls>\d+),\s*reverts:\s*(?P<reverts>\d+))",
         r"|best:\s*(?P<best>-?\d+),\s*runs:\s*(?P<opt_runs>\d+),\s*calls:\s*(?P<opt_calls>\d+)",
-        r")\)",
+        // Older snapshots included failed corpus replays, which are no longer written.
+        r")(,\s*failed corpus replays:\s*\d+)?\)",
     ))
     .unwrap()
 });
@@ -250,11 +251,14 @@ impl GasSnapshotConfig {
                 } else {
                     short.to_owned()
                 };
-                GasSnapshotEntry {
-                    contract_name,
-                    signature: test.signature.clone(),
-                    gas_used: test.result.kind.report(),
+                let mut gas_used = test.result.kind.report();
+                // Failed corpus replays depend on the local corpus, so they are not snapshotted.
+                if let TestKindReport::Fuzz { failed_corpus_replays, .. }
+                | TestKindReport::Invariant { failed_corpus_replays, .. } = &mut gas_used
+                {
+                    *failed_corpus_replays = 0;
                 }
+                GasSnapshotEntry { contract_name, signature: test.signature.clone(), gas_used }
             })
             .collect_vec();
 
@@ -761,6 +765,32 @@ mod tests {
                     failed_corpus_replays: 0,
                     optimization_best_value: None,
                 }
+            }
+        );
+    }
+
+    #[test]
+    fn can_parse_legacy_failed_corpus_replays() {
+        let fuzz = "Test:fuzz(uint256) (runs: 256, μ: 100, ~: 90, failed corpus replays: 1)";
+        assert_eq!(
+            GasSnapshotEntry::from_str(fuzz).unwrap().gas_used,
+            TestKindReport::Fuzz {
+                runs: 256,
+                mean_gas: 100,
+                median_gas: 90,
+                failed_corpus_replays: 0
+            }
+        );
+        let invariant =
+            "Test:invariant() (runs: 32, calls: 640, reverts: 3, failed corpus replays: 2)";
+        assert_eq!(
+            GasSnapshotEntry::from_str(invariant).unwrap().gas_used,
+            TestKindReport::Invariant {
+                runs: 32,
+                calls: 640,
+                reverts: 3,
+                failed_corpus_replays: 0,
+                optimization_best_value: None,
             }
         );
     }
