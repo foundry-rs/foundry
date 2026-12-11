@@ -1,0 +1,46 @@
+# Scans the repository's TypeScript and JavaScript: the browser wallet app and the VS Code
+# extension.
+name: CodeQL
+
+permissions: {}
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "crates/wallets/src/wallet_browser/app/src/**"
+      - "editors/**"
+      - ".github/workflows/codeql.yml"
+  pull_request:
+    paths:
+      - "crates/wallets/src/wallet_browser/app/src/**"
+      - "editors/**"
+      - ".github/workflows/codeql.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (typescript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: typescript
+          build-mode: none
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:typescript"
