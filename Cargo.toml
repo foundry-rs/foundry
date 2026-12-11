@@ -373,12 +373,12 @@ evm2-inspectors = { version = "1.0.0", features = [
 ] }
 evm2-macros = "1.0.0"
 # Tempo, using upstream reth and evm2.
-tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false, features = [
+tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false, features = [
     "serde",
     "std",
 ] }
-tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
+tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
 # Must match tempoxyz/tempo's reth-evm rev.
 reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556", features = [
     "account-ext",
@@ -554,12 +554,12 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852
     "reqwest-rustls-tls",
     "ws",
 ] }
-tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false, features = [
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false, features = [
     "serde",
 ] }
-tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a" }
-tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "591b18a83118ad7d807e8f816a37e180de13a34a", default-features = false }
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee" }
+tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
 
 # Tempo consensus certificate primitives.
 commonware-codec = { version = "=2026.11.0", default-features = false }
