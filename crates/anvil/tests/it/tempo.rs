@@ -10228,7 +10228,7 @@ async fn test_tempo_genesis_contract_nonces() {
     }
 }
 
-/// Call traces with logs skip the fee token transfers Tempo emits outside any call frame, both for
+/// Call traces with logs keep the fee token transfers Tempo emits outside any call frame, both for
 /// a transaction and for a block of several, which replays them together.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_call_tracer_with_logs() {
@@ -10256,13 +10256,18 @@ async fn test_tempo_call_tracer_with_logs() {
     assert_eq!(block_traces.len(), 2);
     for trace in block_traces.iter().map(TraceResult::success).chain([Some(&tx_trace)]) {
         let Some(GethTrace::CallTracer(frame)) = trace else { panic!("expected call trace") };
-        assert_eq!(frame.logs.len(), 1);
-        assert_eq!(frame.logs[0].address, Some(PATH_USD));
+        // Call Transfer plus the fee Transfer Tempo emits after the root frame. The fee token can
+        // differ from the call's token when the sender's preferred fee token is not pathUSD.
+        assert_eq!(frame.logs.len(), 2, "{frame:?}");
+        assert_eq!(frame.logs[0].address, Some(PATH_USD), "{frame:?}");
+        assert_eq!(frame.logs[0].index, Some(0));
+        assert_eq!(frame.logs[1].index, Some(1));
+        assert!(frame.logs[1].address.is_some(), "{frame:?}");
     }
 }
 
-/// A call trace gives a log the index that it has in the receipt, also when Tempo emits a log
-/// before the calls. The registration of a configurable account is such a log.
+/// A call trace keeps every Tempo handler log on the root frame and numbers them like the receipt:
+/// registration before the calls, the call's Transfer, then the fee Transfer.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
     fn logs(frame: &CallFrame) -> Vec<&CallLogFrame> {
@@ -10286,19 +10291,227 @@ async fn test_tempo_t14_call_tracer_log_index_matches_receipt() {
     let receipt = send_signed_tempo_tx(&provider, tx, signature).await.unwrap();
     assert!(receipt.status(), "registration should succeed: {receipt:?}");
     let receipt_logs = receipt.inner.logs();
+    assert!(receipt_logs.len() >= 3, "expected registration, call, and fee logs: {receipt:?}");
     assert_eq!(receipt_logs[0].address(), CONFIGURABLE_ACCOUNT_ADDRESS);
 
     let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
     let trace = provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
     let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+
+    assert!(
+        frame.logs.iter().any(|log| {
+            log.index == Some(0) && log.address == Some(CONFIGURABLE_ACCOUNT_ADDRESS)
+        }),
+        "registration log should sit on the root frame: {frame:?}"
+    );
+    let fee = receipt_logs.last().unwrap();
+    assert!(
+        frame.logs.iter().any(|log| {
+            log.index == Some((receipt_logs.len() - 1) as u64)
+                && log.address == Some(fee.address())
+        }),
+        "fee log should sit on the root frame: {frame:?}"
+    );
+
     let traced = logs(&frame);
-    assert!(!traced.is_empty());
+    assert_eq!(traced.len(), receipt_logs.len());
     for log in traced {
         let logged = &receipt_logs[log.index.unwrap() as usize];
         assert_eq!(log.address, Some(logged.address()));
         assert_eq!(log.topics.as_deref(), Some(logged.topics()));
         assert_eq!(log.data.as_ref(), Some(&logged.data().data));
     }
+}
+
+/// A reverted Tempo transaction still keeps its fee settlement log on the callTracer root, matching
+/// the receipt. The pinned inspector would otherwise drop root logs when the root is an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_call_tracer_keeps_fee_log_on_reverted_root() {
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    // Holds enough for fees but not for the transfer.
+    let account = handle.dev_accounts().nth(4).unwrap();
+    api.anvil_deal_tip20(account, PATH_USD, U256::from(10u64.pow(9))).await.unwrap();
+    let recipient = Address::random();
+    let path_usd = IERC20::new(PATH_USD, &provider);
+    let transfer = path_usd.transfer(recipient, U256::from(10u64.pow(12))).from(account);
+    let receipt = transfer.gas(5_000_000).send().await.unwrap().get_receipt().await.unwrap();
+    assert!(!receipt.status(), "transfer should revert: {receipt:?}");
+    let receipt_logs = receipt.inner.logs();
+    assert!(!receipt_logs.is_empty(), "reverted Tempo tx still keeps its fee log: {receipt:?}");
+    let fee = receipt_logs.last().unwrap();
+    assert_eq!(
+        fee.topics().get(2).copied(),
+        Some(TIP_FEE_MANAGER_ADDRESS.into_word()),
+        "expected fee settlement log: {receipt:?}"
+    );
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace = provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+    assert!(
+        frame.error.is_some(),
+        "root frame should report the revert: {frame:?}"
+    );
+    assert!(
+        frame.logs.iter().any(|log| {
+            log.index == Some((receipt_logs.len() - 1) as u64)
+                && log.address == Some(fee.address())
+                && log.topics.as_deref() == Some(fee.topics())
+                && log.data.as_ref() == Some(&fee.data().data)
+        }),
+        "fee log should survive on the reverted root frame: receipt={receipt:?} frame={frame:?}"
+    );
+
+    let top_only = GethDebugTracingOptions::call_tracer(
+        CallConfig::default().with_log().only_top_call(),
+    );
+    let top_trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, top_only).await.unwrap();
+    let GethTrace::CallTracer(top_frame) = top_trace else { panic!("expected call trace") };
+    assert!(top_frame.calls.is_empty(), "onlyTopCall should drop child frames: {top_frame:?}");
+    assert!(
+        top_frame.logs.iter().any(|log| {
+            log.index == Some((receipt_logs.len() - 1) as u64)
+                && log.position == Some(0)
+                && log.address == Some(fee.address())
+        }),
+        "onlyTopCall should normalize the restored fee log position to 0: {top_frame:?}"
+    );
+}
+
+/// A two-call Tempo AA batch that reverts after the first call emits a log keeps only the fee
+/// settlement log in the receipt. callTracer must omit the rolled-back child log.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_call_tracer_omits_rolled_back_batch_logs() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let recipient = Address::random();
+    let balance = IERC20::new(PATH_USD, &provider).balanceOf(from).call().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let chain_id = provider.get_chain_id().await.unwrap();
+    let tempo_tx = TempoTransaction {
+        chain_id,
+        fee_token: None,
+        max_priority_fee_per_gas: gas_price / 10,
+        max_fee_per_gas: gas_price * 2,
+        gas_limit: TIP20_TRANSFER_GAS,
+        calls: vec![
+            tempo_transfer(recipient, balance),
+            tempo_transfer(recipient, U256::ONE),
+        ],
+        access_list: Default::default(),
+        nonce_key: U256::ZERO,
+        nonce: 0,
+        fee_payer_signature: None,
+        valid_before: None,
+        valid_after: None,
+        key_authorization: None,
+        tempo_authorization_list: vec![],
+    };
+    let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
+    let receipt = send_signed_tempo_tx(&provider, tempo_tx, signature.into()).await.unwrap();
+    assert!(!receipt.status(), "second transfer should revert the batch: {receipt:?}");
+    let receipt_logs = receipt.inner.logs();
+    assert_eq!(
+        receipt_logs.len(),
+        1,
+        "rolled-back child Transfer must not remain in the receipt: {receipt:?}"
+    );
+    assert_eq!(
+        receipt_logs[0].topics().get(2).copied(),
+        Some(TIP_FEE_MANAGER_ADDRESS.into_word()),
+        "expected fee settlement log: {receipt:?}"
+    );
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+
+    fn logs(frame: &CallFrame) -> Vec<&CallLogFrame> {
+        frame.logs.iter().chain(frame.calls.iter().flat_map(logs)).collect()
+    }
+    let traced = logs(&frame);
+    assert_eq!(traced.len(), 1, "callTracer must omit the rolled-back child log: {frame:?}");
+    assert_eq!(traced[0].index, Some(0));
+    assert_eq!(traced[0].address, Some(receipt_logs[0].address()));
+    assert_eq!(traced[0].topics.as_deref(), Some(receipt_logs[0].topics()));
+    assert_eq!(traced[0].data.as_ref(), Some(&receipt_logs[0].data().data));
+}
+
+/// When a rolled-back child Transfer matches the fee settlement payload exactly, callTracer must
+/// still keep the committed log on the root only and drop the child copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_call_tracer_keeps_matching_fee_payload_on_root_only() {
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let recipient = Address::random();
+    let balance = IERC20::new(PATH_USD, &provider).balanceOf(from).call().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let chain_id = provider.get_chain_id().await.unwrap();
+
+    // Converge on a first-call amount equal to the fee this batch actually charges, so the
+    // rolled-back child Transfer payload matches the fee settlement log exactly.
+    let mut fee_amount = U256::from(1);
+    let mut receipt = None;
+    for nonce in 0..30u64 {
+        let tempo_tx = TempoTransaction {
+            chain_id,
+            fee_token: None,
+            max_priority_fee_per_gas: gas_price / 10,
+            max_fee_per_gas: gas_price * 2,
+            gas_limit: TIP20_TRANSFER_GAS,
+            calls: vec![
+                tempo_transfer(TIP_FEE_MANAGER_ADDRESS, fee_amount),
+                tempo_transfer(recipient, balance),
+            ],
+            access_list: Default::default(),
+            nonce_key: U256::ZERO,
+            nonce,
+            fee_payer_signature: None,
+            valid_before: None,
+            valid_after: None,
+            key_authorization: None,
+            tempo_authorization_list: vec![],
+        };
+        let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
+        let mined = send_signed_tempo_tx(&provider, tempo_tx, signature.into()).await.unwrap();
+        assert!(!mined.status(), "second transfer should revert the batch: {mined:?}");
+        let logs = mined.inner.logs();
+        assert_eq!(logs.len(), 1, "receipt should keep only the fee log: {mined:?}");
+        let charged = U256::from_be_slice(logs[0].data().data.as_ref());
+        if charged == fee_amount {
+            receipt = Some(mined);
+            break;
+        }
+        fee_amount = charged;
+    }
+    let receipt = receipt.expect("fee amount should converge so payloads match");
+    let receipt_logs = receipt.inner.logs();
+
+    let options = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let trace =
+        provider.debug_trace_transaction(receipt.transaction_hash, options).await.unwrap();
+    let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+
+    let root_logs = &frame.logs;
+    let mut nested = Vec::new();
+    fn collect_nested<'a>(frame: &'a CallFrame, out: &mut Vec<&'a CallLogFrame>) {
+        for child in &frame.calls {
+            out.extend(child.logs.iter());
+            collect_nested(child, out);
+        }
+    }
+    collect_nested(&frame, &mut nested);
+    assert_eq!(root_logs.len(), 1, "committed fee log should sit on the root: {frame:?}");
+    assert!(nested.is_empty(), "rolled-back matching child log must be dropped: {frame:?}");
+    assert_eq!(root_logs[0].index, Some(0));
+    assert_eq!(root_logs[0].address, Some(receipt_logs[0].address()));
+    assert_eq!(root_logs[0].topics.as_deref(), Some(receipt_logs[0].topics()));
+    assert_eq!(root_logs[0].data.as_ref(), Some(&receipt_logs[0].data().data));
 }
 
 mod subscriptions;

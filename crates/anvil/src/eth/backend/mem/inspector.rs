@@ -2,13 +2,17 @@
 
 use crate::eth::macros::node_info;
 use alloy_primitives::{Address, Log, LogData, U256};
+use alloy_rpc_types::trace::geth::{CallConfig, CallFrame, CallLogFrame};
 use alloy_sol_types::{SolEvent, SolInterface, SolValue};
 use evm2::{
     EvmTypes, Inspector, InspectorConfig,
     interpreter::{GasTracker, InstrStop, Interpreter, Message, MessageKind, MessageResult},
 };
 use evm2_inspectors::{
-    tracing::{TracingInspector, TracingInspectorConfig},
+    tracing::{
+        TracingInspector, TracingInspectorConfig,
+        types::{CallLog, TraceMemberOrder},
+    },
     transfer::{TRANSFER_EVENT_TOPIC, TRANSFER_LOG_EMITTER},
 };
 use foundry_common::{ErrorExt, fmt::ConsoleFmt};
@@ -27,6 +31,11 @@ pub struct AnvilInspector {
     pub log_collector: Option<LogCollector>,
     /// Collects canonical and synthetic transfer logs for an `eth_simulateV1` response.
     simulation_logs: Option<SimulationLogCollector>,
+    /// Handler logs attached while no call frame was active.
+    ///
+    /// evm2-inspectors 1.0.0 drops root logs when the root is an error, so these are retained
+    /// separately and reapplied after `geth_call_traces` for callTracer/withLog.
+    handler_logs: Vec<CallLog>,
     /// Number of frames the tracer has entered.
     ///
     /// The tracer must not see step hooks outside a frame. It does see log hooks there: Tempo
@@ -211,12 +220,83 @@ impl AnvilInspector {
         }
         // A failed transaction can stop inside a frame.
         self.tracer_depth = 0;
+        self.handler_logs.clear();
 
         // Preserve the installed collector: handling console calls can affect execution even
         // when their output is suppressed. Only the captured logs belong to the finished tx.
         if let Some(collector) = &mut self.log_collector {
             collector.logs.clear();
         }
+    }
+
+    /// Builds a callTracer frame aligned with the transaction's committed logs.
+    ///
+    /// Tempo can roll back sibling call logs before fee settlement while the synthetic root stays
+    /// successful, so the pinned builder may still expose those discarded logs. Filter the frame
+    /// to the committed receipt logs, then restore depth-0 handler logs that a reverted root would
+    /// otherwise drop.
+    pub fn into_geth_call_traces(
+        mut self,
+        opts: CallConfig,
+        gas_limit: u64,
+        gas_used: u64,
+        committed_logs: &[Log],
+    ) -> CallFrame {
+        let tracer = self.tracer.take().expect("call tracer").with_transaction_gas_limit(gas_limit);
+        let mut frame = tracer.into_geth_builder().geth_call_traces(opts, gas_used);
+        let with_log = opts.with_log.unwrap_or_default();
+        if with_log {
+            // Indices owned by depth-0 handler logs must stay on the root even when a rolled-back
+            // child emitted an identical payload before fee settlement reused that index.
+            let handler_indices = self
+                .handler_logs
+                .iter()
+                .filter(|log| call_log_matches_committed(log, committed_logs))
+                .map(|log| log.index)
+                .collect::<Vec<_>>();
+            retain_committed_call_logs(&mut frame, committed_logs, &handler_indices, true);
+            self.retain_handler_logs_on_frame(
+                &mut frame,
+                opts.only_top_call.unwrap_or_default(),
+                committed_logs,
+            );
+        }
+        frame
+    }
+
+    /// Reapplies depth-0 handler logs after `geth_call_traces` strips them from a failed root.
+    fn retain_handler_logs_on_frame(
+        &self,
+        frame: &mut CallFrame,
+        only_top_call: bool,
+        committed_logs: &[Log],
+    ) {
+        if self.handler_logs.is_empty() {
+            return;
+        }
+        for log in &self.handler_logs {
+            if !call_log_matches_committed(log, committed_logs) {
+                continue;
+            }
+            if frame.logs.iter().any(|existing| {
+                existing.index == Some(log.index)
+                    && existing.address == Some(log.address)
+                    && existing.topics.as_deref() == Some(log.raw_log.topics())
+                    && existing.data.as_ref() == Some(&log.raw_log.data)
+            }) {
+                continue;
+            }
+            // onlyTopCall drops child frames, so the builder normalizes root log positions to 0.
+            let position = if only_top_call { 0 } else { log.position };
+            frame.logs.push(CallLogFrame {
+                address: Some(log.address),
+                topics: Some(log.raw_log.topics().to_vec()),
+                data: Some(log.raw_log.data.clone()),
+                position: Some(position),
+                index: Some(log.index),
+            });
+        }
+        frame.logs.sort_by_key(|log| log.index.unwrap_or(u64::MAX));
     }
 
     /// Called after the inspecting the evm
@@ -354,8 +434,31 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
     }
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
+        let mut handler_log = None;
         if let Some(tracer) = &mut self.tracer {
-            Inspector::<T>::log(tracer, log, host);
+            // Tempo (and similar handlers) emit logs before the root frame starts and after it
+            // ends. evm2-inspectors 1.0.0 still counts those for the receipt index but drops them
+            // from every frame. Attach them to the root so callTracer/withLog matches a Tempo
+            // node once alloy-rs/evm2#1165 lands the same behavior upstream.
+            if self.tracer_depth == 0 && tracer.config().record_logs {
+                let index = host.logs().len();
+                let root = &mut tracer.traces_mut().nodes_mut()[0];
+                // The Geth builder inserts a synthetic SELFDESTRUCT child after ordinary children.
+                // Fee settlement runs after that opcode, so count it in the log position.
+                let position =
+                    root.children.len() as u64 + u64::from(root.is_selfdestruct());
+                let call_log =
+                    CallLog::from(log.clone()).with_position(position).with_index(index as u64);
+                root.ordering.push(TraceMemberOrder::Log(root.logs.len()));
+                root.logs.push(call_log.clone());
+                tracer.set_next_log_index(index + 1);
+                handler_log = Some(call_log);
+            } else {
+                Inspector::<T>::log(tracer, log, host);
+            }
+        }
+        if let Some(call_log) = handler_log {
+            self.handler_logs.push(call_log);
         }
         if let Some(collector) = &mut self.log_collector {
             collector.logs.push(log.clone());
@@ -468,6 +571,49 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
             collector.push_transfer(*contract, *target, *value);
         }
     }
+}
+
+/// Drops call-frame logs that are not in the committed receipt/journal.
+///
+/// `handler_indices` are depth-0 settlements. Only the root frame may keep those indices, so a
+/// rolled-back child that emitted the same payload cannot keep a duplicate at the fee log index.
+fn retain_committed_call_logs(
+    frame: &mut CallFrame,
+    committed_logs: &[Log],
+    handler_indices: &[u64],
+    is_root: bool,
+) {
+    frame.logs.retain(|log| {
+        if !call_log_frame_matches_committed(log, committed_logs) {
+            return false;
+        }
+        match log.index {
+            Some(index) if handler_indices.contains(&index) => is_root,
+            _ => true,
+        }
+    });
+    for child in &mut frame.calls {
+        retain_committed_call_logs(child, committed_logs, handler_indices, false);
+    }
+}
+
+fn call_log_matches_committed(log: &CallLog, committed_logs: &[Log]) -> bool {
+    committed_logs.get(log.index as usize).is_some_and(|committed| {
+        committed.address == log.address
+            && committed.topics() == log.raw_log.topics()
+            && committed.data.data == log.raw_log.data
+    })
+}
+
+fn call_log_frame_matches_committed(log: &CallLogFrame, committed_logs: &[Log]) -> bool {
+    let Some(index) = log.index else {
+        return false;
+    };
+    committed_logs.get(index as usize).is_some_and(|committed| {
+        log.address == Some(committed.address)
+            && log.topics.as_deref() == Some(committed.topics())
+            && log.data.as_ref() == Some(&committed.data.data)
+    })
 }
 
 /// Prints all the logs
