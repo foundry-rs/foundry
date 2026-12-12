@@ -4183,7 +4183,7 @@ impl<N: Network> Backend<N> {
         let mut applied = None;
         // Warming one slot can change the path and expose another. Keep the collector across
         // replays so slots from earlier paths survive, but start each execution at the same state.
-        while Instant::now() < deadline {
+        loop {
             let executed = self.transact_call_with_inspector_ref(
                 state,
                 &evm_env,
@@ -4199,11 +4199,13 @@ impl<N: Network> Backend<N> {
                 access_list
             };
             if applied.as_ref() == Some(&access_list) {
-                if Instant::now() >= deadline {
-                    break;
-                }
                 inspector.1.print_logs();
                 return Ok((executed.result.stop, executed.result.tx_gas_used(), access_list));
+            }
+            // A cold fork can spend the entire budget fetching slots. Always replay the first
+            // list to measure its gas, and only time out if that replay discovers more accesses.
+            if applied.is_some() && Instant::now() >= deadline {
+                break;
             }
             tx.tx = with_access_list(tx.tx, access_list.clone())?;
             applied = Some(access_list);
