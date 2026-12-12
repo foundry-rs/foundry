@@ -699,22 +699,19 @@ async fn cast_run_warns_on_skipped_system_transactions(cmd: _) {
                 if let Some(txs) = block["transactions"].as_array_mut() {
                     for tx in txs.iter_mut().filter(|tx| tx["hash"] == json!(system_tx)) {
                         let credit = tx.as_object_mut().unwrap();
-                        for field in [
-                            "maxFeePerGas",
-                            "maxPriorityFeePerGas",
-                            "accessList",
-                            "chainId",
-                            "yParity",
-                        ] {
+                        for field in
+                            ["maxFeePerGas", "maxPriorityFeePerGas", "accessList", "yParity"]
+                        {
                             credit.remove(field);
                         }
                         let sender = json!("0x20000000000000000000000000000000000000c5");
                         credit.extend([
                             ("type".into(), json!("0x0")),
+                            ("chainId".into(), json!("0x3e7")),
                             ("gasPrice".into(), json!("0x0")),
                             ("r".into(), json!("0x1")),
                             ("s".into(), sender.clone()),
-                            ("v".into(), json!("0x1b")),
+                            ("v".into(), json!("0x7f2")),
                             ("from".into(), sender),
                         ]);
                     }

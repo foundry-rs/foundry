@@ -1,5 +1,6 @@
 //! Commonly used constants.
 
+use alloy_chains::NamedChain;
 use alloy_network::{AnyRpcTransaction, TransactionResponse};
 use alloy_primitives::{Address, B256, U256, address, b256};
 use std::time::Duration;
@@ -82,15 +83,19 @@ pub fn is_known_system_sender(sender: Address) -> bool {
 /// [known system sender](is_known_system_sender), or a HyperEVM system transaction.
 ///
 /// HyperCore credits HyperEVM accounts through transactions that the node creates instead of
-/// signing: legacy envelopes with `gasPrice = 0` and a placeholder signature with `r = 1`. Their
-/// sender varies: [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, the token's `0x20…` system address for
-/// other tokens, and other accounts for some USDC transfers, so the sender alone does not identify
-/// them. Signing cannot produce `r = 1` in practice, so the check holds on every chain.
+/// signing: legacy envelopes for the HyperEVM chain id with `gasPrice = 0` and a placeholder
+/// signature with `r = 1`. Their sender varies: [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, the token's
+/// `0x20…` system address for other tokens, and other accounts for some USDC transfers, so the
+/// sender alone does not identify them.
 pub fn is_known_system_transaction(tx: &AnyRpcTransaction) -> bool {
     is_known_system_sender(tx.from())
-        || tx
-            .as_legacy()
-            .is_some_and(|tx| tx.tx().gas_price == 0 && tx.signature().r() == U256::ONE)
+        || tx.as_legacy().is_some_and(|tx| {
+            matches!(
+                tx.tx().chain_id.map(NamedChain::try_from),
+                Some(Ok(NamedChain::Hyperliquid | NamedChain::HyperliquidTestnet))
+            ) && tx.tx().gas_price == 0
+                && tx.signature().r() == U256::ONE
+        })
 }
 
 /// EIP-1967 proxy implementation slot:
