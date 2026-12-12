@@ -503,19 +503,34 @@ async fn test_simulate_v1_validates_precompile_moves_rpc() {
             }}]}, "latest"]),
             -32000,
         ),
-        (
-            json!([{"blockStateCalls": [{"stateOverrides": {
-                precompile_one: {"movePrecompileToAddress": destination},
-                precompile_two: {"movePrecompileToAddress": destination}
-            }}]}, "latest"]),
-            -38023,
-        ),
     ];
 
     for (params, expected_code) in cases {
         let response = rpc_request(&endpoint, "eth_simulateV1", params).await;
         assert_eq!(response["error"]["code"], expected_code, "{response}");
     }
+
+    // Moving two precompiles to the same destination is allowed, as in geth: the higher source
+    // (SHA-256) is served there and no longer at its own address.
+    let response = rpc_request(
+        &endpoint,
+        "eth_simulateV1",
+        json!([{"blockStateCalls": [{
+            "stateOverrides": {
+                precompile_one: {"movePrecompileToAddress": destination},
+                precompile_two: {"movePrecompileToAddress": destination}
+            },
+            "calls": [{"to": destination}, {"to": precompile_two}]
+        }]}, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+    let calls = &response["result"][0]["calls"];
+    assert_eq!(
+        calls[0]["returnData"],
+        "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(calls[1]["returnData"], "0x");
 
     let (_, handle) =
         spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Homestead.into()))).await;
@@ -1057,6 +1072,29 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
         assert_eq!(quantity(&block["difficulty"]), difficulty);
         assert_eq!(block["calls"][0]["returnData"], return_data);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_rejects_post_merge_difficulty_override_rpc() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let number = api.block_number().unwrap().to::<u64>() + 2;
+    let unfunded = Address::with_last_byte(0xaa);
+    // As in geth, the override is rejected before the first block's failing call runs.
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{"blockStateCalls": [
+            {"calls": [{"from": unfunded, "to": unfunded, "value": "0x1"}]},
+            {"blockOverrides": {"difficulty": "0x1"}}
+        ]}, "latest"]),
+    )
+    .await;
+
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(
+        response["error"]["message"],
+        format!("block {number}: difficulty override is not allowed after the merge")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2649,6 +2687,34 @@ async fn test_simulate_validation_defaults_base_fee_to_zero() {
     assert_eq!(response["result"][0]["baseFeePerGas"], "0x0");
     assert_eq!(response["result"][1]["baseFeePerGas"], "0x9");
     assert_eq!(response["result"][2]["baseFeePerGas"], "0x0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_tip_only_call_pays_base_fee_plus_tip() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let sender = handle.dev_accounts().next().unwrap();
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "blockOverrides": {"baseFeePerGas": "0x9"},
+                "calls": [{
+                    "from": sender,
+                    "to": address!("0xc100000000000000000000000000000000000000"),
+                    "value": "0x1",
+                    "maxPriorityFeePerGas": "0x2"
+                }]
+            }],
+            "validation": true,
+            "returnFullTransactions": true
+        }, "latest"]),
+    )
+    .await;
+
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(response["result"][0]["calls"][0]["status"], "0x1");
+    assert_eq!(response["result"][0]["transactions"][0]["maxFeePerGas"], "0xb");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,299 @@
+name: Dependabot / Update bundles
+
+permissions: {}
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] The context job validates the same-repo Dependabot PR and exact head SHA; build has no write token, commit only copies validated assets.
+    workflows: [Browser wallet / Validate, Editors]
+    types: [completed]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  context:
+    name: Select bundle
+    if: >-
+      (github.event.workflow_run.conclusion == 'success' ||
+       github.event.workflow_run.conclusion == 'failure') &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      ((github.event.workflow_run.path == '.github/workflows/browser-wallet.yml' &&
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/npm_and_yarn/crates/wallets/src/wallet_browser/app/src/npm-weekly-')) ||
+       (github.event.workflow_run.path == '.github/workflows/editors.yml' &&
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/code_weekly-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      asset-dir: ${{ steps.bundle.outputs.asset-dir }}
+      assets: ${{ steps.bundle.outputs.assets }}
+      commit-message: ${{ steps.bundle.outputs.commit-message }}
+      head-ref: ${{ steps.pr.outputs.head-ref }}
+      head-sha: ${{ steps.pr.outputs.head-sha }}
+      pr-number: ${{ steps.pr.outputs.pr-number }}
+      target: ${{ steps.bundle.outputs.target }}
+    steps:
+      - name: Select bundle
+        id: bundle
+        env:
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+        run: |
+          # Sources are the only paths the Dependabot PR may change.
+          case "$WORKFLOW_PATH" in
+            .github/workflows/browser-wallet.yml)
+              target=browser-wallet
+              asset_dir=crates/wallets/src/wallet_browser/app/assets
+              assets="banner.png index.html logo.png main.js main.js.map styles.css"
+              sources="crates/wallets/src/wallet_browser/app/src/package.json crates/wallets/src/wallet_browser/app/src/pnpm-lock.yaml"
+              commit_message="chore: regenerate browser wallet assets"
+              ;;
+            .github/workflows/editors.yml)
+              # The code-weekly group also updates the Zed extension.
+              target=vscode
+              asset_dir=editors/vscode/dist
+              assets="THIRD_PARTY_NOTICES.txt extension.js.gz"
+              sources="editors/vscode/package.json editors/vscode/package-lock.json editors/zed/Cargo.toml editors/zed/Cargo.lock"
+              commit_message="chore(vscode): regenerate embedded client bundle"
+              ;;
+            *)
+              echo "Unexpected workflow: $WORKFLOW_PATH" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "target=$target"
+            echo "asset-dir=$asset_dir"
+            echo "assets=$assets"
+            echo "sources=$sources"
+            echo "commit-message=$commit_message"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          SOURCES: ${{ steps.bundle.outputs.sources }}
+        run: |
+          prs_json="$(
+            gh api \
+              --method GET \
+              "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open \
+              -f "head=$REPOSITORY_OWNER:$HEAD_REF" \
+              -f base=master \
+              -f per_page=2
+          )"
+          jq -e \
+            --arg head_ref "$HEAD_REF" \
+            --arg head_sha "$HEAD_SHA" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            'length == 1 and
+             .[0].user.login == "dependabot[bot]" and
+             .[0].base.ref == "master" and
+             .[0].head.ref == $head_ref and
+             .[0].head.sha == $head_sha and
+             .[0].head.repo.full_name == $repository' \
+            <<< "$prs_json" > /dev/null
+          pr_number="$(jq -r '.[0].number' <<< "$prs_json")"
+
+          # A PR with more files than fit on one page also fails this check.
+          files_json="$(
+            gh api \
+              --method GET \
+              "repos/$GITHUB_REPOSITORY/pulls/$pr_number/files" \
+              -f per_page=100
+          )"
+          jq -e \
+            --arg sources "$SOURCES" \
+            '($sources | split(" ")) as $sources |
+             length > 0 and
+             all(.[]; .status == "modified" and .previous_filename == null and
+                      (.filename as $filename | $sources | index($filename) != null))' \
+            <<< "$files_json" > /dev/null
+
+          {
+            echo "head-ref=$HEAD_REF"
+            echo "head-sha=$HEAD_SHA"
+            echo "pr-number=$pr_number"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build bundle
+    needs: context
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # secure-runner only.
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@2ab28a31ae569be9f780c7675b684471060afa40
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.context.outputs.head-sha }}
+          persist-credentials: false
+
+      - name: Set up pnpm
+        if: needs.context.outputs.target == 'browser-wallet'
+        uses: tempoxyz/gh-actions/vendor/pnpm/action-setup@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          version: 11.9.0
+          run_install: false
+      - name: Set up Node
+        if: needs.context.outputs.target == 'browser-wallet'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: crates/wallets/src/wallet_browser/app/src/.nvmrc
+          cache: pnpm
+          cache-dependency-path: crates/wallets/src/wallet_browser/app/src/pnpm-lock.yaml
+      - name: Build browser wallet
+        if: needs.context.outputs.target == 'browser-wallet'
+        working-directory: crates/wallets/src/wallet_browser/app/src
+        env:
+          CI: true
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Set up Node
+        if: needs.context.outputs.target == 'vscode'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Build VS Code client
+        if: needs.context.outputs.target == 'vscode'
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          # Regenerate only stale bundles; Node's zlib may re-encode unchanged JavaScript.
+          npm run bundle:check || npm run bundle
+
+      - name: Collect bundle
+        env:
+          ASSET_DIR: ${{ needs.context.outputs.asset-dir }}
+          ASSETS: ${{ needs.context.outputs.assets }}
+          BUNDLE_DIR: ${{ runner.temp }}/bundle
+        run: |
+          read -ra assets <<< "$ASSETS"
+          mkdir -p "$BUNDLE_DIR"
+          for file in "${assets[@]}"; do
+            if [[ ! -f "$ASSET_DIR/$file" || -L "$ASSET_DIR/$file" ]]; then
+              echo "Missing or invalid asset: $file" >&2
+              exit 1
+            fi
+            install -m 0644 "$ASSET_DIR/$file" "$BUNDLE_DIR/$file"
+          done
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/bundle/
+          if-no-files-found: error
+          retention-days: 1
+
+  commit:
+    name: Commit bundle
+    needs: [context, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      ASSET_DIR: ${{ needs.context.outputs.asset-dir }}
+      ASSETS: ${{ needs.context.outputs.assets }}
+      GH_TOKEN: ${{ github.token }}
+      HEAD_REF: ${{ needs.context.outputs.head-ref }}
+      HEAD_SHA: ${{ needs.context.outputs.head-sha }}
+      PR_NUMBER: ${{ needs.context.outputs.pr-number }}
+    steps:
+      - name: Download bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/bundle
+
+      - name: Validate bundle
+        run: |
+          read -ra assets <<< "$ASSETS"
+          mapfile -t expected_files < <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)
+          mapfile -d '' -t artifact_entries < <(
+            find "$RUNNER_TEMP/bundle" -mindepth 1 -maxdepth 1 -printf '%f\0' |
+              LC_ALL=C sort -z
+          )
+
+          if [[ "${artifact_entries[*]}" != "${expected_files[*]}" ||
+                "${#artifact_entries[@]}" -ne "${#expected_files[@]}" ]]; then
+            printf 'Unexpected artifact entry: %q\n' "${artifact_entries[@]}" >&2
+            exit 1
+          fi
+          for file in "${expected_files[@]}"; do
+            if [[ ! -f "$RUNNER_TEMP/bundle/$file" || -L "$RUNNER_TEMP/bundle/$file" ]]; then
+              echo "Invalid artifact entry: $file" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.context.outputs.head-sha }}
+          persist-credentials: true # zizmor: ignore[artipacked] Needed for the guarded same-repo bot-branch push; no cache or artifact upload follows this checkout.
+
+      - name: Stage bundle
+        id: stage
+        run: |
+          read -ra assets <<< "$ASSETS"
+          for file in "${assets[@]}"; do
+            cp -- "$RUNNER_TEMP/bundle/$file" "$ASSET_DIR/$file"
+            git add -- "$ASSET_DIR/$file"
+          done
+
+          while IFS= read -r staged_path; do
+            if [[ "$staged_path" != "$ASSET_DIR/"* ||
+                  " $ASSETS " != *" ${staged_path#"$ASSET_DIR/"} "* ]]; then
+              echo "Unexpected staged path: $staged_path" >&2
+              exit 1
+            fi
+          done < <(git diff --cached --name-only)
+
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit bundle
+        if: steps.stage.outputs.changed == 'true'
+        env:
+          COMMIT_MESSAGE: ${{ needs.context.outputs.commit-message }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "$COMMIT_MESSAGE"
+
+      - name: Push bundle
+        if: steps.stage.outputs.changed == 'true'
+        run: |
+          # Push only while the PR still points at the commit the bundle was built from.
+          pr_json="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
+          jq -e \
+            --arg head_ref "$HEAD_REF" \
+            --arg head_sha "$HEAD_SHA" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            '.state == "open" and
+             .user.login == "dependabot[bot]" and
+             .base.ref == "master" and
+             .head.ref == $head_ref and
+             .head.sha == $head_sha and
+             .head.repo.full_name == $repository' \
+            <<< "$pr_json" > /dev/null
+
+          git push origin "HEAD:refs/heads/$HEAD_REF"

@@ -462,11 +462,9 @@ impl MultiWalletOpts {
         #[cfg(feature = "aws-kms")]
         if self.aws {
             let mut wallets = vec![];
-            let aws_keys = std::env::var("AWS_KMS_KEY_IDS")
-                .or(std::env::var("AWS_KMS_KEY_ID"))?
-                .split(',')
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>();
+            let aws_keys = utils::parse_key_ids(
+                &std::env::var("AWS_KMS_KEY_IDS").or(std::env::var("AWS_KMS_KEY_ID"))?,
+            );
 
             for key in aws_keys {
                 let aws_signer = WalletSigner::from_aws(key).await?;
@@ -538,11 +536,10 @@ impl MultiWalletOpts {
         #[cfg(feature = "azure-key-vault")]
         if self.azure {
             let mut wallets = vec![];
-            let azure_keys = std::env::var("AZURE_KEY_VAULT_KEY_IDS")
-                .or(std::env::var("AZURE_KEY_VAULT_KEY_ID"))?
-                .split(',')
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>();
+            let azure_keys = utils::parse_key_ids(
+                &std::env::var("AZURE_KEY_VAULT_KEY_IDS")
+                    .or(std::env::var("AZURE_KEY_VAULT_KEY_ID"))?,
+            );
 
             // One credential for all keys, so the CLI tool is selected once.
             let credential = crate::azure::credential()?;

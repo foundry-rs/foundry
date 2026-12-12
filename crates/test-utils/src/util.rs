@@ -87,13 +87,19 @@ pub fn initialize(target: &Path) {
                 ..Default::default()
             });
 
-            // Checkout forge-std.
+            // Pin forge-std to the release tag at `FORGE_STD_REVISION`. `forge init` installs the
+            // latest release, so use `forge update` to keep the submodule and `foundry.lock` in
+            // sync when a newer release exists.
             let output = Command::new("git")
                 .current_dir(prj.root().join("lib/forge-std"))
-                .args(["checkout", FORGE_STD_REVISION])
+                .args(["describe", "--tags", "--exact-match", FORGE_STD_REVISION])
                 .output()
-                .expect("failed to checkout forge-std");
+                .expect("failed to resolve forge-std tag");
             assert!(output.status.success(), "{output:#?}");
+            let tag = String::from_utf8(output.stdout).unwrap();
+            cmd.forge_fuse()
+                .args(["update", &format!("foundry-rs/forge-std@{}", tag.trim())])
+                .assert_success();
 
             // Build the project.
             cmd.forge_fuse().arg("build").assert_success();

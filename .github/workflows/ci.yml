@@ -22,8 +22,6 @@ jobs:
     permissions:
       id-token: write
       contents: read
-    with:
-      profile: default
     secrets:
       ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
       ARBITRUM_RPC: ${{ secrets.ARBITRUM_RPC }}
@@ -35,7 +33,6 @@ jobs:
     uses: ./.github/workflows/docs.yml
     permissions:
       contents: read
-      pages: write
       id-token: write
 
   doctest:
@@ -84,7 +81,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       # No rust-cache: the restored target of this full workspace build keeps old dependency
       # artifacts, grew to fill the runner disk, and saved little over sccache.
-      - run: cargo build --workspace --no-default-features --locked
+      - run: cargo check --workspace --no-default-features --locked
 
   touch-id-link:
     name: touch-id link (macOS)
@@ -200,7 +197,7 @@ jobs:
       - run: cargo fmt --all --check
 
   forge-fmt:
-    runs-on: depot-ubuntu-latest
+    runs-on: depot-ubuntu-latest-4
     timeout-minutes: 30
     permissions:
       id-token: write
