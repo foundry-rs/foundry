@@ -149,6 +149,27 @@ touch "$out"
     assert_eq!(runs[0]["candidate_files"], 0);
 }
 
+// A timeout followed by a usage-read failure must not claim that tests ran.
+#[forgetest_init]
+fn properties_reports_timeout_after_usage_failure(prj: _, cmd: _) {
+    prj.add_source("Fee.sol", FEE);
+    let args = properties_args(
+        &prj,
+        &format!("{FEE_SPEC}\nmkdir \"$FORGE_PROPERTIES_USAGE\"\nsleep 30\n"),
+    );
+    cmd.args(args)
+        .args(["--agents", "1", "--target", "src/Fee.sol", "--timeout", "2"])
+        .assert_failure();
+
+    let report = report(&prj);
+    assert_eq!(report["timed_out"].to_string(), "[1]");
+    let runs = report["agent_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["exit"], "timed_out");
+    assert_eq!(runs[0]["candidate_files"], 0);
+    assert!(runs[0]["usage"].is_null());
+}
+
 // Three agents run in parallel, each in one session in its own copy of the project. Forge reports
 // a possible bug only when two agents agree on its root cause, keeps the other failures in the
 // report file, keeps one copy of identical passing files, and sums the usage that agents report.
@@ -495,7 +516,7 @@ possible bug (2/2 agents): The fee is capped at 100 ether; src/Fee.sol:7 fee().
 no generated test file was kept
 
 "#]]).stderr_eq(str![[r#"
-Warning: 1 agent(s) reached the timeout, so Forge ended them and ran the tests that they wrote
+Warning: 1 agent(s) reached the timeout, so Forge ended them
 Error: agent 2: agent command failed (exit status: 3): see cache/properties/run-1/agent-2/agent.log
 
 "#]]);
