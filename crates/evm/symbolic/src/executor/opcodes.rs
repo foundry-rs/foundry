@@ -212,6 +212,7 @@ impl SymbolicExecutor {
 
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
+            reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
             parent.constraints = std::mem::take(&mut outcome.state.constraints);
             parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);

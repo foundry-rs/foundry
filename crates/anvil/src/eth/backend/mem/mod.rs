@@ -6102,7 +6102,13 @@ impl<N: Network> Backend<N> {
             *live_storage = storage;
         }
         self.active_state_snapshots.lock().clear();
-        self.time.reset(timestamp);
+        // An implicit genesis timestamp is the startup wall clock, so later blocks follow the
+        // wall clock again instead of lagging by the uptime before the reset.
+        if live_config.genesis_timestamp.is_none() && live_config.genesis.is_none() {
+            self.time.reset_to_wall_clock(timestamp);
+        } else {
+            self.time.reset(timestamp);
+        }
         self.cheats.clear_next_block_overrides();
         trace!(target: "backend", "reset to fresh in-memory state");
         Ok(())
