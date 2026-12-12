@@ -1872,10 +1872,11 @@ fn decode_calldata_args(sig: &str, calldata: &str) -> Result<Vec<DynSolValue>> {
         && args.len() > encoded.len()
         && args.starts_with(&encoded)
     {
-        sh_warn!(
+        // The warning is best-effort, so the decoded arguments are printed even if it fails.
+        let _ = sh_warn!(
             "ignoring {} trailing bytes after the ABI-encoded arguments",
             args.len() - encoded.len()
-        )?;
+        );
     }
     Ok(values)
 }
