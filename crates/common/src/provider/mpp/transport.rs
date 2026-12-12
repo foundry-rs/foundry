@@ -121,7 +121,8 @@ impl Service<RequestPacket> for LazyMppHttpTransport {
 }
 
 /// Build the canonical MPP WebSocket connector with Foundry's lazy Accounts
-/// provider. Without `payments`, a challenge closes the connection without paying.
+/// provider. Without `payments`, or over plain `ws`, a challenge closes the connection without
+/// paying.
 pub(crate) fn lazy_mpp_ws_connect(url: &Url, payments: bool) -> MppWsConnect<LazyAccountsProvider> {
     let mut origin = url.clone();
     let http_scheme = match origin.scheme() {
@@ -132,7 +133,10 @@ pub(crate) fn lazy_mpp_ws_connect(url: &Url, payments: bool) -> MppWsConnect<Laz
     if let Some(http_scheme) = http_scheme {
         let _ = origin.set_scheme(http_scheme);
     }
-    MppWsConnect::new(url.to_string(), LazyAccountsProvider::new(origin.to_string(), payments))
+    MppWsConnect::new(
+        url.to_string(),
+        LazyAccountsProvider::new(origin.to_string(), payments && url.scheme() == "wss"),
+    )
 }
 
 /// Lazily resolves a chain-bound MPP Charge provider from Tempo Accounts.
