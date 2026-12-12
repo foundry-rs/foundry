@@ -611,8 +611,8 @@ pub enum AbiSubcommand {
         #[arg(long = "file", short = 'f', conflicts_with = "calldata")]
         file: Option<PathBuf>,
 
-        /// Fail if the calldata has bytes left over after the encoded arguments, instead of
-        /// printing a warning.
+        /// Fail unless the calldata is exactly the canonical ABI encoding of the decoded
+        /// arguments, instead of only warning about bytes left over after them.
         #[arg(long)]
         strict: bool,
     },

@@ -480,6 +480,34 @@ Warning: calldata has 8 trailing bytes after the encoded arguments
 Error: calldata has 8 trailing bytes after the encoded arguments
 
 "#]]);
+
+    // A non-canonical encoding (the `bytes` offset skips an unused word) followed by junk. The
+    // extra bytes can't be counted, so there is no warning, but `--strict` still rejects it.
+    let sig = "f(bytes)";
+    let calldata = format!(
+        "0xd45754f8{}{}{}{}deadbeefcafebabe",
+        "0000000000000000000000000000000000000000000000000000000000000040",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "ab00000000000000000000000000000000000000000000000000000000000000",
+    );
+    cmd.cast_fuse()
+        .args(["calldata-decode", sig, &calldata])
+        .assert_success()
+        .stdout_eq(str![[r#"
+0xab
+
+"#]])
+        .stderr_eq("");
+
+    cmd.cast_fuse()
+        .args(["calldata-decode", "--strict", sig, &calldata])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+Error: calldata is not the canonical ABI encoding of the decoded arguments
+
+"#]]);
 }
 
 #[casttest]

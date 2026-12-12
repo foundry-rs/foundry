@@ -80,16 +80,25 @@ pub fn abi_decode_calldata(
     Ok(res)
 }
 
+/// How the arguments in some calldata compare with the canonical ABI encoding of the values
+/// decoded from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalldataEncoding {
+    /// The arguments are exactly the canonical encoding.
+    Canonical,
+    /// The arguments are the canonical encoding followed by this many extra bytes.
+    TrailingBytes(usize),
+    /// The arguments decode but are not the canonical encoding, for example because a dynamic
+    /// offset skips over unused words. Extra bytes can't be told apart from the rest here.
+    NonCanonical,
+}
+
 /// Decodes the arguments of a function call from calldata that starts with the 4-byte selector,
-/// and returns them with the number of bytes left over after the encoded arguments.
-///
-/// The leftover count compares the calldata with the canonical encoding of the decoded values, so
-/// bytes appended to a canonical encoding are counted, while valid non-canonical encodings count
-/// as zero.
-pub fn abi_decode_calldata_with_trailing(
+/// and reports how the calldata compares with the canonical encoding of the decoded values.
+pub fn abi_decode_calldata_checked(
     sig: &str,
     calldata: &str,
-) -> Result<(Vec<DynSolValue>, usize)> {
+) -> Result<(Vec<DynSolValue>, CalldataEncoding)> {
     let func = get_func(sig)?;
     let data = hex::decode(calldata)?;
     let args = data.get(4..).unwrap_or(&data);
@@ -100,12 +109,14 @@ pub fn abi_decode_calldata_with_trailing(
     }
 
     let encoded = func.abi_encode_input_raw(&values)?;
-    let trailing = if args.len() > encoded.len() && args.starts_with(&encoded) {
-        args.len() - encoded.len()
+    let encoding = if args == encoded.as_slice() {
+        CalldataEncoding::Canonical
+    } else if args.starts_with(&encoded) {
+        CalldataEncoding::TrailingBytes(args.len() - encoded.len())
     } else {
-        0
+        CalldataEncoding::NonCanonical
     };
-    Ok((values, trailing))
+    Ok((values, encoding))
 }
 
 /// Given a function signature string, it tries to parse it as a `Function`
@@ -451,20 +462,20 @@ mod tests {
     }
 
     #[test]
-    fn test_abi_decode_calldata_with_trailing() {
+    fn test_abi_decode_calldata_checked() {
         let sig = "transfer(address,uint256)";
         let args = "0000000000000000000000000000000000000000000000000000000000000001\
                     0000000000000000000000000000000000000000000000000000000000000002";
         let calldata = format!("0xa9059cbb{args}");
-        let (values, trailing) = abi_decode_calldata_with_trailing(sig, &calldata).unwrap();
+        let (values, encoding) = abi_decode_calldata_checked(sig, &calldata).unwrap();
         assert_eq!(values, abi_decode_calldata(sig, &calldata, true, true).unwrap());
-        assert_eq!(trailing, 0);
+        assert_eq!(encoding, CalldataEncoding::Canonical);
 
         // Extra bytes keep the decoded values and are counted.
-        let (with_suffix, trailing) =
-            abi_decode_calldata_with_trailing(sig, &format!("{calldata}deadbeefcafebabe")).unwrap();
+        let (with_suffix, encoding) =
+            abi_decode_calldata_checked(sig, &format!("{calldata}deadbeefcafebabe")).unwrap();
         assert_eq!(with_suffix, values);
-        assert_eq!(trailing, 8);
+        assert_eq!(encoding, CalldataEncoding::TrailingBytes(8));
 
         // A valid non-canonical encoding: the offset of `bytes` skips one unused word.
         let sig = "f(bytes)";
@@ -473,8 +484,14 @@ mod tests {
             0000000000000000000000000000000000000000000000000000000000000000\
             0000000000000000000000000000000000000000000000000000000000000001\
             ab00000000000000000000000000000000000000000000000000000000000000";
-        let (values, trailing) = abi_decode_calldata_with_trailing(sig, calldata).unwrap();
+        let (values, encoding) = abi_decode_calldata_checked(sig, calldata).unwrap();
         assert_eq!(values, vec![DynSolValue::Bytes(vec![0xab])]);
-        assert_eq!(trailing, 0);
+        assert_eq!(encoding, CalldataEncoding::NonCanonical);
+
+        // Junk after a non-canonical encoding can't be counted, but is still not canonical.
+        let (values, encoding) =
+            abi_decode_calldata_checked(sig, &format!("{calldata}deadbeefcafebabe")).unwrap();
+        assert_eq!(values, vec![DynSolValue::Bytes(vec![0xab])]);
+        assert_eq!(encoding, CalldataEncoding::NonCanonical);
     }
 }
