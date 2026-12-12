@@ -1,6 +1,7 @@
-use crate::{Config, DEPRECATIONS, Warning};
+use crate::{Config, DEPRECATIONS, Warning, soldeer::SoldeerConfig};
 use figment::{
     Error, Figment, Metadata, Profile, Provider,
+    providers::Serialized,
     value::{Dict, Map, Value},
 };
 use heck::ToSnakeCase;
@@ -298,6 +299,13 @@ impl<P: Provider> WarningsProvider<P> {
                 TRACING_KEYS.iter().map(|s| s.to_string()).collect()
             } else if *section_name == "symbolic" {
                 SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if *section_name == "soldeer" {
+                // `Config::soldeer` is `None` by default, so the default config has no `soldeer`
+                // dict to read the keys from.
+                let Ok(defaults) = Serialized::defaults(SoldeerConfig::default()).data() else {
+                    continue;
+                };
+                defaults.into_values().flat_map(Dict::into_keys).collect()
             } else {
                 let Some(default_section_value) = default_dict.get(*section_name) else {
                     continue;
