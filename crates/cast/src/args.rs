@@ -32,7 +32,7 @@ use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
     json::{
         JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
-        print_scalar, print_tokens,
+        print_scalar, print_tokens, print_tokens_with_warnings,
     },
     opts::RpcOpts,
     utils::{self, LoadConfig},
@@ -387,7 +387,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
 
         // ABI encoding & decoding
         CastSubcommand::Abi(AbiSubcommand::DecodeAbi { sig, calldata, input }) => {
-            print_tokens(&abi_decode_calldata(&sig, &calldata, input, false)?)?;
+            let values = abi_decode_calldata(&sig, &calldata, input, false)?;
+            let warnings = if input {
+                trailing_bytes_warning(&values, &hex::decode(&calldata)?)
+            } else {
+                Vec::new()
+            };
+            print_tokens_with_warnings(&values, warnings)?;
         }
         CastSubcommand::Abi(AbiSubcommand::AbiEncode { sig, packed, args }) => {
             let out = if packed {
@@ -467,7 +473,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_tokens(&decode_calldata_args(&sig, &raw_hex)?)?;
+            print_decoded_calldata(&sig, &raw_hex)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;
@@ -1283,7 +1289,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             };
 
-            print_tokens(&decode_calldata_args(sig, &calldata)?)?;
+            print_decoded_calldata(sig, &calldata)?;
         }
 
         CastSubcommand::Abi(AbiSubcommand::FourByteEvent { topic }) => {
@@ -1862,23 +1868,31 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
     }
 }
 
-/// ABI-decodes function calldata and warns when bytes remain after the encoded arguments.
+/// ABI-decodes function calldata and prints the arguments, warning when bytes remain after them.
+fn print_decoded_calldata(sig: &str, calldata: &str) -> Result<()> {
+    let values = abi_decode_calldata(sig, calldata, true, true)?;
+    let warnings = hex::decode(calldata)?
+        .get(4..)
+        .map(|args| trailing_bytes_warning(&values, args))
+        .unwrap_or_default();
+    print_tokens_with_warnings(&values, warnings)
+}
+
+/// Returns a warning when `data` is the canonical encoding of `values` followed by extra bytes.
 ///
 /// Only canonical encodings are checked, since the trailing bytes of others can't be counted.
-fn decode_calldata_args(sig: &str, calldata: &str) -> Result<Vec<DynSolValue>> {
-    let values = abi_decode_calldata(sig, calldata, true, true)?;
-    let encoded = DynSolValue::Tuple(values.clone()).abi_encode_params();
-    if let Some(args) = hex::decode(calldata)?.get(4..)
-        && args.len() > encoded.len()
-        && args.starts_with(&encoded)
-    {
-        // The warning is best-effort, so the decoded arguments are printed even if it fails.
-        let _ = sh_warn!(
-            "ignoring {} trailing bytes after the ABI-encoded arguments",
-            args.len() - encoded.len()
-        );
+fn trailing_bytes_warning(values: &[DynSolValue], data: &[u8]) -> Vec<JsonMessage> {
+    let encoded = DynSolValue::Tuple(values.to_vec()).abi_encode_params();
+    match data.strip_prefix(encoded.as_slice()).map(<[u8]>::len) {
+        Some(n @ 1..) => vec![JsonMessage::warning(
+            "cast.trailing_bytes",
+            format!(
+                "ignoring {n} trailing byte{} after the ABI-encoded arguments",
+                if n == 1 { "" } else { "s" }
+            ),
+        )],
+        _ => Vec::new(),
     }
-    Ok(values)
 }
 
 /// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a

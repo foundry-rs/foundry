@@ -4,7 +4,7 @@ use alloy_dyn_abi::DynSolValue;
 use eyre::Result;
 use foundry_common::{
     fmt::{format_tokens, serialize_value_as_json},
-    sh_println, shell,
+    sh_println, sh_warn, shell,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_string};
@@ -248,14 +248,28 @@ pub fn print_list<T: Serialize + std::fmt::Display>(items: &[T]) -> Result<()> {
 /// Prints ABI-decoded tokens: JSON envelope wrapping a value array in `--json` mode,
 /// one formatted token per line otherwise.
 pub fn print_tokens(tokens: &[DynSolValue]) -> Result<()> {
+    print_tokens_with_warnings(tokens, Vec::new())
+}
+
+/// Prints ABI-decoded tokens like [`print_tokens`], with warnings in the envelope `warnings` in
+/// `--json` mode and on stderr otherwise.
+///
+/// The stderr warnings are best-effort, so the tokens are printed even if a warning fails.
+pub fn print_tokens_with_warnings(
+    tokens: &[DynSolValue],
+    warnings: Vec<JsonMessage>,
+) -> Result<()> {
     if shell::is_json() {
         let values = tokens
             .iter()
             .cloned()
             .map(|t| serialize_value_as_json(t, None, true))
             .collect::<Result<Vec<Value>>>()?;
-        print_json_success(values)
+        print_json_success_with_warnings(values, warnings)
     } else {
+        for warning in &warnings {
+            let _ = sh_warn!("{}", warning.message);
+        }
         format_tokens(tokens).try_for_each(|t| sh_println!("{t}"))
     }
 }
