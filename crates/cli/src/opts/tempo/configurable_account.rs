@@ -54,7 +54,7 @@ pub struct ConfigurableAccountOpts {
     ///
     /// Repeat for several owners. Takes the forms of `--tempo.sponsor-signer`: `env://VAR`,
     /// `keystore://PATH`, `account://NAME`, `ledger://`, `trezor://`, `aws://`, `gcp://`,
-    /// `turnkey://`, or `private-key://KEY`.
+    /// `turnkey://`, `azure://`, or `private-key://KEY`.
     #[arg(long = "tempo.owner", id = "tempo_owner", value_name = "SIGNER")]
     pub owners: Vec<String>,
 
