@@ -708,6 +708,62 @@ fn pad(cmd: _) {
 }
 
 #[casttest]
+fn pad_rejects_odd_length_right_padding(cmd: _) {
+    for input in ["0x123", "123", "0xf", "f"] {
+        let digits = input.trim_start_matches("0x");
+        cmd.cast_fuse()
+            .args(["pad", input, "--len", "2", "--right"])
+            .assert_failure()
+            .stderr_eq(format!("Error: odd number of digits: {digits}\n"));
+    }
+}
+
+#[casttest]
+fn pad_preserves_odd_length_left_padding(cmd: _) {
+    for (input, len, expected) in [
+        ("0x123", "20", "0x0000000000000000000000000000000000000123\n"),
+        ("123", "2", "0x0123\n"),
+        ("0x1", "1", "0x01\n"),
+        ("f", "1", "0x0f\n"),
+        ("0x100", "2", "0x0100\n"),
+    ] {
+        cmd.cast_fuse()
+            .args(["pad", input, "--len", len])
+            .assert_success()
+            .stdout_eq(expected);
+    }
+}
+
+#[casttest]
+fn pad_odd_length_from_stdin(cmd: _) {
+    cmd.cast_fuse()
+        .args(["pad", "--len", "20"])
+        .stdin("0x100\n")
+        .assert_success()
+        .stdout_eq("0x0000000000000000000000000000000000000100\n");
+    cmd.cast_fuse()
+        .args(["pad", "--len", "20", "--right"])
+        .stdin("0x100\n")
+        .assert_failure()
+        .stderr_eq("Error: odd number of digits: 100\n");
+}
+
+#[casttest]
+fn pad_preserves_byte_aligned_right_padding(cmd: _) {
+    for (input, len, expected) in [
+        ("0x", "0", "0x\n"),
+        ("0x", "1", "0x00\n"),
+        ("0x12", "1", "0x12\n"),
+        ("ab", "2", "0xab00\n"),
+    ] {
+        cmd.cast_fuse()
+            .args(["pad", input, "--len", len, "--right"])
+            .assert_success()
+            .stdout_eq(expected);
+    }
+}
+
+#[casttest]
 fn pad_overflow(cmd: _) {
     cmd.args(["pad", "abcd", "--len", "32768"])
         .assert_failure()
