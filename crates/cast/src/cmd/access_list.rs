@@ -32,7 +32,7 @@ pub struct AccessListArgs {
     )]
     to: Option<NameOrAddress>,
 
-    /// The signature of the function to call.
+    /// The signature of the function to call, or raw hex-encoded calldata (used without `ARGS`).
     #[arg(value_name = "SIG")]
     sig: Option<String>,
 
