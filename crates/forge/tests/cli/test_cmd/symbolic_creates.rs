@@ -1554,6 +1554,30 @@ contract SymbolicCreate2SetUp {
         assert(deploy(salt, 1) != address(0));
     }
 }
+
+contract SymbolicCreate2Hook {
+    function deploy(bytes32 salt) public returns (address created) {
+        bytes memory code = hex"00";
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function beforeTestSetup(bytes4 testSelector) public view returns (bytes[] memory calls) {
+        if (testSelector == this.checkHookedCollides.selector) {
+            calls = new bytes[](1);
+            calls[0] = abi.encodeCall(this.deploy, (bytes32(0)));
+        }
+    }
+
+    function checkHookedCollides(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+
+    function checkUnhooked(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+}
 "#,
     );
 
@@ -1608,6 +1632,22 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
     .stdout_eq(str![[r#"
 ...
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] testInlineSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // A `beforeTestSetup` deployment collides only in the test it was made for.
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCreate2Hook",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2Hook
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCollides(bytes32) ([METRICS])
+[PASS] checkUnhooked(bytes32) ([METRICS])
 ...
 "#]]);
 }
