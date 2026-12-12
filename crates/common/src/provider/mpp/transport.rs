@@ -51,20 +51,14 @@ impl LazyMppHttpTransport {
     pub fn lazy(
         client: reqwest::Client,
         url: Url,
-        mut headers: reqwest::header::HeaderMap,
+        headers: reqwest::header::HeaderMap,
         payments: bool,
     ) -> Self {
         let provider =
             LazyAccountsProvider::new(url.to_string(), payments && url.scheme() == "https");
-        // MPP only pays a 402 answering a request that carries `Accept-Payment`.
-        if let Some(accept) = provider.accept_payment_header()
-            && let Ok(value) = reqwest::header::HeaderValue::from_str(&accept)
-        {
-            headers.entry("accept-payment").or_insert(value);
-        }
         Self(
-            MppHttpTransport::new(client, url, provider)
-                .with_headers(headers)
+            MppHttpTransport::new(client, url, provider.clone())
+                .with_headers(with_accept_payment(headers, &provider))
                 .with_max_concurrent_requests(MAX_CONCURRENT_MPP_HTTP_REQUESTS),
         )
     }
@@ -533,6 +527,20 @@ pub(super) fn extract_challenge_chain_and_currency(
     }
 }
 
+/// MPP only pays a 402 answering a request that carries `Accept-Payment`, so add the provider's
+/// preference unless the user set one.
+fn with_accept_payment(
+    mut headers: reqwest::header::HeaderMap,
+    provider: &LazyAccountsProvider,
+) -> reqwest::header::HeaderMap {
+    if let Some(accept) = provider.accept_payment_header()
+        && let Ok(value) = reqwest::header::HeaderValue::from_str(&accept)
+    {
+        headers.entry("accept-payment").or_insert(value);
+    }
+    headers
+}
+
 fn lock_map<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -731,40 +739,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn plain_http_requests_never_opt_into_payment() {
-        for payments in [true, false] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-            let seen = Arc::new(Mutex::new(None));
-            let router = axum::Router::new().route(
-                "/",
-                axum::routing::post({
-                    let seen = seen.clone();
-                    move |headers: reqwest::header::HeaderMap| async move {
-                        *seen.lock().unwrap() = Some(
-                            headers
-                                .get("accept-payment")
-                                .map(|value| value.to_str().unwrap().to_owned()),
-                        );
-                        axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"}))
-                    }
-                }),
-            );
-            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-            let mut transport = LazyMppHttpTransport::lazy(
+    #[test]
+    fn requests_opt_into_payment_only_over_https() {
+        for (url, payments, expected) in [
+            ("https://rpc.example", true, Some("tempo/session, tempo/charge;q=0.5")),
+            ("https://rpc.example", false, None),
+            ("http://rpc.example", true, None),
+        ] {
+            let transport = LazyMppHttpTransport::lazy(
                 reqwest::Client::new(),
-                url,
+                Url::parse(url).unwrap(),
                 reqwest::header::HeaderMap::new(),
                 payments,
             );
-            let request =
-                alloy_json_rpc::Request::new("eth_chainId", 1u64.into(), ()).serialize().unwrap();
-            transport.call(request.into()).await.unwrap();
-            server.abort();
-
-            assert_eq!(seen.lock().unwrap().take().unwrap(), None);
+            let headers = with_accept_payment(
+                reqwest::header::HeaderMap::new(),
+                transport.0.payment_provider(),
+            );
+            assert_eq!(
+                headers.get("accept-payment").map(|value| value.to_str().unwrap()),
+                expected,
+                "{url} with payments={payments}"
+            );
         }
+
+        // A preference the user set is kept.
+        let provider = LazyAccountsProvider::new("https://rpc.example".to_owned(), true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("accept-payment", "tempo/charge".parse().unwrap());
+        assert_eq!(with_accept_payment(headers, &provider)["accept-payment"], "tempo/charge");
     }
 }
