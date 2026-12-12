@@ -359,6 +359,23 @@ contract Uses {
     assert!(bindings.contains("schema_Point"), "{bindings}");
 }
 
+// `include` and `exclude` globs written relative to the project root select source files.
+#[forgetest]
+fn test_bind_json_relative_include_exclude(prj: _, cmd: _) {
+    prj.add_source("Structs", "struct Point {\n    uint256 x;\n}\n");
+    prj.add_source("Other", "struct Line {\n    uint256 len;\n}\n");
+    prj.update_config(|config| {
+        config.bind_json.include = vec!["src/**/*.sol".parse().unwrap()];
+        config.bind_json.exclude = vec!["src/Other.sol".parse().unwrap()];
+    });
+
+    cmd.arg("bind-json").assert_success();
+
+    let bindings = std::fs::read_to_string(prj.root().join("utils/JsonBindings.sol")).unwrap();
+    assert!(bindings.contains("schema_Point"), "{bindings}");
+    assert!(!bindings.contains("schema_Line"), "{bindings}");
+}
+
 // Publishing the bindings must not overwrite other files beside them, such as one named like a
 // staging file.
 #[forgetest]
