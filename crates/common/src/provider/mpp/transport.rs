@@ -46,14 +46,16 @@ pub struct LazyMppHttpTransport(MppHttpTransport<LazyAccountsProvider>);
 
 impl LazyMppHttpTransport {
     /// Create a transport that opens Tempo Accounts only after a paid challenge. Without
-    /// `payments`, 402 challenges are never paid and no funding flow is started.
+    /// `payments`, or over plain HTTP, 402 challenges are never paid and no funding flow is
+    /// started.
     pub fn lazy(
         client: reqwest::Client,
         url: Url,
         mut headers: reqwest::header::HeaderMap,
         payments: bool,
     ) -> Self {
-        let provider = LazyAccountsProvider::new(url.to_string(), payments);
+        let provider =
+            LazyAccountsProvider::new(url.to_string(), payments && url.scheme() == "https");
         // MPP only pays a 402 answering a request that carries `Accept-Payment`.
         if let Some(accept) = provider.accept_payment_header()
             && let Ok(value) = reqwest::header::HeaderValue::from_str(&accept)
@@ -730,10 +732,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_opt_into_payment_only_when_payments_are_enabled() {
-        for (payments, expected) in
-            [(true, Some("tempo/session, tempo/charge;q=0.5")), (false, None)]
-        {
+    async fn plain_http_requests_never_opt_into_payment() {
+        for payments in [true, false] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
             let seen = Arc::new(Mutex::new(None));
@@ -764,7 +764,7 @@ mod tests {
             transport.call(request.into()).await.unwrap();
             server.abort();
 
-            assert_eq!(seen.lock().unwrap().take().unwrap().as_deref(), expected);
+            assert_eq!(seen.lock().unwrap().take().unwrap(), None);
         }
     }
 }
