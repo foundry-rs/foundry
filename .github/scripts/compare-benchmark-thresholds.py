@@ -6,6 +6,7 @@ import json
 import math
 import pathlib
 import sys
+from decimal import Decimal
 
 
 def fail(message):
@@ -15,7 +16,8 @@ def fail(message):
 
 def load_object(path, name):
     try:
-        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        # Binary floats can put an exact threshold just below the cutoff (0.1 to 0.102).
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_float=Decimal)
     except (OSError, json.JSONDecodeError) as error:
         fail(f"cannot read {name}: {error}")
     if not isinstance(value, dict):
@@ -26,12 +28,12 @@ def load_object(path, name):
 def positive_number(value, name):
     if (
         isinstance(value, bool)
-        or not isinstance(value, (int, float))
+        or not isinstance(value, (int, Decimal))
         or not math.isfinite(value)
         or value <= 0
     ):
         fail(f"{name} must be finite and positive")
-    return float(value)
+    return Decimal(value)
 
 
 def mean_of(value, key):
@@ -65,6 +67,7 @@ def load_rules(path):
 
 
 def duration(seconds):
+    seconds = float(seconds)
     if seconds < 0.001:
         return f"{seconds * 1000:.2f}ms"
     if seconds < 1:
