@@ -18,7 +18,10 @@ use foundry_common::{
 use foundry_config::load_config;
 use itertools::Itertools;
 use serde_json::Value;
-use std::{path::PathBuf, str::FromStr};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 /// CLI arguments for `cast interface`.
 #[derive(Clone, Debug, Parser)]
@@ -66,10 +69,8 @@ impl InterfaceArgs {
         let Self { contract, name, pragma, output, flatten, etherscan } = self;
 
         // The target is an ABI file, an Ethereum address, or a local contract.
-        let is_json_file = fs::read_to_string(&contract)
-            .is_ok_and(|content| serde_json::from_str::<Value>(&content).is_ok());
-        let abis = if is_json_file {
-            vec![(load_abi_from_file(&contract)?, name.unwrap_or_else(|| "Interface".to_owned()))]
+        let abis = if let Some(abi) = try_load_interface_abi(&contract)? {
+            vec![(abi, name.unwrap_or_else(|| "Interface".to_owned()))]
         } else if let Ok(address) = Address::from_str(&contract) {
             fetch_abi_from_etherscan(address, &etherscan.load_config()?, true).await?
         } else {
@@ -195,11 +196,30 @@ fn visit_param_types(params: &mut [Param], visit: &mut impl FnMut(&mut InternalT
     }
 }
 
+/// Load an explicit JSON file or recognize ABI JSON from a file with any other name.
+fn try_load_interface_abi(path: &str) -> Result<Option<JsonAbi>> {
+    let file = Path::new(path);
+    if file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json")) {
+        return extract_file_abi(path, fs::read_json_file(file)?).map(Some);
+    }
+
+    let Ok(content) = fs::read_to_string(file) else { return Ok(None) };
+    let object = serde_json::from_str(&content);
+    // Keep reporting ABI errors for valid JSON even when the filename has no JSON extension.
+    if object.is_err() && serde_json::from_str::<Value>(&content).is_err() {
+        return Ok(None);
+    }
+    extract_file_abi(path, object?).map(Some)
+}
+
 /// Load the ABI from a file.
 pub(crate) fn load_abi_from_file(path: &str) -> Result<JsonAbi> {
     let file = std::fs::read_to_string(path).wrap_err("unable to read abi file")?;
-    let obj: ContractObject = serde_json::from_str(&file)?;
-    obj.abi.ok_or_else(|| eyre::eyre!("could not find ABI in file {path}"))
+    extract_file_abi(path, serde_json::from_str(&file)?)
+}
+
+fn extract_file_abi(path: &str, object: ContractObject) -> Result<JsonAbi> {
+    object.abi.ok_or_else(|| eyre::eyre!("could not find ABI in file {path}"))
 }
 
 /// Load the ABI and name from the artifact of a locally compiled contract.

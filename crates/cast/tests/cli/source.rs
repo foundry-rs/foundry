@@ -49,6 +49,31 @@ interface Interface {
     ]]);
 }
 
+#[casttest]
+fn interface_reports_invalid_json(prj: _, cmd: _) {
+    fs::write(prj.root().join("broken.json"), r#"{"abi": ["#).unwrap();
+
+    cmd.args(["interface", "broken.json"]).assert_failure().stderr_eq(str![[r#"
+Error: failed to parse json file: "broken.json": EOF while parsing a list at line 1 column 9
+
+"#]]);
+}
+
+#[casttest]
+fn interface_accepts_abi_without_json_extension(prj: _, cmd: _) {
+    fs::write(prj.root().join("contract-abi"), "[]").unwrap();
+
+    cmd.args(["interface", "contract-abi", "--name", "Extensionless"]).assert_success().stdout_eq(
+        str![[r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity >=0.8.4 <0.10.0;
+
+interface Extensionless {}
+
+"#]],
+    );
+}
+
 // tests that `cast interface --flatten` inlines inherited struct types into the interface
 // <https://github.com/foundry-rs/foundry/issues/9960>
 #[casttest]
