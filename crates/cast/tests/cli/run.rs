@@ -690,6 +690,44 @@ async fn cast_run_warns_on_skipped_system_transactions(cmd: _) {
             .assert_success()
             .stderr_eq("Executing previous transactions from the block.\n");
 
+        // HyperEVM system transactions from other senders, such as token credits, are known by
+        // their unsigned zero-price legacy envelope.
+        let hyperevm = spawn_rpc_proxy_mapping_method(
+            endpoint.clone(),
+            "eth_getBlockByNumber",
+            move |_, mut block| {
+                if let Some(txs) = block["transactions"].as_array_mut() {
+                    for tx in txs.iter_mut().filter(|tx| tx["hash"] == json!(system_tx)) {
+                        let credit = tx.as_object_mut().unwrap();
+                        for field in [
+                            "maxFeePerGas",
+                            "maxPriorityFeePerGas",
+                            "accessList",
+                            "chainId",
+                            "yParity",
+                        ] {
+                            credit.remove(field);
+                        }
+                        let sender = json!("0x20000000000000000000000000000000000000c5");
+                        credit.extend([
+                            ("type".into(), json!("0x0")),
+                            ("gasPrice".into(), json!("0x0")),
+                            ("r".into(), json!("0x1")),
+                            ("s".into(), sender.clone()),
+                            ("v".into(), json!("0x1b")),
+                            ("from".into(), sender),
+                        ]);
+                    }
+                }
+                block
+            },
+        )
+        .await;
+        cmd.cast_fuse()
+            .args(["run", &target.to_string(), "--rpc-url", &hyperevm, "--no-bal"])
+            .assert_success()
+            .stderr_eq(format!("Executing previous transactions from the block.\n{warning}"));
+
         // ArbOS internal transactions are skipped without a warning on any chain, since Orbit
         // chains are unknown to `alloy-chains`, and even with `--replay-system-txes`, since they
         // cannot be converted for replay.
