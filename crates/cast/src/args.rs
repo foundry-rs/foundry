@@ -176,7 +176,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(String::from_utf8(bytes).unwrap())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToUtf8 { hexdata }) => {
-            let bytes = hex::decode(stdin::unwrap(hexdata, false)?)?;
+            let bytes = hex::decode(stdin::unwrap(hexdata, false)?.trim())?;
             print_scalar(String::from_utf8_lossy(&bytes).into_owned())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
@@ -224,7 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let output = match value {
                 s if s.starts_with('@') => hex::encode(std::env::var(&s[1..])?),
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
-                s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
+                s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
@@ -312,6 +312,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let s = strip_0x(&s);
             if s.len() > 64 {
                 eyre::bail!("string >32 bytes");
+            }
+            if !s.len().is_multiple_of(2) {
+                eyre::bail!("odd number of digits");
             }
 
             let padded = format!("{s:0<64}");

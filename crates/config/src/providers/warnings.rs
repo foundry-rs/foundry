@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const COMPILATION_RESTRICTIONS_KEYS: &[&str] = &[
     "paths",
     "version",
+    "compiler",
     "via_ir",
     "bytecode_hash",
     "min_optimizer_runs",

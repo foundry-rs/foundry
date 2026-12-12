@@ -325,7 +325,9 @@ impl SourcifyVerificationProvider {
                 let std_json_input = serde_json::to_value(&input)
                     .wrap_err("Failed to serialize standard json input")?;
                 let compiler_version =
-                    ensure_solc_build_metadata(context.compiler_version.clone()).await?.to_string();
+                    ensure_solc_build_metadata(context.request_compiler_version())
+                        .await?
+                        .to_string();
 
                 Ok(SourcifyVerifyRequest {
                     std_json_input,
@@ -485,6 +487,9 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn external_request_preserves_raw_input_and_target() {
@@ -740,5 +745,65 @@ mod tests {
         let request = provider.prepare_verify_request(&args, &context).await.unwrap();
 
         assert_eq!(request.compiler_version, solar_version);
+    }
+
+    // A solc release that built a restricted file carries an internal tag, which the request drops
+    // when it comes from the artifact ID of an address-only verification.
+    #[forgetest]
+    async fn drops_svm_tag(prj: _) {
+        prj.add_source("Counter", "contract Counter {}");
+        let args = VerifyArgs::parse_from([
+            "foundry-cli",
+            "0xd8509bee9c9bf012282ad33aba0d87241baf5064",
+            "--root",
+            &prj.root().to_string_lossy(),
+        ]);
+        let config = args.load_config().unwrap();
+        let context = VerificationContext::new(
+            prj.root().join("src/Counter.sol"),
+            "Counter".into(),
+            format!("{SOLC_VERSION}+commit.73712a01.svm").parse().unwrap(),
+            config.clone(),
+            config.compiler_settings().unwrap(),
+        )
+        .unwrap();
+        let provider = SourcifyVerificationProvider::default();
+        let request = provider.prepare_verify_request(&args, &context).await.unwrap();
+
+        assert_eq!(request.compiler_version, format!("{SOLC_VERSION}+commit.73712a01"));
+    }
+
+    // Solar builds a target restricted to it with its own version, which the request sends, while
+    // the input keeps the settings of the pinned release.
+    #[cfg(unix)]
+    #[forgetest]
+    async fn sends_restricted_solar_version(prj: _) {
+        prj.add_source("Pinned", "pragma solidity =0.8.19; contract Pinned {}");
+        let solar = prj.root().join("solar");
+        let solar_version = "0.8.38+commit.3a70399.solar.0.2.0";
+        std::fs::write(&solar, format!("#!/bin/sh\necho \"Version: {solar_version}\"\n")).unwrap();
+        std::fs::set_permissions(&solar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prj.update_config(|config| {
+            config.compilation_restrictions = serde_json::from_value(json!([
+                { "paths": "src/Pinned.sol", "compiler": solar }
+            ]))
+            .unwrap();
+        });
+
+        let args = VerifyArgs::parse_from([
+            "foundry-cli",
+            "0xd8509bee9c9bf012282ad33aba0d87241baf5064",
+            "src/Pinned.sol:Pinned",
+            "--compiler-version",
+            "0.8.19+commit.3a70399.solar.0.2.0",
+            "--root",
+            &prj.root().to_string_lossy(),
+        ]);
+        let context = args.resolve_context().await.unwrap();
+        let provider = SourcifyVerificationProvider::default();
+        let request = provider.prepare_verify_request(&args, &context).await.unwrap();
+
+        assert_eq!(request.compiler_version, solar_version);
+        assert_eq!(request.std_json_input["settings"]["evmVersion"], "paris");
     }
 }

@@ -15,6 +15,8 @@ updates:
     ignore:
       - dependency-name: "@types/vscode"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    # The update-dependabot-bundles workflow regenerates the embedded client
+    # in code-weekly PRs, which matches the branch name.
     multi-ecosystem-group: code-weekly
     cooldown:
       default-days: 7
@@ -44,7 +46,7 @@ updates:
         patterns:
           - '*'
   # Browser wallet app bundled into foundry-wallets. Its PRs are rebuilt by the
-  # update-browser-wallet-bundle workflow, which matches the npm-weekly branch name.
+  # update-dependabot-bundles workflow, which matches the npm-weekly branch name.
   - package-ecosystem: npm
     directory: /crates/wallets/src/wallet_browser/app/src
     schedule:
@@ -56,6 +58,10 @@ updates:
       default-days: 7
     commit-message:
       prefix: chore(deps)
+    # accounts 1.x is the Tempo ID SDK, which has no `Provider` export.
+    ignore:
+      - dependency-name: accounts
+        update-types: ["version-update:semver-major"]
     open-pull-requests-limit: 1
     groups:
       npm-weekly:
