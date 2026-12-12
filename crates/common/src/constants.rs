@@ -84,17 +84,20 @@ pub fn is_known_system_sender(sender: Address) -> bool {
 ///
 /// HyperCore credits HyperEVM accounts through transactions that the node creates instead of
 /// signing: legacy envelopes for the HyperEVM chain id with `gasPrice = 0` and a placeholder
-/// signature with `r = 1`. Their sender varies: [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, the token's
-/// `0x20…` system address for other tokens, and other accounts for some USDC transfers, so the
-/// sender alone does not identify them.
+/// signature with `r = 1` and `s` set to the sender. Their sender varies:
+/// [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, the token's `0x20…` system address for other tokens,
+/// and other accounts for some USDC transfers, so the sender alone does not identify them. Anvil
+/// signs impersonated transactions with `r = s = 1`, which this does not match.
 pub fn is_known_system_transaction(tx: &AnyRpcTransaction) -> bool {
-    is_known_system_sender(tx.from())
-        || tx.as_legacy().is_some_and(|tx| {
+    let from = tx.from();
+    is_known_system_sender(from)
+        || tx.as_legacy().is_some_and(|signed| {
             matches!(
-                tx.tx().chain_id.map(NamedChain::try_from),
+                signed.tx().chain_id.map(NamedChain::try_from),
                 Some(Ok(NamedChain::Hyperliquid | NamedChain::HyperliquidTestnet))
-            ) && tx.tx().gas_price == 0
-                && tx.signature().r() == U256::ONE
+            ) && signed.tx().gas_price == 0
+                && signed.signature().r() == U256::ONE
+                && signed.signature().s() == U256::from_be_bytes(from.into_word().0)
         })
 }
 

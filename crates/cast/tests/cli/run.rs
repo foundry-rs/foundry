@@ -749,6 +749,35 @@ async fn cast_run_warns_on_skipped_system_transactions(cmd: _) {
                 .stderr_eq("Executing previous transactions from the block.\n");
         }
     }
+
+    // Anvil's impersonation placeholder signature is not a HyperEVM system transaction, so these
+    // transfers replay as targets and as the prefix of a later transaction.
+    let (api, handle) = anvil::spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(999u64))
+            .with_base_fee(Some(0))
+            .with_gas_price(Some(0))
+            .with_transaction_order(TransactionOrder::Fifo),
+    )
+    .await;
+    let endpoint = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let sender = Address::with_last_byte(0x42);
+    api.anvil_impersonate_account(sender).await.unwrap();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut transfers = Vec::new();
+    for _ in 0..2 {
+        let tx = TransactionRequest::default().with_from(sender).with_to(Address::ZERO);
+        transfers
+            .push(*provider.send_transaction(tx.with_gas_price(0).into()).await.unwrap().tx_hash());
+    }
+    api.mine_one().await.unwrap();
+    for transfer in transfers {
+        cmd.cast_fuse()
+            .args(["run", &transfer.to_string(), "--rpc-url", &endpoint, "--no-bal"])
+            .assert_success()
+            .stderr_eq("Executing previous transactions from the block.\n");
+    }
 }
 
 // Forked state reports an account that does not exist as empty, but replay must not refund the
