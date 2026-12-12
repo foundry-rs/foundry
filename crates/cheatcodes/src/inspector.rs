@@ -287,9 +287,6 @@ struct StorageHookInspectorState {
 pub struct GasMetering {
     /// True if gas metering is paused.
     pub paused: bool,
-    /// True if gas metering was resumed or reset during the test.
-    /// Used to reconcile gas when frame ends (if spent less than refunded).
-    pub touched: bool,
     /// True if gas metering should be reset to frame limit.
     pub reset: bool,
     /// Stores paused gas frames.
@@ -341,17 +338,13 @@ impl GasMetering {
 
     /// Resume paused gas metering.
     pub fn resume(&mut self) {
-        if self.paused {
-            self.paused = false;
-            self.touched = true;
-        }
+        self.paused = false;
         self.paused_frames.clear();
     }
 
     /// Reset gas to limit.
     pub fn reset(&mut self) {
         self.paused = false;
-        self.touched = true;
         self.reset = true;
         self.paused_frames.clear();
     }
@@ -2102,10 +2095,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return OpcodeSet::ALL;
         }
         let mut steps = OpcodeSet::EMPTY;
-        // After a resume or reset, the gas check runs when a frame returns or reverts.
-        if self.gas_metering.touched {
-            steps = steps.union(FRAME_END_OPCODES);
-        }
         if self.recorded_account_diffs_stack.is_some() {
             steps = steps.union(STATE_DIFF_OPCODES);
         }
@@ -2375,10 +2364,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         if self.gas_metering.paused {
             self.meter_gas_end(interp);
-        }
-
-        if self.gas_metering.touched {
-            self.meter_gas_check(interp);
         }
 
         // `setArbitraryStorage` and `copyStorage`: add arbitrary values to storage.
@@ -3369,24 +3354,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.gas_metering.reset = false;
     }
 
-    #[cold]
-    fn meter_gas_check(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        // The caller discards the gas and refund of a halting frame, so whichever other hook steps
-        // the halting instruction, its gas stays as the protocol leaves it.
-        if interp.result().is_err_and(|stop| !stop.is_halt()) {
-            // Reset gas if spent is less than refunded.
-            // This can happen if gas was paused / resumed or reset.
-            // https://github.com/foundry-rs/foundry/issues/4370
-            let gas = interp.gas();
-            if gas.spent() < u64::try_from(gas.refunded()).unwrap_or_default() {
-                interp.set_gas(Gas::new_with_execution_gas_and_reservoir(
-                    gas.limit(),
-                    gas.reservoir(),
-                ));
-            }
-        }
-    }
-
     /// Applies opcode-level overrides for `BASEFEE`, `GASPRICE`, `BLOBHASH` and `CHAINID`.
     ///
     /// Called from `step_end` *after* the opcode has executed and only when the
@@ -4090,10 +4057,6 @@ const LOG_EMITTING_OPCODES: OpcodeSet = opcodes([
     op::SELFDESTRUCT,
 ]);
 
-/// The instructions that end a frame with a result its caller reads: a halt discards the gas and
-/// refund of the frame.
-const FRAME_END_OPCODES: OpcodeSet = opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]);
-
 /// The instructions that `startStateDiffRecording` records.
 const STATE_DIFF_OPCODES: OpcodeSet = opcodes([
     op::SELFDESTRUCT,
@@ -4439,10 +4402,6 @@ mod tests {
         assert_eq!(cheats.steps(), [op::SLOAD, op::SSTORE].into_iter().collect());
 
         cheats.recording_accesses = false;
-        cheats.gas_metering.touched = true;
-        assert_eq!(cheats.steps(), opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]));
-
-        cheats.gas_metering.touched = false;
         cheats.recorded_account_diffs_stack = Some(Vec::new());
         assert_eq!(
             cheats.steps(),
