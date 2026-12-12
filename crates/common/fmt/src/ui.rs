@@ -1349,10 +1349,6 @@ mod tests {
         assert_eq!(datetime, "Fri, 29 Aug 2025 08:05:38 +0000");
         let datetime = fmt_timestamp(timestamp * 1000);
         assert_eq!(datetime, "2025-08-29T08:05:38+00:00");
-    }
-
-    #[test]
-    fn format_out_of_range_timestamp() {
         assert_eq!(fmt_timestamp(10_000_000_000_000_000), "out of range");
         assert_eq!(fmt_timestamp(u64::MAX), "out of range");
     }
