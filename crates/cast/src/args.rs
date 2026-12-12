@@ -40,8 +40,9 @@ use foundry_cli::{
 use foundry_common::{
     EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT,
     abi::{
-        abi_decode_calldata, abi_decode_event_data, encode_function_args,
-        encode_function_args_packed, encode_function_args_raw, get_error, get_event, get_func,
+        CalldataEncoding, abi_decode_calldata, abi_decode_calldata_checked, abi_decode_event_data,
+        encode_function_args, encode_function_args_packed, encode_function_args_raw, get_error,
+        get_event, get_func,
     },
     fmt::{
         UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
@@ -462,12 +463,32 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             }
         }
-        CastSubcommand::Abi(AbiSubcommand::DecodeCalldata { sig, calldata, file }) => {
+        CastSubcommand::Abi(AbiSubcommand::DecodeCalldata { sig, calldata, file, strict }) => {
             let raw_hex = match file {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_tokens(&abi_decode_calldata(&sig, &raw_hex, true, true)?)?;
+            let (tokens, encoding) = abi_decode_calldata_checked(&sig, &raw_hex)?;
+            match encoding {
+                CalldataEncoding::Canonical => {}
+                CalldataEncoding::TrailingBytes(trailing) => {
+                    let msg = format!(
+                        "calldata has {trailing} trailing bytes after the encoded arguments"
+                    );
+                    if strict {
+                        eyre::bail!(msg);
+                    }
+                    sh_warn!("{msg}")?;
+                }
+                CalldataEncoding::NonCanonical => {
+                    if strict {
+                        eyre::bail!(
+                            "calldata is not the canonical ABI encoding of the decoded arguments"
+                        );
+                    }
+                }
+            }
+            print_tokens(&tokens)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;

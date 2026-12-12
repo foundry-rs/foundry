@@ -610,6 +610,11 @@ pub enum AbiSubcommand {
         /// Load ABI-encoded calldata from a file instead.
         #[arg(long = "file", short = 'f', conflicts_with = "calldata")]
         file: Option<PathBuf>,
+
+        /// Fail unless the calldata is exactly the canonical ABI encoding of the decoded
+        /// arguments, instead of only warning about bytes left over after them.
+        #[arg(long)]
+        strict: bool,
     },
 
     /// Decode ABI-encoded string.
