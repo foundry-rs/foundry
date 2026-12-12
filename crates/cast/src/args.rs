@@ -467,7 +467,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_tokens(&abi_decode_calldata(&sig, &raw_hex, true, true)?)?;
+            print_tokens(&decode_calldata_args(&sig, &raw_hex)?)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;
@@ -1283,7 +1283,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             };
 
-            print_tokens(&abi_decode_calldata(sig, &calldata, true, true)?)?;
+            print_tokens(&decode_calldata_args(sig, &calldata)?)?;
         }
 
         CastSubcommand::Abi(AbiSubcommand::FourByteEvent { topic }) => {
@@ -1860,6 +1860,24 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
         (Some(sig), Err(_)) => Ok(vec![sig]),
         (None, remote) => remote,
     }
+}
+
+/// ABI-decodes function calldata and warns when bytes remain after the encoded arguments.
+///
+/// Only canonical encodings are checked, since the trailing bytes of others can't be counted.
+fn decode_calldata_args(sig: &str, calldata: &str) -> Result<Vec<DynSolValue>> {
+    let values = abi_decode_calldata(sig, calldata, true, true)?;
+    let encoded = DynSolValue::Tuple(values.clone()).abi_encode_params();
+    if let Some(args) = hex::decode(calldata)?.get(4..)
+        && args.len() > encoded.len()
+        && args.starts_with(&encoded)
+    {
+        sh_warn!(
+            "ignoring {} trailing bytes after the ABI-encoded arguments",
+            args.len() - encoded.len()
+        )?;
+    }
+    Ok(values)
 }
 
 /// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a
