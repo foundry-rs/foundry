@@ -35,6 +35,8 @@ pub(crate) const SOLVER_CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(
 // Portfolio scheduler launch delays.
 pub(crate) const SECOND_PORTFOLIO_SOLVER_DELAY: Duration = Duration::from_millis(100);
 pub(crate) const RESCUE_PORTFOLIO_SOLVER_DELAY: Duration = Duration::from_millis(500);
+/// How long the z3 session alone gets on a linear query before the integer encoding races it.
+pub(crate) const LINEAR_SESSION_TIMEOUT_MS: u32 = 500;
 
 // Portfolio scheduler tuning
 pub(crate) const PORTFOLIO_SCHEDULER_HISTORY: usize = 8;

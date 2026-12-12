@@ -1042,24 +1042,37 @@ impl SmtLibSubprocessSolver {
         let mut commands =
             ordered_commands.iter().map(|(_, command)| command.clone()).collect::<Vec<_>>();
 
-        let mut smt = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
-        smt.push_str("(set-logic QF_BV)\n");
-        if commands.iter().all(|command| command.smt_timeout)
-            && let Some(timeout) = timeout.filter(|timeout| *timeout > 0)
-        {
-            let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
-        }
+        let mut body = String::with_capacity(256 + smt_constraints.len().saturating_mul(192));
         for &var in &vars {
             let name = cx.symbol_name(var);
-            let _ = writeln!(smt, "(declare-fun {name} () (_ BitVec 256))");
+            let _ = writeln!(body, "(declare-fun {name} () (_ BitVec 256))");
         }
-        write_smt_assertions(cx, &mut smt, smt_constraints)?;
-        smt.push_str("(check-sat)\n");
+        write_smt_assertions(cx, &mut body, smt_constraints)?;
+        body.push_str("(check-sat)\n");
         if model {
-            smt.push_str("(get-model)\n");
+            body.push_str("(get-model)\n");
         }
+        let bv_query = |timeout_ms: Option<u32>| {
+            let mut smt = String::with_capacity(64 + body.len());
+            smt.push_str("(set-logic QF_BV)\n");
+            if let Some(timeout_ms) = timeout_ms {
+                let _ = writeln!(smt, "(set-option :timeout {timeout_ms})");
+            }
+            smt.push_str(&body);
+            smt
+        };
+        let timeout_ms =
+            timeout.filter(|timeout| *timeout > 0).map(|timeout| timeout.saturating_mul(1000));
+        let smt =
+            bv_query(timeout_ms.filter(|_| commands.iter().all(|command| command.smt_timeout)));
+        let z3_session = matches!(
+            commands.as_slice(),
+            [command] if command.smt_timeout
+                && command.program == "z3"
+                && command.args == ["-in", "-smt2"]
+        );
+        let nonlinear = has_nonlinear_arithmetic(smt_constraints);
         let int_smt = if self.race_int_encoding
-            && has_nonlinear_arithmetic(smt_constraints)
             && let Some(racer) = int_racer()
         {
             self.int_query(cx, racer.smt_timeout, timeout, &vars, smt_constraints, model)
@@ -1068,11 +1081,16 @@ impl SmtLibSubprocessSolver {
             None
         };
         // Race z3 on the integer query first and the configured solver on the bit-vector query
-        // next.
+        // next. Without nonlinear arithmetic, the bit-vector query usually wins quickly, so the
+        // z3 session first gets a short try alone, and a portfolio starts it first.
         let raced = int_smt.is_some();
+        let session_first = raced && !nonlinear && z3_session;
         if let Some((racer, _)) = &int_smt {
-            commands.insert(0, (*racer).clone());
-            self.int_encoding_races += 1;
+            if nonlinear || session_first {
+                commands.insert(0, (*racer).clone());
+            } else {
+                commands.push((*racer).clone());
+            }
         }
         let int_smt = int_smt.map(|(_, int_smt)| int_smt);
         self.smt_build_time += build_started.elapsed();
@@ -1095,16 +1113,40 @@ impl SmtLibSubprocessSolver {
             .collect::<Vec<_>>();
 
         let started = Instant::now();
-        let result = if let [command] = commands.as_slice()
-            && command.smt_timeout
-            && command.program == "z3"
-            && command.args == ["-in", "-smt2"]
-        {
-            let output = self.query_z3(command, texts[0], timeout).into_result();
-            SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
-        } else {
-            run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+        let mut first_try = None;
+        let mut capped_bytes = None;
+        if session_first {
+            let capped = bv_query(Some(LINEAR_SESSION_TIMEOUT_MS));
+            // z3 enforces the timeout itself; the wall-clock limit only bounds an overshoot.
+            let outcome = self.query_z3(&commands[1], &capped, Some(1));
+            if !matches!(outcome, SolverProcessOutcome::Error(_)) {
+                capped_bytes = Some(capped.len());
+            }
+            if let SolverProcessOutcome::Output(output) = outcome {
+                first_try = Some(output);
+            }
+        }
+        let mut result = match first_try {
+            Some(output) if output.lines().next().is_some_and(|line| line.trim() != "unknown") => {
+                SolverCommandRun {
+                    output: Ok(output),
+                    summaries: Vec::new(),
+                    delivered: Vec::new(),
+                }
+            }
+            _ if z3_session && !raced => {
+                let output = self.query_z3(&commands[0], texts[0], timeout).into_result();
+                SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
+            }
+            // The race gets only what the capped attempt left of the query's timeout.
+            _ => {
+                let timeout = timeout.filter(|timeout| *timeout > 0).map(|timeout| {
+                    Duration::from_secs(timeout.into()).saturating_sub(started.elapsed())
+                });
+                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
+            }
         };
+        result.delivered.extend(capped_bytes);
         // Count only the queries that solvers received: an integer query that wins before the
         // staged bit-vector launch is the only one sent, and a solver that fails to start gets
         // none.
@@ -1118,8 +1160,14 @@ impl SmtLibSubprocessSolver {
         self.smt_max_query_time = self.smt_max_query_time.max(query_time);
         if raced {
             if result.summaries.iter().any(|summary| {
+                summary.index.is_some_and(|index| commands[index].int_encoding)
+                    && summary.started_after.is_some()
+            }) {
+                self.int_encoding_races += 1;
+            }
+            if result.summaries.iter().any(|summary| {
                 summary.winner
-                    && summary.index == Some(0)
+                    && summary.index.is_some_and(|index| commands[index].int_encoding)
                     && summary.outcome == SolverOutcome::Unsat
             }) {
                 self.int_encoding_unsat += 1;
@@ -1187,6 +1235,7 @@ impl SmtLibSubprocessSolver {
                 Err(err) => return SolverProcessOutcome::Error(err),
             },
         };
+        let started = Instant::now();
         let outcome = session.query(command, smt, timeout);
         match outcome {
             output @ SolverProcessOutcome::Output(_) => {
@@ -1195,6 +1244,10 @@ impl SmtLibSubprocessSolver {
             }
             SolverProcessOutcome::Error(_) => {
                 drop(session);
+                // The fresh process gets only what the session left of the timeout.
+                let timeout = timeout.filter(|seconds| *seconds > 0).map(|seconds| {
+                    Duration::from_secs(seconds.into()).saturating_sub(started.elapsed())
+                });
                 run_solver_process(command, smt, timeout, &AtomicBool::new(false)).0
             }
             other => other,
@@ -1722,7 +1775,7 @@ fn run_solver_commands(
     cx: &SymCx,
     commands: &[SolverCommand],
     texts: &[&str],
-    timeout: Option<u32>,
+    timeout: Option<Duration>,
     model_constraints: Option<&[SymBoolExpr]>,
     first_unsat: bool,
 ) -> SolverCommandRun {
@@ -1755,6 +1808,9 @@ fn run_solver_commands(
         let mut saw_unsat = false;
         let mut saw_invalid_sat_model = false;
         let mut errors = Vec::new();
+        // The first invalid model's error, and how many later ones repeated it.
+        let mut invalid_model = None::<SymbolicError>;
+        let mut repeated_invalid_models = 0;
         let mut decisive = None;
         let mut summaries = Vec::new();
         let mut delivered = Vec::new();
@@ -1768,10 +1824,18 @@ fn run_solver_commands(
                     .is_some_and(|solver| solver.launch_after <= now || (running == 0 && !launched))
                 {
                     let solver = pending.pop_front().expect("pending solver exists");
+                    let started_after = started_at.elapsed();
+                    // A staged solver gets only what is left of the query's timeout, and none
+                    // starts once it is spent.
+                    let timeout = timeout.map(|timeout| timeout.saturating_sub(started_after));
+                    if timeout.is_some_and(|timeout| timeout.is_zero()) {
+                        summaries.push(summary_for_unstarted_solver(solver));
+                        saw_unknown = true;
+                        continue;
+                    }
                     let smt = texts[solver.index];
                     let tx = tx.clone();
                     let cancel = Arc::clone(&cancel);
-                    let started_after = started_at.elapsed();
                     running += 1;
                     launched = true;
                     scope.spawn(move || {
@@ -1846,6 +1910,13 @@ fn run_solver_commands(
                         );
                         saw_invalid_sat_model = true;
                         errors.push(format!("{display}: {err}"));
+                        match &invalid_model {
+                            Some(first) if first.to_string() == err.to_string() => {
+                                repeated_invalid_models += 1;
+                            }
+                            Some(_) => {}
+                            None => invalid_model = Some(err),
+                        }
                         continue;
                     }
                     summaries.push(
@@ -1930,7 +2001,17 @@ fn run_solver_commands(
         let output = if let Some(output) = decisive {
             Ok(output)
         } else if saw_invalid_sat_model {
-            Err(SymbolicError::Solver(errors.join("; ")))
+            // One message serves when several solvers' models failed the same check and nothing
+            // else went wrong.
+            match invalid_model {
+                Some(err)
+                    if repeated_invalid_models > 0
+                        && repeated_invalid_models + 1 == errors.len() =>
+                {
+                    Err(err)
+                }
+                _ => Err(SymbolicError::Solver(errors.join("; "))),
+            }
         } else if saw_unsat {
             Ok("unsat\n".to_string())
         } else if saw_unknown {
@@ -2106,7 +2187,8 @@ impl Z3Session {
     ) -> SolverProcessOutcome {
         if let Err(err) = self
             .stdin
-            .write_all(b"(reset)\n")
+            // `(reset)` keeps options, so clear a timeout an earlier query set.
+            .write_all(b"(reset)\n(set-option :timeout 0)\n")
             .and_then(|_| self.stdin.write_all(smt.as_bytes()))
             .and_then(|_| writeln!(self.stdin, "(echo \"{Z3_QUERY_END}\")"))
             .and_then(|_| self.stdin.flush())
@@ -2181,7 +2263,7 @@ fn spawn_solver_process(command: &SolverCommand) -> Result<SolverChild, String> 
 fn run_solver_process(
     command: &SolverCommand,
     smt: &str,
-    timeout: Option<u32>,
+    timeout: Option<Duration>,
     cancel: &AtomicBool,
 ) -> (SolverProcessOutcome, bool) {
     let mut child = match spawn_solver_process(command) {
@@ -2198,8 +2280,6 @@ fn run_solver_process(
     }
 
     let started_at = Instant::now();
-    let timeout =
-        timeout.filter(|seconds| *seconds > 0).map(|seconds| Duration::from_secs(seconds.into()));
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             return (SolverProcessOutcome::Cancelled, true);

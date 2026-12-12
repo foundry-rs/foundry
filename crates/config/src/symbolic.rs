@@ -33,8 +33,7 @@ pub enum SymbolicExplorationOrder {
 pub enum SymbolicIntegerEncoding {
     /// Send queries only to the configured solvers.
     Off,
-    /// Race the integer encoding of queries with nonlinear arithmetic against the configured
-    /// solver.
+    /// Race the integer encoding of queries against the configured solver.
     #[default]
     Auto,
 }
@@ -196,23 +195,24 @@ pub struct SymbolicConfig {
     /// order, launch delay and per-query outcome for comparison.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solver_portfolio: Vec<String>,
-    /// Whether to race an integer encoding of queries with nonlinear arithmetic against the
-    /// configured solver.
+    /// Whether to race an integer encoding of queries against the configured solver.
     ///
     /// - `off`: queries go only to the configured solver.
-    /// - `auto`: a query that multiplies, divides or takes a remainder between symbolic values or
-    ///   uses `addmod` or `mulmod`, and that the integer encoding covers, also goes to z3 on that
-    ///   encoding, which starts first. The first `sat` or `unsat` answer wins and cancels the
-    ///   other solver, after validating any model it returns; when an integer model fails
-    ///   validation and the bit-vector query is `unsat`, the query fails instead. Other queries go
-    ///   only to the configured solver.
+    /// - `auto`: a query that the integer encoding covers also goes to z3 on that encoding. For a
+    ///   query that multiplies, divides or takes a remainder between symbolic values or uses
+    ///   `addmod` or `mulmod`, the integer query starts first; for any other query, it starts only
+    ///   once the bit-vector query has run for a short time without an answer, so a query the
+    ///   configured solver answers quickly never waits for it. The first `sat` or `unsat` answer
+    ///   wins and cancels the other solver, after validating any model it returns; when an integer
+    ///   model fails validation and the bit-vector query is `unsat`, the query fails instead.
     ///
     /// The integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping
     /// operators reduce modulo `2^256`, so both queries have the same answers and models. Integer
-    /// solving decides many products and quotients that bit-vector solving times out on. The race
-    /// runs `z3` from `PATH`, is skipped when `z3` is not installed, and is ignored when
-    /// `solver_command` or `solver_portfolio` is set. The `int_encoding_races` and
-    /// `int_encoding_unsat` result counters record how often it ran and decided `unsat`.
+    /// solving decides many products and quotients, and some comparisons of differences, that
+    /// bit-vector solving times out on. The race runs `z3` from `PATH`, is skipped when `z3` is
+    /// not installed, and is ignored when `solver_command` or `solver_portfolio` is set. The
+    /// `int_encoding_races` and `int_encoding_unsat` result counters record how many queries
+    /// raced the integer encoding and how many it decided `unsat`.
     #[serde(default)]
     pub integer_encoding: SymbolicIntegerEncoding,
     /// Solver timeout in seconds.

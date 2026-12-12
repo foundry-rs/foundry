@@ -892,16 +892,19 @@ preserve the old `symbolic.solver = "/path/to/z3"` behavior. Use
 `symbolic.solver_command` for non-z3-compatible command lines or wrapper tools.
 
 `symbolic.integer_encoding = "auto"`, the default, races z3 on an integer
-(`QF_NIA`) encoding of each query that multiplies, divides, or takes a remainder
-between symbolic words or uses `addmod` or `mulmod`. Each word becomes an integer in `[0, 2^256)`;
+(`QF_NIA`) encoding of each query. Each word becomes an integer in `[0, 2^256)`;
 wrapping operators reduce modulo `2^256`, division and remainder by zero keep
 the bit-vector results, and signed operators reinterpret words. The encoding is
 exact, so both queries have the same answer and models, but it covers bitwise
 operators only against a constant mask or a `0`/`1` word and shifts only by a
 constant; other queries stay bit-vector. Integer solvers decide many products
-and quotients that bit-blasting times out on, and lose on most other queries,
-so linear queries never take part. The integer query starts first and the
-configured solver's bit-vector query shortly after; the first `sat` or `unsat`
+and quotients that bit-blasting times out on, and lose on most other queries.
+So for a query that multiplies, divides, or takes a remainder between symbolic
+words or uses `addmod` or `mulmod`, the integer query starts first and the
+configured solver's bit-vector query shortly after; for any other query, the
+integer query starts only once the bit-vector query has run for a short time
+without an answer, which rescues linear queries that bit-blasting is slow on,
+such as comparisons of differences of 256-bit words. The first `sat` or `unsat`
 wins and cancels the other, after validating any model it returns, and an
 `unsat` after an invalid integer model fails the query. The race uses `z3` from `PATH`, is skipped when `z3` is
 not installed, and is ignored with `symbolic.solver_command` or
