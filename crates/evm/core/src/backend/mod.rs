@@ -1565,8 +1565,8 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         let now = Instant::now();
         let mut evm = self.lifecycle.factory().create_evm(db.clone_backing(), env);
         for (position, rpc_tx) in transactions[..index].iter().enumerate() {
-            let is_system =
-                is_known_system_sender(rpc_tx.from()) || rpc_tx.ty() == SYSTEM_TRANSACTION_TYPE;
+            let is_system = is_known_system_sender(rpc_tx.from(), Some(source_chain_id))
+                || rpc_tx.ty() == SYSTEM_TRANSACTION_TYPE;
             let tx = match TypesFor::<FEN>::tx_from_any_rpc(rpc_tx) {
                 Ok(tx) => tx,
                 // Deposits of networks without deposit support, and system envelopes without a

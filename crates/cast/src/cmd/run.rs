@@ -350,7 +350,12 @@ impl RunArgs {
                  {REMOTE_TRACE_HINT}"
             );
         }
-        if is_system_transaction(&target.tx) && !self.replay_system_txes {
+        let source_chain_id = evm_opts
+            .fork_endpoint
+            .as_ref()
+            .map(|identity| identity.source_chain_id)
+            .or_else(|| target.tx.chain_id());
+        if is_system_transaction(&target.tx, source_chain_id) && !self.replay_system_txes {
             eyre::bail!(
                 "{:?} is a system transaction.\nReplaying system transactions is currently not supported.",
                 target.tx.tx_hash()
@@ -682,7 +687,8 @@ impl RunArgs {
                     .take_while(|tx| tx.tx_hash() != tx_hash)
                     .filter(|tx| {
                         !is_arbos_internal_transaction(tx)
-                            && (!is_system_transaction(tx) || self.replay_system_txes)
+                            && (!is_system_transaction(tx, Some(chain.id()))
+                                || self.replay_system_txes)
                     })
                     .map(TransactionResponse::tx_hash),
             );
@@ -839,6 +845,7 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
         } else {
             let block_number = self.evm_env.block.number;
             let replay_system_txes = self.args.replay_system_txes;
+            let chain_id = self.trace_context.chain().id();
             let mut skipped_system_txes = Vec::new();
             self.for_each_prefix_transaction(target_index, |_, tx| {
                 // ArbOS internal transactions open every Arbitrum block, Orbit chains included,
@@ -847,7 +854,7 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
                 if is_arbos_internal_transaction(tx) {
                     return Ok(());
                 }
-                if !is_system_transaction(tx) || replay_system_txes {
+                if !is_system_transaction(tx, Some(chain_id)) || replay_system_txes {
                     let replayed = self.transaction(tx).wrap_err_with(|| {
                         format!(
                             "Failed to prepare transaction: {:?} in block {}; `--quick` skips the \
@@ -958,7 +965,7 @@ impl PreparedRun<MonadEvmNetwork> {
         // Monad protocol system transactions replay as the protocol system calls they are; the
         // replay rejects a non-canonical envelope from the system sender.
         if self.tx.from() != MONAD_SYSTEM_ADDRESS
-            && is_system_transaction(&self.tx)
+            && is_system_transaction(&self.tx, Some(self.trace_context.chain().id()))
             && !self.args.replay_system_txes
         {
             eyre::bail!(
@@ -989,11 +996,12 @@ impl PreparedRun<MonadEvmNetwork> {
 
         let mut replay = Vec::new();
         let replay_system_txes = self.args.replay_system_txes;
+        let chain_id = self.trace_context.chain().id();
         self.for_each_prefix_transaction(target_index, |_, tx| {
             // Canonical protocol transactions always replay; other system transactions only
             // with `--replay-system-txes`.
             let replayed = self.transaction(tx)?;
-            if !is_system_transaction(tx)
+            if !is_system_transaction(tx, Some(chain_id))
                 || replay_system_txes
                 || ChainFor::<MonadEvmNetwork>::is_protocol_transaction(&replayed)
             {
@@ -1015,8 +1023,9 @@ impl PreparedRun<MonadEvmNetwork> {
     }
 }
 
-fn is_system_transaction(tx: &AnyRpcTransaction) -> bool {
-    is_known_system_sender(tx.from()) || tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE)
+fn is_system_transaction(tx: &AnyRpcTransaction, chain_id: Option<u64>) -> bool {
+    is_known_system_sender(tx.from(), chain_id)
+        || tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE)
 }
 
 fn is_arbos_internal_transaction(tx: &AnyRpcTransaction) -> bool {
