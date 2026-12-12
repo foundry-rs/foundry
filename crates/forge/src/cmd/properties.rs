@@ -805,7 +805,7 @@ impl Campaign<'_> {
             .collect::<Vec<_>>();
         if !timed_out.is_empty() {
             sh_warn!(
-                "{} agent(s) reached the timeout, so Forge ended them and ran the tests that they wrote",
+                "{} agent(s) reached the timeout, so Forge ended them",
                 timed_out.len()
             )?;
         }
