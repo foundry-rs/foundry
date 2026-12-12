@@ -452,11 +452,24 @@ Error: invalid hex data: 120x34
 #[casttest]
 fn concat_hex(cmd: _) {
     cmd.cast_fuse().args(["concat-hex", "0x01", "zz"]).assert_failure().stderr_eq(str![[r#"
-Error: invalid hex data: 01zz
+Error: invalid hex data: zz
 
 "#]]);
     cmd.cast_fuse().args(["concat-hex", "0x00", "0x01"]).assert_success().stdout_eq("0x0001\n");
-    cmd.cast_fuse().args(["concat-hex", "1", "2"]).assert_success().stdout_eq("0x12\n");
+    cmd.cast_fuse().args(["concat-hex", "01", "02"]).assert_success().stdout_eq("0x0102\n");
+    // Odd fragments must not be joined, even when the result has an even length.
+    cmd.cast_fuse().args(["concat-hex", "0x123", "0x4"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 123
+
+"#]]);
+    cmd.cast_fuse().args(["concat-hex", "0x123", "0x45"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 123
+
+"#]]);
+    cmd.cast_fuse().args(["concat-hex", "1", "2"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 1
+
+"#]]);
 }
 
 #[casttest]
