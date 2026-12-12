@@ -10,10 +10,10 @@ importers:
     dependencies:
       accounts:
         specifier: 0.21.1
-        version: 0.21.1(@types/react@19.3.3)(react@19.3.1)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7))
+        version: 0.21.1(@types/react@19.3.3)(react@19.3.1)(typescript@7.0.2)(viem@2.58.10(typescript@7.0.2)(zod@4.6.7))
       ox:
-        specifier: ^1.9.1
-        version: 1.9.1(typescript@7.0.2)
+        specifier: ^1.9.3
+        version: 1.9.3(typescript@7.0.2)
       react:
         specifier: ^19.3.1
         version: 19.3.1
@@ -21,12 +21,12 @@ importers:
         specifier: ^19.3.1
         version: 19.3.1(react@19.3.1)
       viem:
-        specifier: ^2.58.8
-        version: 2.58.8(typescript@7.0.2)(zod@4.6.7)
+        specifier: ^2.58.10
+        version: 2.58.10(typescript@7.0.2)(zod@4.6.7)
     devDependencies:
       '@biomejs/biome':
-        specifier: ^2.6.9
-        version: 2.6.9
+        specifier: ^2.6.10
+        version: 2.6.10
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -37,14 +37,14 @@ importers:
         specifier: ^19.3.0
         version: 19.3.0(@types/react@19.3.3)
       '@vitejs/plugin-react':
-        specifier: ^6.3.0
-        version: 6.3.0(vite@8.4.0(@types/node@26.6.11)(yaml@2.9.0))
+        specifier: ^6.3.1
+        version: 6.3.1(vite@8.4.1(@types/node@26.6.11)(yaml@2.9.0))
       typescript:
         specifier: ~7.0.2
         version: 7.0.2
       vite:
-        specifier: ^8.4.0
-        version: 8.4.0(@types/node@26.6.11)(yaml@2.9.0)
+        specifier: ^8.4.1
+        version: 8.4.1(@types/node@26.6.11)(yaml@2.9.0)
 
 packages:
 
@@ -54,71 +54,71 @@ packages:
   '@adraffy/ens-normalize@1.11.1':
     resolution: {integrity: sha512-nhCBV3quEgesuf7c7KYfperqSS14T8bYuvJ8PcLJp6znkZpFc0AuW4qBtr8eKVyPPe/8RSr7sglCWPU5eaxwKQ==}
 
-  '@biomejs/biome@2.6.9':
-    resolution: {integrity: sha512-RelCBDzTXu4DBU8c35P4iMrDO80SUjW0OgjDA7CT1z3UcCU5IclWTZ2XnMelI4frQL//xg2K2BQxAhcOKxdPQA==}
+  '@biomejs/biome@2.6.10':
+    resolution: {integrity: sha512-cpdkEmVimYKUOu9GtaDQs7HEPLknqyfBzlBONfkI05VGR7WkL0kTdQ9Fy/dl7S7Do8KDE3dxO7BJx4teWQRwoQ==}
     engines: {node: '>=14.21.3'}
     hasBin: true
 
-  '@biomejs/cli-android-arm64@2.6.9':
-    resolution: {integrity: sha512-/3Aj5aiG+Iz8yDBJJb/GFDsptr9ONk3n1wZUIERuU+pVXMIslBaOnrTYJI5QVVXZ9jE494myQHiIvFrjQCBYeQ==}
+  '@biomejs/cli-android-arm64@2.6.10':
+    resolution: {integrity: sha512-VSeOiWI6nIKfqUnwTE9PIA5pzzVt/HGeYR+XR/sKZS2IK6Ow8XrHnYr21/G8gv49qKyJMIVGBg7LSQ+haYTLEQ==}
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [android]
 
-  '@biomejs/cli-android-x64@2.6.9':
-    resolution: {integrity: sha512-erjbUpD9KJhzTsGHY9oStJ1bSiUJ1ikUXgdr0iOFoIAMiKqW+GdVdEqAlEyqiZA6CBiFqf2fV+g0AVl3hYOuYg==}
+  '@biomejs/cli-android-x64@2.6.10':
+    resolution: {integrity: sha512-2fDzSCkXkD3QdLP3KXVrZd9ZYzCf3RF4c1fJ8enTdBqo8osd4pxEgBOVdema45OXUqd2ETI9xMCAj4/jdv05Pw==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [android]
 
-  '@biomejs/cli-darwin-arm64@2.6.9':
-    resolution: {integrity: sha512-fO67s0SF+lKGhNPQ7jUXiz0yXGl/1Qm3XTIn/4Hd2Z2z3ewQMrotWIMVdIPxZAgLJdQtRLBOzgsTRzTl981yWA==}
+  '@biomejs/cli-darwin-arm64@2.6.10':
+    resolution: {integrity: sha512-BHQz2DiXPM8V5B+Mj2cp9+Jva1iMXARf3now7eCy78gtKweKWThvoBxGwWnRRaGtChVasZiKbOwKKfsie8tlBA==}
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [darwin]
 
-  '@biomejs/cli-darwin-x64@2.6.9':
-    resolution: {integrity: sha512-RdjT3Z6dLlii0x6EroncTp9jg38FMx2R1aeaaU4BbZ4//3TJ2mA2R39KMIrZYxHdHXcfv9X2V5hwKkXhg08w/g==}
+  '@biomejs/cli-darwin-x64@2.6.10':
+    resolution: {integrity: sha512-CbTvsWg1vO4d1Kqtik17RuRdkOkgcqfKvPfdfZa0LzSjexNNr4Jxlqu0T82htFhWwfApNKCmM3BzhJBThY+j5Q==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [darwin]
 
-  '@biomejs/cli-linux-arm64-musl@2.6.9':
-    resolution: {integrity: sha512-qoG0R5MhJ8VFozVFZQC42V3qCI1TInDhL/YcPPg0oTzfv3vuh0ZDXj+2nNahq8gboHUMv7MWpGjRDLhpQatJ+A==}
+  '@biomejs/cli-linux-arm64-musl@2.6.10':
+    resolution: {integrity: sha512-7FQYizRztwR3EKHB5KvT5EsFaql3QRjebOzI7yM896Kt5dVa+bYNqK8wEXWD/sSaQr0p9Acj60w10Dw47OSb/g==}
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@biomejs/cli-linux-arm64@2.6.9':
-    resolution: {integrity: sha512-x73OpQSuQLuvNfzXWEjf0mK95NxlJQX4eG/jmuSrGWOz+/jcLUE4N/21yBu3n0X+wa8bJ3NsWNvmNacLnyc2CQ==}
+  '@biomejs/cli-linux-arm64@2.6.10':
+    resolution: {integrity: sha512-mgdDObU9esnB4LHDTeHW5rNY97L0cnSBhgz3aVn3xN452kOUJ8aDfEDVdYxzrEL43ifkPFG8IYXvrJS93z9VlQ==}
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@biomejs/cli-linux-x64-musl@2.6.9':
-    resolution: {integrity: sha512-o73Sk1hCbGOFOrDlxtpHGIubnLwMXscT32+ujMwUyq9o0f4onxO7OznzkFgcZGbwKy1R3ohroOkqZDXqj1u29g==}
+  '@biomejs/cli-linux-x64-musl@2.6.10':
+    resolution: {integrity: sha512-stw0eamOkE2DJc3WwuC1KEBo9PGPmE6TJf/1ZHNXfR7JWYgspfRA9WimmFG1Nua2QWQP9+t2znkJfRFKamDLGw==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@biomejs/cli-linux-x64@2.6.9':
-    resolution: {integrity: sha512-uVrqS0HDjRzFlx88ZpfmlZvJ+xIwTU+110vunzrYvZQ5OqXl/1ugMTNvAs61hejH7jh7iequKJwagRVarrYcSQ==}
+  '@biomejs/cli-linux-x64@2.6.10':
+    resolution: {integrity: sha512-GcVJ9SJjWBMQUgwn+VQwEzN5mlKk/XQRlK+Bunu25FohZOtr9wtygIKQSS+9ChWoauUbN/4Y/nFTltng5XghRA==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@biomejs/cli-win32-arm64@2.6.9':
-    resolution: {integrity: sha512-4yvNG4nQGJsJA/PTVAt8IBFXvY6hXk4UdjtPlTf4QTMIjH7ysOwBew78bKThkRv1eyRwH2mGLIk4lAZp8tfAdw==}
+  '@biomejs/cli-win32-arm64@2.6.10':
+    resolution: {integrity: sha512-Fmv2JxQbQRmx7qSMFZslzzcQVbQq4wo6wfXmql0w8AP6oa5EFPDDuh131kiGMjdmeXyxpc5l1JGhWT+tEOqgsQ==}
     engines: {node: '>=14.21.3'}
     cpu: [arm64]
     os: [win32]
 
-  '@biomejs/cli-win32-x64@2.6.9':
-    resolution: {integrity: sha512-mwarNc4GEg5JknsRaJDyJDFr4kICD7snsGM8yYFOoIHimSU1ekWNbcZ44QDa6/30fUZC9077wbBpXE8fp03aug==}
+  '@biomejs/cli-win32-x64@2.6.10':
+    resolution: {integrity: sha512-JxmB7xWbMJxYhuEh/3E3GuVyp0aU1Yzw2RZDF6IstobKAlpXvh3FjBx1F6g66sETvqPuBzE6l2CNGWdptIILPA==}
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [win32]
@@ -429,8 +429,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@vitejs/plugin-react@6.3.0':
-    resolution: {integrity: sha512-H9E955aVvD2F4zNHCw4eIZbIfF6xKldlh7MNu+hSU7xwQzh65lI/N+CJWqmfhi0PEjDXIt/H7T7J/4wU63KJiw==}
+  '@vitejs/plugin-react@6.3.1':
+    resolution: {integrity: sha512-kYc/mQZ8hnpFXNJXdrbm6kUbLya+V+Q5o3V2j06tR+4lVSyY9Pgx0eBw+eYTVseNUiMY2hr/3PM/EHVOYNKuHw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     peerDependencies:
       '@rolldown/plugin-babel': ^0.1.7 || ^0.2.0 || ^0.3.0
@@ -691,8 +691,16 @@ packages:
       typescript:
         optional: true
 
-  ox@1.9.1:
-    resolution: {integrity: sha512-2BEH77h+zFXyqQD8kvuPkYL34SZvy/Ol4EtClR3Q8A4KMw355xPXp6u3UQ8xhlb3NH8PTdKf0MllJCYGei6yuw==}
+  ox@0.14.71:
+    resolution: {integrity: sha512-ltg2UL2aeWmOga9d6cOv9gOoQSYlLkx8idv11J5eheOTSNWD0P6tP3POrY4Q2iIeaGdHjVCMHJWbOHoVnDsGfg==}
+    peerDependencies:
+      typescript: '>=5.4.0'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
+
+  ox@1.9.3:
+    resolution: {integrity: sha512-Eyed0V2lMUmYbHIDjw4RA6DcFCJYzFNC3Lhag5hJNZr4yFJ6vcV21ydaCXwma8oyaObTVSHdC17S0mJq2jcKZA==}
     peerDependencies:
       typescript: '>=5.4.0'
     peerDependenciesMeta:
@@ -747,8 +755,8 @@ packages:
   undici-types@8.9.0:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
-  viem@2.58.8:
-    resolution: {integrity: sha512-kQBP9j2gkL1j+eCIV3qs+cfS2NvltlNX2BcJ2C1qKlCIjP6ibqvIlZSJN8OJ+CR8j/pJpUUoG97179upObcw3g==}
+  viem@2.58.10:
+    resolution: {integrity: sha512-/jbUhu/aKTMT7E//ooGfW1UH2kcGgs42INvx1+HhsY4DHeGFiom/NU5rI/Fzl01GsMuLaMc/TflEX425AGxe4A==}
     peerDependencies:
       mppx: '>=0.17.0'
       typescript: '>=5.0.4'
@@ -758,8 +766,8 @@ packages:
       typescript:
         optional: true
 
-  vite@8.4.0:
-    resolution: {integrity: sha512-X2nUJg+9cutlz3hzqyO6p+WTwk9H257DjwAEf9EQYUFrQbDItmetadi9gYmb+l7VDy4r3VXLUnmLTwuPmzejDw==}
+  vite@8.4.1:
+    resolution: {integrity: sha512-2bl8n3+GkKBKQQR8CZC+t+3NvjWCBNh9S0Dbfu7hr7+Jjeg71jcZk7uKF6mo8GZXjIws+Nl6jhvAfHUO320VuQ==}
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
     peerDependencies:
@@ -815,8 +823,8 @@ packages:
   webauthx@0.1.2:
     resolution: {integrity: sha512-J0H9/BOW/aRtWa/rKsGjf1+YQ5xkfgycTT455fsHyqG4+hYJ5dPDrNcIXrjGnjBKGru/qxY75m68iHg27rHoUg==}
 
-  ws@8.21.0:
-    resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -859,47 +867,47 @@ snapshots:
 
   '@adraffy/ens-normalize@1.11.1': {}
 
-  '@biomejs/biome@2.6.9':
+  '@biomejs/biome@2.6.10':
     optionalDependencies:
-      '@biomejs/cli-android-arm64': 2.6.9
-      '@biomejs/cli-android-x64': 2.6.9
-      '@biomejs/cli-darwin-arm64': 2.6.9
-      '@biomejs/cli-darwin-x64': 2.6.9
-      '@biomejs/cli-linux-arm64': 2.6.9
-      '@biomejs/cli-linux-arm64-musl': 2.6.9
-      '@biomejs/cli-linux-x64': 2.6.9
-      '@biomejs/cli-linux-x64-musl': 2.6.9
-      '@biomejs/cli-win32-arm64': 2.6.9
-      '@biomejs/cli-win32-x64': 2.6.9
+      '@biomejs/cli-android-arm64': 2.6.10
+      '@biomejs/cli-android-x64': 2.6.10
+      '@biomejs/cli-darwin-arm64': 2.6.10
+      '@biomejs/cli-darwin-x64': 2.6.10
+      '@biomejs/cli-linux-arm64': 2.6.10
+      '@biomejs/cli-linux-arm64-musl': 2.6.10
+      '@biomejs/cli-linux-x64': 2.6.10
+      '@biomejs/cli-linux-x64-musl': 2.6.10
+      '@biomejs/cli-win32-arm64': 2.6.10
+      '@biomejs/cli-win32-x64': 2.6.10
 
-  '@biomejs/cli-android-arm64@2.6.9':
+  '@biomejs/cli-android-arm64@2.6.10':
     optional: true
 
-  '@biomejs/cli-android-x64@2.6.9':
+  '@biomejs/cli-android-x64@2.6.10':
     optional: true
 
-  '@biomejs/cli-darwin-arm64@2.6.9':
+  '@biomejs/cli-darwin-arm64@2.6.10':
     optional: true
 
-  '@biomejs/cli-darwin-x64@2.6.9':
+  '@biomejs/cli-darwin-x64@2.6.10':
     optional: true
 
-  '@biomejs/cli-linux-arm64-musl@2.6.9':
+  '@biomejs/cli-linux-arm64-musl@2.6.10':
     optional: true
 
-  '@biomejs/cli-linux-arm64@2.6.9':
+  '@biomejs/cli-linux-arm64@2.6.10':
     optional: true
 
-  '@biomejs/cli-linux-x64-musl@2.6.9':
+  '@biomejs/cli-linux-x64-musl@2.6.10':
     optional: true
 
-  '@biomejs/cli-linux-x64@2.6.9':
+  '@biomejs/cli-linux-x64@2.6.10':
     optional: true
 
-  '@biomejs/cli-win32-arm64@2.6.9':
+  '@biomejs/cli-win32-arm64@2.6.10':
     optional: true
 
-  '@biomejs/cli-win32-x64@2.6.9':
+  '@biomejs/cli-win32-x64@2.6.10':
     optional: true
 
   '@hono/node-server@1.19.19(hono@4.13.16)':
@@ -1089,10 +1097,10 @@ snapshots:
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
 
-  '@vitejs/plugin-react@6.3.0(vite@8.4.0(@types/node@26.6.11)(yaml@2.9.0))':
+  '@vitejs/plugin-react@6.3.1(vite@8.4.1(@types/node@26.6.11)(yaml@2.9.0))':
     dependencies:
       '@rolldown/pluginutils': 1.1.1
-      vite: 8.4.0(@types/node@26.6.11)(yaml@2.9.0)
+      vite: 8.4.1(@types/node@26.6.11)(yaml@2.9.0)
 
   abitype@1.2.3(typescript@7.0.2)(zod@4.6.7):
     optionalDependencies:
@@ -1104,21 +1112,21 @@ snapshots:
       typescript: 7.0.2
       zod: 4.6.7
 
-  accounts@0.21.1(@types/react@19.3.3)(react@19.3.1)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7)):
+  accounts@0.21.1(@types/react@19.3.3)(react@19.3.1)(typescript@7.0.2)(viem@2.58.10(typescript@7.0.2)(zod@4.6.7)):
     dependencies:
       hono: 4.13.16
       idb-keyval: 6.3.0
       jose: 6.2.17
       mipd: 0.0.7(typescript@7.0.2)
-      mppx: 0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7))
-      ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
+      mppx: 0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.10(typescript@7.0.2)(zod@4.6.7))
+      ox: 0.14.71(typescript@7.0.2)(zod@4.6.7)
       wata: 0.4.2(react@19.3.1)(typescript@7.0.2)
       webauthx: 0.1.2(typescript@7.0.2)(zod@4.6.7)
       zod: 4.6.7
       zustand: 5.1.0(@types/react@19.3.3)(react@19.3.1)
     optionalDependencies:
       react: 19.3.1
-      viem: 2.58.8(typescript@7.0.2)(zod@4.6.7)
+      viem: 2.58.10(typescript@7.0.2)(zod@4.6.7)
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
       - '@types/react'
@@ -1154,9 +1162,9 @@ snapshots:
 
   idb-keyval@6.3.0: {}
 
-  isows@1.0.7(ws@8.21.0):
+  isows@1.0.7(ws@8.23.1):
     dependencies:
-      ws: 8.21.0
+      ws: 8.23.1
 
   jose@6.2.17: {}
 
@@ -1213,13 +1221,13 @@ snapshots:
     optionalDependencies:
       typescript: 7.0.2
 
-  mppx@0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7)):
+  mppx@0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.10(typescript@7.0.2)(zod@4.6.7)):
     dependencies:
       '@stripe/stripe-js': 9.13.0
       eventsource-parser: 3.1.1
       ox: 0.14.45(typescript@7.0.2)(zod@4.6.7)
       structured-headers: 2.0.3
-      viem: 2.58.8(typescript@7.0.2)(zod@4.6.7)
+      viem: 2.58.10(typescript@7.0.2)(zod@4.6.7)
       zod: 4.6.7
     optionalDependencies:
       hono: 4.13.16
@@ -1261,7 +1269,22 @@ snapshots:
     transitivePeerDependencies:
       - zod
 
-  ox@1.9.1(typescript@7.0.2):
+  ox@0.14.71(typescript@7.0.2)(zod@4.6.7):
+    dependencies:
+      '@adraffy/ens-normalize': 1.11.1
+      '@noble/ciphers': 1.3.0
+      '@noble/curves': 1.9.1
+      '@noble/hashes': 1.8.0
+      '@scure/bip32': 1.7.0
+      '@scure/bip39': 1.6.0
+      abitype: 1.3.0(typescript@7.0.2)(zod@4.6.7)
+      eventemitter3: 5.0.1
+    optionalDependencies:
+      typescript: 7.0.2
+    transitivePeerDependencies:
+      - zod
+
+  ox@1.9.3(typescript@7.0.2):
     dependencies:
       '@adraffy/ens-normalize.ts': 1.0.1
       '@noble/ciphers': 2.4.0
@@ -1351,16 +1374,16 @@ snapshots:
 
   undici-types@8.9.0: {}
 
-  viem@2.58.8(typescript@7.0.2)(zod@4.6.7):
+  viem@2.58.10(typescript@7.0.2)(zod@4.6.7):
     dependencies:
       '@noble/curves': 1.9.1
       '@noble/hashes': 1.8.0
       '@scure/bip32': 1.7.0
       '@scure/bip39': 1.6.0
       abitype: 1.2.3(typescript@7.0.2)(zod@4.6.7)
-      isows: 1.0.7(ws@8.21.0)
+      isows: 1.0.7(ws@8.23.1)
       ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
-      ws: 8.21.0
+      ws: 8.23.1
     optionalDependencies:
       typescript: 7.0.2
     transitivePeerDependencies:
@@ -1368,7 +1391,7 @@ snapshots:
       - utf-8-validate
       - zod
 
-  vite@8.4.0(@types/node@26.6.11)(yaml@2.9.0):
+  vite@8.4.1(@types/node@26.6.11)(yaml@2.9.0):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -1387,7 +1410,7 @@ snapshots:
       '@noble/ciphers': 2.4.0
       '@noble/hashes': 2.4.0
       hono: 4.13.16
-      ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
+      ox: 0.14.71(typescript@7.0.2)(zod@4.6.7)
       zod: 4.6.7
     optionalDependencies:
       react: 19.3.1
@@ -1396,12 +1419,12 @@ snapshots:
 
   webauthx@0.1.2(typescript@7.0.2)(zod@4.6.7):
     dependencies:
-      ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
+      ox: 0.14.71(typescript@7.0.2)(zod@4.6.7)
     transitivePeerDependencies:
       - typescript
       - zod
 
-  ws@8.21.0: {}
+  ws@8.23.1: {}
 
   yaml@2.9.0:
     optional: true
