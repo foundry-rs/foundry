@@ -457,8 +457,23 @@ fn calldata_decode_trailing_bytes(cmd: _) {
 
 "#]]);
 
+    // Extra bytes, such as an ERC-2771 sender suffix, still decode with a warning.
     cmd.cast_fuse()
         .args(["calldata-decode", sig, &format!("{calldata}deadbeefcafebabe")])
+        .assert_success()
+        .stdout_eq(str![[r#"
+0x0000000000000000000000000000000000000001
+2
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: calldata has 8 trailing bytes after the encoded arguments
+
+"#]]);
+
+    // `--strict` turns the warning into an error.
+    cmd.cast_fuse()
+        .args(["calldata-decode", "--strict", sig, &format!("{calldata}deadbeefcafebabe")])
         .assert_failure()
         .stdout_eq("")
         .stderr_eq(str![[r#"

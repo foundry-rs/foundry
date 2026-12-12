@@ -40,7 +40,7 @@ use foundry_cli::{
 use foundry_common::{
     EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT,
     abi::{
-        abi_decode_calldata, abi_decode_calldata_exact, abi_decode_event_data,
+        abi_decode_calldata, abi_decode_calldata_with_trailing, abi_decode_event_data,
         encode_function_args, encode_function_args_packed, encode_function_args_raw, get_error,
         get_event, get_func,
     },
@@ -463,12 +463,21 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             }
         }
-        CastSubcommand::Abi(AbiSubcommand::DecodeCalldata { sig, calldata, file }) => {
+        CastSubcommand::Abi(AbiSubcommand::DecodeCalldata { sig, calldata, file, strict }) => {
             let raw_hex = match file {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_tokens(&abi_decode_calldata_exact(&sig, &raw_hex)?)?;
+            let (tokens, trailing) = abi_decode_calldata_with_trailing(&sig, &raw_hex)?;
+            if trailing > 0 {
+                let msg =
+                    format!("calldata has {trailing} trailing bytes after the encoded arguments");
+                if strict {
+                    eyre::bail!(msg);
+                }
+                sh_warn!("{msg}")?;
+            }
+            print_tokens(&tokens)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;

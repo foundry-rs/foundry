@@ -81,22 +81,31 @@ pub fn abi_decode_calldata(
 }
 
 /// Decodes the arguments of a function call from calldata that starts with the 4-byte selector,
-/// and rejects calldata that has bytes left over after the encoded arguments.
+/// and returns them with the number of bytes left over after the encoded arguments.
 ///
-/// The check compares the calldata with the canonical encoding of the decoded values, so bytes
-/// appended to a canonical encoding are reported, while valid non-canonical encodings are accepted.
-pub fn abi_decode_calldata_exact(sig: &str, calldata: &str) -> Result<Vec<DynSolValue>> {
-    let values = abi_decode_calldata(sig, calldata, true, true)?;
+/// The leftover count compares the calldata with the canonical encoding of the decoded values, so
+/// bytes appended to a canonical encoding are counted, while valid non-canonical encodings count
+/// as zero.
+pub fn abi_decode_calldata_with_trailing(
+    sig: &str,
+    calldata: &str,
+) -> Result<(Vec<DynSolValue>, usize)> {
+    let func = get_func(sig)?;
     let data = hex::decode(calldata)?;
-    let args = data.get(4..).unwrap_or_default();
-    let encoded = get_func(sig)?.abi_encode_input_raw(&values)?;
-    if args.len() > encoded.len() && args.starts_with(&encoded) {
-        eyre::bail!(
-            "calldata has {} trailing bytes after the encoded arguments",
-            args.len() - encoded.len()
-        );
+    let args = data.get(4..).unwrap_or(&data);
+
+    let values = func.abi_decode_input(args)?;
+    if values.is_empty() {
+        eyre::bail!("no data was decoded");
     }
-    Ok(values)
+
+    let encoded = func.abi_encode_input_raw(&values)?;
+    let trailing = if args.len() > encoded.len() && args.starts_with(&encoded) {
+        args.len() - encoded.len()
+    } else {
+        0
+    };
+    Ok((values, trailing))
 }
 
 /// Given a function signature string, it tries to parse it as a `Function`
@@ -442,17 +451,20 @@ mod tests {
     }
 
     #[test]
-    fn test_abi_decode_calldata_exact() {
+    fn test_abi_decode_calldata_with_trailing() {
         let sig = "transfer(address,uint256)";
         let args = "0000000000000000000000000000000000000000000000000000000000000001\
                     0000000000000000000000000000000000000000000000000000000000000002";
         let calldata = format!("0xa9059cbb{args}");
-        let values = abi_decode_calldata_exact(sig, &calldata).unwrap();
+        let (values, trailing) = abi_decode_calldata_with_trailing(sig, &calldata).unwrap();
         assert_eq!(values, abi_decode_calldata(sig, &calldata, true, true).unwrap());
+        assert_eq!(trailing, 0);
 
-        let err =
-            abi_decode_calldata_exact(sig, &format!("{calldata}deadbeefcafebabe")).unwrap_err();
-        assert_eq!(err.to_string(), "calldata has 8 trailing bytes after the encoded arguments");
+        // Extra bytes keep the decoded values and are counted.
+        let (with_suffix, trailing) =
+            abi_decode_calldata_with_trailing(sig, &format!("{calldata}deadbeefcafebabe")).unwrap();
+        assert_eq!(with_suffix, values);
+        assert_eq!(trailing, 8);
 
         // A valid non-canonical encoding: the offset of `bytes` skips one unused word.
         let sig = "f(bytes)";
@@ -461,7 +473,8 @@ mod tests {
             0000000000000000000000000000000000000000000000000000000000000000\
             0000000000000000000000000000000000000000000000000000000000000001\
             ab00000000000000000000000000000000000000000000000000000000000000";
-        let values = abi_decode_calldata_exact(sig, calldata).unwrap();
+        let (values, trailing) = abi_decode_calldata_with_trailing(sig, calldata).unwrap();
         assert_eq!(values, vec![DynSolValue::Bytes(vec![0xab])]);
+        assert_eq!(trailing, 0);
     }
 }
