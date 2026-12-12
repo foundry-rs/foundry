@@ -10,6 +10,265 @@ use std::collections::BTreeMap;
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
+/// Maximum number of nested `Ite` conditions split when checking if a word resolves to constants.
+const MAX_CONCRETE_ITE_SPLIT_DEPTH: usize = 4;
+
+/// Path facts extracted syntactically from `PathState::constraints` for expression simplification.
+struct ConstraintFacts {
+    known_true: HashSet<SymBoolExpr>,
+    known_false: HashSet<SymBoolExpr>,
+    forced_exprs: HashMap<SymExpr, U256>,
+}
+
+#[derive(Default)]
+struct SimplifyCache {
+    words: HashMap<SymExpr, SymExpr>,
+    bools: HashMap<SymBoolExpr, SymBoolExpr>,
+}
+
+impl ConstraintFacts {
+    fn collect(constraints: &[SymBoolExpr]) -> Self {
+        let mut known_true = HashSet::default();
+        let mut known_false = HashSet::default();
+        let mut forced_exprs = HashMap::default();
+        let mut pending = constraints.iter().collect::<Vec<_>>();
+        while let Some(constraint) = pending.pop() {
+            if !known_true.insert(constraint.clone()) {
+                continue;
+            }
+            match constraint.kind() {
+                SymBoolExprKind::And(values) => pending.extend(values.iter()),
+                SymBoolExprKind::Not(inner) => {
+                    known_false.insert(inner.clone());
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                    if let Some(value) = right.as_const() {
+                        forced_exprs.entry(left.clone()).or_insert(value);
+                    } else if let Some(value) = left.as_const() {
+                        forced_exprs.entry(right.clone()).or_insert(value);
+                    }
+                }
+                SymBoolExprKind::Const(_) | SymBoolExprKind::Cmp(..) => {}
+            }
+        }
+        Self { known_true, known_false, forced_exprs }
+    }
+
+    fn eval_known_bool(&self, cond: &SymBoolExpr) -> Option<bool> {
+        if let Some(value) = cond.as_const() {
+            return Some(value);
+        }
+        if self.known_true.contains(cond) {
+            return Some(true);
+        }
+        if self.known_false.contains(cond) {
+            return Some(false);
+        }
+        match cond.kind() {
+            SymBoolExprKind::Const(value) => Some(*value),
+            SymBoolExprKind::Not(inner) => self.eval_known_bool(inner).map(|value| !value),
+            SymBoolExprKind::And(values) => {
+                let mut all_true = true;
+                for value in values.iter() {
+                    match self.eval_known_bool(value) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            }
+            SymBoolExprKind::Cmp(..) => None,
+        }
+    }
+}
+
+fn collect_forced_vars(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    vars: &SymbolicVars,
+) -> SymbolicModel {
+    let mut model = SymbolicModel::default();
+    for &var in vars {
+        let var_expr = SymExpr::get_var(cx, var);
+        if let Some(value) = constraints.iter().find_map(|constraint| {
+            constraint.forces_expr_const_with_context(&var_expr, constraints)
+        }) {
+            model.insert(var, value);
+        }
+    }
+    model
+}
+
+fn simplify_expr_with_constraints(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    expr: &SymExpr,
+) -> SymExpr {
+    if expr.as_const().is_some() || constraints.is_empty() {
+        return expr.clone();
+    }
+    let mut vars = SymbolicVars::default();
+    expr.collect_eval_vars(&mut vars);
+    let model = collect_forced_vars(cx, constraints, &vars);
+    let facts = ConstraintFacts::collect(constraints);
+    let mut cache = SimplifyCache::default();
+    simplify_expr_cached(cx, expr, &model, &facts, &mut cache)
+}
+
+fn simplify_expr_cached(
+    cx: &mut SymCx,
+    expr: &SymExpr,
+    model: &SymbolicModel,
+    facts: &ConstraintFacts,
+    cache: &mut SimplifyCache,
+) -> SymExpr {
+    if let Some(cached) = cache.words.get(expr) {
+        return cached.clone();
+    }
+    if let Some(value) = facts.forced_exprs.get(expr) {
+        let constant = SymExpr::constant(cx, *value);
+        cache.words.insert(expr.clone(), constant.clone());
+        return constant;
+    }
+    let simplified = match expr.kind() {
+        SymExprKind::Const(_) | SymExprKind::GasLeft(_) => expr.clone(),
+        SymExprKind::Var(symbol) => {
+            model.get(symbol).map_or_else(|| expr.clone(), |value| SymExpr::constant(cx, *value))
+        }
+        SymExprKind::Keccak { name, len, bytes } => {
+            let len = simplify_expr_cached(cx, len, model, facts, cache);
+            let bytes = bytes
+                .iter()
+                .map(|byte| simplify_expr_cached(cx, byte, model, facts, cache))
+                .collect();
+            SymExpr::keccak_symbol(cx, *name, len, bytes)
+        }
+        SymExprKind::Hash { name, algorithm, bytes } => {
+            let bytes = bytes
+                .iter()
+                .map(|byte| simplify_expr_cached(cx, byte, model, facts, cache))
+                .collect();
+            SymExpr::hash_symbol(cx, *name, algorithm, bytes)
+        }
+        SymExprKind::Not(value) => {
+            let value = simplify_expr_cached(cx, value, model, facts, cache);
+            SymExpr::not(cx, value)
+        }
+        SymExprKind::BinOp(op, left, right) => {
+            let left = simplify_expr_cached(cx, left, model, facts, cache);
+            let right = simplify_expr_cached(cx, right, model, facts, cache);
+            SymExpr::binop(cx, *op, left, right)
+        }
+        SymExprKind::TernOp(op, left, right, modulus) => {
+            let left = simplify_expr_cached(cx, left, model, facts, cache);
+            let right = simplify_expr_cached(cx, right, model, facts, cache);
+            let modulus = simplify_expr_cached(cx, modulus, model, facts, cache);
+            SymExpr::ternop(cx, *op, left, right, modulus)
+        }
+        SymExprKind::Ite(condition, then_expr, else_expr) => {
+            if let Some(branch) = facts.eval_known_bool(condition) {
+                let chosen = if branch { then_expr } else { else_expr };
+                simplify_expr_cached(cx, chosen, model, facts, cache)
+            } else {
+                let condition = simplify_bool_cached(cx, condition, model, facts, cache);
+                if let Some(branch) = facts.eval_known_bool(&condition) {
+                    let chosen = if branch { then_expr } else { else_expr };
+                    simplify_expr_cached(cx, chosen, model, facts, cache)
+                } else {
+                    let then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
+                    let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
+                    SymExpr::ite(cx, condition, then_expr, else_expr)
+                }
+            }
+        }
+    };
+    cache.words.insert(expr.clone(), simplified.clone());
+    simplified
+}
+
+fn simplify_bool_cached(
+    cx: &mut SymCx,
+    expr: &SymBoolExpr,
+    model: &SymbolicModel,
+    facts: &ConstraintFacts,
+    cache: &mut SimplifyCache,
+) -> SymBoolExpr {
+    if let Some(cached) = cache.bools.get(expr) {
+        return cached.clone();
+    }
+    if let Some(value) = facts.eval_known_bool(expr) {
+        let constant = SymBoolExpr::constant(cx, value);
+        cache.bools.insert(expr.clone(), constant.clone());
+        return constant;
+    }
+    let simplified = match expr.kind() {
+        SymBoolExprKind::Const(_) => expr.clone(),
+        SymBoolExprKind::Not(inner) => {
+            let inner = simplify_bool_cached(cx, inner, model, facts, cache);
+            inner.not(cx)
+        }
+        SymBoolExprKind::And(values) => {
+            let mut simplified = Vec::with_capacity(values.len());
+            let mut short_circuit = false;
+            for value in values.iter() {
+                let value = simplify_bool_cached(cx, value, model, facts, cache);
+                match value.as_const() {
+                    Some(false) => {
+                        short_circuit = true;
+                        break;
+                    }
+                    Some(true) => {}
+                    None => simplified.push(value),
+                }
+            }
+            if short_circuit {
+                SymBoolExpr::constant(cx, false)
+            } else {
+                SymBoolExpr::and(cx, simplified)
+            }
+        }
+        SymBoolExprKind::Cmp(op, left, right) => {
+            let left = simplify_expr_cached(cx, left, model, facts, cache);
+            let right = simplify_expr_cached(cx, right, model, facts, cache);
+            SymBoolExpr::cmp(cx, *op, left, right)
+        }
+    };
+    let simplified = facts
+        .eval_known_bool(&simplified)
+        .map_or(simplified, |value| SymBoolExpr::constant(cx, value));
+    cache.bools.insert(expr.clone(), simplified.clone());
+    simplified
+}
+
+fn branch_resolves_to_concrete(
+    cx: &mut SymCx,
+    constraints: &mut Vec<SymBoolExpr>,
+    expr: &SymExpr,
+    remaining_depth: usize,
+) -> bool {
+    let simplified = simplify_expr_with_constraints(cx, constraints, expr);
+    if !simplified.has_eval_vars() {
+        return true;
+    }
+    if remaining_depth == 0 {
+        return false;
+    }
+    let Some(cond) = simplified.first_ite_condition() else {
+        return false;
+    };
+    if cond.contains_gasleft() {
+        return false;
+    }
+    let not_cond = cond.clone().not(cx);
+    [cond, not_cond].into_iter().all(|branch| {
+        constraints.push(branch);
+        let ok = branch_resolves_to_concrete(cx, constraints, &simplified, remaining_depth - 1);
+        constraints.pop();
+        ok
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PathState {
     pub(crate) depth: usize,
@@ -410,14 +669,21 @@ impl PathState {
     }
 
     pub(crate) fn constrained_word(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
-        expr.as_const().or_else(|| {
+        let result = expr.as_const().or_else(|| {
             self.constraints
                 .iter()
                 .find_map(|constraint| {
                     constraint.forces_expr_const_with_context(expr, &self.constraints)
                 })
                 .or_else(|| self.constrained_expr_value(cx, expr))
-        })
+        });
+        if result.is_none()
+            && cx.is_recording_concrete_ite_split()
+            && let Some(cond) = self.concrete_ite_split(cx, expr)
+        {
+            cx.record_concrete_ite_split(cond);
+        }
+        result
     }
 
     /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
@@ -436,19 +702,100 @@ impl PathState {
         if let Some(value) = expr.known_word() {
             return Some(value);
         }
+        if self.constraints.is_empty() {
+            return None;
+        }
 
         let mut vars = SymbolicVars::default();
         expr.collect_eval_vars(&mut vars);
-        let mut model = SymbolicModel::default();
-        for var in vars {
-            let var_expr = SymExpr::get_var(cx, var);
-            let value = self.constraints.iter().find_map(|constraint| {
-                constraint.forces_expr_const_with_context(&var_expr, &self.constraints)
-            })?;
-            model.insert(var, value);
+        let var_count = vars.len();
+        let model = collect_forced_vars(cx, &self.constraints, &vars);
+        if model.len() == var_count {
+            return expr.eval_model_recording_keccak_preimages(cx, &model).ok();
+        }
+        if model.is_empty() && !expr.contains_ite() && expr.kind().get_var().is_some() {
+            return None;
         }
 
-        expr.eval_model_recording_keccak_preimages(cx, &model).ok()
+        // A free input can still drop out once forced inputs and known branch conditions are
+        // substituted, such as `t` in a merged `s != 0 && s <= t` on a path where `s == 0`,
+        // or the dead arm of `ite(cond, a, b)` once `cond` or `!cond` is in the constraints.
+        let facts = ConstraintFacts::collect(&self.constraints);
+        let mut cache = SimplifyCache::default();
+        let expr = simplify_expr_cached(cx, expr, &model, &facts, &mut cache);
+        if expr.has_eval_vars() {
+            return None;
+        }
+        expr.eval_model_recording_keccak_preimages(cx, &SymbolicModel::default()).ok()
+    }
+
+    /// Returns the truth value of `cond` when the path constraints already fix it syntactically
+    /// or through forced inputs.
+    pub(crate) fn constrained_bool(&self, cx: &mut SymCx, cond: &SymBoolExpr) -> Option<bool> {
+        if let Some(value) = cond.as_const() {
+            return Some(value);
+        }
+        if self.constraints.is_empty() {
+            return None;
+        }
+        let facts = ConstraintFacts::collect(&self.constraints);
+        if let Some(value) = facts.eval_known_bool(cond) {
+            return Some(value);
+        }
+        let mut vars = SymbolicVars::default();
+        cond.collect_eval_vars(&mut vars);
+        let model = collect_forced_vars(cx, &self.constraints, &vars);
+        let mut cache = SimplifyCache::default();
+        let simplified = simplify_bool_cached(cx, cond, &model, &facts, &mut cache);
+        facts.eval_known_bool(&simplified)
+    }
+
+    /// Returns the condition of an `Ite` inside `expr` when splitting on it resolves `expr` to
+    /// concrete words under the path constraints.
+    ///
+    /// Splitting triggers when every arm of the nested `Ite` tree resolves to a concrete word,
+    /// or when one arm resolves to a concrete word and the condition does not mention `Keccak`
+    /// (avoiding splits on `storage_base` slot-match chains).
+    pub(crate) fn concrete_ite_split(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<SymBoolExpr> {
+        if !expr.contains_ite() {
+            return None;
+        }
+        let simplified = simplify_expr_with_constraints(cx, &self.constraints, expr);
+        if !simplified.has_eval_vars() {
+            return None;
+        }
+        let cond = simplified.first_ite_condition()?;
+        if cond.contains_gasleft() {
+            return None;
+        }
+        let mut probe = self.constraints.clone();
+        let not_cond = cond.clone().not(cx);
+        let both_concrete = [cond.clone(), not_cond.clone()].into_iter().all(|branch| {
+            probe.push(branch);
+            let ok = branch_resolves_to_concrete(
+                cx,
+                &mut probe,
+                &simplified,
+                MAX_CONCRETE_ITE_SPLIT_DEPTH - 1,
+            );
+            probe.pop();
+            ok
+        });
+        if both_concrete {
+            return Some(cond);
+        }
+        if !cond.contains_keccak() {
+            let one_concrete = [cond.clone(), not_cond].into_iter().any(|branch| {
+                probe.push(branch);
+                let ok = !simplify_expr_with_constraints(cx, &probe, &simplified).has_eval_vars();
+                probe.pop();
+                ok
+            });
+            if one_concrete {
+                return Some(cond);
+            }
+        }
+        None
     }
 
     pub(crate) fn split_corpus_seed_models(

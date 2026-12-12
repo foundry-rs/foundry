@@ -994,6 +994,368 @@ Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
 "#]]);
 }
 
+// Short-circuit operators and ternaries compile into forward branches whose arms only compute
+// stack words. A role check that runs a few of them per lookup multiplies the paths of every call
+// that checks several roles, so the executor merges such branches instead of forking on them.
+#[forgetest_init]
+fn merges_pure_branch_diamonds_in_role_checks(prj: _, cmd: _) {
+    skip_unless_z3!("merges_pure_branch_diamonds_in_role_checks");
+
+    prj.add_test(
+        "RoleManager.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract RoleManager {
+    struct Access {
+        uint48 since;
+        uint112 delay;
+    }
+
+    struct Role {
+        mapping(address => Access) members;
+        uint64 admin;
+        uint64 guardian;
+    }
+
+    uint64 constant ADMIN_ROLE = 0;
+    uint64 constant PUBLIC_ROLE = type(uint64).max;
+
+    mapping(uint64 => Role) roles;
+    mapping(address => mapping(bytes4 => uint64)) targetRoles;
+    mapping(address => address) parents;
+    mapping(bytes32 => uint48) public schedules;
+
+    function operationId(address caller, address target, bytes4 selector) public pure returns (bytes32) {
+        return keccak256(abi.encode(caller, target, selector));
+    }
+
+    function roleGuardian(uint64 roleId) public view returns (uint64) {
+        return roles[roleId].guardian;
+    }
+
+    function targetRole(address target, bytes4 selector) public view returns (uint64) {
+        return targetRoles[target][selector];
+    }
+
+    function parentOf(address target) public view returns (address) {
+        return parents[target];
+    }
+
+    function hasRole(uint64 roleId, address account) public view returns (bool isMember, uint32 executionDelay) {
+        if (roleId == PUBLIC_ROLE) return (true, 0);
+        Access storage access = roles[roleId].members[account];
+        uint48 since = access.since;
+        uint112 delay = access.delay;
+        uint48 effect = uint48(delay >> 64);
+        executionDelay = effect <= block.timestamp ? uint32(delay >> 32) : uint32(delay);
+        isMember = since != 0 && since <= block.timestamp;
+    }
+
+    function canCancel(address caller, address target, bytes4 selector) internal view returns (bool) {
+        if (caller == msg.sender) return true;
+        (bool isAdmin,) = hasRole(ADMIN_ROLE, msg.sender);
+        (bool isGuardian,) = hasRole(roleGuardian(targetRole(target, selector)), msg.sender);
+        if (isAdmin || isGuardian) return true;
+        address parent = parents[target];
+        if (parent == address(0)) return false;
+        uint64 parentRole = targetRole(parent, selector);
+        if (parentRole == ADMIN_ROLE) return false;
+        (bool isParentGuardian,) = hasRole(roleGuardian(parentRole), msg.sender);
+        return isParentGuardian;
+    }
+
+    function cancel(address caller, address target, bytes4 selector) external {
+        bytes32 id = operationId(caller, target, selector);
+        require(schedules[id] != 0, "not scheduled");
+        require(canCancel(caller, target, selector), "unauthorized");
+        delete schedules[id];
+    }
+}
+
+contract RoleManagerTest is Test {
+    RoleManager manager;
+
+    function setUp() public {
+        manager = new RoleManager();
+        vm.setArbitraryStorage(address(manager));
+    }
+
+    /// forge-config: default.symbolic.max_paths = 512
+    function checkParentGuardianCancels(address sender, address caller, address target, bytes4 selector) public {
+        bytes32 id = manager.operationId(caller, target, selector);
+        vm.assume(manager.schedules(id) != 0);
+        address parent = manager.parentOf(target);
+        vm.assume(parent != address(0));
+        uint64 parentRole = manager.targetRole(parent, selector);
+        vm.assume(parentRole != 0);
+        (bool isGuardian,) = manager.hasRole(manager.roleGuardian(parentRole), sender);
+        vm.assume(isGuardian);
+
+        vm.prank(sender);
+        manager.cancel(caller, target, selector);
+
+        assert(manager.schedules(id) == 0);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 256
+    function checkGuardianCancels(address sender, address caller, address target, bytes4 selector) public {
+        bytes32 id = manager.operationId(caller, target, selector);
+        vm.assume(manager.schedules(id) != 0);
+        (bool isGuardian,) = manager.hasRole(manager.roleGuardian(manager.targetRole(target, selector)), sender);
+        vm.assume(isGuardian);
+
+        vm.prank(sender);
+        manager.cancel(caller, target, selector);
+
+        assert(manager.schedules(id) == 0);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 256
+    function checkUnauthorizedCancelReverts(address sender, address caller, address target, bytes4 selector) public {
+        bytes32 id = manager.operationId(caller, target, selector);
+        vm.assume(manager.schedules(id) != 0);
+        vm.assume(caller != sender);
+        (bool isAdmin,) = manager.hasRole(0, sender);
+        (bool isGuardian,) = manager.hasRole(manager.roleGuardian(manager.targetRole(target, selector)), sender);
+        vm.assume(!isAdmin && !isGuardian);
+        vm.assume(manager.parentOf(target) == address(0));
+
+        vm.prank(sender);
+        (bool ok,) = address(manager).call(abi.encodeCall(manager.cancel, (caller, target, selector)));
+
+        assert(!ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "RoleManagerTest"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
+[PASS] checkGuardianCancels(address,address,address,bytes4) ([METRICS])
+[PASS] checkParentGuardianCancels(address,address,address,bytes4) ([METRICS])
+[PASS] checkUnauthorizedCancelReverts(address,address,address,bytes4) ([METRICS])
+...
+"#]]);
+}
+
+// A ternary whose arms are distinct constants keeps forking, so a value that is concrete on every
+// path, such as an allocation size, stays concrete, also when the constants are `0` and `1`, and so
+// does a ternary on the remaining gas, which a model cannot assign. A ternary over words does not
+// fork, also when it runs in a loop.
+#[forgetest_init]
+fn constant_ternary_stays_concrete(prj: _, cmd: _) {
+    skip_unless_z3!("constant_ternary_stays_concrete");
+
+    prj.add_test(
+        "ConstantTernary.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ConstantTernary is Test {
+    function checkConstantTernaryLength(bool c) public pure {
+        uint256 n = c ? 2 : 3;
+        uint256[] memory xs = new uint256[](n);
+        assert(xs.length == n);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 8
+    function checkTernaryInLoop(uint256 x, uint8 a, uint8 b) public pure {
+        uint256 acc;
+        for (uint256 i; i < 4; i++) {
+            acc += (x >> i) & 1 == 1 ? a : b;
+        }
+        assert(acc <= 4 * uint256(type(uint8).max));
+    }
+
+    function checkGasTernary(uint256 a, uint256 b) public view {
+        uint256 x = gasleft() > 100000 ? a : b;
+        assert(x == a || x == b);
+    }
+
+    function checkZeroOneTernaryLength(uint256 x) public pure {
+        uint256 n = x > 5 ? 1 : 0;
+        uint256[] memory xs = new uint256[](n);
+        uint256[] memory ys = new uint256[](n);
+        assertEq(xs, ys);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstantTernary"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
+[PASS] checkConstantTernaryLength(bool) ([METRICS])
+[PASS] checkGasTernary(uint256,uint256) ([METRICS])
+[PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
+[PASS] checkZeroOneTernaryLength(uint256) ([METRICS])
+...
+"#]]);
+}
+
+// A ternary forks when the path constraints already decide what a fork would see. Arms that
+// earlier checks fixed to constants stay concrete for an opcode that needs a concrete operand,
+// and an arm that a fixed condition rules out does not count against the depth limit, which here
+// leaves room for the arm that runs but not for the longer one.
+#[forgetest_init]
+fn constrained_ternary_forks(prj: _, cmd: _) {
+    skip_unless_z3!("constrained_ternary_forks");
+
+    prj.add_test(
+        "ConstrainedTernary.t.sol",
+        r#"
+contract ConstrainedTernary {
+    function checkConstrainedTernaryIndex(bool c, uint256 a, uint256 b) public view {
+        if (a != 0) return;
+        if (b != 1) return;
+        assert(blobhash(c ? a : b) == bytes32(0));
+    }
+
+    /// forge-config: default.symbolic.max_depth = 194
+    function checkUnreachableArmDepth(uint256 x, uint256 a) public pure {
+        if (x != 0) return;
+        uint256 y;
+        unchecked {
+            y = x == 0 ? a : (((a + 700) * 55 + 99) ^ 800) + 99;
+        }
+        assert(y == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstrainedTernary"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
+[PASS] checkConstrainedTernaryIndex(bool,uint256,uint256) ([METRICS])
+[PASS] checkUnreachableArmDepth(uint256,uint256) ([METRICS])
+...
+"#]]);
+}
+
+// A merged ternary whose operands become fixed only after the merge, or under its own branch
+// condition, splits on its condition when it reaches an opcode or cheatcode that needs or benefits
+// from a concrete operand, such as `BLOBHASH`, a storage key, a memory allocation length,
+// `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`.
+#[forgetest_init]
+fn post_merge_constrained_ternary_splits(prj: _, cmd: _) {
+    skip_unless_z3!("post_merge_constrained_ternary_splits");
+
+    prj.add_test(
+        "PostMergeTernary.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface SvmSized {
+    function createBytes(uint256 len, string calldata name) external returns (bytes memory);
+    function createString(uint256 len, string calldata name) external returns (string memory);
+}
+
+contract PostMergeTernary is Test {
+    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    mapping(address => uint256) values;
+
+    function checkPostMergeTernaryIndex(bool c, uint256 a, uint256 b) public view {
+        uint256 i = c ? a : b;
+        if (a != 0) return;
+        if (b != 1) return;
+        assert(blobhash(i) == bytes32(0));
+    }
+
+    function checkPostMergeTernaryStorageKey(bool c, address a, address b) public view {
+        address key = c ? a : b;
+        if (a != address(0x1234)) return;
+        if (b != address(0x5678)) return;
+        assert(values[key] == 0);
+    }
+
+    function checkPostMergeZeroConditionIndex(uint256 x, uint256 y) public view {
+        uint256 i;
+        unchecked {
+            i = x == 0 ? x + 1 : y;
+        }
+        if (y != 2) return;
+        assert(blobhash(i) == bytes32(0));
+    }
+
+    function checkPostMergeTernaryLength(bool c, uint256 a, uint256 b) public pure {
+        uint256 n = c ? a : b;
+        if (a != 0) return;
+        if (b != 1) return;
+        uint256[] memory xs = new uint256[](n);
+        uint256[] memory ys = new uint256[](n);
+        assert(xs.length == ys.length);
+    }
+
+    function checkSingleConstantArmKeyBeforeBranch(uint256 x, address a) public view {
+        address key = x > 5 ? a : address(0x1234);
+        uint256 v = values[key];
+        if (x <= 5) assert(v == 0);
+    }
+
+    function checkPostMergeSvmCreateBytesLength(bool c, uint256 n, uint256 m) public {
+        uint256 len = c ? n : m;
+        if (n != 2) return;
+        if (m != 3) return;
+        bytes memory data = SvmSized(SVM_ADDRESS).createBytes(len, "b");
+        assert(data.length == len);
+    }
+
+    function checkPostMergeSvmCreateStringLength(bool c, uint256 n, uint256 m) public {
+        uint256 len = c ? n : m;
+        if (n != 2) return;
+        if (m != 3) return;
+        string memory text = SvmSized(SVM_ADDRESS).createString(len, "s");
+        assert(bytes(text).length == len);
+    }
+
+    function checkPostMergeMockCallCallee(bool c, address a, address b) public {
+        address callee = c ? a : b;
+        if (a != address(0x1234)) return;
+        if (b != address(0x5678)) return;
+        vm.mockCall(callee, bytes(hex"11223344"), abi.encode(uint256(42)));
+        (bool ok, bytes memory ret) = callee.staticcall(hex"11223344");
+        assert(ok && abi.decode(ret, (uint256)) == 42);
+    }
+
+    function checkPostMergeMockCallRevertCallee(bool c, address a, address b) public {
+        address callee = c ? a : b;
+        if (a != address(0x1234)) return;
+        if (b != address(0x5678)) return;
+        vm.mockCallRevert(callee, bytes(hex"11223344"), bytes(hex"deadbeef"));
+        (bool ok,) = callee.staticcall(hex"11223344");
+        assert(!ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "PostMergeTernary"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
+[PASS] checkPostMergeMockCallCallee(bool,address,address) ([METRICS])
+[PASS] checkPostMergeMockCallRevertCallee(bool,address,address) ([METRICS])
+[PASS] checkPostMergeSvmCreateBytesLength(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeSvmCreateStringLength(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeTernaryIndex(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeTernaryLength(bool,uint256,uint256) ([METRICS])
+[PASS] checkPostMergeTernaryStorageKey(bool,address,address) ([METRICS])
+[PASS] checkPostMergeZeroConditionIndex(uint256,uint256) ([METRICS])
+[PASS] checkSingleConstantArmKeyBeforeBranch(uint256,address) ([METRICS])
+...
+"#]]);
+}
+
 // ---------------------------------------------------------------------------
 // Paths that leave a pure loop through its exit are merged.
 // ---------------------------------------------------------------------------

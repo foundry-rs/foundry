@@ -284,7 +284,10 @@ impl SymbolicExecutor {
         let value = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
         let min = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
         let max = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 2)?;
-        let (Some(min_word), Some(max_word)) = (min.as_const(), max.as_const()) else {
+        let (Some(min_word), Some(max_word)) = (
+            state.constrained_word(&mut self.cx, &min),
+            state.constrained_word(&mut self.cx, &max),
+        ) else {
             return Err(SymbolicError::Unsupported("symbolic vm.bound range"));
         };
         let order = |a: &U256, b: &U256| {
