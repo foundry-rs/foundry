@@ -220,7 +220,8 @@ impl ExtTester {
 
         // Stable paths preserve compiler-cache remappings across fresh fixture checkouts.
         // Solar runs keep their own cache, so they do not replace the solc artifacts.
-        let cache_key = if self.solar { format!("{}-solar", self.rev) } else { self.rev.to_string() };
+        let cache_key =
+            if self.solar { format!("{}-solar", self.rev) } else { self.rev.to_string() };
         let cached_root = std::env::var_os("FOUNDRY_EXTERNAL_TEST_CACHE")
             .map(|root| PathBuf::from(root).join(self.org).join(self.name).join(cache_key));
         let mut cache_lock = cached_root.as_ref().map(|root| {
