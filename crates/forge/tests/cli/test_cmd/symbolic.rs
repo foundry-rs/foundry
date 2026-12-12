@@ -18611,3 +18611,36 @@ contract SymbolicIntegerSkips {
         }
     }
 }
+
+// The solver's model of a satisfiable branch serves the counterexample on that branch, so the
+// path is not solved a second time.
+#[forgetest_init]
+fn symbolic_reuses_branch_model_for_counterexample(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_reuses_branch_model_for_counterexample");
+
+    prj.add_test(
+        "SymbolicBranchModel.t.sol",
+        r#"
+contract SymbolicBranchModel {
+    function checkFactor(uint256 x, uint256 y) public pure {
+        unchecked {
+            if (x > 1 && y > 1 && x * y == 62615533) assert(false);
+        }
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-test", "checkFactor"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkFactor(uint256,uint256)");
+    let stats = &result["symbolic"]["solver"]["stats"];
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    assert_eq!(stats["smt_queries"], 1, "{result}");
+    assert_eq!(stats["model_cache_hits"], 1, "{result}");
+}
