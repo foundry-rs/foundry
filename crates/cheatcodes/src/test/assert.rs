@@ -962,8 +962,13 @@ pub struct FailureProvenance {
     /// Whether a frame halted at an instruction that is not recorded, so the call has no
     /// provenance.
     unknown: bool,
-    /// Sites of the calls that entered the frames in progress, by depth.
+    /// Sites of the calls that entered the frames in progress, by depth, hashed only up to the
+    /// first frame whose site no failure has needed yet.
     callers: Vec<B256>,
+    /// Preimages of the sites of the calls that entered the frames in progress, back to back.
+    caller_preimages: Vec<u8>,
+    /// End of each frame's site preimage in [`Self::caller_preimages`], by depth.
+    caller_ends: Vec<usize>,
     /// Pc of the latest `JUMPI` of each frame in progress, taken or not, by the depth
     /// [`Self::record_revert`] receives.
     jumpis: Vec<usize>,
@@ -973,8 +978,18 @@ impl FailureProvenance {
     /// Returns the site of the instruction about to execute: the executing address, code and pc,
     /// and the stack values that look like return labels of internal functions.
     fn site<FEN: FoundryEvmNetwork>(interpreter: &InterpreterFor<'_, '_, FEN>) -> B256 {
+        let mut preimage = Vec::new();
+        Self::site_preimage::<FEN>(interpreter, &mut preimage);
+        keccak256(preimage)
+    }
+
+    /// Appends the preimage of [`Self::site`] to `preimage`.
+    fn site_preimage<FEN: FoundryEvmNetwork>(
+        interpreter: &InterpreterFor<'_, '_, FEN>,
+        preimage: &mut Vec<u8>,
+    ) {
         let code = interpreter.original_bytecode_slice();
-        let mut preimage = interpreter.message().destination.to_vec();
+        preimage.extend_from_slice(interpreter.message().destination.as_slice());
         preimage.extend_from_slice(interpreter.original_bytecode_hash().as_slice());
         preimage.extend_from_slice(&interpreter.pc().to_be_bytes());
         for value in interpreter.stack().as_slice() {
@@ -982,7 +997,6 @@ impl FailureProvenance {
                 preimage.extend_from_slice(&value.to_be_bytes::<32>());
             }
         }
-        keccak256(preimage)
     }
 
     /// Records the site of the `REVERT` or `INVALID` instruction about to execute in the frame at
@@ -1014,8 +1028,10 @@ impl FailureProvenance {
         depth: usize,
         interpreter: &InterpreterFor<'_, '_, FEN>,
     ) {
-        self.callers.truncate(depth);
-        self.callers.push(Self::site::<FEN>(interpreter));
+        // Most calls succeed, so their sites are only hashed once a failure needs them.
+        self.truncate_callers(depth);
+        Self::site_preimage::<FEN>(interpreter, &mut self.caller_preimages);
+        self.caller_ends.push(self.caller_preimages.len());
         // The entered frame, stepped at `depth + 1`, has not branched yet.
         self.jumpis.truncate(depth + 1);
     }
@@ -1024,7 +1040,7 @@ impl FailureProvenance {
     /// calls that led to it, so the same assertion reached through different callers differs.
     pub(crate) fn finish_assertion(&mut self) {
         if let Some(assertion) = self.pending_assertion.take() {
-            let site = keccak256(self.callers.concat());
+            let site = self.callers_hash();
             self.fold(keccak256([site.as_slice(), assertion.as_slice()].concat()));
         }
     }
@@ -1040,8 +1056,8 @@ impl FailureProvenance {
     ) {
         let pending_revert = self.pending_revert.take();
         // The same callee fails the same way when entered through different calls.
-        let callers = (!result.stop.is_success()).then(|| keccak256(self.callers.concat()));
-        self.callers.truncate(depth);
+        let callers = (!result.stop.is_success()).then(|| self.callers_hash());
+        self.truncate_callers(depth);
         let Some(callers) = callers else { return };
         let stop = result.stop as u8;
         let site = match pending_revert {
@@ -1078,6 +1094,22 @@ impl FailureProvenance {
     /// Appends a failure event to the hash.
     fn fold(&mut self, event: B256) {
         self.hash = keccak256([self.hash.as_slice(), event.as_slice()].concat());
+    }
+
+    /// Returns the hash of the sites of the calls that entered the frames in progress.
+    fn callers_hash(&mut self) -> B256 {
+        for depth in self.callers.len()..self.caller_ends.len() {
+            let start = depth.checked_sub(1).map_or(0, |caller| self.caller_ends[caller]);
+            self.callers.push(keccak256(&self.caller_preimages[start..self.caller_ends[depth]]));
+        }
+        keccak256(self.callers.concat())
+    }
+
+    /// Forgets the calls that entered the frames at `depth` and deeper.
+    fn truncate_callers(&mut self, depth: usize) {
+        self.callers.truncate(depth);
+        self.caller_ends.truncate(depth);
+        self.caller_preimages.truncate(self.caller_ends.last().copied().unwrap_or_default());
     }
 }
 
