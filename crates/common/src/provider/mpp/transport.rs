@@ -46,17 +46,19 @@ pub struct LazyMppHttpTransport(MppHttpTransport<LazyAccountsProvider>);
 
 impl LazyMppHttpTransport {
     /// Create a transport that opens Tempo Accounts only after a paid challenge. Without
-    /// `payments`, 402 challenges are never paid and no funding flow is started.
+    /// `payments`, or over plain HTTP, 402 challenges are never paid and no funding flow is
+    /// started.
     pub fn lazy(
         client: reqwest::Client,
         url: Url,
         headers: reqwest::header::HeaderMap,
         payments: bool,
     ) -> Self {
-        let provider = LazyAccountsProvider::new(url.to_string(), payments);
+        let provider =
+            LazyAccountsProvider::new(url.to_string(), payments && url.scheme() == "https");
         Self(
-            MppHttpTransport::new(client, url, provider)
-                .with_headers(headers)
+            MppHttpTransport::new(client, url, provider.clone())
+                .with_headers(with_accept_payment(headers, &provider))
                 .with_max_concurrent_requests(MAX_CONCURRENT_MPP_HTTP_REQUESTS),
         )
     }
@@ -119,7 +121,8 @@ impl Service<RequestPacket> for LazyMppHttpTransport {
 }
 
 /// Build the canonical MPP WebSocket connector with Foundry's lazy Accounts
-/// provider. Without `payments`, a challenge closes the connection without paying.
+/// provider. Without `payments`, or over plain `ws`, a challenge closes the connection without
+/// paying.
 pub(crate) fn lazy_mpp_ws_connect(url: &Url, payments: bool) -> MppWsConnect<LazyAccountsProvider> {
     let mut origin = url.clone();
     let http_scheme = match origin.scheme() {
@@ -130,7 +133,10 @@ pub(crate) fn lazy_mpp_ws_connect(url: &Url, payments: bool) -> MppWsConnect<Laz
     if let Some(http_scheme) = http_scheme {
         let _ = origin.set_scheme(http_scheme);
     }
-    MppWsConnect::new(url.to_string(), LazyAccountsProvider::new(origin.to_string(), payments))
+    MppWsConnect::new(
+        url.to_string(),
+        LazyAccountsProvider::new(origin.to_string(), payments && url.scheme() == "wss"),
+    )
 }
 
 /// Lazily resolves a chain-bound MPP Charge provider from Tempo Accounts.
@@ -525,6 +531,20 @@ pub(super) fn extract_challenge_chain_and_currency(
     }
 }
 
+/// MPP only pays a 402 answering a request that carries `Accept-Payment`, so add the provider's
+/// preference unless the user set one.
+fn with_accept_payment(
+    mut headers: reqwest::header::HeaderMap,
+    provider: &LazyAccountsProvider,
+) -> reqwest::header::HeaderMap {
+    if let Some(accept) = provider.accept_payment_header()
+        && let Ok(value) = reqwest::header::HeaderValue::from_str(&accept)
+    {
+        headers.entry("accept-payment").or_insert(value);
+    }
+    headers
+}
+
 fn lock_map<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -721,5 +741,36 @@ mod tests {
             resolved.unwrap().autoswap().unwrap().candidates(),
             vec![crate::tempo::PATH_USD_ADDRESS]
         );
+    }
+
+    #[test]
+    fn requests_opt_into_payment_only_over_https() {
+        for (url, payments, expected) in [
+            ("https://rpc.example", true, Some("tempo/session, tempo/charge;q=0.5")),
+            ("https://rpc.example", false, None),
+            ("http://rpc.example", true, None),
+        ] {
+            let transport = LazyMppHttpTransport::lazy(
+                reqwest::Client::new(),
+                Url::parse(url).unwrap(),
+                reqwest::header::HeaderMap::new(),
+                payments,
+            );
+            let headers = with_accept_payment(
+                reqwest::header::HeaderMap::new(),
+                transport.0.payment_provider(),
+            );
+            assert_eq!(
+                headers.get("accept-payment").map(|value| value.to_str().unwrap()),
+                expected,
+                "{url} with payments={payments}"
+            );
+        }
+
+        // A preference the user set is kept.
+        let provider = LazyAccountsProvider::new("https://rpc.example".to_owned(), true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("accept-payment", "tempo/charge".parse().unwrap());
+        assert_eq!(with_accept_payment(headers, &provider)["accept-payment"], "tempo/charge");
     }
 }
