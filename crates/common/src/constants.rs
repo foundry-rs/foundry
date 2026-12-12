@@ -87,7 +87,8 @@ pub fn is_known_system_sender(sender: Address) -> bool {
 /// signature with `r = 1` and `s` set to the sender. Their sender varies:
 /// [HYPERLIQUID_SYSTEM_ADDRESS] for HYPE, the token's `0x20…` system address for other tokens,
 /// and other accounts for some USDC transfers, so the sender alone does not identify them. Anvil
-/// signs impersonated transactions with `r = s = 1`, which this does not match.
+/// signs impersonated transactions with `r = s = 1`, so `s = 1` never matches, even when the
+/// sender is `0x…01`.
 pub fn is_known_system_transaction(tx: &AnyRpcTransaction) -> bool {
     let from = tx.from();
     is_known_system_sender(from)
@@ -97,6 +98,7 @@ pub fn is_known_system_transaction(tx: &AnyRpcTransaction) -> bool {
                 Some(Ok(NamedChain::Hyperliquid | NamedChain::HyperliquidTestnet))
             ) && signed.tx().gas_price == 0
                 && signed.signature().r() == U256::ONE
+                && signed.signature().s() != U256::ONE
                 && signed.signature().s() == U256::from_be_bytes(from.into_word().0)
         })
 }

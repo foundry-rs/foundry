@@ -762,7 +762,8 @@ async fn cast_run_warns_on_skipped_system_transactions(cmd: _) {
     .await;
     let endpoint = handle.http_endpoint();
     let provider = handle.http_provider();
-    let sender = Address::with_last_byte(0x42);
+    // `0x…01` also matches the placeholder `s = 1`.
+    let sender = Address::with_last_byte(1);
     api.anvil_impersonate_account(sender).await.unwrap();
     api.anvil_set_auto_mine(false).await.unwrap();
     let mut transfers = Vec::new();
