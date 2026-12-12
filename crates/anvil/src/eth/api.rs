@@ -118,7 +118,10 @@ use futures::{
     future::BoxFuture,
 };
 use parking_lot::{Mutex, RwLock};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tempo_alloy::rpc::{ForkInfo, ForkSchedule};
 use tempo_evm::account_access_gas;
 use tempo_hardfork::{TempoHardfork, gas_params};
@@ -3953,7 +3956,11 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult> {
+        // Limit extra replays to geth's default HTTP timeout.
+        const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+
         rpc_info!("eth_createAccessList");
+        let deadline = Instant::now() + REPLAY_TIMEOUT;
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
         // check if the number predates the fork, if in fork mode
@@ -3991,27 +3998,13 @@ impl EthApi<FoundryNetwork> {
                     apply_state_overrides(state_override, &mut cache_db)?;
                 }
 
-                let (_, _, _, access_list) =
+                let (exit, gas_used, access_list) =
                     self.backend.build_access_list_with_state_and_context(
                         &cache_db,
-                        request.clone(),
-                        FeeDetails::zero(),
-                        block_env.clone(),
-                        monad_context.clone(),
-                    )?;
-
-                // Re-execute with the access list applied to get the post-AL gas usage.
-                // EVM failures (including reverts) are surfaced in the result's `error`
-                // field per the execution-apis `eth_createAccessList` spec, so callers
-                // can still inspect the traced slots when execution fails.
-                let CallOutcome { exit, gas_used, .. } =
-                    self.backend.call_with_state_typed_access_list(
-                        &cache_db,
                         typed_request,
-                        FeeDetails::zero(),
                         block_env,
-                        access_list.clone(),
                         monad_context,
+                        deadline,
                     )?;
 
                 Ok(AccessListResult {
@@ -6431,7 +6424,9 @@ fn rpc_header(block: AnyRpcBlock) -> WithOtherFields<AnyRpcHeader> {
 mod tests {
     use super::*;
     use crate::{NodeConfig, spawn};
+    use alloy_primitives::bytes;
     use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
+    use foundry_evm_hardforks::EthereumHardfork;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn evm_mine_detailed_handles_concurrent_rollback() {
@@ -6728,5 +6723,37 @@ mod tests {
         drop(db);
         let error = tokio::time::timeout(Duration::from_secs(5), write).await.unwrap().unwrap_err();
         assert!(matches!(error, BlockchainError::RpcError(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn access_list_deadline_only_limits_extra_replays() {
+        let (api, _handle) =
+            spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()))).await;
+        let target = Address::random();
+        let replay = async |code| {
+            api.anvil_set_code(target, code).await.unwrap();
+            api.backend
+                .with_database_at_and_context(None, |state, block, context| {
+                    api.backend.build_access_list_with_state_and_context(
+                        &*state,
+                        TransactionRequest::default().to(target).gas_limit(100_000).into(),
+                        block,
+                        context,
+                        Instant::now(),
+                    )
+                })
+                .await
+        };
+
+        // SLOAD(0) converges on the first replay. Its gas includes the applied list.
+        let (_, gas_used, list) = replay(bytes!("60005400")).await.unwrap();
+        assert_eq!(list[0].storage_keys, [B256::ZERO]);
+        assert_eq!(gas_used, 25_403);
+
+        // SLOAD(GAS) discovers a different slot on the replay and needs another pass.
+        let error = replay(bytes!("5a5400")).await.unwrap_err();
+        let BlockchainError::RpcError(error) = error else { panic!("{error}") };
+        assert_eq!(error.code, ErrorCode::ServerError(-32002));
+        assert_eq!(error.message, "request timed out");
     }
 }
