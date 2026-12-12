@@ -979,6 +979,20 @@ Error: environment variable not found
     } else {
         cmd.assert_success().stdout_eq(str![""]).stderr_eq(str![""]);
     }
+
+    cmd.cast_fuse();
+    cmd.env("HOME", prj.root());
+    cmd.unset_env("AZURE_KEY_VAULT_KEY_IDS");
+    cmd.unset_env("AZURE_KEY_VAULT_KEY_ID");
+    cmd.args(["wallet", "list", "--azure"]);
+    if cfg!(feature = "azure-key-vault") {
+        cmd.assert_failure().stdout_eq(str![""]).stderr_eq(str![[r#"
+Error: environment variable not found
+
+"#]]);
+    } else {
+        cmd.assert_success().stdout_eq(str![""]).stderr_eq(str![""]);
+    }
 }
 
 #[cfg(feature = "turnkey")]
