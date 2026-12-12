@@ -410,6 +410,21 @@ myUniqueFunctionWithinLocalProject(uint256)
 
 "#]]);
     cmd.cast_fuse()
+        .args([
+            "4byte-calldata",
+            "0x27e1683f0000000000000000000000000000000000000000000000000000000000000065dead",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+1) "myUniqueFunctionWithinLocalProject(uint256)"
+101
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: ignoring 2 trailing bytes after the ABI-encoded arguments
+
+"#]]);
+    cmd.cast_fuse()
         .args(["4byte-event", "0xeaf21cfaa6a9673327f6acfc4816bd0e1be30cfbb4bcf3bd6ac5a786aeba96a5"])
         .assert_success()
         .stdout_eq(str![[r#"

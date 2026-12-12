@@ -32,6 +32,31 @@ pub struct AnvilInspector {
     /// The tracer must not see step hooks outside a frame. It does see log hooks there: Tempo
     /// emits logs before the root frame starts and after it ends, and each one takes a log index.
     tracer_depth: usize,
+    /// Output of finished transactions that waits for the caller to print it.
+    deferred_output: Vec<TxOutput>,
+}
+
+/// Traces or `console.sol` logs of a transaction, rendered for printing.
+#[derive(Clone, Debug)]
+pub enum TxOutput {
+    Traces(String),
+    ConsoleLogs(Vec<String>),
+}
+
+impl TxOutput {
+    /// Prints the output.
+    pub fn print(&self) {
+        match self {
+            Self::Traces(traces) => {
+                node_info!(Traces = %format!("\n{traces}"));
+            }
+            Self::ConsoleLogs(logs) => {
+                for log in logs {
+                    tracing::info!(target: crate::logging::EVM_CONSOLE_LOG_TARGET, "{}", log);
+                }
+            }
+        }
+    }
 }
 
 /// Collects `LOG` opcode logs and Hardhat-style `console.sol` calls.
@@ -138,6 +163,9 @@ pub struct InspectorTxConfig {
     pub print_logs: bool,
     /// Decoder for populating trace labels.
     pub call_trace_decoder: Arc<CallTraceDecoder>,
+    /// Whether to keep the output until the caller takes it, e.g. to print it once a mined block
+    /// is committed.
+    pub defer_output: bool,
 }
 
 impl AnvilInspector {
@@ -145,14 +173,29 @@ impl AnvilInspector {
     ///
     /// Mined transactions do not keep their traces: trace requests replay them.
     pub fn finish_transaction(&mut self, config: &InspectorTxConfig) {
-        if config.print_traces {
-            self.print_traces(config.call_trace_decoder.clone());
+        let mut output = Vec::new();
+        if config.print_traces
+            && let Some(tracer) = self.tracer.clone()
+        {
+            output.push(TxOutput::Traces(render_traces(tracer, config.call_trace_decoder.clone())));
         }
-        if config.print_logs {
-            self.print_logs();
+        if config.print_logs
+            && let Some(collector) = &self.log_collector
+        {
+            output.push(TxOutput::ConsoleLogs(decode_console_logs(&collector.logs)));
+        }
+        if config.defer_output {
+            self.deferred_output.extend(output);
+        } else {
+            output.iter().for_each(TxOutput::print);
         }
 
         self.reset_transaction();
+    }
+
+    /// Takes the output that [`Self::finish_transaction`] deferred.
+    pub fn take_deferred_output(&mut self) -> Vec<TxOutput> {
+        std::mem::take(&mut self.deferred_output)
     }
 
     /// Discards a transaction's traces/logs and resets the inspector without printing them.
@@ -251,6 +294,11 @@ impl AnvilInspector {
 ///
 /// If called outside tokio runtime
 fn print_traces(tracer: TracingInspector, decoder: Arc<CallTraceDecoder>) {
+    TxOutput::Traces(render_traces(tracer, decoder)).print();
+}
+
+/// Renders the traces of a transaction.
+fn render_traces(tracer: TracingInspector, decoder: Arc<CallTraceDecoder>) -> String {
     let arena = tokio::task::block_in_place(move || {
         tokio::runtime::Handle::current().block_on(async move {
             let mut arena = tracer.into_traces();
@@ -265,8 +313,7 @@ fn print_traces(tracer: TracingInspector, decoder: Arc<CallTraceDecoder>) {
         diagnostics: Default::default(),
         debug_steps: None,
     };
-    let trace = render_trace_arena_inner(&traces, false, true);
-    node_info!(Traces = %format!("\n{}", trace));
+    render_trace_arena_inner(&traces, false, true)
 }
 
 impl<T: EvmTypes> Inspector<T> for AnvilInspector {

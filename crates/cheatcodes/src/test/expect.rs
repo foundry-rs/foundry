@@ -282,6 +282,7 @@ impl Cheatcode for expectCall_6Call {
             CallKind::Call => ExpectedCallScheme::Call,
             CallKind::DelegateCall => ExpectedCallScheme::DelegateCall,
             CallKind::StaticCall => ExpectedCallScheme::StaticCall,
+            CallKind::CallCode => ExpectedCallScheme::CallCode,
             _ => bail!("invalid call kind"),
         };
         expect_call(state, callee, data, Some(scheme), ExpectedCallData::default())

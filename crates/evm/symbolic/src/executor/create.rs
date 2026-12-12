@@ -100,6 +100,18 @@ impl SymbolicExecutor {
 
         size.expand_memory(&mut self.cx, &mut state.memory, offset.clone());
 
+        // With `always_use_create_2_factory`, Forge sends a CREATE2 from a root frame, or from a
+        // frame with a prank at its own depth, to the CREATE2 factory as a call, which this does
+        // not model.
+        if matches!(kind, CreateKind::Create2)
+            && executor.always_use_create_2_factory
+            && (state.call_depth == 0 || state.prank.has_active())
+        {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 through the CREATE2 factory with `always_use_create_2_factory`",
+            ));
+        }
+
         // Like Forge, a prank sets the creator: the constructor's `msg.sender`, the account whose
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
@@ -303,18 +315,23 @@ impl SymbolicExecutor {
         code: &SymCode,
         used_paths: usize,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
+        // Nested frames must not leak `constrained_word` split recordings into an outer cheatcode.
+        let saved_ite_split = self.cx.suspend_recording_concrete_ite_split();
         // Each nested frame recurses on the native stack, so grow it on demand.
-        stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
-            let mut worklist = VecDeque::from([initial]);
-            let mut deferred_worklist = VecDeque::new();
-            self.execute_call_path_batch(
-                executor,
-                code,
-                &mut worklist,
-                &mut deferred_worklist,
-                CallPathBudget::External(used_paths),
-            )
-        })
+        let result =
+            stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
+                let mut worklist = VecDeque::from([initial]);
+                let mut deferred_worklist = VecDeque::new();
+                self.execute_call_path_batch(
+                    executor,
+                    code,
+                    &mut worklist,
+                    &mut deferred_worklist,
+                    CallPathBudget::External(used_paths),
+                )
+            });
+        self.cx.restore_recording_concrete_ite_split(saved_ite_split);
+        result
     }
 
     /// Fails a CREATE before its frame runs, such as on an insufficient balance or an address

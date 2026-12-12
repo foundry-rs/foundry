@@ -34,8 +34,9 @@ use foundry_evm_core::opts::EvmOpts;
 use foundry_evm_hardforks::BaseUpgrade;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_primitives::FoundryTxEnvelope;
+use foundry_test_utils::rpc::spawn_rpc_proxy_unreachable_account;
 use op_alloy_consensus::TxDeposit;
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 const ACTIVATION_REGISTRY: Address = address!("8453000000000000000000000000000000000001");
 const MAINNET_BERYL_ACTIVATION_ADMIN: Address =
@@ -1982,6 +1983,40 @@ async fn base_fork_denim_rejects_pre_jovian_l1_block() {
     assert_eq!(api.block_number().unwrap(), U256::from(2));
 }
 
+/// A reset whose system deposits fail on an upstream request reports its HTTP status but not the
+/// response, which may echo the fork URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_denim_fork_reset_omits_upstream_response() {
+    let (source, source_handle) =
+        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
+    source.mine_one().await.unwrap();
+    let (fork_url, fail_account) = spawn_rpc_proxy_unreachable_account(
+        source_handle.http_endpoint(),
+        SystemAddresses::DEPOSITOR_ACCOUNT,
+    )
+    .await;
+    let (api, _handle) = spawn(
+        NodeConfig::test_base()
+            .with_hardfork(Some(BaseUpgrade::Denim.into()))
+            .with_eth_rpc_url(Some(fork_url))
+            .with_fork_block_number(Some(1u64))
+            .with_no_storage_caching(true),
+    )
+    .await;
+
+    fail_account.store(true, Ordering::SeqCst);
+    let error = api
+        .anvil_reset(Some(Forking { json_rpc_url: None, block_number: Some(1) }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "failed to process AnyRequest: Denim system deposits fail on this fork; its L1Block \
+         likely predates Jovian (fork at or after the Jovian upgrade, or use an earlier \
+         --hardfork): fork request failed with HTTP 502"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_pending_receipts_include_system_transactions() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
@@ -2032,4 +2067,64 @@ async fn base_reset_restores_genesis_state() {
     api.anvil_reset(None).await.unwrap();
 
     assert_eq!(read_state().await, genesis);
+}
+
+/// A fork error that defers one transaction doesn't keep an expired EIP-8130 transaction in the
+/// pool, since running the deferred one can't reopen its validity window.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
+    // Base's own chains don't enable EIP-8130 yet, so the fork runs as a development chain.
+    let chain_id = 31337;
+    let config = NodeConfig::test_base()
+        .with_hardfork(Some(BaseUpgrade::Zenith.into()))
+        .with_chain_id(Some(chain_id));
+    let (_source_api, source_handle) = spawn(config.clone()).await;
+    let target = Address::random();
+    let (fork_url, fail_account) =
+        spawn_rpc_proxy_unreachable_account(source_handle.http_endpoint(), target).await;
+    let (api, handle) = spawn(config.with_eth_rpc_url(Some(fork_url))).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let provider = handle.http_provider();
+    let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
+    let tx = TxBase {
+        chain_id,
+        sender: None,
+        nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+        nonce_sequence: 0,
+        valid_after: 0,
+        valid_before: (now + 10) * 1_000,
+        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: 1_000_000_000,
+        gas_limit: 200_000,
+        account_changes: Vec::new(),
+        calls: Vec::new(),
+        metadata: Bytes::new(),
+        payer: None,
+    };
+    let signature =
+        handle.dev_wallets().nth(1).unwrap().sign_hash_sync(&tx.sender_signature_hash()).unwrap();
+    let expiring = FoundryTxEnvelope::Eip8130(TxBaseSigned::new(
+        tx,
+        signature.as_bytes().into(),
+        Bytes::new(),
+    ));
+    let expiring =
+        *provider.send_raw_transaction(&expiring.encoded_2718()).await.unwrap().tx_hash();
+
+    // The transfer's recipient read fails upstream, and it pays more, so it runs first.
+    fail_account.store(true, Ordering::SeqCst);
+    let transfer = TransactionRequest::default()
+        .from(handle.dev_accounts().next().unwrap())
+        .to(target)
+        .value(U256::ONE)
+        .gas_limit(21_000)
+        .max_fee_per_gas(100_000_000_000)
+        .max_priority_fee_per_gas(10_000_000_000);
+    let _transfer = provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap();
+    api.evm_set_next_block_timestamp(now + 10).unwrap();
+    api.mine_one().await.unwrap();
+
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (1, 0));
+    assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
 }

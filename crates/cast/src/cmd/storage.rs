@@ -571,6 +571,7 @@ contract Target is Base {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: GlobMatcher::from_str("src/Profiled.sol").unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,

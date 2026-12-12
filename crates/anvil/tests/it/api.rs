@@ -731,6 +731,11 @@ async fn can_call_with_precompile_overrides() {
     let error = provider.estimate_gas(request).overrides(reverts).await.unwrap_err();
     assert!(error.to_string().contains("execution reverted"), "{error}");
 
+    // Two precompiles can move to the same destination, which serves the higher source.
+    let mut both = account_override(ecrecover, None, Some(destination));
+    both.extend(account_override(identity, None, Some(destination)));
+    assert_eq!(provider.call(call(destination)).overrides(both).await.unwrap(), bytes!("1234"));
+
     // Only a precompile can move, and not to an address with its own override.
     let mut overridden = account_override(destination, Some(bytes!("00")), None);
     overridden.extend(account_override(identity, None, Some(destination)));

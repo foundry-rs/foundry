@@ -641,7 +641,7 @@ Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
   Threshold: 2
   Owner:     0x4444444444444444444444444444444444444444 (weight 1)
   Owner:     0x5555555555555555555555555555555555555555 (weight 2)
-Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. The account can also no longer act as an MPP voucher signer: opening or topping up payment channels reverts with RootKeyRetired. Keep an EOA for MPP.
+Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. Close the payment channels it signs vouchers for first: until they close, the old key can still sign vouchers for their deposits, and topping them up reverts with RootKeyRetired. Before T15 the account cannot open channels as their voucher signer: use a separate key as the channel's authorized signer.
 
 Continue anyway? [y/N] Aborted.
 
@@ -675,6 +675,27 @@ Continue anyway? [y/N] Aborted.
     // An account upgrades only once.
     cmd.cast_fuse().args(&upgrade_args).arg("--force").assert_failure().stderr_eq(str![[r#"
 Error: [..] is already a configurable account
+
+"#]]);
+}
+
+/// From T15 (TIP-1166) the account can open channels as their voucher signer, so `cast wallet
+/// upgrade` tells the user to reopen closed channels with its commitment as the salt.
+#[casttest]
+async fn tempo_t15_wallet_upgrade_warns_about_open_channels(cmd: _) {
+    let (_api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let key = hex::encode_prefixed(handle.dev_wallets().nth(3).unwrap().credential().to_bytes());
+    cmd.args(["wallet", "upgrade", "--private-key", &key, "--rpc-url", &handle.http_endpoint()])
+        .stdin("n\n")
+        .assert_success()
+        .stderr_eq(str![[r#"
+Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
+  Threshold: 1
+  Owner:     0x90F79bf6EB2c4f870365E785982E1f101E93b906 (weight 1)
+Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. Close the payment channels it signs vouchers for first: until they close, the old key can still sign vouchers for their deposits, and topping them up reverts with RootKeyRetired. Reopen them afterwards with the account's configuration commitment as the salt.
+
+Continue anyway? [y/N] Aborted.
 
 "#]]);
 }

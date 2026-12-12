@@ -42,7 +42,7 @@ use foundry_cli::{
     utils::{TraceResult, init_progress},
 };
 use foundry_common::{
-    SYSTEM_TRANSACTION_TYPE, is_known_system_sender,
+    SYSTEM_TRANSACTION_TYPE, is_known_system_transaction,
     provider::{ProviderBuilder, RetryProvider},
     shell,
 };
@@ -1016,7 +1016,7 @@ impl PreparedRun<MonadEvmNetwork> {
 }
 
 fn is_system_transaction(tx: &AnyRpcTransaction) -> bool {
-    is_known_system_sender(tx.from()) || tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE)
+    is_known_system_transaction(tx) || tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE)
 }
 
 fn is_arbos_internal_transaction(tx: &AnyRpcTransaction) -> bool {

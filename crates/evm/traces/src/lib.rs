@@ -548,18 +548,39 @@ fn compact_channel_storage_changes(node: &CallTraceNode) -> Vec<(U256, U256, U25
 }
 
 fn format_channel_state(value: U256) -> String {
-    let (settled, deposit, close_requested_at) = decode_channel_state(value);
-    format!("{{settled: {settled}, deposit: {deposit}, closeRequestedAt: {close_requested_at}}}")
+    let (
+        settled,
+        deposit,
+        close_requested_at,
+        uses_logical_receive_policy_sender,
+        has_opening_commitment,
+    ) = decode_channel_state(value);
+    format!(
+        "{{settled: {settled}, deposit: {deposit}, closeRequestedAt: {close_requested_at}, \
+         usesLogicalReceivePolicySender: {uses_logical_receive_policy_sender}, \
+         hasOpeningCommitment: {has_opening_commitment}}}"
+    )
 }
 
-fn decode_channel_state(value: U256) -> (U256, U256, u32) {
+/// Decodes the packed TIP-1034 `ChannelState` slot, with the flags TIP-1166 documents in bits
+/// 224..239: `usesLogicalReceivePolicySender` (T12) and `hasOpeningCommitment` (T15). Slots
+/// written before those hardforks read the flags as false.
+fn decode_channel_state(value: U256) -> (U256, U256, u32, bool, bool) {
     let mask96 = (U256::ONE << 96) - U256::ONE;
     let mask32 = (U256::ONE << 32) - U256::ONE;
     let settled: U256 = value & mask96;
     let deposit: U256 = (value >> 96usize) & mask96;
     let close_requested_at_word: U256 = (value >> 192usize) & mask32;
     let close_requested_at = close_requested_at_word.to::<u32>();
-    (settled, deposit, close_requested_at)
+    let uses_logical_receive_policy_sender = value.byte(28) != 0;
+    let has_opening_commitment = value.byte(29) != 0;
+    (
+        settled,
+        deposit,
+        close_requested_at,
+        uses_logical_receive_policy_sender,
+        has_opening_commitment,
+    )
 }
 
 fn format_storage_word(value: U256) -> String {
@@ -982,10 +1003,30 @@ mod tests {
         let close_requested_at = U256::from(1_780_495_200u64);
         let packed = settled | (deposit << 96usize) | (close_requested_at << 192usize);
 
-        assert_eq!(decode_channel_state(packed), (settled, deposit, 1_780_495_200));
+        // Pre-T12 slots leave bits 224..255 zero, so both flags read as false.
+        assert_eq!(decode_channel_state(packed), (settled, deposit, 1_780_495_200, false, false));
         assert_eq!(
             format_channel_state(packed),
-            "{settled: 123, deposit: 456, closeRequestedAt: 1780495200}"
+            "{settled: 123, deposit: 456, closeRequestedAt: 1780495200, \
+             usesLogicalReceivePolicySender: false, hasOpeningCommitment: false}"
+        );
+
+        // TIP-1166: `usesLogicalReceivePolicySender` is bits 224..231 and `hasOpeningCommitment`
+        // is bits 232..239, each 0 or 1. Set them one at a time so a swapped layout fails.
+        let receive_policy_sender = packed | (U256::ONE << 224usize);
+        assert_eq!(
+            decode_channel_state(receive_policy_sender),
+            (settled, deposit, 1_780_495_200, true, false)
+        );
+        let opening_commitment = packed | (U256::ONE << 232usize);
+        assert_eq!(
+            decode_channel_state(opening_commitment),
+            (settled, deposit, 1_780_495_200, false, true)
+        );
+        assert_eq!(
+            format_channel_state(receive_policy_sender | opening_commitment),
+            "{settled: 123, deposit: 456, closeRequestedAt: 1780495200, \
+             usesLogicalReceivePolicySender: true, hasOpeningCommitment: true}"
         );
     }
 
