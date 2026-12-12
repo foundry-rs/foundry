@@ -2,6 +2,7 @@
 //! Unix.
 #![cfg(unix)]
 
+use alloy_primitives::{U256, keccak256};
 use foundry_compilers::artifacts::remappings::Remapping;
 use foundry_test_utils::{TestProject, assert_data_eq, forgetest_init, str};
 use std::{
@@ -102,12 +103,9 @@ fn rejected(prj: &TestProject) -> String {
 // The executable resolves successfully, but cannot launch because it is not executable.
 #[forgetest_init]
 fn properties_reports_agent_launch_failures(prj: _, cmd: _) {
-    use alloy_primitives::{U256, keccak256};
-
     prj.add_source("Fee.sol", FEE);
     let args = properties_args(&prj, "exit 0");
-    fs::set_permissions(prj.root().join("agent.sh"), fs::Permissions::from_mode(0o644))
-        .unwrap();
+    fs::set_permissions(prj.root().join("agent.sh"), fs::Permissions::from_mode(0o644)).unwrap();
     cmd.args(args).args(["--agents", "2", "--target", "src/Fee.sol"]).assert_failure();
 
     let report = report(&prj);
@@ -115,15 +113,40 @@ fn properties_reports_agent_launch_failures(prj: _, cmd: _) {
     assert_eq!(runs.len(), 2);
     for (i, run) in runs.iter().enumerate() {
         let id = i + 1;
-        let seed: U256 =
-            keccak256([U256::from(0x5eed_u64).to_be_bytes::<32>(), U256::from(id).to_be_bytes()].concat())
-                .into();
+        let seed: U256 = keccak256(
+            [U256::from(0x5eed_u64).to_be_bytes::<32>(), U256::from(id).to_be_bytes()].concat(),
+        )
+        .into();
         assert_eq!(run["agent"], id);
         assert_eq!(run["seed"], format!("{seed:#x}"));
         assert_eq!(run["exit"], "failed");
         assert_eq!(run["candidate_files"], 0);
         assert!(run["usage"].is_null());
     }
+}
+
+// The agent exits successfully and records usage, but Forge cannot collect its tests.
+#[forgetest_init]
+fn properties_reports_usage_after_collection_failure(prj: _, cmd: _) {
+    prj.add_source("Fee.sol", FEE);
+    let args = properties_args(
+        &prj,
+        r#"
+printf '{"input_tokens":22,"output_tokens":3,"cost_usd":0.01}' > "$FORGE_PROPERTIES_USAGE"
+rmdir "$out"
+touch "$out"
+"#,
+    );
+    cmd.args(args).args(["--agents", "1", "--target", "src/Fee.sol"]).assert_failure();
+
+    let report = report(&prj);
+    let runs = report["agent_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["exit"], "succeeded");
+    assert_eq!(runs[0]["usage"]["input_tokens"], 22);
+    assert_eq!(runs[0]["usage"]["output_tokens"], 3);
+    assert_eq!(report["usage"][0]["usage"], runs[0]["usage"]);
+    assert_eq!(runs[0]["candidate_files"], 0);
 }
 
 // Three agents run in parallel, each in one session in its own copy of the project. Forge reports
