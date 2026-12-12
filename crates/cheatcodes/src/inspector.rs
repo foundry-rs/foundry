@@ -4164,17 +4164,30 @@ fn record_logs(recorded_logs: &mut Option<Vec<Vm::Log>>, log: &Log) {
     }
 }
 
-/// Returns the [`spec::Cheatcode`] definition for a given [`spec::CheatcodeDef`] implementor.
-const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<'static> {
-    T::CHEATCODE
+/// Only the metadata used during dispatch. Keeping this separate lets the linker discard the
+/// full cheatcode specification, including its NatSpec and Solidity declaration.
+struct DispatchInfo {
+    id: &'static str,
+    signature: &'static str,
+    selector: [u8; 4],
+    /// The replacement, if deprecated. Some deprecated cheatcodes have no replacement.
+    deprecated: Option<Option<&'static str>>,
 }
 
-const fn cheatcode_id(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.id
-}
-
-const fn cheatcode_signature(cheat: &spec::Cheatcode<'static>) -> &'static str {
-    cheat.func.signature
+impl DispatchInfo {
+    const fn of<T: spec::CheatcodeDef>(_: &T) -> &'static Self {
+        const {
+            &Self {
+                id: T::CHEATCODE.func.id,
+                signature: T::CHEATCODE.func.signature,
+                selector: T::SELECTOR,
+                deprecated: match T::CHEATCODE.status {
+                    spec::Status::Deprecated(replacement) => Some(replacement),
+                    _ => None,
+                },
+            }
+        }
+    }
 }
 
 /// Decodes a cheatcode call, reporting an unknown selector as a `Vm` interface mismatch.
@@ -4202,17 +4215,17 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     macro_rules! get_cheatcode {
         ($($variant:ident),*) => {
             match calls {
-                $(Vm::VmCalls::$variant(cheat) => cheatcode_of(cheat),)*
+                $(Vm::VmCalls::$variant(cheat) => DispatchInfo::of(cheat),)*
             }
         };
     }
     let cheat = vm_calls!(get_cheatcode);
 
-    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheatcode_id(cheat)).entered();
-    trace!(target: "cheatcodes", cheat = %cheatcode_signature(cheat), "applying");
+    let _guard = debug_span!(target: "cheatcodes", "apply", id = %cheat.id).entered();
+    trace!(target: "cheatcodes", cheat = %cheat.signature, "applying");
 
-    if let spec::Status::Deprecated(replacement) = cheat.status {
-        ccx.state.deprecated.insert(cheatcode_signature(cheat), replacement);
+    if let Some(replacement) = cheat.deprecated {
+        ccx.state.deprecated.insert(cheat.signature, replacement);
     }
 
     // Monomorphized dispatch: calls apply_full directly, no trait objects.
@@ -4223,7 +4236,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
             }
         };
     }
-    let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.func.selector_bytes) {
+    let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.selector) {
         Err(fmt_err!("disabled during restricted execution"))
     } else if let Some(trace) = &mut ccx.state.failure_trace
         && has_host_effects(calls)
@@ -4247,7 +4260,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     } else {
         vm_calls!(dispatch)
     }
-    .map_err(|error| error.with_cheatcode_name(cheat));
+    .map_err(|error| error.with_cheatcode_name(cheat.signature));
 
     trace!(
         target: "cheatcodes",

@@ -175,8 +175,8 @@ impl Error {
     }
 
     /// Prefixes a string error with the name of the cheatcode that produced it.
-    pub(crate) fn with_cheatcode_name(mut self, cheat: &spec::Cheatcode<'static>) -> Self {
-        let name = cheat.func.signature.split('(').next().unwrap();
+    pub(crate) fn with_cheatcode_name(mut self, signature: &str) -> Self {
+        let name = signature.split('(').next().unwrap();
         // Skip showing the cheatcode name for:
         // - assertions: too verbose, and can already be inferred from the error message
         // - `rpcUrl`: forge-std relies on it in `getChainWithUpdatedRpcUrl`
