@@ -351,6 +351,22 @@ impl Wallets {
         Ok(self.inner.lock().multi_wallet.signers()?.keys().copied().collect())
     }
 
+    /// Locks inner Mutex and returns the local signers in the [MultiWallet], such as those added
+    /// by `vm.rememberKey` and `vm.rememberKeys`.
+    pub fn local_signers(&self) -> Result<Vec<PrivateKeySigner>> {
+        Ok(self
+            .inner
+            .lock()
+            .multi_wallet
+            .signers()?
+            .values()
+            .filter_map(|signer| match signer {
+                WalletSigner::Local(signer) => Some(signer.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// Locks inner Mutex and returns all available addresses in the [MultiWallet].
     pub fn addresses(&self) -> Vec<Address> {
         self.inner.lock().multi_wallet.available_addresses()

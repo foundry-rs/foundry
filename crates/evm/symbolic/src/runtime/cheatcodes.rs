@@ -909,11 +909,17 @@ pub(crate) fn private_key_address(
     cx: &mut SymCx,
     private_key: U256,
 ) -> Result<Address, SymbolicError> {
-    let signer = private_key_signer(private_key)?;
-    let public_key =
-        signer.public_key().iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
-    keccak_word(cx, public_key);
-    Ok(signer.address())
+    Ok(signer_address(cx, &private_key_signer(private_key)?))
+}
+
+/// Returns the address of `signer` and records its public key as the preimage of the hash the
+/// address is cut from, so the address compares with other hashed addresses.
+pub(crate) fn signer_address(cx: &mut SymCx, signer: &PrivateKeySigner) -> Address {
+    let public_key = signer.public_key();
+    let hash = keccak256(public_key);
+    let bytes = public_key.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
+    cx.record_concrete_keccak_preimage(hash.into(), bytes);
+    Address::from_word(hash)
 }
 
 pub(crate) fn sign_hash_words(

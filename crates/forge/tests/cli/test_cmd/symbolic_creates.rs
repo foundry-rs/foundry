@@ -1379,9 +1379,50 @@ contract SymbolicCreate2Preimage is Test {
         assert(a != b);
     }
 }
+
+contract SetUpCreator is Test {
+    address internal creator;
+
+    function checkCreate2(bytes32 salt) public {
+        vm.prank(creator);
+        new Tiny();
+        bytes memory code = hex"00";
+        address created;
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+        assert(created != address(0));
+    }
+}
+
+contract MadeAddrSetUpCreate2 is SetUpCreator {
+    function setUp() public {
+        creator = makeAddr("alice");
+    }
+}
+
+contract RememberedKeysSetUpCreate2 is SetUpCreator {
+    function setUp() public {
+        string memory mnemonic = "test test test test test test test test test test test junk";
+        creator = vm.rememberKeys(mnemonic, "m/44'/60'/0'/0/", 1)[0];
+    }
+}
 "#,
     );
 
+    // Addresses that setUp derives from keys hash their public keys, so a CREATE2 address with a
+    // symbolic salt is distinct from them.
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SetUpCreate2"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+[PASS] checkCreate2(bytes32) ([METRICS])
+...
+[PASS] checkCreate2(bytes32) ([METRICS])
+...
+"#]]);
+
+    cmd.forge_fuse();
     assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCreate2Preimage"]))
         .failure()
         .stdout_eq(str![[r#"

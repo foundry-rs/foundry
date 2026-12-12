@@ -314,10 +314,18 @@ impl PathState {
             });
         }
         if let Some(wallets) = &cheats.wallets {
-            let wallets = wallets
-                .signers()
-                .map_err(|_| SymbolicError::Unsupported("symbolic wallets inherited from setUp"))?;
-            self.wallets.extend(wallets);
+            const REASON: &str = "symbolic wallets inherited from setUp";
+            let addresses = wallets.signers().map_err(|_| SymbolicError::Unsupported(REASON))?;
+            self.wallets.extend(addresses);
+            // `vm.rememberKeys` signers hash their public keys to their addresses.
+            for signer in wallets.local_signers().map_err(|_| SymbolicError::Unsupported(REASON))? {
+                signer_address(cx, &signer);
+            }
+        }
+        // `vm.addr` and `vm.rememberKey` in setUp cache their signers, whose public keys hash to
+        // the addresses, so these addresses compare with other hashed addresses.
+        for signer in cheats.private_key_signers.values() {
+            signer_address(cx, signer);
         }
         self.labels.extend(cheats.labels.iter().map(|(address, label)| (*address, label.clone())));
         Ok(())
