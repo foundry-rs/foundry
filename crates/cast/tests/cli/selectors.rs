@@ -424,6 +424,23 @@ myUniqueFunctionWithinLocalProject(uint256)
 Warning: ignoring 2 trailing bytes after the ABI-encoded arguments
 
 "#]]);
+    // The signature list precedes the JSON values on stdout, so the warning stays on stderr.
+    cmd.cast_fuse()
+        .args([
+            "--json",
+            "4byte-calldata",
+            "0x27e1683f0000000000000000000000000000000000000000000000000000000000000065dead",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+1) "myUniqueFunctionWithinLocalProject(uint256)"
+{"schema_version":1,"success":true,"data":["101"],"errors":[],"warnings":[]}
+
+"#]])
+        .stderr_eq(str![[r#"
+Warning: ignoring 2 trailing bytes after the ABI-encoded arguments
+
+"#]]);
     cmd.cast_fuse()
         .args(["4byte-event", "0xeaf21cfaa6a9673327f6acfc4816bd0e1be30cfbb4bcf3bd6ac5a786aeba96a5"])
         .assert_success()

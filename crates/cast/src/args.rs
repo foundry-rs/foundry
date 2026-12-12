@@ -473,7 +473,8 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_decoded_calldata(&sig, &raw_hex)?;
+            let (values, warnings) = decode_calldata_args(&sig, &raw_hex)?;
+            print_tokens_with_warnings(&values, warnings)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;
@@ -1289,7 +1290,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             };
 
-            print_decoded_calldata(sig, &calldata)?;
+            // The signature list already went to stdout, so even in `--json` mode the output is
+            // not one JSON document and the warnings stay on stderr.
+            let (values, warnings) = decode_calldata_args(sig, &calldata)?;
+            for warning in warnings {
+                let _ = sh_warn!("{}", warning.message);
+            }
+            print_tokens(&values)?;
         }
 
         CastSubcommand::Abi(AbiSubcommand::FourByteEvent { topic }) => {
@@ -1868,14 +1875,15 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
     }
 }
 
-/// ABI-decodes function calldata and prints the arguments, warning when bytes remain after them.
-fn print_decoded_calldata(sig: &str, calldata: &str) -> Result<()> {
+/// ABI-decodes function calldata and returns the arguments with a warning when bytes remain
+/// after them.
+fn decode_calldata_args(sig: &str, calldata: &str) -> Result<(Vec<DynSolValue>, Vec<JsonMessage>)> {
     let values = abi_decode_calldata(sig, calldata, true, true)?;
     let warnings = hex::decode(calldata)?
         .get(4..)
         .map(|args| trailing_bytes_warning(&values, args))
         .unwrap_or_default();
-    print_tokens_with_warnings(&values, warnings)
+    Ok((values, warnings))
 }
 
 /// Returns a warning when `data` is the canonical encoding of `values` followed by extra bytes.
