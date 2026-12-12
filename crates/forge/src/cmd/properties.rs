@@ -426,6 +426,19 @@ fn agent_seed(first_seed: U256, id: usize) -> U256 {
 }
 
 impl Session {
+    fn new(id: usize, exit: AgentExit, usage: Option<Usage>) -> Self {
+        Self {
+            id,
+            exit,
+            usage,
+            possible_bugs: vec![],
+            rejected: vec![],
+            kept: vec![],
+            files: vec![],
+            imports: BTreeMap::new(),
+        }
+    }
+
     /// Machine-readable outcome for every agent, even when usage or tests are absent.
     fn report_summary(&self, first_seed: U256) -> serde_json::Value {
         let exit = match &self.exit {
@@ -607,7 +620,14 @@ impl Campaign<'_> {
         let results = thread::scope(|scope| {
             let inputs = &inputs;
             let agents = (1..=self.args.agents)
-                .map(|id| scope.spawn(move || self.run_agent(id, inputs)))
+                .map(|id| {
+                    scope.spawn(move || {
+                        let mut session =
+                            Session::new(id, AgentExit::Failed("agent did not start".into()), None);
+                        let result = self.run_agent(inputs, &mut session);
+                        (session, result)
+                    })
+                })
                 .collect::<Vec<_>>();
             agents
                 .into_iter()
@@ -616,30 +636,18 @@ impl Campaign<'_> {
         });
         let mut sessions = Vec::new();
         let mut errors = Vec::new();
-        for (id, result) in (1..).zip(results) {
+        for (session, result) in results {
+            let id = session.id;
             match result {
-                Ok(session) => {
+                Ok(()) => {
                     if let AgentExit::Failed(error) = &session.exit {
                         errors.push(format!("agent {id}: {error}"));
                     }
-                    sessions.push(session);
                 }
-                Err(error) => {
-                    errors.push(format!("agent {id}: {error:#}"));
-                    // Preserve the attempted agent in the report even when startup or
-                    // result collection fails before a Session can be returned.
-                    sessions.push(Session {
-                        id,
-                        exit: AgentExit::Failed(error.to_string()),
-                        usage: None,
-                        possible_bugs: vec![],
-                        rejected: vec![],
-                        kept: vec![],
-                        files: vec![],
-                        imports: BTreeMap::new(),
-                    });
-                }
+                Err(error) => errors.push(format!("agent {id}: {error:#}")),
             }
+            // Keep the command outcome and any collected usage even if result collection fails.
+            sessions.push(session);
         }
         self.report(&sessions, &inputs, &fingerprint)?;
         ensure!(errors.is_empty(), "{}", errors.join("\n"));
@@ -889,7 +897,8 @@ impl Campaign<'_> {
     }
 
     /// Runs one agent session in its own copy of the project, then runs the tests that it wrote.
-    fn run_agent(&self, id: usize, inputs: &AgentInputs) -> Result<Session> {
+    fn run_agent(&self, inputs: &AgentInputs, session: &mut Session) -> Result<()> {
+        let id = session.id;
         let args = self.args;
         let cache = self.cache_root.join(format!("agent-{id}"));
         fs::create_dir_all(&cache)?;
@@ -938,7 +947,7 @@ impl Campaign<'_> {
             .stderr(log);
         let status = run_session(&mut command, args.timeout, "agent")?;
         let log_display = log_path.strip_prefix(&self.config.root).unwrap_or(&log_path);
-        let exit = match status {
+        session.exit = match status {
             None => AgentExit::TimedOut,
             Some(status) if status.success() => AgentExit::Succeeded,
             Some(status) => AgentExit::Failed(format!(
@@ -946,17 +955,7 @@ impl Campaign<'_> {
                 log_display.display()
             )),
         };
-        let usage = read_usage(&usage_path, &format!("agent {id}"))?;
-        let mut session = Session {
-            id,
-            exit,
-            usage,
-            possible_bugs: vec![],
-            rejected: vec![],
-            kept: vec![],
-            files: vec![],
-            imports: BTreeMap::new(),
-        };
+        session.usage = read_usage(&usage_path, &format!("agent {id}"))?;
         session.files = collect_tests(workspace.path(), &out, id, &mut session.rejected)?;
         let files = &session.files;
         // Forge writes only passing files to the project, so the copies keep the failing tests.
@@ -967,7 +966,7 @@ impl Campaign<'_> {
             fs::write(&path, &file.content)?;
         }
         if files.is_empty() {
-            return Ok(session);
+            return Ok(());
         }
 
         let workspace = self.sandbox.workspace(files)?;
@@ -1042,7 +1041,7 @@ impl Campaign<'_> {
                 AgentFailure { agent: id, failure, file }
             })
             .collect();
-        Ok(session)
+        Ok(())
     }
 
     /// Runs every test in the files on every seed.
@@ -1705,37 +1704,6 @@ fn read_usage(path: &Path, session: &str) -> Result<Option<Usage>> {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn agent_report_preserves_seed_and_distinguishes_missing_usage() {
-        let mut session = Session {
-            id: 2,
-            exit: AgentExit::Failed("private command details".to_owned()),
-            usage: None,
-            possible_bugs: vec![],
-            rejected: vec![],
-            kept: vec![],
-            files: vec![],
-            imports: BTreeMap::new(),
-        };
-        let seed = U256::from(7);
-        let expected: U256 = keccak256(
-            [seed.to_be_bytes::<32>(), U256::from(2).to_be_bytes()].concat(),
-        ).into();
-        let report = session.report_summary(seed);
-        assert_eq!(report["seed"], format!("{expected:#x}"));
-        assert_eq!(report["exit"], "failed");
-        assert!(report["usage"].is_null());
-        assert!(!report.to_string().contains("private command details"));
-        assert_ne!(agent_seed(seed, 1), agent_seed(seed, 2));
-
-        session.exit = AgentExit::TimedOut;
-        session.usage = Some(Usage::default());
-        let report = session.report_summary(seed);
-        assert_eq!(report["exit"], "timed_out");
-        assert_eq!(report["usage"]["input_tokens"], 0);
-    }
-
     use super::*;
 
     fn failure(agent: usize, test: &str, claim: &str) -> AgentFailure {
@@ -1948,5 +1916,26 @@ contract OtherTest {
             assert_eq!(normalize_test_content(literal), [literal]);
         }
         assert_ne!(normalize_test_content("a + ++b"), normalize_test_content("a++ + b"));
+    }
+
+    #[test]
+    fn agent_report_preserves_seed_and_distinguishes_missing_usage() {
+        let mut session =
+            Session::new(2, AgentExit::Failed("private command details".to_owned()), None);
+        let seed = U256::from(7);
+        let expected: U256 =
+            keccak256([seed.to_be_bytes::<32>(), U256::from(2).to_be_bytes()].concat()).into();
+        let report = session.report_summary(seed);
+        assert_eq!(report["seed"], format!("{expected:#x}"));
+        assert_eq!(report["exit"], "failed");
+        assert!(report["usage"].is_null());
+        assert!(!report.to_string().contains("private command details"));
+        assert_ne!(agent_seed(seed, 1), agent_seed(seed, 2));
+
+        session.exit = AgentExit::TimedOut;
+        session.usage = Some(Usage::default());
+        let report = session.report_summary(seed);
+        assert_eq!(report["exit"], "timed_out");
+        assert_eq!(report["usage"]["input_tokens"], 0);
     }
 }
