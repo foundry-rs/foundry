@@ -492,6 +492,10 @@ fn check(tests: Vec<GasSnapshotEntry>, snaps: &GasSnapshot, tolerance: Option<u3
         if let Some(target_gas) =
             snaps.get(&test.contract_name).and_then(|suite| suite.get(&test.signature))
         {
+            // Rows without gas, such as invariant campaigns, have nothing to compare.
+            if !test.gas_used.has_gas() && !target_gas.has_gas() {
+                continue;
+            }
             let source_gas = test.gas_used;
             if !within_tolerance(source_gas.gas(), target_gas.gas(), tolerance) {
                 let _ = sh_eprintln!(
@@ -528,6 +532,10 @@ fn diff(
         if let Some(target_gas_used) =
             snaps.get(&test.contract_name).and_then(|suite| suite.get(&test.signature))
         {
+            // Rows without gas, such as invariant campaigns, have nothing to compare.
+            if !test.gas_used.has_gas() && !target_gas_used.has_gas() {
+                continue;
+            }
             diffs.push(GasSnapshotDiff {
                 source_gas_used: test.gas_used,
                 signature: format!("{}::{}", test.contract_name, test.signature),
