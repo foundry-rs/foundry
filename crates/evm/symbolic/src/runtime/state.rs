@@ -2963,10 +2963,10 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns each other account the run created or gave code, a nonce, or a balance, other than
-    /// `address`, with the condition under which the address word `expr`, the low 160 bits of a
-    /// Keccak hash or a constant, names it: one at the low 160 bits of a hash, or one at a concrete
-    /// address whose hash preimage the run recorded.
+    /// Returns each other account the run created or gave code, a nonce, or a balance, or a
+    /// CREATE2 in setup created, other than `address`, with the condition under which the address
+    /// word `expr`, the low 160 bits of a Keccak hash or a constant, names it: one at the low 160
+    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded.
     pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
@@ -2983,6 +2983,11 @@ impl SymbolicWorld {
             .chain(self.balances.keys())
             .copied()
             .collect::<Vec<_>>();
+        // Only a symbolic address may equal a concrete address setup created.
+        if expr.as_const().is_none() {
+            candidates
+                .extend(executor.setup_create2_deployments().iter().map(|(address, ..)| *address));
+        }
         candidates.sort();
         candidates.dedup();
         // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code

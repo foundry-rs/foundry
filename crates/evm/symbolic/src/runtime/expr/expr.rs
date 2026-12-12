@@ -2708,16 +2708,7 @@ pub(crate) fn create2_address_word(
     match initcode.concrete_bytes(cx, "symbolic CREATE2 initcode") {
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
         Ok(initcode) if size.is_none() => {
-            // Record the init code hash's preimage for comparisons. The address hashes its
-            // own preimage, which records it too.
-            let hash = keccak256(&initcode).into();
-            if cx.concrete_keccak_preimage(hash).is_none() {
-                let bytes =
-                    initcode.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))).collect();
-                cx.record_concrete_keccak_preimage(hash, bytes);
-            }
-            let init_code_hash = SymExpr::constant(cx, hash);
-            let word = create2_hash_address_word(cx, &deployer, salt, &init_code_hash);
+            let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
             let address = state.world.symbolic_address_slot(word.clone());
             Ok((word, address))
         }
@@ -2744,6 +2735,23 @@ pub(crate) fn create2_address_word(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Returns the CREATE2 address of concrete `initcode`, recording the preimages of its init code
+/// hash and, for a concrete salt, of the address for comparisons.
+pub(crate) fn concrete_initcode_create2_address_word(
+    cx: &mut SymCx,
+    deployer: &SymExpr,
+    salt: SymExpr,
+    initcode: &[u8],
+) -> SymExpr {
+    let hash = keccak256(initcode).into();
+    if cx.concrete_keccak_preimage(hash).is_none() {
+        let bytes = initcode.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))).collect();
+        cx.record_concrete_keccak_preimage(hash, bytes);
+    }
+    let init_code_hash = SymExpr::constant(cx, hash);
+    create2_hash_address_word(cx, deployer, salt, &init_code_hash)
 }
 
 pub(crate) fn compute_create2_address_word(
