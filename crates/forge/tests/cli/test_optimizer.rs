@@ -1530,6 +1530,7 @@ contract Root {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/Root.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: None,
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -4510,6 +4511,7 @@ contract ColonTest {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "test/Colon.t.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: None,
             bytecode_hash: None,
             min_optimizer_runs: Some(10_000),
@@ -5283,6 +5285,7 @@ fn preprocess_analysis_fallback_warns_per_compiler_job(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "test/Optimized.t.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: None,
             bytecode_hash: None,
             min_optimizer_runs: Some(10_000),

@@ -49,6 +49,10 @@
         {
           "name": "StaticCall",
           "description": "STATICCALL."
+        },
+        {
+          "name": "CallCode",
+          "description": "CALLCODE."
         }
       ]
     },

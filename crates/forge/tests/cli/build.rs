@@ -1110,6 +1110,7 @@ fn verbose_build_displays_compiler_profiles_in_combined_output(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/NoMetadata.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: None,
             bytecode_hash: Some(BytecodeHash::None),
             min_optimizer_runs: None,

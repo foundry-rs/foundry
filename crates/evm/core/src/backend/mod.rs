@@ -393,6 +393,12 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         self.bal = None;
     }
 
+    /// Gives the active context its own copy of each contract's code, see
+    /// [`ExecutionLifecycle::unshare_code`].
+    pub fn unshare_code(&mut self) {
+        self.lifecycle.unshare_code();
+    }
+
     /// Removes `address` from the running transaction's base warmth, see
     /// [`ExecutionLifecycle::remove_prewarm`].
     pub fn remove_prewarm(&mut self, state: &mut State<'_>, address: &Address) {

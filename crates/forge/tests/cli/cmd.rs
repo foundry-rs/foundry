@@ -14,8 +14,9 @@ use foundry_test_utils::{
     foundry_compilers::PathStyle,
     rpc::next_etherscan_api_key,
     snapbox::IntoData,
-    util::{OTHER_SOLC_VERSION, OutputExt, read_string},
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
 };
+use path_slash::PathBufExt;
 use std::{
     fs,
     path::Path,
@@ -1805,6 +1806,97 @@ contract InvariantSnapshotTest {
     assert!(snapshot.contains("InvariantSnapshotTest:invariant_count_is_not_max()"));
 }
 
+#[forgetest]
+fn snapshot_reads_optimization_invariants(prj: _, cmd: _) {
+    prj.add_test(
+        "Optimize.t.sol",
+        r#"
+contract Handler {
+    function step() external {}
+}
+
+contract OptimizeTest {
+    function setUp() public { new Handler(); }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 2
+    function invariant_score() public pure returns (int256) { return -2; }
+
+    function test_unit() public pure {}
+}
+"#,
+    );
+
+    cmd.args(["snapshot"]).assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str![[r#"OptimizeTest:invariant_score() (best: -2, runs: 1, calls: 2)
+OptimizeTest:test_unit() (gas: [..])"#]]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse().args(["snapshot", "--diff"]).assert_success();
+    cmd.forge_fuse().args(["snapshot", "--check", "--match-test", "test_unit"]).assert_success();
+}
+
+// Failed corpus replays depend on the local corpus, so they must not reach the snapshot file.
+#[forgetest_init]
+fn snapshot_omits_failed_corpus_replays(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 2;
+        config.invariant.depth = 5;
+        config.invariant.workers =
+            foundry_config::InvariantWorkers::Fixed(std::num::NonZeroUsize::new(1).unwrap());
+        config.invariant.corpus.corpus_dir = Some("invariant_corpus".into());
+        config.invariant.corpus.corpus_gzip = false;
+    });
+    let add_test = |selector: &str| {
+        prj.add_test(
+            "CorpusSnapshot.t.sol",
+            &format!(
+                r#"
+import {{Test}} from "forge-std/Test.sol";
+
+contract Target {{
+    function touch() external {{}}
+    function other() external {{}}
+}}
+
+contract CorpusSnapshotTest is Test {{
+    Target target;
+
+    function setUp() public {{
+        target = new Target();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = Target.{selector}.selector;
+        targetSelector(FuzzSelector({{addr: address(target), selectors: selectors}}));
+    }}
+
+    function invariant_ok() public pure {{}}
+}}
+"#
+            ),
+        );
+    };
+
+    add_test("touch");
+    cmd.args(["test", "--mc", "CorpusSnapshotTest"]).assert_success();
+
+    // Changing the selector makes the persisted corpus entries fail to replay.
+    add_test("other");
+    cmd.forge_fuse().args(["snapshot", "--mc", "CorpusSnapshotTest"]).assert_success().stdout_eq(
+        str![[r#"
+...
+[PASS] invariant_ok() (runs: 2, calls: 10, reverts: 0, failed corpus replays: [..])
+...
+"#]],
+    );
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str!["CorpusSnapshotTest:invariant_ok() (runs: 2, calls: 10, reverts: 0)"]
+    );
+    cmd.forge_fuse().args(["snapshot", "--mc", "CorpusSnapshotTest", "--check"]).assert_success();
+}
+
 // tests that `forge snapshot --diff` keeps per-test diff rows on stdout but moves summary to stderr
 #[forgetest]
 fn snapshot_diff_summary_on_stderr(prj: _, cmd: _) {
@@ -2059,6 +2151,194 @@ fn deny_warnings_allows_solar_experimental_codegen(prj: _, cmd: _) {
     });
 
     cmd.args(["build"]).assert_success();
+}
+
+// A restriction's `compiler` builds its paths with solc in a Solar project, since Solar implements
+// only 0.8, and with Solar in a solc project. Inspection and verification of a file built by solc
+// target that solc release.
+#[forgetest]
+fn restriction_selects_compiler_per_path(prj: _, cmd: _) {
+    Solc::find_or_install(&"0.7.6".parse().unwrap()).unwrap();
+    prj.add_source("New.sol", "pragma solidity ^0.8.0; contract New { uint256 public x = 1; }");
+    prj.add_source("Old.sol", "pragma solidity =0.7.6; contract Old { uint256 public x = 1; }");
+    let solar = prj.ensure_foundry_bin("solar");
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Local(solar.clone()));
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Old.sol", "compiler": "solc", "version": "=0.7.6" }
+        ]))
+        .unwrap();
+    });
+    let compiler = |name: &str| {
+        let artifact = prj.artifacts().join(format!("{name}.sol/{name}.json"));
+        let artifact: serde_json::Value = serde_json::from_str(&read_string(artifact)).unwrap();
+        artifact["metadata"]["compiler"]["version"].as_str().unwrap().to_string()
+    };
+
+    let solc = Solc::find_svm_installed_version(&"0.7.6".parse().unwrap()).unwrap().unwrap();
+
+    cmd.arg("build").assert_success();
+    assert_eq!(compiler("Old"), "0.7.6+commit.7338295f");
+    assert!(compiler("New").contains("solar"), "{}", compiler("New"));
+    cmd.forge_fuse()
+        .args(["compiler", "resolve", "--path", "--skip", "New"])
+        .assert_success()
+        .stdout_eq(format!("{}\n", solc.solc.to_slash_lossy()));
+    let verify = [
+        "verify-contract",
+        "0x0000000000000000000000000000000000000001",
+        "src/Old.sol:Old",
+        "--show-standard-json-input",
+    ];
+    let verify_pinned = [&verify[..], &["--compiler-version", "0.7.6"]].concat();
+    for args in [&["inspect", "Old", "standardJson"][..], &verify, &verify_pinned] {
+        let output = cmd.forge_fuse().args(args).assert_success();
+        let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(input["settings"]["evmVersion"], "istanbul", "{args:?}");
+        assert_eq!(input["settings"].get("experimental"), None, "{args:?}");
+    }
+
+    // Solar's experimental code generation notice doesn't fail a solc project that denies
+    // warnings either.
+    prj.update_config(|config| {
+        config.solc = None;
+        config.deny = DenyLevel::Warnings;
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/New.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    assert_eq!(compiler("Old"), "0.7.6+commit.7338295f");
+    assert!(compiler("New").contains("solar"), "{}", compiler("New"));
+    cmd.forge_fuse()
+        .args(["compiler", "resolve", "--path", "--skip", "Old"])
+        .assert_success()
+        .stdout_eq(format!("{}\n", solar.to_slash_lossy()));
+
+    // Of two restrictions choosing different compilers, the first one applies.
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/New.sol", "compiler": "solc" },
+            { "paths": "src/New.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    assert!(!compiler("New").contains("solar"), "{}", compiler("New"));
+
+    // A file pinned below Solar's version builds with the settings of the pinned version.
+    prj.add_source("Pinned.sol", "pragma solidity =0.8.19; contract Pinned {}");
+    prj.update_config(|config| {
+        config.deny = DenyLevel::Never;
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Pinned.sol", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    let output = cmd.forge_fuse().args(["inspect", "Pinned", "standardJson"]).assert_success();
+    let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(input["settings"]["evmVersion"], "paris");
+}
+
+// Verifying a target restricted to solc releases picks its own build, not the build of an importer
+// that isn't restricted and uses another profile. The configured compiler reports the same
+// version, so the restriction builds the target apart from it.
+#[forgetest]
+fn verify_picks_restricted_target_build(prj: _, cmd: _) {
+    prj.add_source("Target.sol", "pragma solidity =0.8.19; contract Target {}");
+    prj.add_source(
+        "User.sol",
+        "pragma solidity =0.8.19; import \"./Target.sol\"; contract User {}",
+    );
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Version("0.8.19".parse().unwrap()));
+        config.additional_compiler_profiles = serde_json::from_value(serde_json::json!([
+            { "name": "runs", "optimizer_runs": 999 }
+        ]))
+        .unwrap();
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "src/Target.sol", "compiler": "solc" },
+            { "paths": "src/User.sol", "optimizer_runs": 999 }
+        ]))
+        .unwrap();
+    });
+    cmd.arg("build").assert_success();
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "verify-contract",
+            "0x0000000000000000000000000000000000000001",
+            "src/Target.sol:Target",
+            "--show-standard-json-input",
+            "--compiler-version",
+            "0.8.19",
+        ])
+        .assert_success();
+    let input: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(input["settings"]["optimizer"]["runs"], 200);
+}
+
+// Without a configured compiler, solc releases already build the project, so a restriction to them
+// builds its file together with the others: shared imports get one artifact and one version.
+#[forgetest]
+fn restriction_to_solc_shares_auto_detected_build(prj: _, cmd: _) {
+    prj.add_source("Lib.sol", &format!("pragma solidity ={SOLC_VERSION}; contract Lib {{}}"));
+    for name in ["A", "B"] {
+        prj.add_source(
+            &format!("{name}.sol"),
+            &format!("pragma solidity ={SOLC_VERSION}; import \"./Lib.sol\"; contract {name} {{}}"),
+        );
+    }
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(
+            serde_json::json!([{ "paths": "src/B.sol", "compiler": "solc" }]),
+        )
+        .unwrap();
+    });
+
+    cmd.arg("build").assert_success();
+    assert!(prj.artifacts().join("Lib.sol/Lib.json").exists());
+    cmd.forge_fuse()
+        .args(["compiler", "resolve"])
+        .assert_success()
+        .stdout_eq(format!("Solidity:\n- {SOLC_VERSION}\n\n"));
+}
+
+// Named verification of an unrestricted target selects its own cached build: the Solar build of
+// `--use solar`, even when a restriction names that Solar, and otherwise not the build of an
+// importer restricted to Solar.
+#[forgetest]
+fn verify_selects_cached_use_solar_build(prj: _, cmd: _) {
+    prj.add_source("Counter.sol", "pragma solidity ^0.8.0; contract Counter {}");
+    let solar = prj.ensure_foundry_bin("solar");
+    let verify = [
+        "verify-contract",
+        "0x0000000000000000000000000000000000000001",
+        "src/Counter.sol:Counter",
+        "--show-standard-json-input",
+    ];
+
+    cmd.args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+
+    prj.add_test("Counter.t.sol", "pragma solidity ^0.8.0; contract CounterTest {}");
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "test/**", "compiler": solar }
+        ]))
+        .unwrap();
+    });
+    cmd.forge_fuse().args(["build", "--force", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
+
+    prj.add_test(
+        "Counter.t.sol",
+        "pragma solidity ^0.8.0; import \"../src/Counter.sol\"; contract CounterTest {}",
+    );
+    cmd.forge_fuse().args(["build", "--force"]).assert_success();
+    cmd.forge_fuse().args(verify).assert_success();
 }
 
 // A `solar:<version>` pin builds with the release installed in `~/.foundry/solar`, and

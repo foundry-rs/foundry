@@ -6,17 +6,25 @@ use crate::{
 use alloy_ens::NameOrAddress;
 use alloy_primitives::{Address, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
+use alloy_transport::TransportError;
 use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr, ensure};
 use foundry_cli::opts::RpcOpts;
-use foundry_common::provider::RetryProvider;
+use foundry_common::{
+    provider::{RetryProvider, is_rpc_method_not_found},
+    tempo::is_tempo_hardfork_active,
+};
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use serde_json::{Value, json};
 use std::str::FromStr;
 use tempo_alloy::{TempoNetwork, chainspec::hardfork::TempoHardfork};
-use tempo_contracts::precompiles::{
-    ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, IReceivePolicyGuard, ITIP403Registry,
-    RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS,
+use tempo_contracts::{
+    precompiles::{
+        ADDRESS_REGISTRY_ADDRESS, IAddressRegistry, IReceivePolicyGuard, ITIP403Registry,
+        IZoneFactory, RECEIVE_POLICY_GUARD_ADDRESS, TIP403_REGISTRY_ADDRESS, ZONE_FACTORY_ADDRESS,
+        ZONE_PORTAL_PREFIX,
+    },
+    zones::{ZoneDepositAddress, ZonePortal},
 };
 use tempo_primitives::TempoAddressExt;
 
@@ -63,6 +71,10 @@ pub enum ReceivePolicySubcommand {
     },
 
     /// Validate whether an inbound TIP-20 transfer or mint would be credited or held.
+    ///
+    /// From T15, a transfer to a TIP-1094 zone deposit address is checked against its zone's
+    /// portal. A mint to a zone deposit address reverts with `InvalidRecipient` instead, which
+    /// this command does not report.
     Validate {
         /// TIP-20 token address.
         #[arg(value_parser = NameOrAddress::from_str)]
@@ -288,10 +300,39 @@ async fn validate(
     let token = token.resolve(&provider).await?;
     let sender = sender.resolve(&provider).await?;
     let receiver = receiver.resolve(&provider).await?;
-    let effective_receiver = IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &provider)
-        .resolveRecipient(receiver)
-        .call()
-        .await?;
+    // From T15, TIP-20 transfers route a TIP-1094 zone deposit address to its zone's portal, so
+    // the receive policy applies to the portal. Before T15 the address is an ordinary receiver,
+    // which is also how it is validated when the RPC does not report its hardfork.
+    let deposit = match ZoneDepositAddress::decode(&receiver) {
+        Some(deposit) => match is_tempo_hardfork_active(&provider, TempoHardfork::T15).await {
+            Ok(active) => active.then_some(deposit),
+            Err(err)
+                if err.downcast_ref::<TransportError>().is_some_and(is_rpc_method_not_found) =>
+            {
+                sh_warn!(
+                    "the RPC does not report its Tempo hardfork; validating {receiver} as an \
+                     ordinary receiver, which is only correct before T15"
+                )?;
+                None
+            }
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    let effective_receiver = if let Some(deposit) = deposit {
+        let next_zone_id =
+            IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider).nextZoneId().call().await?;
+        let portal = zone_deposit_portal(deposit, next_zone_id)?;
+        let minimum_version =
+            ZonePortal::new(portal, &provider).minimumAddressVersion().call().await?;
+        ensure_deposit_version_accepted(deposit, minimum_version)?;
+        portal
+    } else {
+        IAddressRegistry::new(ADDRESS_REGISTRY_ADDRESS, &provider)
+            .resolveRecipient(receiver)
+            .call()
+            .await?
+    };
     let registry = ITIP403Registry::new(TIP403_REGISTRY_ADDRESS, provider);
     let result = registry.validateReceivePolicy(token, sender, effective_receiver).call().await?;
     let delivery_state = if result.authorized { "credited" } else { "held" };
@@ -344,6 +385,40 @@ fn validate_payload(
         "blocked_reason": blocked_reason(blocked_reason_value as u8),
         "delivery_state": delivery_state,
     })
+}
+
+/// Returns the portal a T15+ TIP-20 transfer to a zone deposit address is credited to, failing as
+/// TIP-20 routing does for version `0x00` and for zones that `ZoneFactory`, whose next zone ID is
+/// `next_zone_id`, has not registered.
+fn zone_deposit_portal(deposit: ZoneDepositAddress, next_zone_id: u32) -> Result<Address> {
+    ensure!(
+        deposit.version != 0,
+        "transfers to {} revert with UnsupportedAddressVersion({})",
+        deposit.encode(),
+        deposit.version
+    );
+    ensure!(
+        deposit.zone_id != 0 && deposit.zone_id < next_zone_id,
+        "transfers to {} revert with ZoneUnregistered({})",
+        deposit.encode(),
+        deposit.zone_id
+    );
+    let mut portal = [0u8; 20];
+    portal[..12].copy_from_slice(ZONE_PORTAL_PREFIX.as_slice());
+    portal[12..].copy_from_slice(&u64::from(deposit.zone_id).to_be_bytes());
+    Ok(Address::from(portal))
+}
+
+/// Fails as the portal's `depositVirtual` does, rolling back the transfer, when the deposit
+/// address's key version is below the portal's `minimum_version`.
+fn ensure_deposit_version_accepted(deposit: ZoneDepositAddress, minimum_version: u8) -> Result<()> {
+    ensure!(
+        deposit.version >= minimum_version,
+        "transfers to {} revert with AddressVersionRetired({})",
+        deposit.encode(),
+        deposit.version
+    );
+    Ok(())
 }
 
 fn decode_receipt(receipt: Bytes) -> Result<()> {
@@ -685,6 +760,55 @@ mod tests {
         assert_eq!(payload["authorized"], false);
         assert_eq!(payload["blocked_reason"], "receive_policy");
         assert_eq!(payload["delivery_state"], "held");
+
+        // TIP-1094's example zone 7 deposit address routes to zone 7's TIP-1091 portal.
+        let deposit_receiver = address!("0x00000007fcfcfcfcfcfcfcfcfc015a951fcc7419");
+        let zone_7_portal = address!("0x5AD0000000000000000000000000000000000007");
+        let deposit = ZoneDepositAddress::decode(&deposit_receiver).unwrap();
+        let portal = zone_deposit_portal(deposit, 8).unwrap();
+        assert_eq!(portal, zone_7_portal);
+
+        let payload = validate_payload(
+            Address::with_last_byte(0x10),
+            Address::with_last_byte(0x30),
+            deposit_receiver,
+            portal,
+            true,
+            ITIP403Registry::BlockedReason::NONE,
+            "credited",
+        );
+        assert_eq!(payload["receiver"], format!("{deposit_receiver}"));
+        assert_eq!(payload["effective_receiver"], format!("{zone_7_portal}"));
+        assert_eq!(payload["receiver_was_resolved"], true);
+
+        // Version 0 is unsupported, and zone 7 is unregistered until `nextZoneId` passes it.
+        let version_zero = ZoneDepositAddress { version: 0, ..deposit };
+        assert_eq!(
+            zone_deposit_portal(version_zero, 8).unwrap_err().to_string(),
+            format!(
+                "transfers to {} revert with UnsupportedAddressVersion(0)",
+                address!("0x00000007fcfcfcfcfcfcfcfcfc005a951fcc7419")
+            )
+        );
+        assert_eq!(
+            zone_deposit_portal(deposit, 7).unwrap_err().to_string(),
+            format!("transfers to {deposit_receiver} revert with ZoneUnregistered(7)")
+        );
+        let zone_zero = ZoneDepositAddress { zone_id: 0, ..deposit };
+        assert_eq!(
+            zone_deposit_portal(zone_zero, u32::MAX).unwrap_err().to_string(),
+            format!(
+                "transfers to {} revert with ZoneUnregistered(0)",
+                address!("0x00000000fcfcfcfcfcfcfcfcfc015a951fcc7419")
+            )
+        );
+
+        // The portal accepts versions at or above its minimum, so retiring version 1 rejects it.
+        ensure_deposit_version_accepted(deposit, 1).unwrap();
+        assert_eq!(
+            ensure_deposit_version_accepted(deposit, 2).unwrap_err().to_string(),
+            format!("transfers to {deposit_receiver} revert with AddressVersionRetired(1)")
+        );
     }
 
     #[test]

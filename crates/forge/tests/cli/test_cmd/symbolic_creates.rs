@@ -2266,3 +2266,104 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     // (upstream of the CREATE installation step). Either failure mode proves
     // the runtime image is never silently installed as max-length bytecode.
 }
+
+// With `always_use_create_2_factory`, Forge sends a CREATE2 from the test to the CREATE2 factory,
+// which the engine does not model, while a CREATE2 from another contract runs as usual.
+#[forgetest_init]
+fn symbolic_create2_factory_routing_reports_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| config.always_use_create_2_factory = true);
+    prj.add_test(
+        "SymbolicCreate2Factory.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Tiny {}
+
+contract Deployer is Test {
+    function deploy(bytes32 salt) external returns (address) {
+        return address(new Tiny{salt: salt}());
+    }
+
+    function prankDeploy(bytes32 salt) external returns (address) {
+        vm.prank(address(0xBEEF));
+        return address(new Tiny{salt: salt}());
+    }
+
+    function leakPrank() external {
+        vm.startPrank(address(0xBEEF));
+    }
+}
+
+contract SymbolicCreate2Factory is Test {
+    function checkFromTest(bytes32 salt) public {
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(this));
+        assertEq(address(new Tiny{salt: salt}()), predicted);
+    }
+
+    function checkFromContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        assertEq(deployer.deploy(salt), predicted);
+    }
+
+    // The prank applies to the call, so the CREATE2 one level deeper is not routed.
+    function checkPrankedContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        vm.prank(address(0xBEEF));
+        assertEq(deployer.deploy(salt), predicted);
+    }
+
+    // The test's own persistent prank does not route a CREATE2 one level deeper.
+    function checkStartPrankedContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        vm.startPrank(address(0xBEEF));
+        assertEq(deployer.deploy(salt), predicted);
+        vm.stopPrank();
+    }
+
+    // A prank set by the deployer applies to its CREATE2, which is routed.
+    function checkContractPrank(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(0xBEEF));
+        assertEq(deployer.prankDeploy(salt), predicted);
+    }
+
+    // A prank the deployer leaves active routes its later CREATE2.
+    function checkLeakedPrank(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        deployer.leakPrank();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        assertEq(deployer.deploy(salt), predicted);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCreate2Factory",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicCreate2Factory.t.sol:SymbolicCreate2Factory
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkContractPrank(bytes32) ([METRICS])
+[PASS] checkFromContract(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkFromTest(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: prank left active by a returning frame with `always_use_create_2_factory`] checkLeakedPrank(bytes32) ([METRICS])
+[PASS] checkPrankedContract(bytes32) ([METRICS])
+[PASS] checkStartPrankedContract(bytes32) ([METRICS])
+Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

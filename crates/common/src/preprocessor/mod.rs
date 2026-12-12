@@ -518,7 +518,7 @@ mod tests {
         let mut mocks = HashSet::new();
         <DynamicTestLinkingPreprocessor as Preprocessor<MultiCompiler>>::preprocess(
             &DynamicTestLinkingPreprocessor::default(),
-            &MultiCompiler { solc: Some(SolcCompiler::default()), vyper: None },
+            &MultiCompiler::new(Some(SolcCompiler::default()), None).unwrap(),
             &mut input,
             paths.with_language_ref(),
             &mut mocks,
