@@ -206,6 +206,7 @@ impl SymbolicExecutor {
         failed_callee: Option<Address>,
         assume_no_revert: Option<&AssumeNoRevert>,
     ) -> Result<JoinedCallOutcome, SymbolicError> {
+        reject_left_prank(executor, &outcome.state)?;
         let mut parent = state.clone();
         parent.first_failed_callee =
             parent.first_failed_callee.or(outcome.state.first_failed_callee);
@@ -657,4 +658,18 @@ impl SymbolicExecutor {
             Ok(CallStatus::Failure)
         }
     }
+}
+
+/// Forge keeps a prank that a returning frame left active, which sends a later CREATE2 at that
+/// frame's depth to the CREATE2 factory, while the engine drops the prank with the frame.
+const fn reject_left_prank(
+    executor: &ExecutorView<'_>,
+    child: &PathState,
+) -> Result<(), SymbolicError> {
+    if executor.always_use_create_2_factory && child.prank.has_active() {
+        return Err(SymbolicError::Unsupported(
+            "prank left active by a returning frame with `always_use_create_2_factory`",
+        ));
+    }
+    Ok(())
 }

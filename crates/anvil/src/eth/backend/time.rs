@@ -79,6 +79,14 @@ impl TimeManager {
         self.reset_timestamp(start_timestamp, true, None, None, 0, false);
     }
 
+    /// Resets to the given timestamp like [`Self::reset`], but lets later blocks follow the wall
+    /// clock when the timestamp is behind it.
+    pub(crate) fn reset_to_wall_clock(&self, start_timestamp: u64) {
+        let now = duration_since_unix_epoch().as_secs() as i128;
+        let offset = (start_timestamp as i128 - now).max(0);
+        self.reset_timestamp(start_timestamp, true, Some(offset), None, 0, false);
+    }
+
     /// Lets later blocks follow the wall clock when the current time is behind it, keeping the
     /// last timestamp.
     pub(crate) fn catch_up_to_wall_clock(&self) {
