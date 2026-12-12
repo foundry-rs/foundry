@@ -45,6 +45,8 @@ interface Vm {
         DelegateCall,
         /// STATICCALL.
         StaticCall,
+        /// CALLCODE.
+        CallCode,
     }
 
     /// The kind of account access that occurred.

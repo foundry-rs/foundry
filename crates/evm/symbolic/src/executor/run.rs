@@ -22,6 +22,7 @@ impl SymbolicExecutor {
             folded_slots: FoldedSlots::default(),
             equivalence: None,
             loop_merge: LoopMerge::default(),
+            unwritten_storage_counterexample: None,
         }
     }
 
@@ -40,6 +41,7 @@ impl SymbolicExecutor {
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
+        self.unwritten_storage_counterexample = None;
         self.deadline = if use_wall_clock_deadline {
             self.config
                 .timeout
@@ -202,7 +204,15 @@ impl SymbolicExecutor {
         }
 
         let execution = self.execute_run(input, Some(&mut candidates));
-        if let SymbolicRunResult::Counterexample { args, calldata, .. } = &execution {
+        if let SymbolicRunResult::Counterexample { args, calldata, fallback, .. } = &execution {
+            if let Some(SymbolicRunResult::Counterexample { args, calldata, .. }) =
+                fallback.as_deref()
+            {
+                candidates.insert(
+                    0,
+                    SymbolicConcreteInput { args: args.clone(), calldata: calldata.clone() },
+                );
+            }
             candidates.insert(
                 0,
                 SymbolicConcreteInput { args: args.clone(), calldata: calldata.clone() },
@@ -211,7 +221,32 @@ impl SymbolicExecutor {
         SymbolicBranchTargetSearchResult { candidates, execution }
     }
 
+    /// Runs the passes, preferring a counterexample that needs no unwritten storage.
     fn execute_run(
+        &mut self,
+        input: SymbolicRunInput<'_>,
+        branch_candidates: Option<&mut Vec<SymbolicConcreteInput>>,
+    ) -> SymbolicRunResult {
+        let mut result = self.execute_passes(input, branch_candidates);
+        let Some(mut counterexample) = self.unwritten_storage_counterexample.take() else {
+            return result;
+        };
+        let (SymbolicRunResult::Safe { stats, .. }
+        | SymbolicRunResult::Incomplete { stats, .. }
+        | SymbolicRunResult::Counterexample { stats, .. }) = &result;
+        if let SymbolicRunResult::Counterexample { stats: stashed, .. } = &mut counterexample {
+            *stashed = *stats;
+        }
+        match &mut result {
+            SymbolicRunResult::Counterexample { fallback, .. } => {
+                *fallback = Some(Box::new(counterexample));
+                result
+            }
+            _ => counterexample,
+        }
+    }
+
+    fn execute_passes(
         &mut self,
         input: SymbolicRunInput<'_>,
         mut branch_candidates: Option<&mut Vec<SymbolicConcreteInput>>,
@@ -600,7 +635,9 @@ impl SymbolicExecutor {
                                         .any(|target| *target == assignment.address)
                             })
                             .collect();
-                        return Ok(SymbolicRunResult::Counterexample {
+                        let needs_unwritten_storage =
+                            self.model_needs_unwritten_storage(&state, &model);
+                        let counterexample = SymbolicRunResult::Counterexample {
                             args,
                             calldata,
                             svm_returns,
@@ -623,7 +660,15 @@ impl SymbolicExecutor {
                                 .as_ref()
                                 .is_some_and(ExpectedEmit::failed),
                             stats: self.stats_with_paths(*completed_paths + 1),
-                        });
+                            fallback: None,
+                        };
+                        // Replay reads unwritten storage as zero, so look for another first.
+                        if needs_unwritten_storage {
+                            self.unwritten_storage_counterexample.get_or_insert(counterexample);
+                            *completed_paths += 1;
+                            break;
+                        }
+                        return Ok(counterexample);
                     }
                 }
             }
@@ -715,28 +760,73 @@ impl SymbolicExecutor {
 
         // A retry must pin every unloaded slot in these constraints. Pinning only the nonzero
         // ones lets the solver move a nonzero value to another unloaded slot.
+        let vars = self.unloaded_storage_vars(
+            state.constraints.iter().chain(preferences),
+            &replayable_storage,
+        );
+        if !vars.iter().any(|symbol| model.get(symbol).is_some_and(|value| !value.is_zero())) {
+            return Ok(model);
+        }
+        let zero = SymExpr::zero(&mut self.cx);
+        let pins = vars
+            .into_iter()
+            .map(|symbol| {
+                let value = SymExpr::get_var(&mut self.cx, symbol);
+                SymBoolExpr::eq(&mut self.cx, value, zero.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut constraints = state.constraints.clone();
+        constraints.extend_from_slice(preferences);
+        constraints.extend_from_slice(&pins);
+        if let Ok(model) = self.solver.model_with_replayable_storage(
+            &mut self.cx,
+            &constraints,
+            &replayable_storage,
+        ) {
+            return Ok(model);
+        }
+        // Zero storage matters more than a witness preference, since replay reads zero there.
+        if !preferences.is_empty() {
+            let mut constraints = state.constraints.clone();
+            constraints.extend(pins);
+            if let Ok(model) = self.solver.model_with_replayable_storage(
+                &mut self.cx,
+                &constraints,
+                &replayable_storage,
+            ) {
+                return Ok(model);
+            }
+        }
+        Ok(model)
+    }
+
+    /// Returns whether `model` gives a nonzero value to unloaded storage in `state`'s constraints
+    /// that replay does not set. Without a fork such storage is usually zero on replay.
+    fn model_needs_unwritten_storage(&self, state: &PathState, model: &SymbolicModel) -> bool {
+        if self.cx.unloaded_storage_symbols().is_empty() {
+            return false;
+        }
+        let replayable_storage = state.world.replay_storage_symbols();
+        self.unloaded_storage_vars(&state.constraints, &replayable_storage)
+            .iter()
+            .any(|symbol| model.get(symbol).is_some_and(|value| !value.is_zero()))
+    }
+
+    /// Returns the unloaded storage symbols in `constraints` that replay does not set.
+    fn unloaded_storage_vars<'a>(
+        &self,
+        constraints: impl IntoIterator<Item = &'a SymBoolExpr>,
+        replayable_storage: &SymbolicVars,
+    ) -> SymbolicVars {
         let mut vars = SymbolicVars::default();
-        for constraint in state.constraints.iter().chain(preferences) {
+        for constraint in constraints {
             constraint.collect_vars(&mut vars);
         }
         vars.retain(|symbol| {
             self.cx.unloaded_storage_symbols().contains(symbol)
                 && !replayable_storage.contains(symbol)
         });
-        if !vars.iter().any(|symbol| model.get(symbol).is_some_and(|value| !value.is_zero())) {
-            return Ok(model);
-        }
-        let zero = SymExpr::zero(&mut self.cx);
-        let mut constraints = state.constraints.clone();
-        constraints.extend_from_slice(preferences);
-        for symbol in vars {
-            let value = SymExpr::get_var(&mut self.cx, symbol);
-            constraints.push(SymBoolExpr::eq(&mut self.cx, value, zero.clone()));
-        }
-        Ok(self
-            .solver
-            .model_with_replayable_storage(&mut self.cx, &constraints, &replayable_storage)
-            .unwrap_or(model))
+        vars
     }
 
     /// Materializes the root call input for `state` from a solver model, and returns the model.

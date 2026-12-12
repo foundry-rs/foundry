@@ -205,8 +205,8 @@ pub struct TransactionInfo {
     pub to: Option<Address>,
     pub contract_address: Option<Address>,
     /// Call traces that dumps of older versions saved. Trace requests replay transactions
-    /// without them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// without them. Always serialized, because older versions require the field.
+    #[serde(default)]
     pub traces: Vec<CallTraceNode>,
     pub exit: InstrStop,
     pub out: Option<Bytes>,

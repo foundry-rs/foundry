@@ -26,6 +26,7 @@ use foundry_compilers::{
         },
     },
     solc::{SolcCompiler, SolcLanguage},
+    svm_untagged,
 };
 use itertools::Itertools;
 use path_slash::PathExt;
@@ -127,6 +128,15 @@ impl InspectArgs {
         }
         let mut output = compiler.compile(&project)?;
 
+        // The build normalizes settings with the version its job resolved to, which an artifact
+        // built by Solar doesn't record.
+        let job_version = output
+            .artifact_ids()
+            .find(|(id, _)| {
+                id.source == target_path && contract.name().is_none_or(|n| id.name == n)
+            })
+            .map(|(id, _)| svm_untagged(&id.version).unwrap_or(id.version));
+
         // Find the artifact
         let artifact = find_matching_contract_artifact(&mut output, &target_path, contract.name())?;
 
@@ -212,9 +222,10 @@ impl InspectArgs {
                 print_errors_events(&out, false, wrap)?;
             }
             ContractArtifactField::StandardJson => {
-                let version = match &project.compiler.solc {
-                    Some(SolcCompiler::Specific(solc)) => Some(solc.version.clone()),
-                    _ => artifact
+                let version = match (job_version, &project.compiler.solc) {
+                    (Some(version), _) => Some(version),
+                    (None, Some(SolcCompiler::Specific(solc))) => Some(solc.version.clone()),
+                    (None, _) => artifact
                         .metadata
                         .as_ref()
                         .map(|metadata| metadata.compiler.version.parse())

@@ -1054,6 +1054,10 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // The campaign deadline must not cancel the initial invariant check, or an initial-state
         // failure is dropped. `prepare_worker` installs it right after that check.
         executor.inspector_mut().set_early_exit(campaign_state.early_exit().clone());
+        // Workers run on separate threads, so each gets its own copy of the active context's code.
+        if worker_count > 1 {
+            executor.backend_mut().unshare_code();
+        }
 
         let (mut invariant_test, mut corpus_manager) = Self::prepare_worker(
             &mut executor,

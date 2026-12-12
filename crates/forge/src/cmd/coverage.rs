@@ -330,7 +330,7 @@ impl CoverageArgs {
             project.paths.slash_paths();
         }
 
-        let solar = config.is_solar();
+        let solar = config.uses_solar();
         if settings.ir_minimum && solar {
             sh_warn!("`--ir-minimum` has no effect with Solar, so coverage runs unoptimized.")?;
         } else if settings.ir_minimum {
@@ -356,7 +356,12 @@ impl CoverageArgs {
         }
 
         if !settings.keep_optimizer {
-            config.disable_optimizations(&mut project, settings.ir_minimum && !solar);
+            config.disable_optimizations(&mut project, settings.ir_minimum);
+            // Solar reads only whether the optimizer is enabled, so it builds unoptimized while
+            // solc keeps the minimum-optimization IR pipeline.
+            if settings.ir_minimum && solar {
+                project.settings.solc.optimizer.disable();
+            }
         }
 
         let files = (filter.args().path_pattern.is_some()

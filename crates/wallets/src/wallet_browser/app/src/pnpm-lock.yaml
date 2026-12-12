@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       accounts:
-        specifier: ^1.16.20261201045835
-        version: 1.16.20261201045835(mppx@0.12.0)(react@19.3.1)(typescript@7.0.2)(viem@2.58.8)(zod@4.6.7)
+        specifier: 0.21.1
+        version: 0.21.1(@types/react@19.3.3)(react@19.3.1)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7))
       ox:
         specifier: ^1.9.1
         version: 1.9.1(typescript@7.0.2)
@@ -22,7 +22,7 @@ importers:
         version: 19.3.1(react@19.3.1)
       viem:
         specifier: ^2.58.8
-        version: 2.58.8(mppx@0.12.0)(typescript@7.0.2)(zod@4.6.7)
+        version: 2.58.8(typescript@7.0.2)(zod@4.6.7)
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.6.9
@@ -122,6 +122,12 @@ packages:
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [win32]
+
+  '@hono/node-server@1.19.19':
+    resolution: {integrity: sha512-Fy9R7PACOzHU9LDpfnuzVyuVYevKQRcEG2mZhmfc+DRdmayEd3RVfa2XOt2IgGcPNgA77Yk63KBszepcMFK5Ng==}
+    engines: {node: '>=18.14.1'}
+    peerDependencies:
+      hono: ^4
 
   '@noble/ciphers@1.3.0':
     resolution: {integrity: sha512-2I0gnIVPtfnMw9ee9h1dJG7tp81+8Ob3OJb3Mv37rx5L40/b0i7djjCVvGOVqc9AEIQyvyu1i6ypKdFw8R8gQw==}
@@ -461,19 +467,23 @@ packages:
       zod:
         optional: true
 
-  accounts@1.16.20261201045835:
-    resolution: {integrity: sha512-uUOcGIB2ENO7kYCbu4b6z1d/VU7hgU9tUizwzlYcoUbl0KtJzvtrIL93f/h8qO9wtZ40QBoNljCJF7E0GjaqZA==}
+  accounts@0.21.1:
+    resolution: {integrity: sha512-YnVQMh9WDF3n26xcMgs7fK4KTrK0ffwkA0bMYW5eYSfECL+KWtElgQTCjdRVFWPFbphse8bor0eiYgGEKDndjg==}
     peerDependencies:
-      '@playwright/test': '>=1.43'
-      '@wagmi/core': ^3.6.7
-      expo-secure-store: '>=14'
-      expo-web-browser: '>=14'
-      mppx: '>=0.19.0'
+      '@privy-io/react-auth': '>=3.25.0'
+      '@react-native-async-storage/async-storage': ^3.0.2
+      '@wagmi/core': '>=3.4.3'
+      expo-secure-store: ^55.0.12
+      expo-web-browser: ^55.0.13
       react: '>=18'
-      react-native-get-random-values: '>=1'
-      viem: ^2.58.8
+      react-native-mmkv: ^4.3.1
+      react-native-nitro-modules: ^0.35.9
+      viem: '>=2.57.12'
+      wagmi: '>=0.0.0'
     peerDependenciesMeta:
-      '@playwright/test':
+      '@privy-io/react-auth':
+        optional: true
+      '@react-native-async-storage/async-storage':
         optional: true
       '@wagmi/core':
         optional: true
@@ -483,7 +493,13 @@ packages:
         optional: true
       react:
         optional: true
-      react-native-get-random-values:
+      react-native-mmkv:
+        optional: true
+      react-native-nitro-modules:
+        optional: true
+      viem:
+        optional: true
+      wagmi:
         optional: true
 
   csstype@3.2.4:
@@ -517,6 +533,9 @@ packages:
   hono@4.13.16:
     resolution: {integrity: sha512-AOLOEhvrV+iH92xXCnFr/5+3KjPKcI3xP63XJtX5spAnkznPdHijlIsUTpi7/9EhWqrTCekw5c5zh1K+YsVw7A==}
     engines: {node: '>=16.9.0'}
+
+  idb-keyval@6.3.0:
+    resolution: {integrity: sha512-um+2dgAWmYsu615EXpWVwSmapJhON0G43t3Ka/EVaohzPQXSMqKEqeDK/oIW3Ow+BXaF2PvSc+oBTFp793A5Ow==}
 
   isows@1.0.7:
     resolution: {integrity: sha512-I1fSfDCZL5P0v33sVqeTDSpcstAg/N+wF5HS033mogOVIp4B+oHC7oOCsA3axAbBSGTJ8QubbNmnIRN/h8U7hg==}
@@ -599,6 +618,14 @@ packages:
   lightningcss@1.33.0:
     resolution: {integrity: sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA==}
     engines: {node: '>= 12.0.0'}
+
+  mipd@0.0.7:
+    resolution: {integrity: sha512-aAPZPNDQ3uMTdKbuO2YmAw2TxLHO0moa4YKAyETM/DTj5FloZo+a+8tU+iv4GmW+sOxKLSRwcSFuczk+Cpt6fg==}
+    peerDependencies:
+      typescript: '>=5.0.4'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
 
   mppx@0.12.0:
     resolution: {integrity: sha512-BEbDwmxOQUMImYQrkfAicD4qwgKHZkPOw8+NgiqJS5/DyFtyKX/0YK/Oz0y/LwyYGQn3KdOB6WmvwAWfOsR/rw==}
@@ -774,6 +801,20 @@ packages:
       yaml:
         optional: true
 
+  wata@0.4.2:
+    resolution: {integrity: sha512-L85dp75tWUZXnJMCWz7GZSlfGjdgHUmnSHulEa/40BI5OvcCEBqnLugaOpnkidErG3TDKPGTZ6NjDM8ek57Ajg==}
+    peerDependencies:
+      expo-crypto: '*'
+      react: '>=18'
+    peerDependenciesMeta:
+      expo-crypto:
+        optional: true
+      react:
+        optional: true
+
+  webauthx@0.1.2:
+    resolution: {integrity: sha512-J0H9/BOW/aRtWa/rKsGjf1+YQ5xkfgycTT455fsHyqG4+hYJ5dPDrNcIXrjGnjBKGru/qxY75m68iHg27rHoUg==}
+
   ws@8.21.0:
     resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
     engines: {node: '>=10.0.0'}
@@ -786,9 +827,6 @@ packages:
       utf-8-validate:
         optional: true
 
-  xstate@5.33.4:
-    resolution: {integrity: sha512-eGNMu3BNqU0Z85P+ouYG5OCZqIABU+QsW6vUieFt9p9gOGs3C+BL10Exg7XdRPSXPQKlP6XoYpYf93r9VmW8mQ==}
-
   yaml@2.9.0:
     resolution: {integrity: sha512-2AvhNX3mb8zd6Zy7INTtSpl1F15HW6Wnqj0srWlkKLcpYl/gMIMJiyuGq2KeI2YFxUPjdlB+3Lc10seMLtL4cA==}
     engines: {node: '>= 14.6'}
@@ -796,6 +834,24 @@ packages:
 
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
+
+  zustand@5.1.0:
+    resolution: {integrity: sha512-ciJZlP48M1PTQbVQq81CGVFxHTLpZNrFjKqwjtCU34AWuXTZT/jrF3p9+fI84Cf1eSCMLapxqBy/SNTfwOBuqA==}
+    engines: {node: '>=12.20.0'}
+    peerDependencies:
+      '@types/react': '>=18.0.0'
+      immer: '>=9.0.6'
+      react: '>=18.0.0'
+      use-sync-external-store: '>=1.2.0'
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
+      immer:
+        optional: true
+      react:
+        optional: true
+      use-sync-external-store:
+        optional: true
 
 snapshots:
 
@@ -845,6 +901,10 @@ snapshots:
 
   '@biomejs/cli-win32-x64@2.6.9':
     optional: true
+
+  '@hono/node-server@1.19.19(hono@4.13.16)':
+    dependencies:
+      hono: 4.13.16
 
   '@noble/ciphers@1.3.0': {}
 
@@ -1044,18 +1104,36 @@ snapshots:
       typescript: 7.0.2
       zod: 4.6.7
 
-  accounts@1.16.20261201045835(mppx@0.12.0)(react@19.3.1)(typescript@7.0.2)(viem@2.58.8)(zod@4.6.7):
+  accounts@0.21.1(@types/react@19.3.3)(react@19.3.1)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7)):
     dependencies:
+      hono: 4.13.16
+      idb-keyval: 6.3.0
       jose: 6.2.17
-      mppx: 0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
+      mipd: 0.0.7(typescript@7.0.2)
+      mppx: 0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7))
       ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
-      viem: 2.58.8(mppx@0.12.0)(typescript@7.0.2)(zod@4.6.7)
-      xstate: 5.33.4
+      wata: 0.4.2(react@19.3.1)(typescript@7.0.2)
+      webauthx: 0.1.2(typescript@7.0.2)(zod@4.6.7)
+      zod: 4.6.7
+      zustand: 5.1.0(@types/react@19.3.3)(react@19.3.1)
     optionalDependencies:
       react: 19.3.1
+      viem: 2.58.8(typescript@7.0.2)(zod@4.6.7)
     transitivePeerDependencies:
+      - '@modelcontextprotocol/sdk'
+      - '@types/react'
+      - '@x402/core'
+      - '@x402/express'
+      - '@x402/hono'
+      - '@x402/mcp'
+      - '@x402/next'
+      - elysia
+      - expo-crypto
+      - express
+      - immer
+      - next
       - typescript
-      - zod
+      - use-sync-external-store
 
   csstype@3.2.4: {}
 
@@ -1072,8 +1150,9 @@ snapshots:
   fsevents@2.3.3:
     optional: true
 
-  hono@4.13.16:
-    optional: true
+  hono@4.13.16: {}
+
+  idb-keyval@6.3.0: {}
 
   isows@1.0.7(ws@8.21.0):
     dependencies:
@@ -1130,13 +1209,17 @@ snapshots:
       lightningcss-win32-arm64-msvc: 1.33.0
       lightningcss-win32-x64-msvc: 1.33.0
 
-  mppx@0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8):
+  mipd@0.0.7(typescript@7.0.2):
+    optionalDependencies:
+      typescript: 7.0.2
+
+  mppx@0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8(typescript@7.0.2)(zod@4.6.7)):
     dependencies:
       '@stripe/stripe-js': 9.13.0
       eventsource-parser: 3.1.1
       ox: 0.14.45(typescript@7.0.2)(zod@4.6.7)
       structured-headers: 2.0.3
-      viem: 2.58.8(mppx@0.12.0)(typescript@7.0.2)(zod@4.6.7)
+      viem: 2.58.8(typescript@7.0.2)(zod@4.6.7)
       zod: 4.6.7
     optionalDependencies:
       hono: 4.13.16
@@ -1268,7 +1351,7 @@ snapshots:
 
   undici-types@8.9.0: {}
 
-  viem@2.58.8(mppx@0.12.0)(typescript@7.0.2)(zod@4.6.7):
+  viem@2.58.8(typescript@7.0.2)(zod@4.6.7):
     dependencies:
       '@noble/curves': 1.9.1
       '@noble/hashes': 1.8.0
@@ -1279,7 +1362,6 @@ snapshots:
       ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
       ws: 8.21.0
     optionalDependencies:
-      mppx: 0.12.0(hono@4.13.16)(typescript@7.0.2)(viem@2.58.8)
       typescript: 7.0.2
     transitivePeerDependencies:
       - bufferutil
@@ -1299,11 +1381,34 @@ snapshots:
       napi-windows-process-start-time: 0.1.0
       yaml: 2.9.0
 
-  ws@8.21.0: {}
+  wata@0.4.2(react@19.3.1)(typescript@7.0.2):
+    dependencies:
+      '@hono/node-server': 1.19.19(hono@4.13.16)
+      '@noble/ciphers': 2.4.0
+      '@noble/hashes': 2.4.0
+      hono: 4.13.16
+      ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
+      zod: 4.6.7
+    optionalDependencies:
+      react: 19.3.1
+    transitivePeerDependencies:
+      - typescript
 
-  xstate@5.33.4: {}
+  webauthx@0.1.2(typescript@7.0.2)(zod@4.6.7):
+    dependencies:
+      ox: 0.14.67(typescript@7.0.2)(zod@4.6.7)
+    transitivePeerDependencies:
+      - typescript
+      - zod
+
+  ws@8.21.0: {}
 
   yaml@2.9.0:
     optional: true
 
   zod@4.6.7: {}
+
+  zustand@5.1.0(@types/react@19.3.3)(react@19.3.1):
+    optionalDependencies:
+      '@types/react': 19.3.3
+      react: 19.3.1

@@ -1119,7 +1119,7 @@ contract SymbolicDeferredExternalCall {
         assert(target.convert(base, coefficient) > 0);
     }
 
-    /// forge-config: default.symbolic.max_solver_queries = 10
+    /// forge-config: default.symbolic.max_solver_queries = 8
     function checkQueryLimitedExternalConversion(uint256 base, uint256 coefficient) external view {
         vm.assume(base > 0 && base < 1_000);
         vm.assume(coefficient >= 10 && coefficient <= 100);
@@ -1189,9 +1189,9 @@ contract SymbolicDeferredExternalCall {
         result["symbolic"]["incomplete"]["reason"]
             .as_str()
             .unwrap()
-            .contains("solver query limit exceeded (10)")
+            .contains("solver query limit exceeded (8)")
     );
-    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 10);
+    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 8);
     // Preserve completed top-level paths from the first pass when the retry hits the query limit.
     assert!(result["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap() >= 1);
 }
@@ -4388,6 +4388,95 @@ contract SymbolicFuzzFrontierTargetGate {
     );
     assert!(values.iter().any(|value| *value < U256::from(777)));
     assert!(!values.iter().any(|value| *value == U256::from(13)));
+}
+
+// The engine prefers the `ecrecover` failure, which does not replay, to the earlier failure that
+// reads a slot `setUp` wrote at a raw keccak, so seeding falls back to the earlier one.
+#[forgetest_init]
+fn symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure(prj: _, cmd: _) {
+    if !z3_available() {
+        let _ = sh_eprintln!(
+            "skipping symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure because z3 is not available"
+        );
+        return;
+    }
+
+    prj.add_test(
+        "SymbolicFuzzFrontierFallback.t.sol",
+        r#"
+/// forge-config: default.symbolic.exploration_order = "dfs"
+contract SymbolicFuzzFrontierFallback {
+    function setUp() public {
+        bytes32 slot = keccak256(abi.encode(uint256(7), uint256(12345)));
+        assembly {
+            sstore(slot, 5)
+        }
+    }
+
+    function testFuzz_fallback(uint256 key, bool flag, bytes32 h, bytes32 r, bytes32 s)
+        public
+        view
+    {
+        if (key < 100) {
+            if (flag) {
+                bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+                uint256 value;
+                assembly {
+                    value := sload(slot)
+                }
+                assert(key != 7 || value != 5);
+            } else {
+                assert(ecrecover(h, 27, r, s) != address(0x1234));
+            }
+        }
+    }
+}
+"#,
+    );
+
+    let args = [
+        "test",
+        "--match-test",
+        "testFuzz_fallback",
+        "--fuzz-seed",
+        "0x1234",
+        "--threads",
+        "1",
+        "--fuzz-frontier-dir",
+        "fuzz_frontiers",
+    ];
+    cmd.forge_fuse().args(args).args(["--fuzz-runs", "8"]).assert_success();
+
+    keep_only_matching_frontier(
+        &frontier_artifact_path(prj.root(), "SymbolicFuzzFrontierFallback", "testFuzz_fallback"),
+        "key < 100",
+        |frontier| {
+            frontier["site"]["opcode_name"] == "LT"
+                && frontier["operands"]["result"] == false
+                && (frontier["operands"]["lhs"] == "0x64" || frontier["operands"]["rhs"] == "0x64")
+        },
+    );
+
+    cmd.forge_fuse()
+        .args(args)
+        .args([
+            "--fuzz-runs",
+            "1",
+            "--fuzz-corpus-dir",
+            "fuzz_corpus",
+            "--symbolic-use-fuzz-frontiers",
+            "--symbolic-frontier-limit",
+            "1",
+        ])
+        .assert_success();
+
+    let values = single_uint_corpus_values(
+        prj.root(),
+        "SymbolicFuzzFrontierFallback",
+        "testFuzz_fallback",
+        "testFuzz_fallback(uint256,bool,bytes32,bytes32,bytes32)",
+    );
+    assert!(values.contains(&U256::from(7)), "{values:?}");
 }
 
 #[forgetest_init]
@@ -18419,6 +18508,15 @@ contract SymbolicIntegerEncoding {
         require(spacing > 0);
         assert(tick / spacing * spacing == tick);
     }
+
+    // Linear, but plain z3 takes seconds to refute `c < a - b` with `a - c < b` over 256 bits.
+    function checkGuardedDifferences(uint256 a, uint256 b, uint256 c) public pure {
+        require(a >= b && a >= c);
+        unchecked {
+            require(c < a - b);
+            assert(a - c >= b);
+        }
+    }
 }
 "#,
     );
@@ -18436,6 +18534,7 @@ contract SymbolicIntegerEncoding {
             "checkConstantProduct(uint112,uint112,uint112)",
             "checkTickMultiple(int24,int24)",
             "checkTickCompress(int24,int24)",
+            "checkGuardedDifferences(uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             let stats = &result["symbolic"]["solver"]["stats"];
@@ -18464,8 +18563,8 @@ contract SymbolicIntegerEncoding {
 }
 
 // The race skips queries the integer encoding cannot express, such as a product masked by a
-// symbolic word, a configured portfolio, which keeps its own policy, and `integer_encoding =
-// "off"`.
+// symbolic word, a linear query z3 decides quickly on bit-vectors, a configured portfolio, which
+// keeps its own policy, and `integer_encoding = "off"`.
 #[forgetest_init]
 fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
     skip_unless_z3!("symbolic_integer_encoding_skips_unencodable_queries_and_portfolios");
@@ -18481,6 +18580,12 @@ contract SymbolicIntegerSkips {
     function checkScaledResidue(uint64 x, uint64 y) public pure {
         require(x > 1e6 && y > 1e6);
         assert(uint256(x) * y % 1000003 != 999999);
+    }
+
+    function checkCheapLinear(uint256 x, uint256 y, uint256 z) public pure {
+        unchecked {
+            if (x + y == z + 7) assert(z + 7 - y == x);
+        }
     }
 }
 "#,
@@ -18509,6 +18614,11 @@ contract SymbolicIntegerSkips {
         assert_eq!(masked["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {masked}");
         assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {masked}");
         assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let linear = json_test_result(&output, "checkCheapLinear(uint256,uint256,uint256)");
+        let stats = &linear["symbolic"]["solver"]["stats"];
+        assert_eq!(linear["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {linear}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {linear}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
         let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
         let stats = &residue["symbolic"]["solver"]["stats"];
         assert_eq!(
@@ -18521,4 +18631,37 @@ contract SymbolicIntegerSkips {
             assert_eq!(residue["symbolic"]["replay"]["status"], "confirmed", "{residue}");
         }
     }
+}
+
+// The solver's model of a satisfiable branch serves the counterexample on that branch, so the
+// path is not solved a second time.
+#[forgetest_init]
+fn symbolic_reuses_branch_model_for_counterexample(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_reuses_branch_model_for_counterexample");
+
+    prj.add_test(
+        "SymbolicBranchModel.t.sol",
+        r#"
+contract SymbolicBranchModel {
+    function checkFactor(uint256 x, uint256 y) public pure {
+        unchecked {
+            if (x > 1 && y > 1 && x * y == 62615533) assert(false);
+        }
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-test", "checkFactor"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkFactor(uint256,uint256)");
+    let stats = &result["symbolic"]["solver"]["stats"];
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    assert_eq!(stats["smt_queries"], 1, "{result}");
+    assert_eq!(stats["model_cache_hits"], 1, "{result}");
 }

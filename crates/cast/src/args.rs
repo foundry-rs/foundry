@@ -176,7 +176,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(String::from_utf8(bytes).unwrap())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToUtf8 { hexdata }) => {
-            let bytes = hex::decode(stdin::unwrap(hexdata, false)?)?;
+            let bytes = hex::decode(stdin::unwrap(hexdata, false)?.trim())?;
             print_scalar(String::from_utf8_lossy(&bytes).into_owned())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
@@ -224,7 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let output = match value {
                 s if s.starts_with('@') => hex::encode(std::env::var(&s[1..])?),
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
-                s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
+                s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
@@ -312,6 +312,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let s = strip_0x(&s);
             if s.len() > 64 {
                 eyre::bail!("string >32 bytes");
+            }
+            if !s.len().is_multiple_of(2) {
+                eyre::bail!("odd number of digits");
             }
 
             let padded = format!("{s:0<64}");
@@ -464,7 +467,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_tokens(&abi_decode_calldata(&sig, &raw_hex, true, true)?)?;
+            print_tokens(&decode_calldata_args(&sig, &raw_hex)?)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;
@@ -1280,7 +1283,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             };
 
-            print_tokens(&abi_decode_calldata(sig, &calldata, true, true)?)?;
+            print_tokens(&decode_calldata_args(sig, &calldata)?)?;
         }
 
         CastSubcommand::Abi(AbiSubcommand::FourByteEvent { topic }) => {
@@ -1857,6 +1860,25 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
         (Some(sig), Err(_)) => Ok(vec![sig]),
         (None, remote) => remote,
     }
+}
+
+/// ABI-decodes function calldata and warns when bytes remain after the encoded arguments.
+///
+/// Only canonical encodings are checked, since the trailing bytes of others can't be counted.
+fn decode_calldata_args(sig: &str, calldata: &str) -> Result<Vec<DynSolValue>> {
+    let values = abi_decode_calldata(sig, calldata, true, true)?;
+    let encoded = DynSolValue::Tuple(values.clone()).abi_encode_params();
+    if let Some(args) = hex::decode(calldata)?.get(4..)
+        && args.len() > encoded.len()
+        && args.starts_with(&encoded)
+    {
+        // The warning is best-effort, so the decoded arguments are printed even if it fails.
+        let _ = sh_warn!(
+            "ignoring {} trailing bytes after the ABI-encoded arguments",
+            args.len() - encoded.len()
+        );
+    }
+    Ok(values)
 }
 
 /// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a

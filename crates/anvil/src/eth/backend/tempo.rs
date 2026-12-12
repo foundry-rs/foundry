@@ -45,7 +45,7 @@ use tempo_precompiles::{
     storage::{ContractStorage, Handler, StorageActions, StorageCtx},
     tip_fee_manager::{IFeeManager, TipFeeManager},
     tip20::{
-        IRolesAuth, ITIP20, TIP20Error, TIP20Token, Tip20TokenMetadata, USD_CURRENCY,
+        IRolesAuth, ITIP20, TIP20Error, TIP20Token, Tip20TokenMetadata, U128_MAX, USD_CURRENCY,
         roles::UNGRANTABLE_ROLE,
     },
     tip20_factory::{TIP20Factory, TIP20FactoryError},
@@ -185,8 +185,9 @@ pub fn prefetch_fork_test_account(
 /// token, or else the fallback fee token it already holds the most of, so funding does not change
 /// which token pays. The top-up is accounted like a mint, keeping the total supply and pre-T8
 /// opted-in reward supply consistent, without the issuer role the local node lacks on a forked
-/// chain. Unlike a mint, the top-up ignores the supply cap so the account can always pay fees. A
-/// balance set explicitly in the genesis alloc is left as is.
+/// chain. Unlike a mint, the top-up raises the supply cap by its amount, so the account can always
+/// pay fees and the token keeps the headroom it had for real mints. A balance set explicitly in
+/// the genesis alloc is left as is.
 pub fn fund_fork_test_accounts(
     db: &mut dyn Db,
     env: &EvmEnv,
@@ -247,7 +248,10 @@ pub fn fund_faucet_account(account: Address) -> Result<(), TempoPrecompileError>
 }
 
 /// Credits `amount` to `account` like a mint, keeping the total supply and reward accounting
-/// consistent, without the issuer role or the supply cap that a local node may lack on a fork.
+/// consistent, without the issuer role that a local node may lack on a fork.
+///
+/// The supply cap rises by `amount`, up to its maximum, so later mints keep the headroom the token
+/// had before.
 fn mint_without_issuer(
     token: &mut TIP20Token,
     account: Address,
@@ -259,6 +263,8 @@ fn mint_without_issuer(
         .checked_add(amount)
         .ok_or_else(TempoPrecompileError::under_overflow)?;
     token.total_supply.write(supply)?;
+    let supply_cap = token.supply_cap()?.saturating_add(amount).min(U128_MAX);
+    token.supply_cap.write(supply_cap)?;
     token.increment_balance(account, amount)
 }
 

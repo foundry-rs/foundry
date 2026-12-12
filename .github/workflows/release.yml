@@ -694,7 +694,7 @@ jobs:
       release,
       publish-nightly,
     ]
-    if: failure()
+    if: ${{ !cancelled() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read
       issues: write

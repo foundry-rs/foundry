@@ -10,7 +10,7 @@ use foundry_compilers_artifacts::{
 };
 use foundry_compilers_core::error::Result;
 use rayon::prelude::*;
-use semver::{Version, VersionReq};
+use semver::{BuildMetadata, Version, VersionReq};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     borrow::Cow,
@@ -27,7 +27,9 @@ pub mod vyper;
 pub use vyper::*;
 
 mod restrictions;
-pub use restrictions::{CompilerSettingsRestrictions, RestrictionsWithVersion};
+pub use restrictions::{
+    CompilerSettingsRestrictions, RestrictionsWithVersion, SVM_BUILD, svm_tagged, svm_untagged,
+};
 
 /// A compiler version is either installed (available locally) or can be downloaded, from the remote
 /// endpoint
@@ -465,6 +467,16 @@ pub trait Compiler: Send + Sync + Clone {
     /// Returns all versions available locally and remotely. Should return versions with stripped
     /// metadata.
     fn available_versions(&self, language: &Self::Language) -> Vec<CompilerVersion>;
+
+    /// Returns the versions of the compiler identified by `build`, which builds the files
+    /// restricted to it instead of the project's compiler. Empty by default.
+    fn restricted_versions(
+        &self,
+        _language: &Self::Language,
+        _build: &BuildMetadata,
+    ) -> Vec<CompilerVersion> {
+        Vec::new()
+    }
 }
 
 pub(crate) fn cache_version(

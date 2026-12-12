@@ -101,6 +101,28 @@ contract ExpectCallFailureTest is DSTest {
         target.add(1, 2);
     }
 
+    function exposed_callCode(address target, bytes memory data) public {
+        bool success;
+        assembly {
+            success := callcode(gas(), target, 0, add(data, 0x20), mload(data), 0, 0)
+        }
+        require(success, "callcode failed");
+    }
+
+    function testShouldFailExpectCallCodeWithCall() public {
+        Contract target = new Contract();
+        bytes memory data = abi.encodeWithSelector(target.pay.selector, 1);
+        vm.expectCall(Vm.CallKind.CallCode, address(target), data);
+        target.pay(1);
+    }
+
+    function testShouldFailExpectRegularCallWithCallCode() public {
+        Contract target = new Contract();
+        bytes memory data = abi.encodeWithSelector(target.add.selector, 1, 2);
+        vm.expectCall(Vm.CallKind.Call, address(target), data);
+        this.exposed_callCode(address(target), data);
+    }
+
     function testShouldFailExpectInnerCall() public {
         Contract inner = new Contract();
         NestedContract target = new NestedContract(inner);

@@ -22,7 +22,7 @@ use figment::{
 use filter::GlobMatcher;
 use foundry_compilers::{
     ArtifactOutput, ConfigurableArtifacts, Graph, Project, ProjectBuilder, ProjectPathsConfig,
-    RestrictionsWithVersion, VyperLanguage,
+    RestrictionsWithVersion, SVM_BUILD, VyperLanguage,
     artifacts::{
         BytecodeHash, Contract, DebuggingSettings, EvmVersion, Libraries, ModelCheckerSettings,
         ModelCheckerTarget, Optimizer, OptimizerDetails, RevertStrings, Settings, SettingsMetadata,
@@ -47,7 +47,7 @@ use foundry_compilers::{
     utils::canonicalize,
 };
 use regex::Regex;
-use semver::Version;
+use semver::{BuildMetadata, Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     borrow::Cow,
@@ -1862,6 +1862,10 @@ pub struct Config {
     ///   project root, such as `src/Counter.sol`, `src/{Counter,Factory}.sol` or `src/v1/**`.
     /// - `version`: a solc version requirement with an explicit operator, such as `=0.8.11`,
     ///   `>=0.8.11` or `>=0.8.11 <0.9.0`; bare versions such as `0.8.11` are rejected.
+    /// - `compiler`: the compiler that builds the matched paths instead of the one set by `solc`
+    ///   or `--use`: `solc` for a solc release selected by version, or any value `solc` takes,
+    ///   such as `solar`, `solar:<version>` or a path. Unlike the other keys, it doesn't extend to
+    ///   importing files: a file builds its imports with its own compiler.
     /// - `via_ir`: the required `via_ir` setting.
     /// - `bytecode_hash`: the required metadata hash method.
     /// - `optimizer_runs`, or a range with `min_optimizer_runs` and/or `max_optimizer_runs`.
@@ -2189,7 +2193,11 @@ impl Config {
     /// Applies an inline provider on top of the current config without reloading external
     /// providers such as `foundry.toml`, env vars, or remappings.
     pub fn merge_inline_provider<T: Provider>(&self, provider: T) -> Result<Self, Error> {
-        let provider = Figment::from(provider.legacy_labels()).select(self.profile.clone());
+        self.merge_inline_figment(Figment::from(provider.legacy_labels()))
+    }
+
+    fn merge_inline_figment(&self, provider: Figment) -> Result<Self, Error> {
+        let provider = provider.select(self.profile.clone());
         let invariant_corpus_random_sequence_weight_configured =
             self.invariant.corpus_random_sequence_weight_configured
                 || provider.contains("invariant.corpus_random_sequence_weight")
@@ -2745,12 +2753,27 @@ impl Config {
         let (sources, _) = graph.into_sources();
 
         for res in &self.compilation_restrictions {
+            let compiler = res.compiler.as_ref().map(restriction_build).transpose()?;
+            // A version names the solc release with exactly that version.
+            let exact = match &res.compiler {
+                Some(SolcReq::Version(version)) => {
+                    Some(VersionReq::parse(&format!("={version}")).map_err(SolcError::msg)?)
+                }
+                _ => None,
+            };
             for source in sources.keys().filter(|path| {
                 res.paths.is_match(path)
                     || path.strip_prefix(&paths.root).is_ok_and(|path| res.paths.is_match(path))
             }) {
-                let res: RestrictionsWithVersion<_> =
+                let mut res: RestrictionsWithVersion<_> =
                     res.clone().try_into().map_err(SolcError::msg)?;
+                res.compiler.clone_from(&compiler);
+                if let Some(exact) = &exact {
+                    res.version
+                        .get_or_insert_default()
+                        .comparators
+                        .extend(exact.comparators.clone());
+                }
                 if let Some(value) = map.remove(source.as_path()) {
                     if let Some(merged) = value.clone().merge(res) {
                         map.insert(source.clone(), merged);
@@ -2767,6 +2790,17 @@ impl Config {
                     }
                 } else {
                     map.insert(source.clone(), res);
+                }
+            }
+        }
+
+        // Without a configured compiler the project already builds with solc releases, so a
+        // restriction to them needs no tag to tell its builds apart. Conflicting restrictions
+        // were detected above, so dropping it doesn't lose the choice.
+        if self.solc.is_none() {
+            for res in map.values_mut() {
+                if res.compiler.as_ref().is_some_and(|build| build.as_str() == SVM_BUILD) {
+                    res.compiler = None;
                 }
             }
         }
@@ -2817,7 +2851,7 @@ impl Config {
         // already chose that, so the notice is not a project warning, including under `deny`. A
         // Solar pin counts before its first install, since the compiler is resolved after
         // this.
-        let solar_codes = self.is_solar().then_some(2264);
+        let solar_codes = self.uses_solar().then_some(2264);
 
         let mut builder = ProjectBuilder::<C>::default()
             .artifacts(self.configured_artifacts_handler())
@@ -3028,7 +3062,12 @@ impl Config {
     ///
     /// If `solc` is [`SolcReq::Local`] then this will ensure that the path exists.
     fn ensure_solc(&self) -> Result<Option<Solc>, SolcError> {
-        if let Some(solc) = &self.solc {
+        self.ensure_solc_req(self.solc.as_ref())
+    }
+
+    /// Ensures that `solc` is installed, as [`Self::ensure_solc`] does for the configured one.
+    fn ensure_solc_req(&self, solc: Option<&SolcReq>) -> Result<Option<Solc>, SolcError> {
+        if let Some(solc) = solc {
             let solc = match solc {
                 SolcReq::Version(version) => {
                     if let Some(solc) = Solc::find_svm_installed_version(version)? {
@@ -3147,11 +3186,31 @@ impl Config {
         solc.extra_args.push(format!("--threads={}", rayon::current_num_threads()));
     }
 
+    /// Returns the compiler a restriction names, or `None` for solc releases.
+    fn restriction_solc(&self, solc: &SolcReq) -> Result<Option<Solc>, SolcError> {
+        if restriction_selects_solc_releases(solc) {
+            return Ok(None);
+        }
+        let Some(mut solc) = self.ensure_solc_req(Some(solc))? else { return Ok(None) };
+        self.forward_solar_threads(&mut solc);
+        Ok(Some(solc))
+    }
+
     /// Returns whether the configured compiler is Solar, either a Solar pin or an executable that
     /// reports a Solar version.
     pub fn is_solar(&self) -> bool {
-        matches!(self.solc, Some(SolcReq::Solar(_)))
-            || self.solc_version().is_some_and(|version| version.build.as_str().contains("solar"))
+        self.solc.as_ref().is_some_and(SolcReq::is_solar)
+    }
+
+    /// Returns whether Solar builds any source, as the configured compiler or as the compiler of
+    /// a restriction.
+    pub fn uses_solar(&self) -> bool {
+        self.is_solar()
+            || self
+                .compilation_restrictions
+                .iter()
+                .filter_map(|restriction| restriction.compiler.as_ref())
+                .any(SolcReq::is_solar)
     }
 
     /// Returns the solc version, if any.
@@ -3175,7 +3234,17 @@ impl Config {
 
     /// Returns configuration for a compiler to use when setting up a [Project].
     pub fn compiler(&self) -> Result<MultiCompiler, SolcError> {
-        Ok(MultiCompiler { solc: Some(self.solc_compiler()?), vyper: self.vyper_compiler()? })
+        let restricted_solc = self
+            .compilation_restrictions
+            .iter()
+            .filter_map(|restriction| restriction.compiler.as_ref())
+            .filter_map(|solc| self.restriction_solc(solc).transpose())
+            .collect::<Result<_, _>>()?;
+        Ok(MultiCompiler {
+            solc: Some(self.solc_compiler()?),
+            vyper: self.vyper_compiler()?,
+            restricted_solc,
+        })
     }
 
     /// Returns configured [MultiCompilerSettings].
@@ -4841,6 +4910,31 @@ fn parse_solar_pin(req: &str) -> Option<Version> {
         .then_some(version)
 }
 
+/// Returns whether a restriction's `compiler` selects solc releases: `solc` or a version.
+fn restriction_selects_solc_releases(solc: &SolcReq) -> bool {
+    matches!(solc, SolcReq::Version(_)) || *solc == SolcReq::Local("solc".into())
+}
+
+/// Returns what identifies the compiler a restriction names, without installing it: the end of
+/// the build metadata of its versions, or [`SVM_BUILD`] for solc releases.
+fn restriction_build(solc: &SolcReq) -> Result<BuildMetadata, SolcError> {
+    let build = match solc {
+        _ if restriction_selects_solc_releases(solc) => SVM_BUILD.to_string(),
+        SolcReq::Solar(version) => format!("solar.{version}"),
+        SolcReq::Version(_) | SolcReq::Local(_) => solc.try_version()?.build.to_string(),
+    };
+    if let SolcReq::Local(path) = solc
+        && build.is_empty()
+    {
+        return Err(SolcError::msg(format!(
+            "compiler {} in `compilation_restrictions` must report build metadata, which tells \
+             it apart from solc releases",
+            path.display()
+        )));
+    }
+    BuildMetadata::new(&build).map_err(SolcError::msg)
+}
+
 fn resolve_solc_path(solc: &Path) -> Result<PathBuf, SolcError> {
     if solc.is_file() {
         Ok(solc.to_path_buf())
@@ -4868,6 +4962,13 @@ impl SolcReq {
                 .ok_or_else(|| SolcError::msg(format!("solar {version} is not installed"))),
             Self::Local(path) => Solc::new(resolve_solc_path(path)?).map(|solc| solc.version),
         }
+    }
+
+    /// Returns whether this is Solar, either a Solar pin or an executable that reports a Solar
+    /// version.
+    pub fn is_solar(&self) -> bool {
+        matches!(self, Self::Solar(_))
+            || self.try_version().is_ok_and(|version| version.build.as_str().contains("solar"))
     }
 }
 
@@ -10869,6 +10970,41 @@ mod tests {
         });
     }
 
+    // `compiler` takes `solc` or any value `solc` takes, and round-trips.
+    #[test]
+    fn parses_compiler_in_compilation_restrictions() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                compilation_restrictions = [
+                    { paths = "src/Old.sol", compiler = "solc", version = "=0.7.6" },
+                    { paths = "test/**", compiler = "solar:0.3.0" },
+                ]
+                "#,
+            )?;
+            let config = Config::load().unwrap();
+            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+            let compilers = config
+                .compilation_restrictions
+                .iter()
+                .map(|restriction| restriction.compiler.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                compilers,
+                [Some(SolcReq::Local("solc".into())), Some(SolcReq::Solar(Version::new(0, 3, 0)))]
+            );
+            let reloaded = Config::from_provider(
+                Config::figment().merge(Toml::string(&config.to_string_pretty().unwrap())),
+            )
+            .unwrap();
+            assert_eq!(reloaded.compilation_restrictions, config.compilation_restrictions);
+
+            Ok(())
+        });
+    }
+
     #[test]
     fn warns_on_unknown_keys_in_all_config_sections() {
         figment::Jail::expect_with(|jail| {
@@ -11765,7 +11901,7 @@ mod tests {
         fs::write(&artifact, "existing artifact").unwrap();
         fs::write(&cache, "existing cache").unwrap();
 
-        let compiler = MultiCompiler { solc: None, vyper: None };
+        let compiler = MultiCompiler::new(None, None).unwrap();
         let project = config.create_project_with_compiler(|| Ok(compiler), true, true).unwrap();
 
         assert!(project.compiler.solc.is_none());

@@ -15,7 +15,7 @@
     "test": "node --experimental-strip-types --test test/*.test.ts"
   },
   "dependencies": {
-    "accounts": "^1.16.20261201045835",
+    "accounts": "0.21.1",
     "ox": "^1.9.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
