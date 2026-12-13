@@ -2269,25 +2269,25 @@ pub(crate) fn register_expected_call(
     cx: &mut SymCx,
     expected: ExpectedCall,
 ) -> Result<(), &'static str> {
-    for existing in expected_calls
-        .iter_mut()
-        .filter(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
-    {
+    if let Some(existing) = expected_calls.iter_mut().find(|call| {
+        let same_filters = call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas;
+        // An explicit count conflicts even when the filters differ.
+        call.callee == expected.callee
+            && (call.exact || expected.exact || same_filters)
+            && call.data.same_bytes(cx, &expected.data)
+    }) {
         if expected.exact {
             return Err("counted expected calls can only bet set once");
         }
         if existing.exact {
             return Err("cannot overwrite a counted expectCall with a non-counted expectCall");
         }
-        if existing.value == expected.value
-            && existing.gas == expected.gas
-            && existing.min_gas == expected.min_gas
-        {
-            existing.expected += 1;
-            return Ok(());
-        }
+        existing.expected += 1;
+    } else {
+        expected_calls.push(expected);
     }
-    expected_calls.push(expected);
     Ok(())
 }
 

@@ -1338,9 +1338,7 @@ mod tests {
             expect_call(&mut state, &TARGET, &calldata, None, data).unwrap();
         }
 
-        for _ in 0..2 {
-            observe(&mut state.expected_calls, &calldata, value, 40_000);
-        }
+        observe(&mut state.expected_calls, &calldata, value, 40_000);
         assert_eq!(
             first_unmet_call(&state.expected_calls, true).unwrap(),
             "expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x771602f7, \

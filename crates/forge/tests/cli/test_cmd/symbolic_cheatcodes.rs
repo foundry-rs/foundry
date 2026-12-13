@@ -7259,35 +7259,21 @@ contract SymbolicPinnedCallValue is Test {
         "test",
         "--symbolic",
         "--match-test",
-        "checkExpectCallPinnedValueFindsMismatch",
+        "^(checkExpectCallMissingSecondValue|checkExpectCallPinnedValueFindsMismatch)\\(",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 1 test for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
+Ran 2 tests for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x773acdef0000000000000000000000000000000000000000000000000000000000000007, value 2 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallMissingSecondValue() ([METRICS])
 [FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x773acdef0000000000000000000000000000000000000000000000000000000000000007, value 1 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallPinnedValueFindsMismatch(uint8) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
-"#]])
+"#]].unordered())
     .get_output()
     .stdout_lossy();
 
     assert!(!stdout.contains("symbolic expected call value"), "{stdout}");
-
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallMissingSecondValue",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
-[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x773acdef0000000000000000000000000000000000000000000000000000000000000007, value 2 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallMissingSecondValue() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
     let stdout = assert_symbolic_witness(prj.forge_command().args([
         "test",
