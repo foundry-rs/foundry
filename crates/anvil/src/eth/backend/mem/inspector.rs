@@ -479,8 +479,7 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
                 let root = &mut tracer.traces_mut().nodes_mut()[0];
                 // The Geth builder inserts a synthetic SELFDESTRUCT child after ordinary children.
                 // Fee settlement runs after that opcode, so count it in the log position.
-                let position =
-                    root.children.len() as u64 + u64::from(root.is_selfdestruct());
+                let position = root.children.len() as u64 + u64::from(root.is_selfdestruct());
                 let call_log =
                     CallLog::from(log.clone()).with_position(position).with_index(index as u64);
                 root.ordering.push(TraceMemberOrder::Log(root.logs.len()));

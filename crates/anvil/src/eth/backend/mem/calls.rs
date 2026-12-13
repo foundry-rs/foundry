@@ -1085,13 +1085,12 @@ where
                             inspector.print_traces(self.call_trace_decoder());
                         }
 
-                        let trace = inspector
-                            .into_geth_call_traces(
-                                call_config,
-                                tx.tx.gas_limit(),
-                                executed.result.ext.charged_gas,
-                                &executed.result.logs,
-                            );
+                        let trace = inspector.into_geth_call_traces(
+                            call_config,
+                            tx.tx.gas_limit(),
+                            executed.result.ext.charged_gas,
+                            &executed.result.logs,
+                        );
                         Ok((trace.into(), executed.state))
                     }
                     GethDebugBuiltInTracerType::PreStateTracer => {
