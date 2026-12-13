@@ -10,7 +10,7 @@ use alloy_dyn_abi::DynSolType;
 use alloy_json_abi::Function;
 use alloy_primitives::{Address, I256, U256, map::HashSet};
 use evm2::interpreter::op as opcode;
-use foundry_evm_core::evm::FoundryEvmNetwork;
+use foundry_evm_core::{edgecov::MAX_CMP_OBSERVATIONS_PER_SITE, evm::FoundryEvmNetwork};
 use foundry_evm_fuzz::{
     BasicTxDetails,
     sequence::{SELECTOR_LEN, WordPatch},
@@ -131,7 +131,8 @@ fn push_value_words(ty: &DynSolType, offset: &mut usize, words: &mut Vec<ValueWo
 ///
 /// `shifted` is the log of the same call with the word at `offset` changed from `word` to
 /// `word + delta`. Comparisons are matched by site and occurrence, and a site is used only when it
-/// occurs the same number of times in both logs.
+/// occurs the same number of times in both logs and stays below the per-site log cap, since a
+/// capped count is not the number of times the site ran.
 fn solve(
     base: &[CmpOperands],
     shifted: &[CmpOperands],
@@ -142,7 +143,9 @@ fn solve(
     let shifted = by_site(shifted);
     let mut patches = Vec::new();
     for (site, base) in by_site(base) {
-        let Some(shifted) = shifted.get(&site).filter(|shifted| shifted.len() == base.len()) else {
+        let Some(shifted) = shifted.get(&site).filter(|shifted| {
+            shifted.len() == base.len() && base.len() < usize::from(MAX_CMP_OBSERVATIONS_PER_SITE)
+        }) else {
             continue;
         };
         for (cmp, moved) in base.into_iter().zip(shifted) {
@@ -326,6 +329,18 @@ mod tests {
             (
                 vec![cmp(opcode::EQ, U256::ONE, U256::from(2))],
                 vec![cmp(opcode::EQ, U256::ONE, U256::from(2))],
+                x,
+                U256::ONE,
+                vec![],
+            ),
+            // The site reached the log cap, so equal counts do not mean equal runs.
+            (
+                (0..MAX_CMP_OBSERVATIONS_PER_SITE)
+                    .map(|i| cmp(opcode::EQ, x + U256::from(i), U256::from(50)))
+                    .collect(),
+                (0..MAX_CMP_OBSERVATIONS_PER_SITE)
+                    .map(|i| cmp(opcode::EQ, x + U256::from(i) + U256::ONE, U256::from(50)))
+                    .collect(),
                 x,
                 U256::ONE,
                 vec![],
