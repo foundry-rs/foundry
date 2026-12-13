@@ -998,6 +998,7 @@ mod tests {
                 chain_id: None,
                 recover_overrides: Default::default(),
                 console_log: None,
+                l1_fee: None,
             },
             receipt: FoundryReceiptEnvelope::Legacy(Default::default()),
             block_hash: B256::ZERO,

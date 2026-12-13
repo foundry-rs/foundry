@@ -878,6 +878,7 @@ pub(crate) fn transaction_info(
         chain_id: Some(chain_id),
         recover_overrides: result.ext.recover_overrides.clone(),
         console_log: Some(result.ext.console_log),
+        l1_fee: result.ext.l1_fee,
     }
 }
 
