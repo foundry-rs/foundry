@@ -8249,7 +8249,8 @@ where
     /// that covers all of its transactions.
     ///
     /// A transaction prefix is replayed on the parent state and runs in the block's environment,
-    /// before the block's post-execution transitions. It needs a mined block stored locally.
+    /// before the block's post-execution transitions. It needs a mined block stored locally. The
+    /// closure then also receives the environment and hardfork the block executed with.
     async fn with_database_at_transaction_and_context<F, T>(
         &self,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
@@ -8261,12 +8262,13 @@ where
             &dyn DatabaseRef,
             BlockEnv,
             Option<MonadReplayContext>,
+            Option<(EvmEnv, FoundryHardfork)>,
         ) -> Result<T, BlockchainError>,
     {
         let Some(index) = transaction_index else {
             return self
                 .with_database_at_and_context(block_request, |state, block_env, context| {
-                    f(&*state, block_env, context)
+                    f(&*state, block_env, context, None)
                 })
                 .await;
         };
@@ -8284,7 +8286,7 @@ where
             return self
                 .with_database_at_and_context(
                     Some(BlockRequest::Number(number)),
-                    |state, block_env, context| f(&*state, block_env, context),
+                    |state, block_env, context| f(&*state, block_env, context, None),
                 )
                 .await;
         }
@@ -8307,7 +8309,7 @@ where
                 &mined,
                 index,
             )?;
-            f(&cache_db, evm_env.block_env, context)
+            f(&cache_db, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
         };
 
         let read_guard = self.states.upgradable_read();
@@ -10161,7 +10163,12 @@ impl Backend<FoundryNetwork> {
         self.with_database_at_transaction_and_context(
             block_request,
             transaction_index,
-            |state, mut block_env, mut monad_context| {
+            |state, mut block_env, mut monad_context, historical_execution| {
+                let base_evm_env = historical_execution.as_ref().map(|(evm_env, _)| evm_env);
+                let hardfork = historical_execution
+                    .as_ref()
+                    .map(|(_, hardfork)| *hardfork)
+                    .unwrap_or_else(|| self.hardfork());
                 let mut cache_db = CacheDB::new(state);
                 if let Some(state_override) = state_override {
                     apply_state_overrides(state_override, &mut cache_db)?;
@@ -10184,17 +10191,26 @@ impl Backend<FoundryNetwork> {
                         )?
                         .or_zero_fees();
                         let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
-                            .prepare_call_env(&cache_db, request, fee_details, block_env.clone())?;
+                            .prepare_call_env_from_base(
+                                &cache_db,
+                                request,
+                                fee_details,
+                                block_env.clone(),
+                                base_evm_env,
+                            )?;
                         apply_tempo_envelope_identity(&mut tx, simulated_tempo_tx.as_ref());
 
                         let mut inspector = self.build_inspector();
-                        let Executed { result, state } = self.transact_call_with_inspector_ref(
-                            &cache_db,
-                            &evm_env,
-                            &mut inspector,
-                            &tx,
-                            monad_context.as_mut().map(next_monad_context),
-                        )?;
+                        let Executed { result, state } = self
+                            .transact_call_with_inspector_ref_at_hardfork(
+                                &cache_db,
+                                &evm_env,
+                                &mut inspector,
+                                &tx,
+                                monad_context.as_mut().map(next_monad_context),
+                                hardfork,
+                                &PrecompileOverrides::default(),
+                            )?;
 
                         let output = result.output.clone();
                         let response = if result.status {
