@@ -9428,6 +9428,9 @@ where
                 .other
                 .insert("feeCurrency".into(), serde_json::to_value(tx.tx().fee_currency).unwrap());
         }
+        if let Some(l1_fee) = info.l1_fee {
+            inner.0.other.insert("l1Fee".into(), serde_json::to_value(l1_fee).unwrap());
+        }
         if self.is_tempo() {
             let fee_payer = match transaction.as_ref() {
                 FoundryTxEnvelope::Tempo(tx) => match tx.tx().recover_fee_payer(info.from) {
