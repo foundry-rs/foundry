@@ -26,7 +26,7 @@ BASE_LABEL="${BASE_LABEL:-Stable}" CANDIDATE_LABEL="${CANDIDATE_LABEL:-Nightly}"
 REPORT_TITLE="${REPORT_TITLE-## Nightly Benchmark Regression Report}" \
 FAIL_ON_REGRESSION="${FAIL_ON_REGRESSION:-1}" \
 python3 - <<'EOF'
-import json, os, sys
+import json, math, os, sys
 
 warn = float(os.environ["WARN"])
 fail = float(os.environ["FAIL"])
@@ -62,16 +62,22 @@ print("|-----------|--------:|---------:|--------|")
 
 has_regression = False
 for key in sorted(base.keys() | cand.keys()):
-    b = base.get(key)
-    c = cand.get(key)
-    if c is None:
-        print(f"| `{key}` | {fmt_duration(mean_of(b))} | N/A | ⚠️ Missing |")
+    has_base = key in base
+    has_candidate = key in cand
+    bm = mean_of(base[key]) if has_base else None
+    cm = mean_of(cand[key]) if has_candidate else None
+    if any(present and (value is None or not math.isfinite(value) or value <= 0)
+           for present, value in ((has_base, bm), (has_candidate, cm))):
+        print(f"| `{key}` | {bm if bm is not None else 'N/A'} | {cm if cm is not None else 'N/A'} | ⚠️ Invalid timing |")
         has_regression = True
         continue
-    if b is None:
-        print(f"| `{key}` | N/A | {fmt_duration(mean_of(c))} | 🆕 New |")
+    if not has_candidate:
+        print(f"| `{key}` | {fmt_duration(bm)} | N/A | ⚠️ Missing |")
+        has_regression = True
         continue
-    bm, cm = mean_of(b), mean_of(c)
+    if not has_base:
+        print(f"| `{key}` | N/A | {fmt_duration(cm)} | 🆕 New |")
+        continue
     delta = (cm - bm) / bm * 100
     sign = "+" if delta > 0 else ""
     if delta >= fail:
