@@ -552,11 +552,7 @@ impl PathState {
         let mut expected_calls = cheats
             .expected_calls
             .iter()
-            .flat_map(|(callee, calls)| {
-                calls
-                    .iter()
-                    .flat_map(move |(key, group)| group.iter().map(move |call| (callee, key, call)))
-            })
+            .flat_map(|(callee, calls)| calls.iter().map(move |(key, call)| (callee, key, call)))
             .collect::<Vec<_>>();
         expected_calls.sort_by(|a, b| (a.0, &a.1.0).cmp(&(b.0, &b.1.0)));
         for (callee, (data, scheme), (expected, observed)) in expected_calls {

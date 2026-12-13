@@ -16,10 +16,10 @@ use super::revert_handlers::RevertParameters;
 /// Tracks call expectations by target address.
 pub type ExpectedCallTracker = HashMap<Address, ExpectedCallsForTarget>;
 
-/// Each calldata prefix and call scheme has an independent counter per value and gas filter.
-/// Filters within a group are kept in registration order.
+/// Expectations for one target in registration order. Each calldata prefix and call scheme
+/// can have several value and gas filters, each with its own observed count.
 pub type ExpectedCallsForTarget =
-    HashMap<(Bytes, Option<ExpectedCallScheme>), Vec<(ExpectedCallData, u64)>>;
+    Vec<((Bytes, Option<ExpectedCallScheme>), (ExpectedCallData, u64))>;
 
 #[derive(Clone, Debug)]
 pub struct ExpectedCallData {
@@ -771,6 +771,8 @@ fn expect_call(
     scheme: Option<ExpectedCallScheme>,
     mut expected: ExpectedCallData,
 ) -> Result {
+    let expecteds = state.expected_calls.entry(*target).or_default();
+
     if let Some(value) = expected.value
         && value > U256::ZERO
     {
@@ -785,26 +787,31 @@ fn expect_call(
         }
     }
 
-    let calls = state.expected_calls.entry(*target).or_default();
-    let group = calls.entry((calldata.clone(), scheme)).or_insert_with(|| Vec::with_capacity(1));
-    for (existing, _) in group.iter_mut() {
-        ensure!(
-            expected.call_type == ExpectedCallType::NonCount,
-            "counted expected calls can only bet set once"
-        );
-        ensure!(
-            existing.call_type == ExpectedCallType::NonCount,
-            "cannot overwrite a counted expectCall with a non-counted expectCall"
-        );
-        if existing.value == expected.value
-            && existing.gas == expected.gas
-            && existing.min_gas == expected.min_gas
-        {
+    match expecteds.iter_mut().find(|((data, kind), (call, _))| {
+        let same_filters = call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas;
+        // An explicit count conflicts even when the filters differ.
+        *kind == scheme
+            && (call.call_type == ExpectedCallType::Count
+                || expected.call_type == ExpectedCallType::Count
+                || same_filters)
+            && data == calldata
+    }) {
+        Some((_, (existing, _))) => {
+            ensure!(
+                expected.call_type == ExpectedCallType::NonCount,
+                "counted expected calls can only bet set once"
+            );
+            ensure!(
+                existing.call_type == ExpectedCallType::NonCount,
+                "cannot overwrite a counted expectCall with a non-counted expectCall"
+            );
             existing.count += 1;
-            return Ok(Default::default());
         }
+        None => expecteds.push(((calldata.clone(), scheme), (expected, 0))),
     }
-    group.push((expected, 0));
+
     Ok(Default::default())
 }
 
@@ -816,17 +823,23 @@ pub(crate) fn observe_call(
     gas_limit: u64,
     scheme: ExpectedCallScheme,
 ) {
-    for ((calldata, expected_scheme), group) in expected_calls_for_target {
-        if !input.starts_with(calldata) || expected_scheme.is_some_and(|s| s != scheme) {
-            continue;
-        }
-        for (expected, actual_count) in group {
-            if expected.value.is_none_or(|v| Some(v) == value)
-                && expected.gas.is_none_or(|gas| gas == gas_limit)
-                && expected.min_gas.is_none_or(|min_gas| min_gas <= gas_limit)
-            {
-                *actual_count += 1;
-            }
+    // Match every partial/full calldata.
+    for ((calldata, expected_scheme), (expected, actual_count)) in expected_calls_for_target {
+        // Increment actual times seen if all of the following hold.
+        // The calldata is at most as big as this call's input.
+        if calldata.len() <= input.len() &&
+            // Both calldata match, taking the length of the assumed smaller one (which will have at least the selector).
+            input.get(..calldata.len()) == Some(calldata.as_ref()) &&
+            // The value matches, if provided.
+            expected.value.is_none_or(|expected_value| Some(expected_value) == value) &&
+            // The gas matches, if provided.
+            expected.gas.is_none_or(|gas| gas == gas_limit) &&
+            // The minimum gas matches, if provided.
+            expected.min_gas.is_none_or(|min_gas| min_gas <= gas_limit) &&
+            // The call scheme matches, if provided.
+            expected_scheme.is_none_or(|expected_scheme| expected_scheme == scheme)
+        {
+            *actual_count += 1;
         }
     }
 }
@@ -839,10 +852,8 @@ pub(crate) fn first_unmet_call(tracker: &ExpectedCallTracker, succeeded: bool) -
     let (address, calldata, scheme, expected, actual_count) = tracker
         .iter()
         .flat_map(|(address, calldatas)| {
-            calldatas.iter().flat_map(move |((calldata, scheme), group)| {
-                group.iter().map(move |(expected, actual_count)| {
-                    (address, calldata, scheme, expected, actual_count)
-                })
+            calldatas.iter().map(move |((calldata, scheme), (expected, actual_count))| {
+                (address, calldata, scheme, expected, actual_count)
             })
         })
         .filter(|(_, _, _, expected, actual_count)| match expected.call_type {
@@ -1030,7 +1041,7 @@ mod tests {
         data: ExpectedCallData,
     ) -> ExpectedCallTracker {
         let mut tracker = ExpectedCallTracker::default();
-        tracker.entry(TARGET).or_default().insert((calldata, scheme), vec![(data, 0)]);
+        tracker.entry(TARGET).or_default().push(((calldata, scheme), (data, 0)));
         tracker
     }
 
@@ -1039,7 +1050,12 @@ mod tests {
         calldata: &Bytes,
         scheme: Option<ExpectedCallScheme>,
     ) -> u64 {
-        tracker[&TARGET][&(calldata.clone(), scheme)][0].1
+        tracker[&TARGET]
+            .iter()
+            .find_map(|((data, kind), (_, count))| {
+                (data == calldata && *kind == scheme).then_some(*count)
+            })
+            .unwrap()
     }
 
     fn observe(tracker: &mut ExpectedCallTracker, input: &[u8], value: Option<U256>, gas: u64) {
@@ -1061,10 +1077,10 @@ mod tests {
             None,
             expected(None, None, None, 1, ExpectedCallType::NonCount),
         );
-        t.entry(TARGET).or_default().insert(
+        t.entry(TARGET).or_default().push((
             (full.clone(), None),
-            vec![(expected(None, None, None, 1, ExpectedCallType::NonCount), 0)],
-        );
+            (expected(None, None, None, 1, ExpectedCallType::NonCount), 0),
+        ));
 
         observe(&mut t, &full, None, 0);
         observe(&mut t, &selector, None, 0);
@@ -1212,16 +1228,16 @@ mod tests {
             tracker(calldata, None, expected(None, None, None, 2, ExpectedCallType::NonCount));
 
         for seen in [1, 3] {
-            count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = seen;
+            count.get_mut(&TARGET).unwrap()[0].1.1 = seen;
             assert!(first_unmet_call(&count, true).is_some(), "count with {seen} calls");
         }
-        count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = 2;
+        count.get_mut(&TARGET).unwrap()[0].1.1 = 2;
         assert_eq!(first_unmet_call(&count, true), None);
 
-        non_count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = 1;
+        non_count.get_mut(&TARGET).unwrap()[0].1.1 = 1;
         assert!(first_unmet_call(&non_count, true).is_some());
         for seen in [2, 3] {
-            non_count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = seen;
+            non_count.get_mut(&TARGET).unwrap()[0].1.1 = seen;
             assert_eq!(first_unmet_call(&non_count, true), None, "non-count with {seen} calls");
         }
     }
@@ -1244,16 +1260,16 @@ mod tests {
         for offset in 0..ordered.len() {
             let mut t = ExpectedCallTracker::default();
             // A satisfied expectation must not hide a later failure.
-            t.entry(Address::ZERO).or_default().insert(
+            t.entry(Address::ZERO).or_default().push((
                 (Bytes::new(), None),
-                vec![(expected(None, None, None, 1, ExpectedCallType::NonCount), 1)],
-            );
+                (expected(None, None, None, 1, ExpectedCallType::NonCount), 1),
+            ));
             for index in (0..ordered.len()).rev() {
                 let (address, calldata, scheme, _) = &ordered[(index + offset) % ordered.len()];
-                t.entry(*address).or_default().insert(
+                t.entry(*address).or_default().push((
                     (calldata.clone(), *scheme),
-                    vec![(expected(None, None, None, 1, ExpectedCallType::NonCount), 0)],
-                );
+                    (expected(None, None, None, 1, ExpectedCallType::NonCount), 0),
+                ));
             }
 
             for (address, calldata, scheme, suffix) in &ordered {
@@ -1265,7 +1281,9 @@ mod tests {
                         hex::encode_prefixed(calldata),
                     ),
                 );
-                t.get_mut(address).unwrap().remove(&(calldata.clone(), *scheme));
+                t.get_mut(address)
+                    .unwrap()
+                    .retain(|((data, kind), _)| data != calldata || kind != scheme);
             }
             assert_eq!(first_unmet_call(&t, true), None);
         }
@@ -1279,7 +1297,7 @@ mod tests {
             Some(ExpectedCallScheme::DelegateCall),
             expected(Some(U256::from(1)), Some(2), Some(3), 2, ExpectedCallType::Count),
         );
-        t.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = 1;
+        t.get_mut(&TARGET).unwrap()[0].1.1 = 1;
 
         assert_eq!(
             first_unmet_call(&t, true).unwrap(),
@@ -1353,13 +1371,12 @@ mod tests {
     #[test]
     fn expect_call_adds_the_value_stipend_saturating() {
         let calldata = bytes!("771602f7");
-        let key = (calldata.clone(), None);
         let mut state = CheatcodesCore::default();
         let mut register = |value, gas| {
             state.expected_calls.clear();
             let data = expected(value, gas, gas, 1, ExpectedCallType::Count);
             expect_call(&mut state, &TARGET, &calldata, None, data).unwrap();
-            let (data, _) = &state.expected_calls[&TARGET][&key][0];
+            let (_, (data, _)) = &state.expected_calls[&TARGET][0];
             assert_eq!(data.gas, data.min_gas);
             data.gas
         };
