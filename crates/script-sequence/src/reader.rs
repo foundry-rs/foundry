@@ -188,7 +188,7 @@ impl BroadcastReader {
     ///
     /// Transactions that don't have a corresponding receipt are ignored.
     ///
-    /// Sorts the transactions by descending block number.
+    /// Sorts transactions by block number and transaction index, both descending.
     pub fn into_tx_receipts<N: Network>(
         &self,
         broadcast: ScriptSequence<N>,
@@ -206,8 +206,7 @@ impl BroadcastReader {
             })
             .collect();
 
-        // Sort by descending block number
-        targets.sort_by_key(|t| std::cmp::Reverse(t.1.block_number()));
+        targets.sort_by_key(|(_, r)| std::cmp::Reverse((r.block_number(), r.transaction_index())));
 
         targets
     }
@@ -524,5 +523,20 @@ mod tests {
         assert!(lookup("WethPool").is_err());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orders_broadcasts_by_block_and_transaction_index() {
+        let sequence = serde_json::from_str::<ScriptSequence<AnyNetwork>>(include_str!(
+            "../../../testdata/fixtures/broadcast.log.json"
+        ))
+        .unwrap();
+        let reader = BroadcastReader::new("Test".into(), sequence.chain, Path::new(".")).unwrap();
+        let positions = reader
+            .into_tx_receipts(sequence)
+            .into_iter()
+            .map(|(_, r)| (r.block_number().unwrap(), r.transaction_index().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, [(3, 3), (3, 2), (3, 0), (2, 0)]);
     }
 }
