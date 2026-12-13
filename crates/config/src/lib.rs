@@ -1378,12 +1378,14 @@ pub struct Config {
     /// instead of fetching it again. A fork is cached only if both `chains` and `endpoints` match
     /// it. Local development chains (chain IDs 99, 1337 and 31337) are never cached.
     /// `no_storage_caching` disables caching regardless of this table, and `forge cache clean`
-    /// removes the cache.
+    /// removes the cache. `path` stores the cache in another directory, such as one inside the
+    /// project.
     ///
     /// ```toml
     /// [profile.default.rpc_storage_caching]
     /// chains = ["mainnet", "optimism"]
     /// endpoints = "remote"
+    /// path = "cache/rpc"
     /// ```
     pub rpc_storage_caching: StorageCachingConfig,
     /// Whether to disable on-disk caching of fork state entirely.
@@ -2563,6 +2565,9 @@ impl Config {
 
         if let Some(build_info_path) = self.build_info_path {
             self.build_info_path = Some(p(&root, &build_info_path));
+        }
+        if let Some(path) = self.rpc_storage_caching.path {
+            self.rpc_storage_caching.path = Some(p(&root, &path));
         }
 
         self.libs = self.libs.into_iter().map(|lib| p(&root, &lib)).collect();
@@ -6516,6 +6521,7 @@ mod tests {
                             Chain::from_id(999999)
                         ]),
                         endpoints: CachedEndpoints::All,
+                        path: None,
                     },
                     use_literal_content: false,
                     bytecode_hash: BytecodeHash::Ipfs,
@@ -12163,6 +12169,26 @@ mod tests {
                 }
             }
             assert!(failures.is_empty(), "empty env overrode config:\n{}", failures.join("\n"));
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rpc_storage_caching_path_is_resolved_against_root() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                rpc_storage_caching = { chains = "all", endpoints = "all", path = "cache/rpc" }
+            "#,
+            )?;
+            let loaded = Config::load().unwrap().sanitized();
+
+            let dir = foundry_compilers::utils::canonicalize(jail.directory())
+                .expect("Could not canonicalize jail path");
+            assert_eq!(loaded.rpc_storage_caching.path, Some(dir.join("cache/rpc")));
 
             Ok(())
         });
