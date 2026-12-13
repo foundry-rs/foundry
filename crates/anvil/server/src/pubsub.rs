@@ -150,6 +150,8 @@ pub struct PubSubConnection<Handler: PubSubRpcHandler, Connection> {
     processing: Vec<Pin<Box<dyn Future<Output = Option<Response>> + Send>>>,
     /// pending messages to send
     pending: PendingMessages,
+    /// Whether the client closed its write half, so no more requests arrive.
+    read_closed: bool,
 }
 
 impl<Handler: PubSubRpcHandler, Connection> PubSubConnection<Handler, Connection> {
@@ -160,6 +162,7 @@ impl<Handler: PubSubRpcHandler, Connection> PubSubConnection<Handler, Connection
             context: Default::default(),
             pending: Default::default(),
             processing: Default::default(),
+            read_closed: false,
         }
     }
 
@@ -223,16 +226,21 @@ where
 
             // Ensure any pending messages are flushed
             // this needs to be called manually for tungsenite websocket: <https://github.com/foundry-rs/foundry/issues/6345>
-            if let Poll::Ready(Err(err)) = pin.connection.poll_flush_unpin(cx) {
-                trace!(target: "rpc", ?err, "websocket err");
-                // close the connection
-                return Poll::Ready(());
-            }
+            let flushed = match pin.connection.poll_flush_unpin(cx) {
+                Poll::Ready(Ok(())) => true,
+                Poll::Ready(Err(err)) => {
+                    trace!(target: "rpc", ?err, "websocket err");
+                    // close the connection
+                    return Poll::Ready(());
+                }
+                Poll::Pending => false,
+            };
 
             // Pause reading while responses await the client, so a client that does not read is
             // throttled by transport backpressure instead of growing the backlog. Requests still
             // being processed have a much higher limit, since they may wait on a later request.
-            while pin.pending.responses < MAX_PENDING_RESPONSES
+            while !pin.read_closed
+                && pin.pending.responses < MAX_PENDING_RESPONSES
                 && pin.processing.len() < MAX_PROCESSING_REQUESTS
             {
                 match pin.connection.poll_next_unpin(cx) {
@@ -260,11 +268,19 @@ where
                         _ => {}
                     },
                     Poll::Ready(None) => {
-                        trace!(target: "rpc", "socket connection finished");
-                        return Poll::Ready(());
+                        pin.read_closed = true;
+                        break;
                     }
                     Poll::Pending => break,
                 }
+            }
+
+            // After the client closed its write half, close once the requests that were already
+            // read are answered.
+            if pin.read_closed && flushed && pin.processing.is_empty() && pin.pending.responses == 0
+            {
+                trace!(target: "rpc", "socket connection finished");
+                return Poll::Ready(());
             }
 
             let mut progress = false;
@@ -537,6 +553,7 @@ mod tests {
         send_budget: Option<usize>,
         ready_waker: Option<Waker>,
         disconnected: bool,
+        eof_after_requests: bool,
     }
 
     impl Stream for TestConnection {
@@ -548,6 +565,7 @@ mod tests {
             }
             match self.requests.pop_front() {
                 Some(request) => Poll::Ready(Some(Ok(Some(request)))),
+                None if self.eof_after_requests => Poll::Ready(None),
                 None => Poll::Pending,
             }
         }
@@ -967,6 +985,23 @@ mod tests {
         assert_eq!(connection.connection.sent[2..], vec!["1"; MAX_PENDING_MESSAGES]);
         assert!(connection.pending.messages.is_empty());
         assert_eq!(connection.pending.bytes, 0);
+    }
+
+    #[test]
+    fn request_read_before_eof_is_answered() {
+        let handler = TestHandler::default();
+        let transport = TestConnection {
+            ready: true,
+            requests: [method_call(1)].into(),
+            eof_after_requests: true,
+            ..Default::default()
+        };
+        let mut connection = PubSubConnection::new(transport, handler.clone());
+
+        // The client wrote one request and closed its write half, so one poll reads both.
+        assert!(poll_once(&mut connection).is_ready());
+        assert_eq!(handler.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(connection.connection.sent.len(), 1);
     }
 
     fn connection() -> PubSubConnection<TestHandler, TestConnection> {
