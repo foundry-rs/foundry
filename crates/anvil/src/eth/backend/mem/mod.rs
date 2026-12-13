@@ -10138,7 +10138,7 @@ impl Backend<FoundryNetwork> {
     /// Executes bundles of call requests and returns each call output.
     ///
     /// With a `transaction_index` the calls run on the state before that transaction of the
-    /// block, see [`Self::with_database_at_transaction_and_context`].
+    /// block.
     pub async fn call_many(
         &self,
         bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
