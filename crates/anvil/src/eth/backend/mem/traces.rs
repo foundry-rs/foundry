@@ -966,17 +966,41 @@ where
                 Some(GethDebugTracerType::BuiltInTracer(
                     GethDebugBuiltInTracerType::CallTracer,
                 )) => {
-                    call_config_from_tracer_config(opts.tracer_config.clone())
-                        .ok()
-                        .map(|config| self.replay_block_call_tracer_traces(block, config))
+                    call_config_from_tracer_config(opts.tracer_config.clone()).ok().map(
+                        |call_config| {
+                            self.replay_block_geth_traces(
+                                block,
+                                TracingInspectorConfig::from_geth_call_config(&call_config),
+                                |inspector, gas_limit, mined, executed| {
+                                    inspector
+                                        .into_geth_call_traces(
+                                            call_config,
+                                            gas_limit,
+                                            mined.gas_used,
+                                            &executed.result.logs,
+                                        )
+                                        .into()
+                                },
+                            )
+                        },
+                    )
                 }
                 None => Some(self.replay_block_geth_traces(
                     block,
                     TracingInspectorConfig::from_geth_config(&opts.config),
-                    |inspector, gas_used, failed, output| {
-                        inspector
+                    |mut inspector, gas_limit, mined, _executed| {
+                        let tracer =
+                            inspector.tracer.as_mut().expect("the replay inspector traces");
+                        tracer.set_transaction_gas_limit(gas_limit);
+                        let output = mined.out.clone().unwrap_or_default();
+                        tracer
                             .geth_builder()
-                            .geth_traces(gas_used, failed, output, opts.config)
+                            .geth_traces(
+                                mined.gas_used,
+                                !mined.exit.is_success(),
+                                output,
+                                opts.config,
+                            )
                             .into()
                     },
                 )),
@@ -1011,69 +1035,25 @@ where
             && !self.blockchain.storage.read().blocks.contains_key(&block.header.parent_hash)
     }
 
-    /// Replays a local block for callTracer, retaining Tempo handler logs on reverted roots.
-    fn replay_block_call_tracer_traces(
-        &self,
-        block: &Block,
-        call_config: CallConfig,
-    ) -> Result<Vec<TraceResult>, BlockchainError> {
-        let tracing_config = TracingInspectorConfig::from_geth_call_config(&call_config);
-        let mined = self.mined_block_transactions(block)?;
-        self.with_parent_state(block, |parent_state| {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay(block, &mined, parent_state)?;
-            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
-            let mut traces = Vec::with_capacity(block.body.transactions.len());
-            for (index, (tx, mined)) in block.body.transactions.iter().zip(&mined).enumerate() {
-                let mined = &mined.info;
-                let mut inspector =
-                    self.build_replay_inspector(mined).with_tracing_config(tracing_config);
-                let pending = self.pending_mined_transaction(tx.clone(), mined)?;
-                let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
-                let executed = self.replay_envelope_with_inspector_ref_and_context(
-                    &cache_db,
-                    &evm_env,
-                    &mut inspector,
-                    &pending,
-                    EnvelopeExecution::replay(transaction_context, hardfork, mined),
-                )?;
-                ensure_replay_matches_mined(mined, &executed)?;
-                traces.push(TraceResult::Success {
-                    result: inspector
-                        .into_geth_call_traces(
-                            call_config,
-                            tx.gas_limit(),
-                            mined.gas_used,
-                            &executed.result.logs,
-                        )
-                        .into(),
-                    tx_hash: Some(tx.hash()),
-                });
-                commit_pending(&mut cache_db, &executed.state);
-            }
-            Ok(traces)
-        })
-    }
-
     /// Replays a local block once, keeping each transaction's committed state for the next call.
+    ///
+    /// `build_trace` turns the finished inspector and mined outcome into the requested Geth frame.
+    /// CallTracer and the default struct logger share this path; only the frame construction differs.
     fn replay_block_geth_traces(
         &self,
         block: &Block,
         tracing_config: TracingInspectorConfig,
-        build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
+        mut build_trace: impl FnMut(AnvilInspector, u64, &TransactionInfo, &Executed) -> GethTrace,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         let mined = self.mined_block_transactions(block)?;
         self.replay_mined_block(
             block,
             &mined,
             |info| self.build_replay_inspector(info).with_tracing_config(tracing_config),
-            |tx, mined, inspector, _, _, _| {
+            |tx, mined, inspector, executed, _, _| {
                 let mined = &mined.info;
-                let mut tracer = inspector.tracer.expect("the replay inspector traces");
-                tracer.set_transaction_gas_limit(tx.gas_limit());
-                let output = mined.out.clone().unwrap_or_default();
                 Ok(TraceResult::Success {
-                    result: build_trace(&tracer, mined.gas_used, !mined.exit.is_success(), output),
+                    result: build_trace(inspector, tx.gas_limit(), mined, executed),
                     tx_hash: Some(tx.hash()),
                 })
             },
