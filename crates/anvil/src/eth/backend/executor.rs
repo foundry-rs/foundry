@@ -31,7 +31,10 @@ use alloy_eips::{
 use alloy_hardforks::EthereumHardfork;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, map::HashSet};
 use alloy_sol_types::{SolEvent, sol};
-use anvil_core::eth::transaction::{MaybeImpersonatedTransaction, TransactionInfo};
+use anvil_core::eth::{
+    transaction::{MaybeImpersonatedTransaction, TransactionInfo},
+    validity::ValidityPredicate,
+};
 use evm2::{
     AccountInfo, Evm,
     evm::{
@@ -347,6 +350,33 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         slot: U256,
     ) -> Result<U256, BlockchainError> {
         Ok(self.evm.state_mut().storage_slot_untracked(&address, &slot)?)
+    }
+
+    /// Returns whether all `predicates` hold for the next transaction of this block.
+    fn validity_holds(
+        &mut self,
+        predicates: &[ValidityPredicate],
+    ) -> Result<bool, BlockchainError> {
+        for predicate in predicates {
+            let holds = match *predicate {
+                ValidityPredicate::Balance { address, op, value } => {
+                    op.matches(self.account(address)?.balance, value)
+                }
+                ValidityPredicate::Nonce { address, op, value } => {
+                    op.matches(U256::from(self.account(address)?.nonce), value)
+                }
+                ValidityPredicate::Storage { address, slot, mask, op, value } => {
+                    op.matches(self.storage(address, slot)? & mask, value)
+                }
+                ValidityPredicate::BlockNumber { op, value } => {
+                    op.matches(self.evm.block().number, value)
+                }
+            };
+            if !holds {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Returns the ecrecover cheat overrides that the block executes with.
@@ -695,7 +725,10 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
             // An expired transaction is invalid even when a fork error deferred an earlier one,
             // since running that one can't reopen its validity window.
-            if is_expired(transaction, timestamp) {
+            if is_expired(transaction, timestamp)
+                || ValidityPredicate::last_block(&pool_tx.validity)
+                    .is_some_and(|last_block| last_block < self.evm.block().number)
+            {
                 warn!(target: "backend", "Skipping expired tx [{:?}]", pool_tx.hash());
                 invalid.push(pool_tx.clone());
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
@@ -710,6 +743,23 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 not_yet_valid.push(pool_tx.clone());
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
                 continue;
+            }
+
+            // A transaction whose predicates don't hold stays in the pool for a later block.
+            match self.validity_holds(&pool_tx.validity) {
+                Ok(true) => {}
+                result => {
+                    trace!(target: "backend", ?result, "[{:?}] validity predicates not satisfied, skipping transaction", pool_tx.hash());
+                    if let Err(err) = result
+                        && err.is_fork_transport_error()
+                    {
+                        not_yet_valid.push(pool_tx.clone());
+                        deferred_senders.insert(sender);
+                        fork_error.get_or_insert(err);
+                    }
+                    unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                    continue;
+                }
             }
 
             // Gas limit checks.
