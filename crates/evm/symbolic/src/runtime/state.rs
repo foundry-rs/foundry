@@ -552,7 +552,11 @@ impl PathState {
         let mut expected_calls = cheats
             .expected_calls
             .iter()
-            .flat_map(|(callee, calls)| calls.iter().map(move |(key, call)| (callee, key, call)))
+            .flat_map(|(callee, calls)| {
+                calls
+                    .iter()
+                    .flat_map(move |(key, group)| group.iter().map(move |call| (callee, key, call)))
+            })
             .collect::<Vec<_>>();
         expected_calls.sort_by(|a, b| (a.0, &a.1.0).cmp(&(b.0, &b.1.0)));
         for (callee, (data, scheme), (expected, observed)) in expected_calls {
@@ -2265,9 +2269,9 @@ pub(crate) fn register_expected_call(
     cx: &mut SymCx,
     expected: ExpectedCall,
 ) -> Result<(), &'static str> {
-    if let Some(existing) = expected_calls
+    for existing in expected_calls
         .iter_mut()
-        .find(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
+        .filter(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
     {
         if expected.exact {
             return Err("counted expected calls can only bet set once");
@@ -2275,10 +2279,15 @@ pub(crate) fn register_expected_call(
         if existing.exact {
             return Err("cannot overwrite a counted expectCall with a non-counted expectCall");
         }
-        existing.expected += 1;
-    } else {
-        expected_calls.push(expected);
+        if existing.value == expected.value
+            && existing.gas == expected.gas
+            && existing.min_gas == expected.min_gas
+        {
+            existing.expected += 1;
+            return Ok(());
+        }
     }
+    expected_calls.push(expected);
     Ok(())
 }
 

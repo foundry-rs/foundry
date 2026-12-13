@@ -3,10 +3,7 @@ use std::fmt::{self, Display};
 use crate::{
     Cheatcode, Cheatcodes, CheatcodesCore, CheatsCtxt, Result, Vm::*, expected_emit::ExpectedEmit,
 };
-use alloy_primitives::{
-    Address, Bytes, LogData as RawLog, U256, hex, keccak256,
-    map::{HashMap, hash_map::Entry},
-};
+use alloy_primitives::{Address, Bytes, LogData as RawLog, U256, hex, keccak256, map::HashMap};
 use alloy_sol_types::{SolCall, SolValue};
 use evm2::interpreter::{MessageKind, gas::CALL_STIPEND};
 use foundry_evm_core::evm::FoundryEvmNetwork;
@@ -15,21 +12,14 @@ use tempo_contracts::precompiles::ISignatureVerifier;
 use tempo_precompiles::SIGNATURE_VERIFIER_ADDRESS;
 
 use super::revert_handlers::RevertParameters;
-/// Tracks the expected calls per address.
-///
-/// For each address, we track the expected calls per call data and optional call scheme. We track
-/// it in such manner so that we don't mix together calldatas that only contain selectors and
-/// calldatas that contain selector and arguments (partial and full matches), or unrestricted calls
-/// and calls restricted to a specific scheme.
-///
-/// This then allows us to customize the matching behavior for each call data on the
-/// `ExpectedCallData` struct and track how many times we've actually seen the call on the second
-/// element of the tuple.
+
+/// Tracks call expectations by target address.
 pub type ExpectedCallTracker = HashMap<Address, ExpectedCallsForTarget>;
 
-/// Tracks calldata, scheme and count expectations for one target.
+/// Each calldata prefix and call scheme has an independent counter per value and gas filter.
+/// Filters within a group are kept in registration order.
 pub type ExpectedCallsForTarget =
-    HashMap<(Bytes, Option<ExpectedCallScheme>), (ExpectedCallData, u64)>;
+    HashMap<(Bytes, Option<ExpectedCallScheme>), Vec<(ExpectedCallData, u64)>>;
 
 #[derive(Clone, Debug)]
 pub struct ExpectedCallData {
@@ -773,7 +763,7 @@ impl ExpectedRevert {
 
 /// Registers an expectation keyed by target, calldata and call scheme.
 /// Counted expectations require an exact count and cannot be registered twice or mixed with
-/// non-counted expectations. Repeated non-counted expectations increase the minimum call count.
+/// non-counted expectations. Only identical non-counted filters increase the minimum call count.
 fn expect_call(
     state: &mut CheatcodesCore,
     target: &Address,
@@ -781,8 +771,6 @@ fn expect_call(
     scheme: Option<ExpectedCallScheme>,
     mut expected: ExpectedCallData,
 ) -> Result {
-    let expecteds = state.expected_calls.entry(*target).or_default();
-
     if let Some(value) = expected.value
         && value > U256::ZERO
     {
@@ -797,24 +785,26 @@ fn expect_call(
         }
     }
 
-    match expecteds.entry((calldata.clone(), scheme)) {
-        Entry::Occupied(mut entry) => {
-            ensure!(
-                expected.call_type == ExpectedCallType::NonCount,
-                "counted expected calls can only bet set once"
-            );
-            let (existing, _) = entry.get_mut();
-            ensure!(
-                existing.call_type == ExpectedCallType::NonCount,
-                "cannot overwrite a counted expectCall with a non-counted expectCall"
-            );
+    let calls = state.expected_calls.entry(*target).or_default();
+    let group = calls.entry((calldata.clone(), scheme)).or_insert_with(|| Vec::with_capacity(1));
+    for (existing, _) in group.iter_mut() {
+        ensure!(
+            expected.call_type == ExpectedCallType::NonCount,
+            "counted expected calls can only bet set once"
+        );
+        ensure!(
+            existing.call_type == ExpectedCallType::NonCount,
+            "cannot overwrite a counted expectCall with a non-counted expectCall"
+        );
+        if existing.value == expected.value
+            && existing.gas == expected.gas
+            && existing.min_gas == expected.min_gas
+        {
             existing.count += 1;
-        }
-        Entry::Vacant(entry) => {
-            entry.insert((expected, 0));
+            return Ok(Default::default());
         }
     }
-
+    group.push((expected, 0));
     Ok(Default::default())
 }
 
@@ -826,37 +816,33 @@ pub(crate) fn observe_call(
     gas_limit: u64,
     scheme: ExpectedCallScheme,
 ) {
-    // Match every partial/full calldata.
-    for ((calldata, expected_scheme), (expected, actual_count)) in expected_calls_for_target {
-        // Increment actual times seen if all of the following hold.
-        // The calldata is at most as big as this call's input.
-        if calldata.len() <= input.len() &&
-            // Both calldata match, taking the length of the assumed smaller one (which will have at least the selector).
-            input.get(..calldata.len()) == Some(calldata.as_ref()) &&
-            // The value matches, if provided.
-            expected.value.is_none_or(|expected_value| Some(expected_value) == value) &&
-            // The gas matches, if provided.
-            expected.gas.is_none_or(|gas| gas == gas_limit) &&
-            // The minimum gas matches, if provided.
-            expected.min_gas.is_none_or(|min_gas| min_gas <= gas_limit) &&
-            // The call scheme matches, if provided.
-            expected_scheme.is_none_or(|expected_scheme| expected_scheme == scheme)
-        {
-            *actual_count += 1;
+    for ((calldata, expected_scheme), group) in expected_calls_for_target {
+        if !input.starts_with(calldata) || expected_scheme.is_some_and(|s| s != scheme) {
+            continue;
+        }
+        for (expected, actual_count) in group {
+            if expected.value.is_none_or(|v| Some(v) == value)
+                && expected.gas.is_none_or(|gas| gas == gas_limit)
+                && expected.min_gas.is_none_or(|min_gas| min_gas <= gas_limit)
+            {
+                *actual_count += 1;
+            }
         }
     }
 }
 
 /// Returns the failure message for the smallest unmet call expectation, if any.
 ///
-/// Expectations are ordered by address, calldata and call scheme.
+/// Expectations are ordered by address, calldata, call scheme and then registration order.
 /// `succeeded` is false for both reverts and halts.
 pub(crate) fn first_unmet_call(tracker: &ExpectedCallTracker, succeeded: bool) -> Option<String> {
     let (address, calldata, scheme, expected, actual_count) = tracker
         .iter()
         .flat_map(|(address, calldatas)| {
-            calldatas.iter().map(move |((calldata, scheme), (expected, actual_count))| {
-                (address, calldata, scheme, expected, actual_count)
+            calldatas.iter().flat_map(move |((calldata, scheme), group)| {
+                group.iter().map(move |(expected, actual_count)| {
+                    (address, calldata, scheme, expected, actual_count)
+                })
             })
         })
         .filter(|(_, _, _, expected, actual_count)| match expected.call_type {
@@ -1044,7 +1030,7 @@ mod tests {
         data: ExpectedCallData,
     ) -> ExpectedCallTracker {
         let mut tracker = ExpectedCallTracker::default();
-        tracker.entry(TARGET).or_default().insert((calldata, scheme), (data, 0));
+        tracker.entry(TARGET).or_default().insert((calldata, scheme), vec![(data, 0)]);
         tracker
     }
 
@@ -1053,7 +1039,7 @@ mod tests {
         calldata: &Bytes,
         scheme: Option<ExpectedCallScheme>,
     ) -> u64 {
-        tracker[&TARGET][&(calldata.clone(), scheme)].1
+        tracker[&TARGET][&(calldata.clone(), scheme)][0].1
     }
 
     fn observe(tracker: &mut ExpectedCallTracker, input: &[u8], value: Option<U256>, gas: u64) {
@@ -1077,7 +1063,7 @@ mod tests {
         );
         t.entry(TARGET).or_default().insert(
             (full.clone(), None),
-            (expected(None, None, None, 1, ExpectedCallType::NonCount), 0),
+            vec![(expected(None, None, None, 1, ExpectedCallType::NonCount), 0)],
         );
 
         observe(&mut t, &full, None, 0);
@@ -1226,16 +1212,16 @@ mod tests {
             tracker(calldata, None, expected(None, None, None, 2, ExpectedCallType::NonCount));
 
         for seen in [1, 3] {
-            count.get_mut(&TARGET).unwrap().values_mut().next().unwrap().1 = seen;
+            count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = seen;
             assert!(first_unmet_call(&count, true).is_some(), "count with {seen} calls");
         }
-        count.get_mut(&TARGET).unwrap().values_mut().next().unwrap().1 = 2;
+        count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = 2;
         assert_eq!(first_unmet_call(&count, true), None);
 
-        non_count.get_mut(&TARGET).unwrap().values_mut().next().unwrap().1 = 1;
+        non_count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = 1;
         assert!(first_unmet_call(&non_count, true).is_some());
         for seen in [2, 3] {
-            non_count.get_mut(&TARGET).unwrap().values_mut().next().unwrap().1 = seen;
+            non_count.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = seen;
             assert_eq!(first_unmet_call(&non_count, true), None, "non-count with {seen} calls");
         }
     }
@@ -1260,13 +1246,13 @@ mod tests {
             // A satisfied expectation must not hide a later failure.
             t.entry(Address::ZERO).or_default().insert(
                 (Bytes::new(), None),
-                (expected(None, None, None, 1, ExpectedCallType::NonCount), 1),
+                vec![(expected(None, None, None, 1, ExpectedCallType::NonCount), 1)],
             );
             for index in (0..ordered.len()).rev() {
                 let (address, calldata, scheme, _) = &ordered[(index + offset) % ordered.len()];
                 t.entry(*address).or_default().insert(
                     (calldata.clone(), *scheme),
-                    (expected(None, None, None, 1, ExpectedCallType::NonCount), 0),
+                    vec![(expected(None, None, None, 1, ExpectedCallType::NonCount), 0)],
                 );
             }
 
@@ -1293,7 +1279,7 @@ mod tests {
             Some(ExpectedCallScheme::DelegateCall),
             expected(Some(U256::from(1)), Some(2), Some(3), 2, ExpectedCallType::Count),
         );
-        t.get_mut(&TARGET).unwrap().values_mut().next().unwrap().1 = 1;
+        t.get_mut(&TARGET).unwrap().values_mut().next().unwrap()[0].1 = 1;
 
         assert_eq!(
             first_unmet_call(&t, true).unwrap(),
@@ -1319,6 +1305,54 @@ mod tests {
     }
 
     #[test]
+    fn expect_call_tracks_distinct_values() {
+        let calldata = bytes!("c290d691");
+        let mut state = CheatcodesCore::default();
+        for value in [1, 2] {
+            let data = expected(Some(U256::from(value)), None, None, 1, ExpectedCallType::NonCount);
+            expect_call(&mut state, &TARGET, &calldata, None, data).unwrap();
+        }
+
+        for _ in 0..2 {
+            observe(&mut state.expected_calls, &calldata, Some(U256::from(1)), 0);
+        }
+        assert_eq!(
+            first_unmet_call(&state.expected_calls, true).unwrap(),
+            "expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0xc290d691, \
+             value 2 to be called 1 time, but was called 0 times"
+        );
+
+        observe(&mut state.expected_calls, &calldata, Some(U256::from(2)), 0);
+        assert_eq!(first_unmet_call(&state.expected_calls, true), None);
+    }
+
+    #[test]
+    fn expect_call_tracks_overlapping_gas_filters() {
+        let calldata = bytes!("771602f7");
+        let mut state = CheatcodesCore::default();
+        let value = Some(U256::ZERO);
+        for (gas, min_gas) in
+            [(Some(40_000), None), (None, Some(40_000)), (None, Some(80_000)), (Some(80_000), None)]
+        {
+            let data = expected(value, gas, min_gas, 1, ExpectedCallType::NonCount);
+            expect_call(&mut state, &TARGET, &calldata, None, data).unwrap();
+        }
+
+        for _ in 0..2 {
+            observe(&mut state.expected_calls, &calldata, value, 40_000);
+        }
+        assert_eq!(
+            first_unmet_call(&state.expected_calls, true).unwrap(),
+            "expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x771602f7, \
+             value 0, minimum gas 80000 to be called 1 time, but was called 0 times"
+        );
+        observe(&mut state.expected_calls, &calldata, value, 90_000);
+        assert!(first_unmet_call(&state.expected_calls, true).is_some());
+        observe(&mut state.expected_calls, &calldata, value, 80_000);
+        assert_eq!(first_unmet_call(&state.expected_calls, true), None);
+    }
+
+    #[test]
     fn expect_call_adds_the_value_stipend_saturating() {
         let calldata = bytes!("771602f7");
         let key = (calldata.clone(), None);
@@ -1327,7 +1361,7 @@ mod tests {
             state.expected_calls.clear();
             let data = expected(value, gas, gas, 1, ExpectedCallType::Count);
             expect_call(&mut state, &TARGET, &calldata, None, data).unwrap();
-            let (data, _) = &state.expected_calls[&TARGET][&key];
+            let (data, _) = &state.expected_calls[&TARGET][&key][0];
             assert_eq!(data.gas, data.min_gas);
             data.gas
         };

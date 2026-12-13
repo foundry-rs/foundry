@@ -7198,6 +7198,14 @@ contract SymbolicPinnedCallValue is Test {
         assertEq(target.ping{value: amount}(7), 7 + amount);
     }
 
+    function checkExpectCallMissingSecondValue() public {
+        bytes memory data = abi.encodeCall(PinnedValueTarget.ping, (7));
+        vm.expectCall(address(target), 1, data);
+        vm.expectCall(address(target), 2, data);
+        target.ping{value: 1}(7);
+        target.ping{value: 1}(7);
+    }
+
     function checkMockCallPinnedValueMatches(uint8 amount) public {
         vm.assume(amount == 1);
         vm.deal(address(this), 1);
@@ -7265,6 +7273,21 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     .stdout_lossy();
 
     assert!(!stdout.contains("symbolic expected call value"), "{stdout}");
+
+    assert_symbolic_witness(prj.forge_command().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkExpectCallMissingSecondValue",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x773acdef0000000000000000000000000000000000000000000000000000000000000007, value 2 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallMissingSecondValue() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 
     let stdout = assert_symbolic_witness(prj.forge_command().args([
         "test",
