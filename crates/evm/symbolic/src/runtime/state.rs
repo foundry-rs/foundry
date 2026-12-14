@@ -327,6 +327,18 @@ impl PathState {
         for signer in cheats.private_key_signers.values() {
             signer_address(cx, signer);
         }
+        // CREATE2 deployments in setUp hash these preimages, so their addresses compare with the
+        // run's CREATE2 addresses.
+        for (_, (deployer, salt, init_code_hash)) in &executor.create2_preimages {
+            let bytes = [0xff]
+                .iter()
+                .chain(deployer.as_slice())
+                .chain(salt.as_slice())
+                .chain(init_code_hash.as_slice())
+                .map(|&byte| SymExpr::constant(cx, U256::from(byte)))
+                .collect::<Vec<_>>();
+            keccak_word(cx, bytes);
+        }
         self.labels.extend(cheats.labels.iter().map(|(address, label)| (*address, label.clone())));
         Ok(())
     }
@@ -2974,13 +2986,15 @@ impl SymbolicWorld {
         expr: &SymExpr,
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
-        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too, and
+        // so are those `setUp` created with CREATE2, whose preimages the run starts with.
         let mut candidates = self
             .created_accounts
             .iter()
             .chain(&self.written_code)
             .chain(self.nonces.keys())
             .chain(self.balances.keys())
+            .chain(executor.create2_preimages.iter().map(|(address, _)| address))
             .copied()
             .collect::<Vec<_>>();
         candidates.sort();
@@ -3004,13 +3018,17 @@ impl SymbolicWorld {
             // An account that was empty before the run and that the run did not create got its
             // state at an address the test chose, which may be the very address a hash names
             // without the run recording its preimage.
-            let chosen = word.is_none()
-                && !self.created_accounts.contains(&account)
-                && executor
-                    .backend
-                    .basic(account)
-                    .map_err(|err| SymbolicError::Backend(err.to_string()))?
-                    .is_none_or(|info| info.is_empty());
+            // Asked only when needed, since it may load the account from the backend.
+            let unaliased = word.is_none();
+            let chosen = || -> Result<bool, SymbolicError> {
+                Ok(unaliased
+                    && !self.created_accounts.contains(&account)
+                    && executor
+                        .backend
+                        .basic(account)
+                        .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                        .is_none_or(|info| info.is_empty()))
+            };
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
             } else if word.as_ref().is_some_and(opaque) {
@@ -3021,8 +3039,8 @@ impl SymbolicWorld {
             if let Some(other) = other {
                 // A constant without a recorded preimage, such as a CREATE address, stays apart
                 // from a hashed address, as below.
-                if !chosen
-                    && other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                    && !chosen()?
                 {
                     continue;
                 }
@@ -3041,7 +3059,7 @@ impl SymbolicWorld {
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
                     if left.address_keccak().is_some() || right.address_keccak().is_some()
             );
-            if unresolved && chosen {
+            if unresolved && chosen()? {
                 return Err(UNHASHED_COLLISION);
             }
             if !unresolved && condition.as_const() != Some(false) {

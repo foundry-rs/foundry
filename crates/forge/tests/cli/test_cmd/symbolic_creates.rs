@@ -1407,6 +1407,32 @@ contract RememberedKeysSetUpCreate2 is SetUpCreator {
         creator = vm.rememberKeys(mnemonic, "m/44'/60'/0'/0/", 1)[0];
     }
 }
+
+contract SetUpDeployCollision is Test {
+    function deploy(bytes32 salt, uint256 x) internal returns (address created) {
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function setUp() public {
+        deploy(0, 1);
+    }
+
+    function checkSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkOtherSalt(bytes32 salt) public {
+        if (salt == 0) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkArgsCollide(uint256 x) public {
+        assert(deploy(0, x) != address(0));
+    }
+}
 "#,
     );
 
@@ -1419,6 +1445,25 @@ contract RememberedKeysSetUpCreate2 is SetUpCreator {
 [PASS] checkCreate2(bytes32) ([METRICS])
 ...
 [PASS] checkCreate2(bytes32) ([METRICS])
+...
+"#]]);
+
+    // A CREATE2 that may land on an account `setUp` created with CREATE2 collides with it. The
+    // init code `setUp` hashed is not recorded, so a collision through constructor arguments
+    // stays incomplete.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SetUpDeployCollision",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution [..]] checkArgsCollide(uint256) ([METRICS])
+[PASS] checkOtherSalt(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
 ...
 "#]]);
 
