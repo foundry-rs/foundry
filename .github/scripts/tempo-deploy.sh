@@ -37,10 +37,10 @@ forge_create_with_verifier_recovery() {
   local output address chain_id constructor_args attempt
 
   if output=$(forge create "$@" 2>&1); then
-    printf '%s\\n' "$output"
+    printf '%s\n' "$output"
     return 0
   fi
-  printf '%s\\n' "$output"
+  printf '%s\n' "$output"
 
   # Only recover the exact upstream verifier capacity failure. Compilation
   # errors, transaction failures, and other verification errors remain fatal.
@@ -59,8 +59,8 @@ forge_create_with_verifier_recovery() {
 
   for attempt in 1 2 3; do
     sleep 10
-    if forge verify-contract "$address" src/Mail.sol:Mail \\
-      --chain "$chain_id" --verifier sourcify --verifier-url "$VERIFIER_URL" \\
+    if forge verify-contract "$address" src/Mail.sol:Mail \
+      --chain "$chain_id" --verifier sourcify --verifier-url "$VERIFIER_URL" \
       --constructor-args "$constructor_args" --watch --retries 5 --delay 5; then
       echo "Source verification recovered on attempt $attempt"
       return 0
