@@ -18,7 +18,6 @@ use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, map::B256HashMap};
 use alloy_rpc_types::{TransactionRequest, state::StateOverride};
 use evm2::{bytecode::Bytecode, evm::Cache};
-use foundry_config::Config;
 use foundry_fork_db::{
     ForkBlockEnv, SharedBackend,
     backend::BlockingMode,
@@ -62,20 +61,20 @@ enum Key {
 pub(crate) fn spawn<N: Network, B: ForkBlockEnv>(
     fork: &Fork,
     backend: &SharedBackend<N, B>,
+    chain_cache_dir: Option<PathBuf>,
 ) -> Option<Prefetch> {
     if !backend.data().accounts.read().is_empty() {
         return None;
     }
     let runtime = tokio::runtime::Handle::try_current().ok()?;
-    let (chain, number) = (fork.context().source_chain_id, fork.number());
+    let number = fork.number();
     let stop = Arc::new(AtomicBool::new(false));
     let (done_tx, done) = mpsc::channel::<()>();
     let backend = backend.with_blocking_mode(BlockingMode::Block);
     let coordinator_stop = Arc::clone(&stop);
     runtime.clone().spawn_blocking(move || {
         let stop = coordinator_stop;
-        if let Some(path) =
-            Config::foundry_chain_cache_dir(chain).and_then(|dir| previous_cache_file(&dir, number))
+        if let Some(path) = chain_cache_dir.and_then(|dir| previous_cache_file(&dir, number))
             && let Ok(previous) = JsonBlockCacheDB::<B>::load(&path)
             && !stop.load(Ordering::Relaxed)
         {

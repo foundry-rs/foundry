@@ -2418,6 +2418,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // which the engine does not model, while a CREATE2 from another contract runs as usual.
 #[forgetest_init]
 fn symbolic_create2_factory_routing_reports_incomplete(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_create2_factory_routing_reports_incomplete");
     prj.update_config(|config| config.always_use_create_2_factory = true);
     prj.add_test(
         "SymbolicCreate2Factory.t.sol",
