@@ -283,8 +283,10 @@ impl<N: Network> ProviderBuilder<N> {
             builder = builder
                 .maybe_max_retry(endpoint.config.retries)
                 .maybe_initial_backoff(endpoint.config.retry_backoff);
-            if let Some(Ok(auth)) = endpoint.auth {
-                builder = builder.headers(vec![format!("Authorization: {auth}")]);
+            if let Ok(Some(headers)) =
+                endpoint.headers_with_auth(config.eth_rpc_headers.as_deref().unwrap_or_default())
+            {
+                builder = builder.headers(headers);
             }
         }
 
@@ -903,14 +905,18 @@ mod tests {
         let router = Router::new().route(
             "/",
             post(|headers: HeaderMap, Json(request): Json<Value>| async move {
-                let auth =
-                    headers.get(AUTHORIZATION).map(|auth| auth.to_str().unwrap().to_string());
-                Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": auth }))
+                let header =
+                    |name| headers.get(name).map(|value| value.to_str().unwrap().to_owned());
+                let result = (header(AUTHORIZATION.as_str()), header("x-global"));
+                Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let config = Config {
-            eth_rpc_headers: Some(vec!["Authorization: Bearer global".to_string()]),
+            eth_rpc_headers: Some(vec![
+                "Authorization: Bearer global".to_string(),
+                "x-global: kept".to_string(),
+            ]),
             rpc_endpoints: serde_json::from_value(json!({
                 "private": {
                     "endpoint": url,
@@ -925,9 +931,9 @@ mod tests {
 
         let builder = ProviderBuilder::<AnyNetwork>::from_config_with_url(&config, &url).unwrap();
         assert_eq!((builder.max_retry, builder.initial_backoff), (2, 5));
-        let auth: Option<String> =
-            builder.build().unwrap().raw_request("auth".into(), ()).await.unwrap();
-        assert_eq!(auth.as_deref(), Some("Bearer endpoint"));
+        let headers: (Option<String>, Option<String>) =
+            builder.build().unwrap().raw_request("headers".into(), ()).await.unwrap();
+        assert_eq!(headers, (Some("Bearer endpoint".to_string()), Some("kept".to_string())));
 
         server.abort();
     }

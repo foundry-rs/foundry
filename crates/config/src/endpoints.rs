@@ -486,6 +486,28 @@ impl ResolvedRpcEndpoint {
         endpoint_err || extra_err || auth_err
     }
 
+    /// Returns `headers` with the entry's `auth` as their `Authorization` header, or `None` if the
+    /// entry sets no `auth`.
+    pub fn headers_with_auth(
+        &self,
+        headers: &[String],
+    ) -> Result<Option<Vec<String>>, UnresolvedEnvVarError> {
+        let Some(auth) = self.auth.clone().transpose()? else { return Ok(None) };
+        let is_authorization = |header: &&String| {
+            header
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+        };
+        Ok(Some(
+            headers
+                .iter()
+                .filter(|header| !is_authorization(header))
+                .cloned()
+                .chain([format!("Authorization: {auth}")])
+                .collect(),
+        ))
+    }
+
     // Attempts to resolve unresolved environment variables into a new instance
     pub fn try_resolve(mut self) -> Self {
         if !self.is_unresolved() {

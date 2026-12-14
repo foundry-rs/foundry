@@ -419,8 +419,9 @@ impl<FEN: FoundryEvmNetwork> ChiselDispatcher<FEN> {
         };
         let endpoint = endpoint.resolve();
         let fork_url = endpoint.url()?;
-        let fork_headers =
-            endpoint.auth.transpose()?.map(|auth| vec![format!("Authorization: {auth}")]);
+        let fork_headers = endpoint.headers_with_auth(
+            self.source().config.evm_opts.rpc_headers.as_deref().unwrap_or_default(),
+        )?;
 
         if let Err(e) = Url::parse(&fork_url) {
             eyre::bail!("invalid fork URL: {e}");
@@ -950,7 +951,10 @@ mod tests {
         assert_eq!(restored.foundry_config.eth_rpc_url.as_deref(), Some(endpoint.as_str()));
         assert_eq!(
             restored.evm_opts.fork_headers,
-            Some(vec!["Authorization: Bearer current-token".into()])
+            Some(vec![
+                "X-Invocation: current".into(),
+                "Authorization: Bearer current-token".into()
+            ])
         );
         assert_eq!(restored.evm_opts.rpc_headers, Some(vec!["X-Invocation: current".into()]));
 

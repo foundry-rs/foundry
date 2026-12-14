@@ -403,8 +403,10 @@ impl EvmOpts {
         self.fork_retry_backoff = config.retry_backoff.or(self.fork_retry_backoff);
         self.compute_units_per_second =
             self.compute_units_per_second.or(config.compute_units_per_second);
-        if let Some(Ok(auth)) = &endpoint.auth {
-            let fork_headers = Some(vec![format!("Authorization: {auth}")]);
+        if let Ok(Some(headers)) =
+            endpoint.headers_with_auth(self.fork_source_headers().unwrap_or_default())
+        {
+            let fork_headers = Some(headers);
             // The cached identity was discovered with other credentials, which may reach another
             // backend behind the same URL.
             if self.fork_headers != fork_headers {
