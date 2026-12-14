@@ -745,15 +745,20 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 continue;
             }
 
-            // A transaction whose predicates don't hold stays in the pool for a later block.
+            // A transaction whose predicates don't hold stays in the pool and is retried later,
+            // since later blocks or state changes may satisfy them.
             match self.validity_holds(&pool_tx.validity) {
                 Ok(true) => {}
-                result => {
-                    trace!(target: "backend", ?result, "[{:?}] validity predicates not satisfied, skipping transaction", pool_tx.hash());
-                    if let Err(err) = result
-                        && err.is_fork_transport_error()
-                    {
-                        not_yet_valid.push(pool_tx.clone());
+                Ok(false) => {
+                    trace!(target: "backend", "[{:?}] validity predicates not satisfied, will retry later", pool_tx.hash());
+                    not_yet_valid.push(pool_tx.clone());
+                    unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                    continue;
+                }
+                Err(err) => {
+                    warn!(target: "backend", ?err, "[{:?}] failed to read validity predicates, will retry later", pool_tx.hash());
+                    not_yet_valid.push(pool_tx.clone());
+                    if err.is_fork_transport_error() {
                         deferred_senders.insert(sender);
                         fork_error.get_or_insert(err);
                     }

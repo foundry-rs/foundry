@@ -2164,7 +2164,10 @@ async fn base_validity_transaction_waits_for_its_predicates() {
     };
 
     let unbounded = send(transfer(0), serde_json::json!([low_byte_is(1)])).await.unwrap_err();
-    assert!(unbounded.to_string().contains("require a block-number predicate with an upper bound"));
+    assert_eq!(
+        unbounded.to_string(),
+        "server returned an error response: error code -32602: validity transactions require a block-number predicate with an upper bound"
+    );
 
     let hash =
         send(transfer(0), serde_json::json!([low_byte_is(1), until_block(2)])).await.unwrap();
@@ -2187,4 +2190,53 @@ async fn base_validity_transaction_waits_for_its_predicates() {
     api.mine_one().await.unwrap();
     assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
     assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_validity_transaction_automines_once_predicates_hold() {
+    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
+    let (api, handle) = spawn(config).await;
+    let provider = handle.http_provider();
+    let signer = handle.dev_wallets().next().unwrap();
+    let target = Address::with_last_byte(0x42);
+    let transfer = |signer: &PrivateKeySigner| {
+        let mut tx = TxEip1559 {
+            chain_id: api.chain_id(),
+            to: TxKind::Call(target),
+            value: U256::ONE,
+            max_fee_per_gas: 100_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+        let signature = signer.sign_transaction_sync(&mut tx).unwrap();
+        Bytes::from(tx.into_signed(signature).encoded_2718())
+    };
+    let validity = serde_json::json!({ "validity": [
+        { "type": "storage", "params": { "address": target, "slot": "0x7", "op": "=", "value": "0x1" } },
+        { "type": "block_number", "params": { "op": "<=", "value": "0x3e8" } },
+    ]});
+    let send = |raw: Bytes| {
+        provider.raw_request::<_, B256>(
+            "base_sendRawTransactionValidity".into(),
+            (raw, validity.clone()),
+        )
+    };
+
+    // Auto mining retries the parked transaction, so it is mined once the storage is set.
+    let hash = send(transfer(&signer)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(provider.get_transaction_receipt(hash).await.unwrap().is_none());
+    api.anvil_set_storage_at(target, U256::from(7), B256::with_last_byte(1)).await.unwrap();
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("parked validity transaction was never retried");
+    assert!(receipt.status());
 }
