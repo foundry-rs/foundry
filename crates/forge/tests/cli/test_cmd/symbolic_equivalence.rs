@@ -1,6 +1,5 @@
 //! `forge equivalence` checks of two runtime bytecodes.
 
-use crate::skip_unless_z3;
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{forgetest, str, util::OutputExt};
@@ -16,7 +15,6 @@ const STORE_AND_CLEAR: &str = "0x600435600055600060015500";
 
 #[forgetest]
 fn equivalence_proves_commuted_addition(cmd: _) {
-    skip_unless_z3!("equivalence_proves_commuted_addition");
     let out = cmd
         .args(["equivalence", "--code-a", ADD_ONE, "--code-b", ADD_ONE_COMMUTED])
         .assert_success()
@@ -27,7 +25,6 @@ fn equivalence_proves_commuted_addition(cmd: _) {
 
 #[forgetest]
 fn equivalence_reports_replayed_counterexample(cmd: _) {
-    skip_unless_z3!("equivalence_reports_replayed_counterexample");
     let out = cmd
         .args(["equivalence", "--code-a", ADD_ONE, "--code-b", OR_ONE])
         .assert_failure()
@@ -40,7 +37,6 @@ fn equivalence_reports_replayed_counterexample(cmd: _) {
 
 #[forgetest]
 fn equivalence_limits_calldata_to_signature(cmd: _) {
-    skip_unless_z3!("equivalence_limits_calldata_to_signature");
     let out = cmd
         .args([
             "equivalence",
@@ -63,7 +59,6 @@ fn equivalence_limits_calldata_to_signature(cmd: _) {
 
 #[forgetest]
 fn equivalence_compares_storage_from_empty_or_symbolic_state(cmd: _) {
-    skip_unless_z3!("equivalence_compares_storage_from_empty_or_symbolic_state");
     // Clearing an empty slot changes nothing when storage starts empty.
     cmd.args(["equivalence", "--code-a", STORE, "--code-b", STORE_AND_CLEAR, "--empty-storage"])
         .assert_success();
@@ -82,7 +77,6 @@ fn equivalence_compares_storage_from_empty_or_symbolic_state(cmd: _) {
 
 #[forgetest]
 fn equivalence_finds_checked_overflow_in_solidity(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_finds_checked_overflow_in_solidity");
     prj.add_source(
         "Counters.sol",
         r#"
@@ -146,7 +140,6 @@ fn deployed_bytecode(cmd: &mut foundry_test_utils::TestCommand, contract: &str) 
 
 #[forgetest]
 fn equivalence_compares_logs(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_compares_logs");
     prj.add_source(
         "Logs.sol",
         r#"
@@ -197,7 +190,6 @@ contract EmitAfterLoop {
 
 #[forgetest]
 fn equivalence_compares_balances_without_gas(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_compares_balances_without_gas");
     prj.add_source(
         "Refunds.sol",
         r#"
@@ -323,7 +315,6 @@ contract KeepAll {
 // two sides compare different caller accounts.
 #[forgetest]
 fn equivalence_fixed_caller_with_call_on_one_side(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_fixed_caller_with_call_on_one_side");
     prj.add_source(
         "Gated.sol",
         r#"
@@ -381,7 +372,6 @@ contract GatedOther {
 // paths that both revert compare only their revert data.
 #[forgetest]
 fn equivalence_fixed_caller_replays_balance_and_reverts(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_fixed_caller_replays_balance_and_reverts");
     prj.add_source(
         "Fallbacks.sol",
         r#"
@@ -524,7 +514,6 @@ fn static_call_then_revert(size: &str) -> String {
 
 #[forgetest]
 fn equivalence_treats_block_values_as_symbolic(cmd: _) {
-    skip_unless_z3!("equivalence_treats_block_values_as_symbolic");
     // sstore(1, 0) vs sstore(1, number()), and the same with timestamp().
     for code_b in ["0x43600155", "0x42600155"] {
         cmd.forge_fuse()
@@ -535,7 +524,6 @@ fn equivalence_treats_block_values_as_symbolic(cmd: _) {
 
 #[forgetest]
 fn equivalence_abstracts_calls_into_unknown_code(cmd: _) {
-    skip_unless_z3!("equivalence_abstracts_calls_into_unknown_code");
     let call = static_call_then_revert("5f");
     // The same call answers the same in both programs.
     cmd.args(["equivalence", "--code-a", &call, "--code-b", &format!("0x5b{}", &call[2..])])
@@ -553,7 +541,6 @@ Error: equivalence check incomplete (Error): the solver's counterexample [..] di
 
 #[forgetest]
 fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
-    skip_unless_z3!("equivalence_reads_calldata_past_its_end_as_zero");
     // sstore(0, calldataload(2^256 - 1)) vs sstore(0, 0).
     let load = "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff355f55";
     cmd.args(["equivalence", "--code-a", load, "--code-b", "0x5f5f55"]).assert_success();
@@ -561,7 +548,6 @@ fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
 
 #[forgetest]
 fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_compares_modulo_gas_on_request");
     // mstore(x, mload(x)) for x = calldataload(0) runs out of gas for a large x, where stop
     // doesn't.
     let touch_memory = "0x5f3580519052600000";
@@ -619,7 +605,6 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
 
 #[forgetest]
 fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
-    skip_unless_z3!("equivalence_treats_unknown_code_as_symbolic");
     // Returns `extcodesize(calldataload(0)) == 5`.
     let size_is_five = "0x5f353b6005145f5260205ff3";
     // Both codes read the same unknown account's size.
@@ -643,7 +628,6 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
 
 #[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
-    skip_unless_z3!("equivalence_deletes_self_destructed_accounts");
     // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.
     prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
