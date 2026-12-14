@@ -712,6 +712,10 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// execution can compare its own CREATE2 addresses with accounts `setUp` created.
     pub create2_preimages: AddressHashMap<(Address, B256, B256)>,
 
+    /// Whether CREATE2s add to `create2_preimages`, which Forge enables only while it deploys
+    /// and sets up a symbolic test contract.
+    pub record_create2_preimages: bool,
+
     /// Revertible changes to creation bindings made by EVM create frames.
     created_account_changes: Vec<CreatedAccountChange>,
 
@@ -930,6 +934,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             created_accounts: Default::default(),
             created_account_bindings: Default::default(),
             create2_preimages: Default::default(),
+            record_create2_preimages: false,
             created_account_changes: Default::default(),
             created_accounts_frames: Default::default(),
             created_accounts_snapshots: Default::default(),
@@ -2999,7 +3004,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.allow_cheatcodes_on_create(backend, curr_depth, input.caller, address, creator);
 
         self.record_created_account(backend.backend().active_fork_id(), address);
-        if input.kind == MessageKind::Create2 {
+        if self.record_create2_preimages && input.kind == MessageKind::Create2 {
             let init_code_hash = keccak256(input.input.as_bytes(interp.memory()));
             let preimage = (input.caller, input.salt, init_code_hash);
             self.create2_preimages

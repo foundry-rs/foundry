@@ -539,6 +539,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         self.executor.set_collect_setup_storage(true);
         let result = self._setup(call_setup);
         self.executor.set_collect_setup_storage(false);
+        self.set_create2_preimage_recording(false);
         result.unwrap_or_else(|err| {
             if matches!(err.downcast_ref::<EvmError<FEN>>(), Some(EvmError::Skip(_))) {
                 TestSetup::skipped(err.to_string())
@@ -552,6 +553,10 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         trace!(call_setup, "setting up");
 
         self.apply_contract_inline_config()?;
+
+        // Symbolic tests compare their CREATE2 addresses with those the deployment and `setUp`
+        // created, so record what those hash.
+        self.set_create2_preimage_recording(self.config.symbolic.enabled);
 
         // We max out their balance so that they can deploy and make calls.
         self.executor.set_balance(self.sender, U256::MAX)?;
@@ -788,6 +793,13 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             self.executor.inspector_mut().set_tracer(prev_tracer);
         }
         Ok(())
+    }
+
+    /// Sets whether the cheatcode inspector records the preimages of CREATE2 addresses.
+    fn set_create2_preimage_recording(&mut self, record: bool) {
+        if let Some(cheats) = self.executor.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.record_create2_preimages = record;
+        }
     }
 
     /// Returns the configuration for a contract or function.
