@@ -541,6 +541,9 @@ pub struct InspectorStackInner {
     /// The opcodes at which a step hook runs: every stepped opcode but the ones that only poll
     /// the cancellation. Refreshed with [`Self::cheat_steps`].
     hooked_steps: OpcodeSet,
+    /// Whether line coverage is the only step inspector without a `step_end` hook, so that an
+    /// opcode that no other hook steps calls it directly. Refreshed with [`Self::cheat_steps`].
+    line_coverage_only: bool,
     /// Which hooks stepped the running instruction, as [`STEPPED_STATIC`] and [`STEPPED_CHEAT`].
     stepped: u8,
     /// [`Self::stepped`] of the instruction that made each message in flight. The frames of a
@@ -1950,13 +1953,30 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     /// instructions stepped only for the poll return from here without a call.
     #[inline(always)]
     fn step_hooks(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        if self.inner.hooked_steps.contains(interp.opcode()) {
+        let opcode = interp.opcode();
+        if self.inner.hooked_steps.contains(opcode) {
+            // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
+            // what `step_hooks_slow` does for such an opcode.
+            let inner = &mut *self.inner;
+            if inner.line_coverage_only
+                && !inner.cheat_steps.contains(opcode)
+                && !inner.static_end_steps.contains(opcode)
+                && !(inner.cheat_records_branches && opcode == op::JUMPI)
+                && !self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active)
+                && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
+            {
+                inner.stepped = 0;
+                return Inspector::<TypesFor<FEN>>::step(line_coverage, interp);
+            }
             return self.step_hooks_slow(interp);
         }
         self.inner.stepped = 0;
     }
 
     /// Runs the step hooks of the inspectors that step the instruction.
+    ///
+    /// The line coverage fast path in [`Self::step_hooks`] mirrors this for the opcodes that only
+    /// line coverage steps, so work added here for those opcodes must be added there too.
     #[inline(never)]
     fn step_hooks_slow(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         // Most instructions stepped for the cheatcodes skip the other inspectors.
@@ -2065,7 +2085,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let inner = &mut *self.inner;
         inner.cheat_steps = hook_steps;
         inner.cheat_records_branches = records_branches;
-        (inner.static_steps, inner.static_end_steps) = inner.static_steps::<FEN>();
+        (inner.static_steps, inner.static_end_steps, inner.line_coverage_only) =
+            inner.static_steps::<FEN>();
         inner.hooked_steps = hook_steps.union(inner.static_steps);
         if records_branches {
             inner.hooked_steps.insert(op::JUMPI);
@@ -2772,11 +2793,12 @@ impl InspectorStackInner {
     }
 
     /// Returns the union of the opcodes of every inspector the step hooks call besides the
-    /// cheatcodes, and the part of it that the inspectors the `step_end` hook calls step. An
-    /// inspector that does not declare its opcodes steps all of them.
-    fn static_steps<FEN: FoundryEvmNetwork>(&self) -> (OpcodeSet, OpcodeSet) {
+    /// cheatcodes, the part of it that the inspectors the `step_end` hook calls step, and whether
+    /// line coverage is the only inspector without a `step_end` hook. An inspector that does not
+    /// declare its opcodes steps all of them.
+    fn static_steps<FEN: FoundryEvmNetwork>(&self) -> (OpcodeSet, OpcodeSet, bool) {
         if !self.has_static_step_inspectors && !self.has_static_step_end_inspectors {
-            return (OpcodeSet::EMPTY, OpcodeSet::EMPTY);
+            return (OpcodeSet::EMPTY, OpcodeSet::EMPTY, false);
         }
         let step_end_inspectors: [Option<&dyn Inspector<TypesFor<FEN>>>; 5] = [
             self.tracer.as_deref().map(|i| i as _),
@@ -2800,7 +2822,10 @@ impl InspectorStackInner {
             steps
         };
         let end_steps = union(OpcodeSet::EMPTY, &step_end_inspectors);
-        (union(end_steps, &step_inspectors), end_steps)
+        // Matches the whole array, so that adding an inspector to it fails to compile until the
+        // fast path in `step_hooks` handles it.
+        let line_coverage_only = matches!(step_inspectors, [None, Some(_), None]);
+        (union(end_steps, &step_inspectors), end_steps, line_coverage_only)
     }
 
     /// Derive the next `--batch` CREATE2 salt and advance the per-batch counter.
@@ -3118,6 +3143,30 @@ mod tests {
         assert!(stack.inner.has_static_step_inspectors);
         stack.collect_edge_coverage(false);
         assert!(!stack.inner.has_static_step_inspectors);
+    }
+
+    #[test]
+    fn line_coverage_fast_path_needs_line_coverage_alone() {
+        let mut backend = Backend::spawn(None, default_env::<EthEvmNetwork>()).unwrap();
+        let mut line_coverage_only = |stack: &mut InspectorStack| {
+            stack.as_inspector(&mut backend).refresh_cheat_steps();
+            stack.inner.line_coverage_only
+        };
+        let mut stack = InspectorStack::<EthEvmNetwork>::new();
+        assert!(!line_coverage_only(&mut stack));
+        stack.collect_edge_coverage(true);
+        assert!(!line_coverage_only(&mut stack));
+        stack.collect_edge_coverage(false);
+        stack.collect_line_coverage(true);
+        assert!(line_coverage_only(&mut stack));
+        // A `step_end` inspector does not disable it, since the fast path skips its opcodes.
+        stack.print(true);
+        assert!(line_coverage_only(&mut stack));
+        stack.collect_edge_coverage(true);
+        assert!(!line_coverage_only(&mut stack));
+        stack.collect_edge_coverage(false);
+        stack.script(Address::with_last_byte(1));
+        assert!(!line_coverage_only(&mut stack));
     }
 
     #[test]
