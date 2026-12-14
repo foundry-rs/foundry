@@ -103,6 +103,9 @@ pub struct ExecutorView<'a> {
     pub(crate) expects_safe_memory: bool,
     /// Accounts the backend marks persistent across fork switches, which `vm.isPersistent` sees.
     pub(crate) persistent_accounts: Vec<Address>,
+    /// The deployer, salt, and init code hash of each CREATE2 address Forge ran, such as those of
+    /// `setUp` deployments, by address.
+    pub(crate) create2_preimages: Vec<(Address, (Address, B256, B256))>,
 }
 
 /// Block environment values exposed to symbolic execution.
@@ -249,6 +252,10 @@ impl<'a> ExecutorView<'a> {
             literals: None,
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
+            create2_preimages: cheats
+                .into_iter()
+                .flat_map(|cheats| cheats.create2_preimages.iter().map(|(&a, &p)| (a, p)))
+                .collect(),
         }
     }
 

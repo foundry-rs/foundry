@@ -539,6 +539,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         self.executor.set_collect_setup_storage(true);
         let result = self._setup(call_setup);
         self.executor.set_collect_setup_storage(false);
+        set_create2_preimage_recording(&mut self.executor, false);
         result.unwrap_or_else(|err| {
             if matches!(err.downcast_ref::<EvmError<FEN>>(), Some(EvmError::Skip(_))) {
                 TestSetup::skipped(err.to_string())
@@ -860,6 +861,24 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         )
     }
 
+    /// Returns whether `func` of `kind` may run symbolic execution, which compares its CREATE2
+    /// addresses with those setup created.
+    fn may_run_symbolically(&self, func: &Function, kind: TestFunctionKind) -> bool {
+        match kind {
+            TestFunctionKind::SymbolicTest => true,
+            // A function's inline config can turn on a symbolic mode for it alone.
+            TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest => {
+                if self.mcr.inline_config.contains_function(self.name, &func.name) {
+                    self.inline_config(Some(func))
+                        .is_ok_and(|config| config.symbolic.runs_symbolically())
+                } else {
+                    self.config.symbolic.runs_symbolically()
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the test functions selected by `filter` that run in the current network pass.
     fn matching_test_functions(
         &self,
@@ -981,6 +1000,16 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
                 ));
             }
         }
+
+        // Symbolic execution compares its CREATE2 addresses with those the deployment and `setUp`
+        // created, so only a suite whose selected tests may run symbolically records what they
+        // hash.
+        let record_create2_preimages = selected_functions.iter().any(|func| {
+            let kind =
+                test_matcher.test_function_kind(self.name, func, generated_symbolic_regression);
+            self.may_run_symbolically(func, kind)
+        });
+        set_create2_preimage_recording(&mut self.executor, record_create2_preimages);
 
         // Invariant testing requires tracing to figure out what contracts were created.
         // For regular test runs we disable debug-level setup traces as an optimization.
@@ -5798,6 +5827,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         // Apply before test configured functions (if any).
         if self.cr.contract.abi.functions().any(|func| func.name.is_before_test_setup()) {
+            // `beforeTestSetup` only changes this test's state, so only a test that may run
+            // symbolically records the preimages of its CREATE2 addresses.
+            let generated = is_generated_symbolic_regression_contract(&self.cr.contract.abi);
+            let kind = self.cr.test_matcher().test_function_kind(self.cr.name, func, generated);
+            let record_create2_preimages = self.cr.may_run_symbolically(func, kind);
             for calldata in self.executor.call_sol_default(
                 address,
                 &ITest::beforeTestSetupCall { testSelector: func.selector() },
@@ -5806,8 +5840,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 // Apply before test configured calldata.
                 let executor = self.executor.to_mut();
                 executor.set_collect_setup_storage(true);
+                set_create2_preimage_recording(executor, record_create2_preimages);
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);
+                set_create2_preimage_recording(executor, false);
                 executor.set_collect_setup_storage(false);
                 let Ok(call_result) = call_result else {
                     self.result.single_fail(None);
@@ -6849,6 +6885,16 @@ fn replay_fuzz_minimize<FEN: FoundryEvmNetwork>(
             result.replay_result(replayed, 0, skipped, std::time::Duration::ZERO);
         }
         Err(e) => result.single_fail(Some(e.to_string())),
+    }
+}
+
+/// Sets whether the cheatcode inspector records the preimages of CREATE2 addresses.
+fn set_create2_preimage_recording<FEN: FoundryEvmNetwork>(
+    executor: &mut Executor<FEN>,
+    record: bool,
+) {
+    if let Some(cheats) = executor.inspector_mut().cheatcodes.as_deref_mut() {
+        cheats.record_create2_preimages = record;
     }
 }
 

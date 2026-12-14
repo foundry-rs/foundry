@@ -46,7 +46,8 @@ pub struct CheatcodesCore {
     test_runner: Option<TestRunner>,
     /// Unlocked wallets used in scripts and testing of scripts.
     pub wallets: Option<Wallets>,
-    /// Parsed secp256k1 private-key signers for repeated `vm.addr` / `vm.sign` calls.
+    /// Parsed secp256k1 private-key signers for repeated `vm.addr` / `vm.sign` calls. Symbolic
+    /// execution also reads the signers cached by setUp for the public keys their addresses hash.
     pub private_key_signers: HashMap<U256, PrivateKeySigner>,
     /// Mocked calls
     // **Note**: inner must a BTreeMap because of special `Ord` impl for `MockCallDataContext`

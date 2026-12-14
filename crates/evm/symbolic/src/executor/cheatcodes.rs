@@ -1784,7 +1784,7 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.addr",
                 )?;
-                let address = private_key_address(private_key)?;
+                let address = private_key_address(&mut self.cx, private_key)?;
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
             }
@@ -1855,7 +1855,7 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.rememberKey",
                 )?;
-                let address = private_key_address(private_key)?;
+                let address = private_key_address(&mut self.cx, private_key)?;
                 state.wallets.insert(address);
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
@@ -1906,7 +1906,7 @@ impl SymbolicExecutor {
                     } else {
                         derive_private_key::<English>(&mnemonic, &path, index)?
                     };
-                    let address = private_key_address(private_key)?;
+                    let address = private_key_address(&mut self.cx, private_key)?;
                     state.wallets.insert(address);
                     addresses.push(DynSolValue::Address(address));
                 }
@@ -2287,12 +2287,16 @@ impl SymbolicExecutor {
                     "symbolic vm.revertToState snapshot",
                 )?;
                 // Like Forge, persistence survives the restore, so the aliases that name
-                // persistent accounts do too.
+                // persistent accounts do too, including those of CREATE2s that collided with them.
                 let persistent_aliases = state
                     .persistent_accounts
                     .iter()
-                    .filter_map(|&account| {
-                        state.world.symbolic_word_for_address(account).map(|word| (word, account))
+                    .flat_map(|&account| {
+                        state
+                            .world
+                            .words_aliased_to(account)
+                            .into_iter()
+                            .map(move |word| (word, account))
                     })
                     .collect::<Vec<_>>();
                 let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
@@ -2306,7 +2310,7 @@ impl SymbolicExecutor {
                         None => self.defer_incomplete("symbolic fail slot before vm.revertToState"),
                     }
                     for (word, account) in persistent_aliases {
-                        if state.world.symbolic_word_for_address(account).is_none() {
+                        if !state.world.has_alias(&word) {
                             state.world.alias_symbolic_address(word, account);
                         }
                     }
