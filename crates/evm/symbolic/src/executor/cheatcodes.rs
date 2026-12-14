@@ -534,7 +534,7 @@ impl SymbolicExecutor {
         // Like Forge, the CREATE applies and consumes a pending prank.
         let inherited_prank = state.callers();
         let (creator, creator_word, pranked_origin) =
-            state.prank_for_next_call(&mut self.cx, executor);
+            state.prank_for_next_call(&mut self.cx, executor, true, self.equivalence.is_some());
         if creator != state.address
             && state.constrained_word(&mut self.cx, &creator_word).map(word_to_address)
                 != Some(creator)
@@ -841,12 +841,12 @@ impl SymbolicExecutor {
     /// storage targets, where its explicit-slot mark survives a revert, and precompiles, where
     /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
-    /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
-    /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
-    /// forks it over the precompiles. `vm.deal` and the rest of a `vm.store` write each account
-    /// under a guard instead. A word written that way is decided only once a call targets it, a
-    /// pranked call takes it as caller or origin, or a cheatcode other than these writes and
-    /// their reads takes it.
+    /// representative account. A call, CREATE, or `vm.deployCode` that writes the pranked
+    /// caller's account state forks a free sender over the known accounts, and a call to a word
+    /// another cheatcode aliased forks it over the precompiles. `vm.deal` and the rest of a
+    /// `vm.store` write each account under a guard instead. A word written that way is decided
+    /// only once a call targets it, a pranked call or CREATE takes it as caller or origin, or a
+    /// cheatcode other than these writes and their reads takes it.
     pub(super) fn free_address_write_targets(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -859,8 +859,9 @@ impl SymbolicExecutor {
             (CallKind::Call, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS)) => 3,
             (CallKind::StaticCall, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS)) => 2,
             _ => {
-                // A call the prank applies to also decides the pranked caller and origin, which
-                // the prank resolved to a representative account.
+                // Settle any guarded writes on the pranked caller or origin, and fork a pranked
+                // caller (or origin in equivalence mode) only when the call writes its account
+                // state.
                 let mut words = Vec::new();
                 if to.is_none() {
                     words = self.guarded_words(state, target, words);
@@ -880,7 +881,20 @@ impl SymbolicExecutor {
                         words.push((target.clone(), active_precompile_addresses(executor.spec_id)));
                     }
                 }
-                return Ok(self.pranked_words(executor, state, words));
+                let writes_caller = self.call_writes_pranked_caller(
+                    executor,
+                    state,
+                    kind,
+                    state.stack.peek(2).ok(),
+                );
+                let writes_origin = self.call_writes_pranked_origin(kind);
+                return Ok(self.pranked_words(
+                    executor,
+                    state,
+                    words,
+                    writes_caller,
+                    writes_origin,
+                ));
             }
         };
         let (Ok(in_offset), Ok(in_size)) =
@@ -982,7 +996,7 @@ impl SymbolicExecutor {
             }
             // `vm.deployCode` creates as the pranked sender.
             if [deployCode_0Call::SELECTOR, deployCode_1Call::SELECTOR].contains(&selector) {
-                words = self.pranked_words(executor, state, words);
+                words = self.create_prank_targets(executor, state, words);
             }
             // These take their other arguments as symbolic words, so a guarded word there, such
             // as a storage slot hashed from it, needs no decision.
@@ -1017,11 +1031,17 @@ impl SymbolicExecutor {
         for expr in exprs {
             guarded = self.guarded_words(state, expr, guarded);
         }
+        if guarded.is_empty() {
+            return words;
+        }
         let known = state.world.concrete_alias_candidates(executor);
         for (word, mut candidates) in guarded {
             candidates.retain(|address| {
                 !is_precompile_for_spec(*address, executor.spec_id) || known.contains(address)
             });
+            candidates.extend(known.iter().copied());
+            candidates.sort_unstable();
+            candidates.dedup();
             if !candidates.is_empty() && !words.iter().any(|(other, _)| *other == word) {
                 words.push((word, candidates));
             }
@@ -1050,17 +1070,70 @@ impl SymbolicExecutor {
         words
     }
 
-    /// Adds to `words` the pranked caller and origin words the path does not fix, with the known
-    /// accounts they may name. `vm.prank` leaves them free, so the call or CREATE the prank
-    /// applies to forks them over the accounts known then, including ones the run learned after
-    /// the prank.
-    pub(super) fn pranked_words(
+    /// Returns whether a non-cheatcode call may write the pranked caller's account state.
+    pub(super) fn call_writes_pranked_caller(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        kind: CallKind,
+        value: Option<&SymExpr>,
+    ) -> bool {
+        match kind {
+            CallKind::Call | CallKind::CallCode => {
+                self.equivalence.is_some()
+                    || (matches!(kind, CallKind::Call)
+                        && state.starts_isolated_transaction(executor))
+                    || value.is_some_and(|value| {
+                        state
+                            .constrained_word(&mut self.cx, value)
+                            .is_none_or(|word| !word.is_zero())
+                    })
+            }
+            CallKind::StaticCall => self.equivalence.is_some(),
+            CallKind::DelegateCall => false,
+        }
+    }
+
+    /// Returns whether a non-cheatcode call needs an aliased pranked origin account.
+    pub(super) const fn call_writes_pranked_origin(&self, kind: CallKind) -> bool {
+        !matches!(kind, CallKind::DelegateCall) && self.equivalence.is_some()
+    }
+
+    /// Settles guarded prank words and forks the pranked creator before a CREATE or
+    /// `vm.deployCode`.
+    pub(super) fn create_prank_targets(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
         mut words: Vec<(SymExpr, Vec<Address>)>,
     ) -> Vec<(SymExpr, Vec<Address>)> {
-        for word in state.prank.words() {
+        let pranked = state.prank.words().cloned().collect::<Vec<_>>();
+        words = self.known_guarded_words(executor, state, &pranked, words);
+        self.pranked_words(executor, state, words, true, self.equivalence.is_some())
+    }
+
+    /// Adds to `words` the selected pranked caller and origin words the path does not fix, with
+    /// the known accounts they may name. `vm.prank` leaves them free, so a call or CREATE that
+    /// writes their account state forks them over the accounts known then, including ones the run
+    /// learned after the prank.
+    pub(super) fn pranked_words(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        mut words: Vec<(SymExpr, Vec<Address>)>,
+        fork_caller: bool,
+        fork_origin: bool,
+    ) -> Vec<(SymExpr, Vec<Address>)> {
+        if !fork_caller && !fork_origin {
+            return words;
+        }
+        let pranked: Vec<SymExpr> = match (fork_caller, fork_origin) {
+            (true, true) => state.prank.words().cloned().collect(),
+            (true, false) => state.prank.caller_words().cloned().collect(),
+            (false, true) => state.prank.origin_words().cloned().collect(),
+            (false, false) => Vec::new(),
+        };
+        for word in &pranked {
             if state.constrained_word(&mut self.cx, word).is_some() {
                 continue;
             }
