@@ -310,10 +310,14 @@ async fn keeps_transactions_with_fee_cap_below_base_fee() {
         let status = api.txpool_status().await.unwrap();
         assert_eq!((status.pending, status.queued), (2, 0));
 
+        // Lowering the base fee mines them, one per block.
         api.anvil_set_next_block_base_fee_per_gas(U256::from(gwei)).await.unwrap();
-        api.mine_one().await.unwrap();
-        let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-        assert_eq!(block.transactions, BlockTransactions::Hashes(vec![low, successor]));
+        for (offset, hash) in [(2, low), (3, successor)] {
+            let receipt =
+                PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt();
+            let receipt = timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+            assert_eq!(receipt.block_number, Some(number + offset));
+        }
     }
 }
 

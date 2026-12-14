@@ -566,6 +566,8 @@ impl<N: Network> EthApi<N> {
             .into());
         }
         self.backend.set_base_fee(basefee.saturating_to());
+        // A lower base fee may make waiting transactions mineable.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
