@@ -3090,7 +3090,8 @@ fn warm_hyperevm_read_precompiles<FEN: FoundryEvmNetwork>(
 /// Answers HyperEVM's read precompiles from the endpoint of the active fork.
 ///
 /// They return HyperCore state, which the fork does not have. Code at the address, such as a mock
-/// a test etched, runs instead.
+/// a test etched, runs instead. The single `STOP` that `vm.mockCall` etches at an address without
+/// code does not count, so inputs it does not mock still reach the endpoint.
 fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
     interp: &mut InterpreterFor<'_, '_, FEN>,
     message: &MessageFor<FEN>,
@@ -3098,7 +3099,7 @@ fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
 ) -> Option<MessageResultFor<FEN>> {
     let address = message.call_target;
     if !hyperevm::is_read_precompile(address)
-        || !message.code.is_empty()
+        || !matches!(message.code.original_byte_slice(), [] | [0x00])
         || !hyperevm::is_hyperevm_chain(interp.host().version().chain_id)
     {
         return None;
@@ -3106,6 +3107,8 @@ fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
     let input = Bytes::copy_from_slice(message.input.as_bytes(interp.memory()));
     let input_len = input.len();
     let output = match backend.hyperevm_read_precompile(address, input)? {
+        // The chain has no precompile at an address that answers without data.
+        Ok(Some(output)) if output.is_empty() => return None,
         Ok(Some(output)) => output,
         Ok(None) => {
             let mut result = message_result(message, InstrStop::PrecompileError, Bytes::new());
