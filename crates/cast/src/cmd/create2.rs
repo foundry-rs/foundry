@@ -227,20 +227,20 @@ impl Create2Args {
             ))
         }
 
-        debug_assert!(
-            regexs.iter().map(|p| p.len() - 1).sum::<usize>() <= ADDRESS_HEX_LEN,
-            "vanity patterns length exceeded. cannot be more than 40 characters",
-        );
-
         let regex = RegexSetBuilder::new(regexs).case_insensitive(!case_sensitive).build()?;
 
         // Validation and diagnostic patterns stay shared with checksum-sensitive mining.
         // Compile each pattern into only the address bytes that constrain a nibble.
-        let byte_patterns = regex
+        // Mining never stops for patterns that no address satisfies, so reject them up front.
+        let Some(byte_patterns) = regex
             .patterns()
             .iter()
             .map(|pattern| BytePattern::new(pattern))
-            .collect::<Option<Vec<_>>>();
+            .collect::<Option<Vec<_>>>()
+            .filter(|patterns| BytePattern::can_match_together(patterns))
+        else {
+            eyre::bail!("no address can match the vanity patterns {:?}", regex.patterns());
+        };
 
         let mut n_threads = match threads {
             Some(n) if n != 0 => n,
@@ -281,9 +281,7 @@ impl Create2Args {
                 let s = buffer.format(&addr, None);
                 regex.matches(&s["0x".len()..]).matched_all()
             } else {
-                byte_patterns
-                    .as_ref()
-                    .is_some_and(|patterns| patterns.iter().all(|pattern| pattern.matches(&addr)))
+                byte_patterns.iter().all(|pattern| pattern.matches(&addr))
             };
             matches.then_some((addr, salt))
         })
@@ -302,7 +300,8 @@ impl Create2Args {
 }
 
 fn get_regex_hex_string(s: String) -> Result<String> {
-    let s = s.strip_prefix("0x").unwrap_or(&s);
+    // Strip the same prefixes as the hex decoder so that the pattern keeps only digits.
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(&s);
     let pad_width = s.len() + s.len() % 2;
     hex::decode(format!("{s:0<pad_width$}"))?;
     Ok(s.to_string())
@@ -324,8 +323,7 @@ impl BytePattern {
         let mut bytes = [(0u8, 0u8); Address::len_bytes()];
         for (i, nibble) in pattern.chars().enumerate() {
             if nibble != '.' {
-                // The hex decoder also accepts an uppercase 0X prefix, but the
-                // regex retains its X, which cannot match an address hex digit.
+                // A character that is not a hex digit cannot match an address nibble.
                 let value = nibble.to_digit(16)? as u8;
                 let i = offset + i;
                 let shift = if i.is_multiple_of(2) { 4 } else { 0 };
@@ -345,6 +343,19 @@ impl BytePattern {
 
     fn matches(&self, address: &Address) -> bool {
         self.0.iter().all(|&(i, mask, value)| address[i] & mask == value)
+    }
+
+    /// Returns whether one address can satisfy all `patterns`, which fails when a prefix and a
+    /// suffix overlap with different nibbles.
+    fn can_match_together(patterns: &[Self]) -> bool {
+        let mut constrained = [(0u8, 0u8); Address::len_bytes()];
+        patterns.iter().flat_map(|pattern| &pattern.0).all(|&(i, mask, value)| {
+            let (seen_mask, seen_value) = &mut constrained[i];
+            let compatible = *seen_mask & mask & (*seen_value ^ value) == 0;
+            *seen_mask |= mask;
+            *seen_value |= value;
+            compatible
+        })
     }
 }
 
@@ -387,6 +398,62 @@ mod tests {
         // Non-hex and misplaced prefixes are rejected.
         assert!(run(&[ZERO_HASH, "--starts-with", "0xerr"]).is_err());
         assert!(run(&[ZERO_HASH, "--starts-with", "x00"]).is_err());
+    }
+
+    #[test]
+    fn uppercase_hex_prefix() {
+        for (flag, pattern) in [("--starts-with", "0Xaa"), ("--ends-with", "0Xbb")] {
+            let (address, _) = run(&[ZERO_HASH, flag, pattern]).unwrap();
+            let address = format!("{address:x}");
+            assert!(
+                if flag == "--starts-with" {
+                    address.starts_with("aa")
+                } else {
+                    address.ends_with("bb")
+                },
+                "{flag} {pattern}: {address}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_patterns_no_address_matches() {
+        let overlong = "a".repeat(ADDRESS_HEX_LEN + 1);
+        let prefix = "0".repeat(ADDRESS_HEX_LEN / 2 + 1);
+        let suffix = "f".repeat(ADDRESS_HEX_LEN / 2);
+        for args in [
+            &["--starts-with", overlong.as_str()][..],
+            &["--ends-with", overlong.as_str()],
+            &["--starts-with", prefix.as_str(), "--ends-with", suffix.as_str()],
+            &["--starts-with", prefix.as_str(), "--ends-with", suffix.as_str(), "--case-sensitive"],
+        ] {
+            let err = run(&[&[ZERO_HASH][..], args].concat()).unwrap_err();
+            assert!(
+                err.to_string().starts_with("no address can match the vanity patterns"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_patterns_can_match_together() {
+        let patterns = |patterns: &[&str]| {
+            patterns.iter().map(|pattern| BytePattern::new(pattern).unwrap()).collect::<Vec<_>>()
+        };
+        let full = hex::encode(address!("0123456789abcdef0123456789abcdef01234567"));
+        // Overlapping prefixes and suffixes are fine as long as they agree on shared nibbles.
+        for (prefix, suffix) in [(21, 20), (30, 30), (40, 40)] {
+            assert!(BytePattern::can_match_together(&patterns(&[
+                &format!("^{}", &full[..prefix]),
+                &format!("{}$", &full[ADDRESS_HEX_LEN - suffix..]),
+            ])));
+        }
+        let any = |len| ".".repeat(len);
+        // A disagreement in either half of a shared byte makes the patterns unsatisfiable.
+        assert!(!BytePattern::can_match_together(&patterns(&["^0", &format!("1{}$", any(39))])));
+        assert!(!BytePattern::can_match_together(&patterns(&["^.0", &format!(".1{}$", any(38))])));
+        // Different nibbles of the same byte do not conflict.
+        assert!(BytePattern::can_match_together(&patterns(&["^0", &format!(".1{}$", any(38))])));
     }
 
     #[test]
