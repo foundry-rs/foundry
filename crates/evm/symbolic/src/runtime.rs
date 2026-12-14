@@ -181,6 +181,8 @@ impl fmt::Display for SymbolicRunResult {
             Self::Incomplete { kind, reason, .. } => {
                 write!(f, "incomplete symbolic execution ({kind:?}): {reason}")
             }
+            Self::Skipped { reason: Some(reason), .. } => write!(f, "skipped: {reason}"),
+            Self::Skipped { reason: None, .. } => f.write_str("skipped"),
         }
     }
 }

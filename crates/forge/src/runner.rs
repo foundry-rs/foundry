@@ -2770,6 +2770,22 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             SymbolicRunResult::Safe { stats, .. } => {
                 (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
             }
+            // Like a concrete test that calls `vm.skip(true)`, the test is skipped, but it is not
+            // a proof.
+            SymbolicRunResult::Skipped { reason, stats } => (
+                TestStatus::Skipped,
+                reason,
+                None,
+                SymbolicResult::incomplete(
+                    &symbolic_config,
+                    SymbolicStopReason::Stuck,
+                    "every symbolic path skipped the test",
+                    stats,
+                    SymbolicReplayMetadata::not_required(),
+                    SymbolicCallTrace::none(),
+                    None,
+                ),
+            ),
             SymbolicRunResult::Incomplete { kind, reason, stats } => (
                 TestStatus::Failure,
                 Some(format!("incomplete symbolic execution ({kind:?}): {reason}")),
@@ -3512,6 +3528,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     );
                     continue;
                 }
+                SymbolicRunResult::Skipped { .. } => {
+                    warn!(id, test = %func.signature(), "targeted symbolic frontier skipped");
+                    continue;
+                }
                 SymbolicRunResult::Counterexample { args, calldata, fallback, .. } => {
                     let mut inputs = vec![SymbolicConcreteInput { args, calldata }];
                     // The engine preferred this input to one that needs nonzero unwritten
@@ -4125,6 +4145,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             }
             SymbolicRunResult::Incomplete { kind, reason, .. } => {
                 warn!(?kind, %reason, test = %func.signature(), "symbolic fuzz corpus seeding incomplete");
+                return;
+            }
+            SymbolicRunResult::Skipped { .. } => {
+                warn!(test = %func.signature(), "symbolic fuzz corpus seeding skipped");
                 return;
             }
             SymbolicRunResult::Counterexample { .. } => {
@@ -6812,7 +6836,8 @@ fn solve_live_invariant_frontier<FEN: FoundryEvmNetwork>(
     let stats = match &search.execution {
         SymbolicRunResult::Safe { stats, .. }
         | SymbolicRunResult::Counterexample { stats, .. }
-        | SymbolicRunResult::Incomplete { stats, .. } => stats,
+        | SymbolicRunResult::Incomplete { stats, .. }
+        | SymbolicRunResult::Skipped { stats, .. } => stats,
     };
     outcome.solver_queries = stats.solver_queries;
     outcome.solver_time_ms = stats.solver_time_ms;

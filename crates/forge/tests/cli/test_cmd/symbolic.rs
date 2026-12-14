@@ -2416,6 +2416,46 @@ contract SymbolicEmptyDomain is Test {
         vm.skip(true);
     }
 
+    function checkSkippedWithReason() public {
+        vm.skip(true, "not today");
+    }
+
+    // A failing path is reported even when every other path skips.
+    function checkSkippedUnlessFails(uint256 x) public {
+        if (x == 5) assert(false);
+        vm.skip(true);
+    }
+
+    // Revert data that only looks like a skip fails the test, as in Forge.
+    function checkFakeSkip() public pure {
+        bytes memory data = "FOUNDRY::SKIP";
+        assembly {
+            revert(add(data, 32), mload(data))
+        }
+    }
+
+    // A caught skip that the test rethrows skips the test.
+    function checkRethrownSkip() public {
+        try vm.skip(true) {}
+        catch (bytes memory data) {
+            assembly {
+                revert(add(data, 32), mload(data))
+            }
+        }
+    }
+
+    function checkSkipOrRevert(bool b) public {
+        require(b);
+        vm.skip(true);
+    }
+
+    // A skip on an infeasible branch does not skip the test.
+    function checkInfeasibleSkip(uint256 x) public {
+        vm.assume(x < 5);
+        vm.skip(x >= 5);
+        vm.assume(false);
+    }
+
     // A rejected `vm.assume` reverts only the callee, which the caller catches.
     function checkAssumeCaught(uint256 x) public {
         try handler.assumeNot5(x) {} catch {}
@@ -2472,18 +2512,24 @@ contract SymbolicEmptyDomain is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 12 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
+Ran 18 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 [PASS] checkAssumeAfterSymbolicAlloc(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeCaught(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkCaughtRepeatedAssumption(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkConstantAssumption() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkContradictoryAssumptions(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkFakeSkip() ([METRICS])
 [PASS] checkInfeasibleCaughtRejection(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkInfeasibleSkip(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkRejectedAndReverted(bool) ([METRICS])
+[SKIP] checkRethrownSkip() ([METRICS])
 [PASS] checkSkipAfterSymbolicAlloc(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkipCaught(uint256) ([METRICS])
 [FAIL: vm.skip: `skip` can only be used at test level; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkipNested(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkSkipped() ([METRICS])
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkSkipOrRevert(bool) ([METRICS])
+[SKIP] checkSkipped() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkippedUnlessFails(uint256) ([METRICS])
+[SKIP: not today] checkSkippedWithReason() ([METRICS])
 [PASS] checkSomeAccepted(bool) ([METRICS])
 ...
 "#]]);

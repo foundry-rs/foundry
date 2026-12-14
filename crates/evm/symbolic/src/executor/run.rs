@@ -134,7 +134,10 @@ impl SymbolicExecutor {
     ) -> Result<bool, SymbolicError> {
         Ok(matches!(
             outcome,
-            StepOutcome::Continue | StepOutcome::Forked | StepOutcome::AssumeRejected
+            StepOutcome::Continue
+                | StepOutcome::Forked
+                | StepOutcome::AssumeRejected
+                | StepOutcome::Skipped
         ) || self.deferred_path_is_feasible(state)?)
     }
 
@@ -233,7 +236,8 @@ impl SymbolicExecutor {
         };
         let (SymbolicRunResult::Safe { stats, .. }
         | SymbolicRunResult::Incomplete { stats, .. }
-        | SymbolicRunResult::Counterexample { stats, .. }) = &result;
+        | SymbolicRunResult::Counterexample { stats, .. }
+        | SymbolicRunResult::Skipped { stats, .. }) = &result;
         if let SymbolicRunResult::Counterexample { stats: stashed, .. } = &mut counterexample {
             *stashed = *stats;
         }
@@ -477,6 +481,8 @@ impl SymbolicExecutor {
         let mut deferred_worklist = VecDeque::new();
         let mut reverted_paths = 0usize;
         let mut normal_paths = 0usize;
+        let mut skipped_paths = Vec::new();
+        let mut skip_known_feasible = false;
         let mut success_input = None;
         let path_limit = self.config.path_width() as usize;
         let depth_limit = self.config.execution_depth() as usize;
@@ -558,6 +564,20 @@ impl SymbolicExecutor {
                 match outcome {
                     StepOutcome::Continue => {}
                     StepOutcome::AssumeRejected | StepOutcome::Forked => break,
+                    // Its feasibility is checked only if no path succeeds. One already known to be
+                    // feasible is the only one kept.
+                    StepOutcome::Skipped => {
+                        if normal_paths == 0 && !skip_known_feasible {
+                            if state.take_deferred_feasibility_check() {
+                                state.defer_feasibility_check();
+                            } else {
+                                skip_known_feasible = true;
+                                skipped_paths.clear();
+                            }
+                            skipped_paths.push(state);
+                        }
+                        break;
+                    }
                     StepOutcome::Revert => {
                         self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
@@ -589,6 +609,7 @@ impl SymbolicExecutor {
                         }
                         *completed_paths += 1;
                         normal_paths += 1;
+                        skipped_paths.clear();
                         break;
                     }
                     StepOutcome::Halt | StepOutcome::ExceptionalHalt | StepOutcome::Failure => {
@@ -689,6 +710,20 @@ impl SymbolicExecutor {
                 reason: "all symbolic paths reverted".to_string(),
                 stats: self.stats_with_paths(*completed_paths),
             });
+        }
+
+        // Like Forge, a test that skips on every feasible path that does not revert is skipped.
+        if normal_paths == 0 {
+            for mut state in skipped_paths {
+                if self.deferred_path_is_feasible(&mut state)? {
+                    let data =
+                        state.return_data.read_concrete(&mut self.cx, "symbolic revert data")?;
+                    return Ok(SymbolicRunResult::Skipped {
+                        reason: SkipReason::decode(&data).and_then(|reason| reason.0),
+                        stats: self.stats_with_paths(*completed_paths),
+                    });
+                }
+            }
         }
 
         if normal_paths == 0 {

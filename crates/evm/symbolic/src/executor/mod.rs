@@ -2,6 +2,7 @@ use super::{abi::*, runtime::*, *};
 use evm2::interpreter::InstrStop;
 use foundry_evm::{
     constants::{MAGIC_ASSUME, MAGIC_SKIP},
+    decode::SkipReason,
     inspectors::cheatcodes::{DUMMY_CALL_OUTPUT, DUMMY_CREATE_ADDRESS},
 };
 
@@ -620,7 +621,9 @@ impl SymbolicExecutor {
                         outcomes.push(CallOutcome { status: CallStatus::Failure, state });
                         break;
                     }
-                    StepOutcome::AssumeRejected | StepOutcome::Forked => break,
+                    StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        break;
+                    }
                 }
             }
         }
