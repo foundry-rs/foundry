@@ -220,7 +220,7 @@ use evm2_inspectors::tracing::{TransactionContext, js::JsInspector};
 #[cfg(any(feature = "base", feature = "optimism"))]
 use foundry_primitives::get_deposit_tx_parts;
 #[cfg(any(feature = "base", feature = "optimism"))]
-use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
+use op_alloy_consensus::{DEPOSIT_TX_TYPE_ID, L2_TO_L1_MESSAGE_PASSER_ADDRESS};
 
 #[cfg(feature = "base")]
 use crate::eth::backend::evm::BaseEvmNetwork;
@@ -885,9 +885,19 @@ const DEFAULT_BASE_L1_BASE_FEE: u64 = 1_000_000_000;
 /// Standalone Base L1 base-fee scalar, with six decimal places.
 #[cfg(feature = "base")]
 const DEFAULT_BASE_L1_FEE_SCALAR: u32 = 1_000_000;
-/// The OP Stack `L2ToL1MessagePasser` predeploy.
+
+/// Returns whether OP Stack Isthmus is active at `hardfork`, which makes a header's
+/// `withdrawalsRoot` the storage root of the `L2ToL1MessagePasser` predeploy.
 #[cfg(any(feature = "optimism", feature = "base"))]
-const L2_TO_L1_MESSAGE_PASSER: Address = address!("4200000000000000000000000000000000000016");
+fn is_isthmus(hardfork: FoundryHardfork) -> bool {
+    match hardfork {
+        #[cfg(feature = "optimism")]
+        FoundryHardfork::Optimism(hardfork) => hardfork >= OpHardfork::Isthmus,
+        #[cfg(feature = "base")]
+        FoundryHardfork::Base(upgrade) => upgrade >= BaseUpgrade::Isthmus,
+        _ => false,
+    }
+}
 
 fn tempo_nonce(
     state: &dyn DatabaseRef,
@@ -1987,17 +1997,11 @@ impl<N: Network> Backend<N> {
     /// and the header keeps the empty withdrawals root, like it keeps no state root.
     #[cfg(any(feature = "optimism", feature = "base"))]
     fn isthmus_withdrawals_root(&self, db: &dyn MaybeFullDatabase) -> Option<B256> {
-        let isthmus = match self.hardfork() {
-            #[cfg(feature = "optimism")]
-            FoundryHardfork::Optimism(hardfork) => hardfork >= OpHardfork::Isthmus,
-            #[cfg(feature = "base")]
-            FoundryHardfork::Base(upgrade) => upgrade >= BaseUpgrade::Isthmus,
-            _ => false,
-        };
-        if !isthmus || self.get_fork().is_some() {
+        if !is_isthmus(self.hardfork()) || self.is_fork() {
             return None;
         }
-        db.maybe_full_account(L2_TO_L1_MESSAGE_PASSER).map(|account| storage_root(&account.storage))
+        db.maybe_full_account(L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+            .map(|account| storage_root(&account.storage))
     }
 
     #[cfg(not(any(feature = "optimism", feature = "base")))]
@@ -5033,13 +5037,22 @@ impl<N: Network> Backend<N> {
         node_config: Arc<AsyncRwLock<NodeConfig>>,
     ) -> Result<Self> {
         let last_fork_cache_source = fork.read().as_ref().and_then(ForkCacheSource::from_fork);
+        let (slots_in_an_epoch, precompile_factory, disable_pool_balance_checks, hardfork) = {
+            let cfg = node_config.read().await;
+            (
+                cfg.slots_in_an_epoch,
+                cfg.precompile_factory.clone(),
+                cfg.disable_pool_balance_checks,
+                cfg.get_hardfork(),
+            )
+        };
         // if this is a fork then adjust the blockchain storage
         let blockchain = if let Some(fork) = fork.read().as_ref() {
             trace!(target: "backend", "using forked blockchain at {}", fork.block_number());
             Blockchain::forked(fork.block_number(), fork.block_hash(), fork.total_difficulty())
         } else {
             let header = if let Some(genesis) = genesis.genesis_init.as_ref() {
-                genesis_json_header(genesis)
+                genesis_json_header(genesis, hardfork)
             } else {
                 genesis_header(
                     &env.read(),
@@ -5101,15 +5114,6 @@ impl<N: Network> Backend<N> {
         };
         let states = new_states();
 
-        let (slots_in_an_epoch, precompile_factory, disable_pool_balance_checks, hardfork) = {
-            let cfg = node_config.read().await;
-            (
-                cfg.slots_in_an_epoch,
-                cfg.precompile_factory.clone(),
-                cfg.disable_pool_balance_checks,
-                cfg.get_hardfork(),
-            )
-        };
         if networks.is_tempo() {
             let cfg = node_config.read().await;
             let source = fork.read().clone();
@@ -12457,7 +12461,7 @@ fn genesis_header(
 }
 
 /// Creates an Ethereum header from a `genesis.json` configuration.
-fn genesis_json_header(genesis: &Genesis) -> Header {
+fn genesis_json_header(genesis: &Genesis, hardfork: FoundryHardfork) -> Header {
     let number = genesis.number.unwrap_or_default();
     let timestamp = genesis.timestamp;
     let is_london = genesis.config.is_london_active_at_block(number);
@@ -12483,7 +12487,9 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
                 .map(|fee| fee as u64)
                 .unwrap_or(crate::eth::fees::INITIAL_BASE_FEE)
         }),
-        withdrawals_root: is_shanghai.then_some(EMPTY_WITHDRAWALS),
+        withdrawals_root: is_shanghai.then(|| {
+            isthmus_genesis_withdrawals_root(genesis, hardfork).unwrap_or(EMPTY_WITHDRAWALS)
+        }),
         parent_beacon_block_root: is_cancun.then_some(B256::ZERO),
         blob_gas_used: is_cancun.then_some(genesis.blob_gas_used.unwrap_or_default()),
         excess_blob_gas: is_cancun.then_some(genesis.excess_blob_gas.unwrap_or_default()),
@@ -12492,6 +12498,26 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
         slot_number: is_amsterdam.then_some(genesis.slot_number.unwrap_or_default()),
         ..Default::default()
     }
+}
+
+/// Returns the genesis `withdrawalsRoot` once OP Stack Isthmus is active: the storage root of the
+/// `L2ToL1MessagePasser` predeploy in the `genesis.json` alloc.
+#[cfg(any(feature = "optimism", feature = "base"))]
+fn isthmus_genesis_withdrawals_root(genesis: &Genesis, hardfork: FoundryHardfork) -> Option<B256> {
+    is_isthmus(hardfork).then(|| {
+        genesis
+            .alloc
+            .get(&L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+            .map_or(EMPTY_ROOT_HASH, |account| TrieAccount::from(account.clone()).storage_root)
+    })
+}
+
+#[cfg(not(any(feature = "optimism", feature = "base")))]
+const fn isthmus_genesis_withdrawals_root(
+    _genesis: &Genesis,
+    _hardfork: FoundryHardfork,
+) -> Option<B256> {
+    None
 }
 
 /// Wraps an Ethereum-shaped header in the consensus header of the network: a Tempo header when
