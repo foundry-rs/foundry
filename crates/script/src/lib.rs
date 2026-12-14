@@ -1326,8 +1326,20 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
     }
 
     async fn select_rpc(&mut self, fork_url: String) -> Result<()> {
-        self.evm_opts.set_fork_url(fork_url);
+        self.set_fork_url(fork_url);
         self.select_backend().await
+    }
+
+    /// Selects `fork_url` with the settings of its `rpc_endpoints` entry, as a fork cheatcode
+    /// does.
+    ///
+    /// Callers select an RPC on a clone of the script's configuration, so one entry's settings do
+    /// not carry over to another RPC.
+    fn set_fork_url(&mut self, fork_url: String) {
+        if let Some(endpoint) = self.config.rpc_endpoints.resolve_by_url(&fork_url) {
+            self.evm_opts.apply_rpc_endpoint(&endpoint);
+        }
+        self.evm_opts.set_fork_url(fork_url);
     }
 
     async fn select_backend(&mut self) -> Result<()> {
@@ -1367,7 +1379,7 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
     ///
     /// Trace decoders only need the source chain and hardfork, so they do not open a fork cache.
     async fn resolve_rpc_execution_spec(&mut self, fork_url: String) -> Result<()> {
-        self.evm_opts.set_fork_url(fork_url);
+        self.set_fork_url(fork_url);
         if !self.prepare_requested_source().await? {
             self.resolve_execution_env().await?;
             return Ok(());
@@ -1650,6 +1662,7 @@ mod tests {
     use alloy_rpc_types::TransactionRequest;
     use alloy_signer::SignerSync as _;
     use anvil::{NodeConfig, spawn};
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
     use foundry_cli::opts::TEMPO_SESSION_ID_ENV;
     use foundry_common::tempo::{
         GeneratedSessionKey, SessionAuthorizationRequest, SessionEntry, TEMPO_HOME_ENV,
@@ -1659,6 +1672,7 @@ mod tests {
     use foundry_evm::traces::{
         CallKind, CallTrace, CallTraceArena, CallTraceNode, SparsedTraceArena, TraceKind,
     };
+    use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
     use semver::Version;
     use std::{fs, num::NonZeroU64, sync::LazyLock};
     use tempfile::tempdir;
@@ -2028,6 +2042,58 @@ mod tests {
             |evm_opts| evm_opts.rpc_jwt = Some(SECOND_JWT.to_string()),
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_rpc_forks_use_rpc_endpoint_auth() {
+        let (_api, handle) = spawn(NodeConfig::test()).await;
+        let upstream = handle.http_endpoint();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/",
+            post(move |headers: HeaderMap, body: String| {
+                let upstream = upstream.clone();
+                async move {
+                    if headers.get(AUTHORIZATION).is_none_or(|auth| auth != "Bearer token") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let response = reqwest::Client::new()
+                        .post(upstream)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap();
+                    ([(CONTENT_TYPE, "application/json")], response.text().await.unwrap())
+                        .into_response()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = Config {
+            rpc_endpoints: serde_json::from_value(serde_json::json!({
+                "private": { "endpoint": url, "auth": "Bearer token" },
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let config = ScriptConfig::<EthEvmNetwork>::new(
+            config,
+            EvmOpts::default(),
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // On-chain simulation forks each RPC, and `--skip-simulation` still resolves its spec.
+        config.clone().select_rpc(url.clone()).await.unwrap();
+        config.clone().resolve_rpc_execution_spec(url).await.unwrap();
+
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

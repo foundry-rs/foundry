@@ -26,7 +26,9 @@ use foundry_common::{
     provider::{BlockNotFound, ProviderBuilder, is_rpc_method_not_found},
 };
 use foundry_compilers::artifacts::EvmVersion;
-use foundry_config::{Chain, Config, ExecutionSpec, FoundryHardfork, GasLimit, evm_spec_id};
+use foundry_config::{
+    Chain, Config, ExecutionSpec, FoundryHardfork, GasLimit, ResolvedRpcEndpoint, evm_spec_id,
+};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -389,6 +391,27 @@ impl EvmOpts {
         }
         self.fork_url = Some(fork_url);
         self.clear_endpoint_derived_fork_state();
+    }
+
+    /// Applies the settings of the `rpc_endpoints` entry that the fork URL belongs to.
+    ///
+    /// The entry's retry settings override these options where it sets them. Its compute units
+    /// apply only where these options set none, as `--no-rpc-rate-limit` also wins.
+    pub fn apply_rpc_endpoint(&mut self, endpoint: &ResolvedRpcEndpoint) {
+        let config = &endpoint.config;
+        self.fork_retries = config.retries.or(self.fork_retries);
+        self.fork_retry_backoff = config.retry_backoff.or(self.fork_retry_backoff);
+        self.compute_units_per_second =
+            self.compute_units_per_second.or(config.compute_units_per_second);
+        if let Some(Ok(auth)) = &endpoint.auth {
+            let fork_headers = Some(vec![format!("Authorization: {auth}")]);
+            // The cached identity was discovered with other credentials, which may reach another
+            // backend behind the same URL.
+            if self.fork_headers != fork_headers {
+                self.fork_endpoint = None;
+            }
+            self.fork_headers = fork_headers;
+        }
     }
 
     /// Invalidates endpoint-derived state when the effective RPC source changed since `fork` was

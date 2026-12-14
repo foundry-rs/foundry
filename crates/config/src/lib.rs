@@ -1461,15 +1461,16 @@ pub struct Config {
     /// - `endpoints`: an array of URLs, instead of `endpoint`. `anvil --fork-url <alias>`
     ///   load-balances across all of them with failover; other users take the first.
     /// - `auth`: a value sent as the `Authorization` header, such as `"Bearer <token>"`, to forks
-    ///   created by cheatcodes, to `chisel` forks, and to `cast` requests and `forge script`
-    ///   broadcasts sent to the entry's endpoint, replacing `eth_rpc_headers` and `eth_rpc_jwt`.
+    ///   created by cheatcodes, to `chisel` forks, to `cast` requests, and when `forge script`
+    ///   simulates and broadcasts transactions to the entry's endpoint, replacing
+    ///   `eth_rpc_headers` and `eth_rpc_jwt`.
     /// - `retries`: number of retries for forks created by cheatcodes, overriding
-    ///   `--fork-retries`, and for `cast` requests and `forge script` broadcasts to the entry.
+    ///   `--fork-retries`, and for the `cast` and `forge script` requests that `auth` applies to.
     /// - `retry_backoff`: initial retry backoff in milliseconds for forks created by cheatcodes,
-    ///   overriding `--fork-retry-backoff`, and for `cast` requests and `forge script` broadcasts
-    ///   to the entry.
+    ///   overriding `--fork-retry-backoff`, and for the `cast` and `forge script` requests that
+    ///   `auth` applies to.
     /// - `compute_units_per_second`: assumed compute units per second for forks created by
-    ///   cheatcodes, used only when the run sets none.
+    ///   cheatcodes and `forge script` simulation forks, used only when the run sets none.
     ///
     /// Exactly one of `endpoint` and `endpoints` is required. URLs and `auth` may contain `${VAR}`
     /// placeholders, which are resolved from the environment when the endpoint is used, so an
