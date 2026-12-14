@@ -600,12 +600,14 @@ impl SymbolicExecutor {
                             && success_input.as_ref().is_none_or(|(depth, _)| state.depth > *depth)
                         {
                             let input = match candidate {
-                                Some(input) => input,
+                                Some(input) => Some(input),
                                 None => {
-                                    self.materialize_root_input(input.function, &state, false)?.0
+                                    self.root_input_unless_invalid_keccak(input.function, &state)?
                                 }
                             };
-                            success_input = Some((state.depth, input));
+                            if let Some(input) = input {
+                                success_input = Some((state.depth, input));
+                            }
                         }
                         *completed_paths += 1;
                         normal_paths += 1;
@@ -622,7 +624,18 @@ impl SymbolicExecutor {
                             "materializing counterexample from solver model"
                         );
                         let (SymbolicConcreteInput { args, calldata }, model) =
-                            self.materialize_root_input(input.function, &state, true)?;
+                            match self.materialize_root_input(input.function, &state, true) {
+                                Ok(materialized) => materialized,
+                                // Other paths may still fail with a model that validates.
+                                Err(SymbolicError::InvalidKeccakModel) => {
+                                    self.defer_incomplete(
+                                        "symbolic Keccak counterexample model did not validate",
+                                    );
+                                    *completed_paths += 1;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            };
                         let svm_returns = state
                             .svm_returns
                             .iter()
@@ -754,9 +767,23 @@ impl SymbolicExecutor {
             return Ok(None);
         }
 
-        let (input, _) = self.materialize_root_input(function, state, false)?;
-        candidates.push(input.clone());
-        Ok(Some(input))
+        let input = self.root_input_unless_invalid_keccak(function, state)?;
+        candidates.extend(input.clone());
+        Ok(input)
+    }
+
+    /// Returns a concrete input for `state`, or `None` when its only model contradicts the
+    /// symbolic Keccak heuristic.
+    fn root_input_unless_invalid_keccak(
+        &mut self,
+        function: &Function,
+        state: &PathState,
+    ) -> Result<Option<SymbolicConcreteInput>, SymbolicError> {
+        match self.materialize_root_input(function, state, false) {
+            Ok((input, _)) => Ok(Some(input)),
+            Err(SymbolicError::InvalidKeccakModel) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns a model for `state`, meeting its witness preferences when it can.

@@ -52,7 +52,7 @@ large random sample when `SYMBOLIC_INT_DIFFERENTIAL` is set, as the nightly
 `test-flaky` workflow does. Run:
 
 ```bash
-cargo nextest run -p forge --test cli test_cmd::symbolic
+cargo nextest run -p forge --test cli test_cmd::symbolic test_cmd::no_z3
 SYMBOLIC_CONFORMANCE=1 cargo nextest run -p forge --test cli symbolic_conformance
 SYMBOLIC_LIMITS=1 cargo nextest run -p forge --test cli symbolic_limits
 cargo nextest run -p foundry-evm-symbolic
