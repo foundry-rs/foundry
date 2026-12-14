@@ -204,6 +204,9 @@ pub struct ExecutedPoolTransactions<T> {
     pub txs: Vec<MaybeImpersonatedTransaction<T>>,
     /// The first fork transport error that put a transaction in `not_yet_valid`.
     pub fork_error: Option<BlockchainError>,
+    /// The number of transactions kept in the pool for a lower base fee, including the later
+    /// transactions of their senders.
+    pub underpriced: usize,
 }
 
 /// Gas-related configuration for pool transaction execution.
@@ -633,6 +636,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         let mut transactions = Vec::new();
         let mut blob_gas_used = 0u64;
         let mut unavailable_markers = HashSet::<TxMarker>::default();
+        let mut underpriced_markers = HashSet::<TxMarker>::default();
+        let mut underpriced = 0;
         let mut fork_error = None;
         // Senders of transactions deferred by a fork error.
         let mut deferred_senders = HashSet::<Address>::default();
@@ -642,6 +647,10 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             let sender = *pending.sender();
             if pool_tx.requires.iter().any(|marker| unavailable_markers.contains(marker)) {
                 trace!(target: "backend", "[{:?}] dependency was not included, skipping transaction", pool_tx.hash());
+                if pool_tx.requires.iter().any(|marker| underpriced_markers.contains(marker)) {
+                    underpriced_markers.extend(pool_tx.provides.iter().cloned());
+                    underpriced += 1;
+                }
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
                 continue;
             }
@@ -741,9 +750,15 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 
             // Validate.
             if let Err(err) = validator(pool_tx, &account) {
-                warn!(target: "backend", "Skipping invalid tx execution [{:?}] {}", pool_tx.hash(), err);
                 // An invalid transaction consumes no nonce, so its dependents cannot run either.
                 unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                if is_fee_cap_too_low(&err) {
+                    trace!(target: "backend", "[{:?}] fee cap below the block's base fee, keeping it for a later block", pool_tx.hash());
+                    underpriced_markers.extend(pool_tx.provides.iter().cloned());
+                    underpriced += 1;
+                    continue;
+                }
+                warn!(target: "backend", "Skipping invalid tx execution [{:?}] {}", pool_tx.hash(), err);
                 // It may only be invalid because a deferred transaction from its sender didn't
                 // run, so it is retried with it.
                 if !deferred_senders.contains(&sender) {
@@ -788,7 +803,13 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 Err(err) => {
                     rollback_context();
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
-                    if matches!(err, BlockchainError::InvalidTransaction(_)) {
+                    if let BlockchainError::InvalidTransaction(err) = &err
+                        && is_fee_cap_too_low(err)
+                    {
+                        trace!(target: "backend", "[{:?}] fee cap below the block's base fee, keeping it for a later block", pool_tx.hash());
+                        underpriced_markers.extend(pool_tx.provides.iter().cloned());
+                        underpriced += 1;
+                    } else if matches!(err, BlockchainError::InvalidTransaction(_)) {
                         warn!(target: "backend", "Skipping invalid tx [{:?}]: {}", pool_tx.hash(), err);
                         if !deferred_senders.contains(&sender) {
                             invalid.push(pool_tx.clone());
@@ -813,6 +834,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             tx_info,
             txs: transactions,
             fork_error,
+            underpriced,
         }
     }
 
@@ -935,6 +957,16 @@ fn halt_reason_debug(stop: InstrStop) -> String {
         stop => return format!("{stop:?}"),
     };
     format!("OutOfGas({out_of_gas})")
+}
+
+/// Returns whether `err` only rejects a transaction's fee cap for the block's base fee.
+///
+/// Like other nodes, the pool keeps such a transaction for a block with a lower base fee.
+const fn is_fee_cap_too_low(err: &InvalidTransactionError) -> bool {
+    matches!(
+        err,
+        InvalidTransactionError::FeeCapTooLow | InvalidTransactionError::BlobFeeCapTooLow(..)
+    )
 }
 
 #[cfg(test)]

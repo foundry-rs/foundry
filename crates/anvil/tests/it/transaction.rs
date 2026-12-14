@@ -260,6 +260,57 @@ async fn can_order_transactions_by_tip_at_mining_base_fee() {
     }
 }
 
+// A transaction whose fee cap is below the block's base fee waits for a lower base fee, like its
+// sender's later transactions.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_transactions_with_fee_cap_below_base_fee() {
+    let gwei = 1_000_000_000u128;
+    // The second config skips pool validation, so execution rejects the fee cap.
+    for config in [NodeConfig::test(), NodeConfig::test().with_disable_pool_balance_checks(true)] {
+        let (api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        api.anvil_set_auto_mine(false).await.unwrap();
+
+        let accounts = handle.dev_wallets().collect::<Vec<_>>();
+        let send = async |from: Address, nonce: u64, max_fee: u128| {
+            let tx = TransactionRequest::default()
+                .from(from)
+                .to(accounts[2].address())
+                .nonce(nonce)
+                .max_fee_per_gas(max_fee)
+                .max_priority_fee_per_gas(gwei);
+            *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
+        };
+        let low = send(accounts[0].address(), 0, 2 * gwei).await;
+        let successor = send(accounts[0].address(), 1, 100 * gwei).await;
+        let other = send(accounts[1].address(), 0, 100 * gwei).await;
+
+        api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+        api.mine_one().await.unwrap();
+        let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+        assert_eq!(block.transactions, BlockTransactions::Hashes(vec![other]));
+        let status = api.txpool_status().await.unwrap();
+        assert_eq!((status.pending, status.queued), (2, 0));
+
+        // Auto mining a transaction doesn't mine another block for the waiting ones.
+        api.anvil_set_auto_mine(true).await.unwrap();
+        let next = send(accounts[1].address(), 1, 100 * gwei).await;
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), next)
+            .get_receipt()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(provider.get_block_number().await.unwrap(), receipt.block_number.unwrap());
+        let status = api.txpool_status().await.unwrap();
+        assert_eq!((status.pending, status.queued), (2, 0));
+
+        api.anvil_set_next_block_base_fee_per_gas(U256::from(gwei)).await.unwrap();
+        api.mine_one().await.unwrap();
+        let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+        assert_eq!(block.transactions, BlockTransactions::Hashes(vec![low, successor]));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn can_respect_nonces() {
     let (api, handle) = spawn(NodeConfig::test()).await;

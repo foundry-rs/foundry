@@ -7065,6 +7065,7 @@ where
                 stale,
                 invalid,
                 not_yet_valid,
+                underpriced,
                 block_hash,
                 parent_state,
                 next_block_base_fee,
@@ -7172,6 +7173,7 @@ where
                     return Err(err);
                 }
                 let not_yet_valid = pool_result.not_yet_valid;
+                let underpriced = pool_result.underpriced;
 
                 let account_nonces = block_state
                     .accounts()
@@ -7281,6 +7283,7 @@ where
                     stale,
                     invalid,
                     not_yet_valid,
+                    underpriced,
                     block_hash,
                     parent_state,
                     next_block_base_fee,
@@ -7438,6 +7441,7 @@ where
                 stale,
                 invalid,
                 not_yet_valid,
+                underpriced,
                 account_nonces,
             };
 

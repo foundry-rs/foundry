@@ -290,6 +290,8 @@ impl<T: Transaction + Clone> Pool<T> {
     /// Returns after how long mining should select the ready transactions again, if at all: right
     /// away when the block left some behind, e.g. because it hit `max_transactions` or ran out of
     /// gas, and after [`NOT_YET_VALID_RETRY_DELAY`] when it skipped not-yet-valid transactions.
+    /// Transactions left behind only because their fee cap is below the base fee wait for a later
+    /// block instead.
     pub fn on_mined_block(&self, outcome: MinedBlockOutcome<T>) -> Option<Duration> {
         let MinedBlockOutcome {
             block_number,
@@ -297,6 +299,7 @@ impl<T: Transaction + Clone> Pool<T> {
             stale,
             invalid,
             not_yet_valid,
+            underpriced,
             account_nonces,
         } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
@@ -321,7 +324,9 @@ impl<T: Transaction + Clone> Pool<T> {
             // Let time advance, or the fork recover, before the next attempt.
             return Some(NOT_YET_VALID_RETRY_DELAY);
         }
-        (made_progress && !self.inner.read().ready_transactions.is_empty())
+        // Underpriced txs wait in the pool for a lower base fee, so they alone don't warrant
+        // another block.
+        (made_progress && self.inner.read().ready_transactions.len() > underpriced)
             .then_some(Duration::ZERO)
     }
 
@@ -901,6 +906,7 @@ mod tests {
             stale: Vec::new(),
             invalid: Vec::new(),
             not_yet_valid: vec![tx],
+            underpriced: 0,
             account_nonces: Default::default(),
         });
 

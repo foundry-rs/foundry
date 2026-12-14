@@ -641,6 +641,9 @@ pub struct MinedBlockOutcome<T> {
     /// because a fork read failed in transport. These remain in the pool and should be retried
     /// later.
     pub not_yet_valid: Vec<Arc<PoolTransaction<T>>>,
+    /// The number of transactions kept in the pool for a lower base fee, including the later
+    /// transactions of their senders.
+    pub underpriced: usize,
     /// Nonces of the accounts that the block changed.
     pub account_nonces: AddressMap<u64>,
 }
@@ -653,6 +656,7 @@ impl<T> Clone for MinedBlockOutcome<T> {
             stale: self.stale.clone(),
             invalid: self.invalid.clone(),
             not_yet_valid: self.not_yet_valid.clone(),
+            underpriced: self.underpriced,
             account_nonces: self.account_nonces.clone(),
         }
     }
@@ -666,6 +670,7 @@ impl<T> fmt::Debug for MinedBlockOutcome<T> {
             .field("stale", &self.stale.len())
             .field("invalid", &self.invalid.len())
             .field("not_yet_valid", &self.not_yet_valid.len())
+            .field("underpriced", &self.underpriced)
             .field("account_nonces", &self.account_nonces.len())
             .finish()
     }
