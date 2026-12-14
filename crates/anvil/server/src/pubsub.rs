@@ -254,8 +254,11 @@ where
                                 return Poll::Ready(());
                             }
                             RequestError::Io(err) => {
-                                trace!(target: "rpc", ?err, "client disconnected");
-                                return Poll::Ready(());
+                                // A read error, such as a partial message at EOF, ends reads only,
+                                // so the requests already read are still answered.
+                                trace!(target: "rpc", ?err, "client read failed");
+                                pin.read_closed = true;
+                                break;
                             }
                             RequestError::Serde(err) => {
                                 pin.process_request(Err(err));
@@ -554,6 +557,7 @@ mod tests {
         ready_waker: Option<Waker>,
         disconnected: bool,
         eof_after_requests: bool,
+        read_error_after_requests: bool,
     }
 
     impl Stream for TestConnection {
@@ -565,6 +569,10 @@ mod tests {
             }
             match self.requests.pop_front() {
                 Some(request) => Poll::Ready(Some(Ok(Some(request)))),
+                None if self.read_error_after_requests => {
+                    self.read_error_after_requests = false;
+                    Poll::Ready(Some(Err(RequestError::Io(std::io::Error::other("partial frame")))))
+                }
                 None if self.eof_after_requests => Poll::Ready(None),
                 None => Poll::Pending,
             }
@@ -989,19 +997,23 @@ mod tests {
 
     #[test]
     fn request_read_before_eof_is_answered() {
-        let handler = TestHandler::default();
-        let transport = TestConnection {
-            ready: true,
-            requests: [method_call(1)].into(),
-            eof_after_requests: true,
-            ..Default::default()
-        };
-        let mut connection = PubSubConnection::new(transport, handler.clone());
+        // The client wrote one request and closed its write half, cleanly or after a partial
+        // message, so one poll reads both.
+        for read_error in [false, true] {
+            let handler = TestHandler::default();
+            let transport = TestConnection {
+                ready: true,
+                requests: [method_call(1)].into(),
+                eof_after_requests: true,
+                read_error_after_requests: read_error,
+                ..Default::default()
+            };
+            let mut connection = PubSubConnection::new(transport, handler.clone());
 
-        // The client wrote one request and closed its write half, so one poll reads both.
-        assert!(poll_once(&mut connection).is_ready());
-        assert_eq!(handler.requests.load(Ordering::Relaxed), 1);
-        assert_eq!(connection.connection.sent.len(), 1);
+            assert!(poll_once(&mut connection).is_ready());
+            assert_eq!(handler.requests.load(Ordering::Relaxed), 1);
+            assert_eq!(connection.connection.sent.len(), 1);
+        }
     }
 
     fn connection() -> PubSubConnection<TestHandler, TestConnection> {
