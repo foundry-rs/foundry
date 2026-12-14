@@ -39,6 +39,18 @@ impl SymbolicExecutor {
             // The fork may have fixed a word.
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
+        if state.prank.has_active() {
+            let prank_pre_state = state.clone();
+            self.cx.start_recording_concrete_ite_split();
+            state.resolve_prank_addresses(&mut self.cx, executor);
+            let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some(cond) = recorded_split
+                && prank_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+            {
+                self.fork_current_step_on_condition(&prank_pre_state, worklist, cond);
+                return Ok(StepOutcome::Forked);
+            }
+        }
 
         let offset = state.stack.peek(1)?.clone();
         let size = state.stack.peek(2)?.clone();

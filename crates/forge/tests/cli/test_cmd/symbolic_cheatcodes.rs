@@ -10985,3 +10985,238 @@ contract SvmSetUpRevert {
             .assert_success();
     }
 }
+
+#[forgetest_init]
+fn symbolic_lazy_address_aliasing_handles_prank_calls_chains_and_persistence(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLazyAddressAliasing.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Sink {
+    address public lastSender;
+    address public lastOrigin;
+
+    receive() external payable {
+        lastSender = msg.sender;
+        lastOrigin = tx.origin;
+    }
+}
+
+contract SymbolicLazyAddressAliasingPass is Test {
+    Sink sink;
+    mapping(address => uint256) scores;
+
+    function setUp() public {
+        sink = new Sink();
+        vm.deal(address(this), 100 ether);
+    }
+
+    function checkPrankAliasesDealtSender(address a, address b) public {
+        vm.assume(a != address(sink) && b != address(sink));
+        vm.deal(a, 10);
+        vm.prank(b);
+        (bool ok,) = address(sink).call{value: 4}("");
+        if (a == b) {
+            assertTrue(ok);
+            assertEq(sink.lastSender(), a);
+            assertEq(a.balance, 6);
+            assertEq(b.balance, 6);
+        }
+    }
+
+    function checkStartPrankAliasesWithOrigin(address a, address b, address c) public {
+        vm.assume(a != address(sink) && b != address(sink));
+        vm.deal(a, 5);
+        vm.startPrank(b, c);
+        (bool ok,) = address(sink).call{value: 5}("");
+        vm.stopPrank();
+        if (a == b) {
+            assertTrue(ok);
+            assertEq(sink.lastSender(), a);
+            assertEq(sink.lastOrigin(), c);
+            assertEq(a.balance, 0);
+        }
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSymbolicCallTargetAliasesDealtAccount(address a, address b) public {
+        vm.assume(a != address(this) && b != address(this));
+        vm.assume(a != address(sink) && b != address(sink));
+        vm.deal(a, 10);
+        (bool ok,) = b.call{value: 3}("");
+        if (ok && a == b) {
+            assertEq(a.balance, 13);
+            assertEq(b.balance, 13);
+        }
+    }
+
+    function checkAssumedEqualCallTargetResolves(address a, address b) public {
+        vm.assume(a == b);
+        vm.assume(a != address(this) && a != address(sink) && a > address(0x200));
+        vm.assume(a.code.length == 0);
+        vm.deal(a, 10);
+        (bool ok,) = b.call{value: 3}("");
+        assertTrue(ok);
+        assertEq(a.balance, 13);
+        assertEq(b.balance, 13);
+    }
+
+    function checkThreeAddressDealChain(address a, address b, address c) public {
+        vm.deal(a, 1);
+        vm.deal(b, 2);
+        vm.deal(c, 4);
+        assertEq(c.balance, 4);
+        assertEq(b.balance, b == c ? 4 : 2);
+        assertEq(a.balance, a == c ? 4 : (a == b ? 2 : 1));
+    }
+
+    function checkTransitiveAssumedAddressChain(address a, address b, address c) public {
+        vm.deal(a, 7);
+        vm.assume(a == b && b == c);
+        assertEq(c.balance, 7);
+        vm.deal(c, 9);
+        assertEq(a.balance, 9);
+        assertEq(b.balance, 9);
+    }
+
+    /// forge-config: default.symbolic.path_width = 2
+    function checkManyReadOnlyAddressesSinglePath(
+        address a0,
+        address,
+        address,
+        address,
+        address,
+        address,
+        address,
+        address a7
+    ) public {
+        scores[a0] = 1;
+        scores[a7] = 2;
+        assert(scores[a7] == 2);
+    }
+
+    function checkMakeAndRevokePersistentAliases(address a, address b, address c) public {
+        vm.assume(a > address(0x200) && b > address(0x200) && c > address(0x200));
+        vm.makePersistent(a, b);
+        vm.revokePersistent(c);
+        assertEq(vm.isPersistent(a), a != c);
+        assertEq(vm.isPersistent(b), b != c);
+    }
+
+    function checkMakePersistentSurvivesRevertToStateAcrossAliases(address a, address b) public {
+        uint256 snap = vm.snapshotState();
+        vm.makePersistent(a);
+        assertTrue(vm.revertToState(snap));
+        vm.revokePersistent(b);
+        assertEq(vm.isPersistent(a), a != b);
+    }
+}
+
+contract SymbolicLazyAddressAliasingCounterexamples is Test {
+    Sink sink;
+
+    function setUp() public {
+        sink = new Sink();
+        vm.deal(address(this), 100 ether);
+    }
+
+    function checkPrankAliasFindsEqualSenderCounterexample(address a, address b) public {
+        vm.assume(a != address(this) && b != address(this));
+        vm.assume(a != address(sink) && b != address(sink));
+        vm.deal(a, 10);
+        vm.prank(b);
+        (bool ok,) = address(sink).call{value: 10}("");
+        if (ok) {
+            assert(a != b);
+        }
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSymbolicCallTargetFindsAliasCounterexample(address a, address b) public {
+        vm.assume(a != address(this) && b != address(this));
+        vm.assume(a != address(sink) && b != address(sink));
+        vm.assume(a > address(0x200) && b > address(0x200));
+        vm.deal(a, 10);
+        (bool ok,) = b.call{value: 3}("");
+        if (ok) {
+            assert(a.balance == 10);
+        }
+    }
+
+    function checkThreeAddressChainFindsAllEqualCounterexample(
+        address a,
+        address b,
+        address c
+    ) public {
+        vm.assume(a > address(0x200) && b > address(0x200) && c > address(0x200));
+        vm.assume(a != address(this) && a != address(sink) && a != address(vm));
+        vm.deal(a, 1);
+        vm.deal(b, 2);
+        vm.deal(c, 4);
+        vm.store(a, bytes32(0), bytes32(uint256(11)));
+        vm.store(b, bytes32(uint256(1)), bytes32(uint256(22)));
+        assert(
+            !(
+                a.balance == 4
+                    && vm.load(c, bytes32(0)) == bytes32(uint256(11))
+                    && vm.load(c, bytes32(uint256(1))) == bytes32(uint256(22))
+            )
+        );
+    }
+
+    function checkMakePersistentAliasFindsRevokeCounterexample(address a, address b) public {
+        vm.makePersistent(a);
+        vm.revokePersistent(b);
+        assertTrue(vm.isPersistent(a));
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicLazyAddressAliasingPass",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/SymbolicLazyAddressAliasing.t.sol:SymbolicLazyAddressAliasingPass
+[PASS] checkAssumedEqualCallTargetResolves(address,address) ([METRICS])
+[PASS] checkMakeAndRevokePersistentAliases(address,address,address) ([METRICS])
+[PASS] checkMakePersistentSurvivesRevertToStateAcrossAliases(address,address) ([METRICS])
+[PASS] checkManyReadOnlyAddressesSinglePath(address,address,address,address,address,address,address,address) ([METRICS])
+[PASS] checkPrankAliasesDealtSender(address,address) ([METRICS])
+[PASS] checkStartPrankAliasesWithOrigin(address,address,address) ([METRICS])
+[PASS] checkSymbolicCallTargetAliasesDealtAccount(address,address) ([METRICS])
+[PASS] checkThreeAddressDealChain(address,address,address) ([METRICS])
+[PASS] checkTransitiveAssumedAddressChain(address,address,address) ([METRICS])
+Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+    assert!(
+        stdout.contains(
+            "checkManyReadOnlyAddressesSinglePath(address,address,address,address,address,address,address,address) (paths: 1,"
+        ),
+        "{stdout}"
+    );
+
+    for test_name in [
+        "checkPrankAliasFindsEqualSenderCounterexample",
+        "checkSymbolicCallTargetFindsAliasCounterexample",
+        "checkThreeAddressChainFindsAllEqualCounterexample",
+        "checkMakePersistentAliasFindsRevokeCounterexample",
+    ] {
+        assert_symbolic_witness(cmd.forge_fuse().args([
+            "test",
+            "--symbolic",
+            "--match-test",
+            test_name,
+        ]))
+        .failure();
+    }
+}

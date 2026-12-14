@@ -60,7 +60,22 @@ impl SymbolicExecutor {
         }
         // The fork may have fixed a word.
         state.settle_fixed_addresses(&mut self.cx, executor)?;
+        if !is_cheatcode_call && state.prank.has_active() {
+            let prank_pre_state = state.clone();
+            self.cx.start_recording_concrete_ite_split();
+            state.resolve_prank_addresses(&mut self.cx, executor);
+            let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some(cond) = recorded_split
+                && prank_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+            {
+                self.fork_current_step_on_condition(&prank_pre_state, worklist, cond);
+                return Ok(StepOutcome::Forked);
+            }
+        }
         let cheatcode_pre_state = is_cheatcode_call.then(|| state.clone());
+        let symbolic_call_pre_state = (!is_cheatcode_call
+            && state.world.has_symbolic_address_aliases())
+        .then(|| state.clone());
 
         let has_value = matches!(kind, CallKind::Call | CallKind::CallCode);
         let in_offset_idx = if has_value { 3 } else { 2 };
@@ -266,8 +281,19 @@ impl SymbolicExecutor {
         }
 
         self.call_symbolic_target(
-            executor, state, worklist, used_paths, kind, target, value, gas, in_offset, in_size,
-            out_offset, out_size,
+            executor,
+            state,
+            worklist,
+            used_paths,
+            kind,
+            target,
+            symbolic_call_pre_state.as_ref(),
+            value,
+            gas,
+            in_offset,
+            in_size,
+            out_offset,
+            out_size,
         )
     }
 
@@ -2126,6 +2152,7 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
         target: SymExpr,
+        symbolic_call_pre_state: Option<&PathState>,
         value: SymExpr,
         gas: SymExpr,
         in_offset: SymExpr,
@@ -2201,7 +2228,15 @@ impl SymbolicExecutor {
                 outcome = Some(StepOutcome::Continue);
             } else if self.equivalence.is_some() {
                 // A target that is none of the known contracts is unknown code.
-                let to = branch.world.symbolic_address_slot(target.clone());
+                self.cx.start_recording_concrete_ite_split();
+                let to = branch.symbolic_address_slot(&mut self.cx, target.clone());
+                let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                if let (Some(pre_state), Some(cond)) = (symbolic_call_pre_state, recorded_split)
+                    && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                {
+                    self.fork_current_step_on_condition(pre_state, worklist, cond);
+                    return Ok(StepOutcome::Forked);
+                }
                 if matches!(kind, CallKind::Call) {
                     outcome = self.prepare_value_transfer(
                         executor,
@@ -2242,7 +2277,16 @@ impl SymbolicExecutor {
                             "symbolic vm.expectRevert reverter on symbolic CALL target",
                         ));
                     }
-                    branch.world.symbolic_address_slot(target)
+                    self.cx.start_recording_concrete_ite_split();
+                    let to = branch.symbolic_address_slot(&mut self.cx, target);
+                    let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                    if let (Some(pre_state), Some(cond)) = (symbolic_call_pre_state, recorded_split)
+                        && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                    {
+                        self.fork_current_step_on_condition(pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    to
                 } else {
                     branch.address
                 };
