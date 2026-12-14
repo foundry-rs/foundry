@@ -55,7 +55,7 @@ use foundry_evm_core::{
     fork::{cache_bal, validate_bal},
 };
 use foundry_evm_hardforks::FoundryHardfork;
-use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant, hyperevm};
 use foundry_fork_db::AccountFetchPolicy;
 use foundry_primitives::{FoundryHeader, FoundryTxReceipt};
 use futures::{StreamExt, TryStreamExt};
@@ -900,6 +900,53 @@ impl<N: Network> ClientFork<N> {
         self.storage_write().configurable_account_configs.insert(key, config.clone());
         Ok(config)
     }
+
+    /// Reads HyperEVM's read precompile `address` from the fork endpoint, or returns `None` if the
+    /// precompile rejects `input`.
+    ///
+    /// The endpoint serves HyperCore state only for its head, so this reads the latest block
+    /// whatever block was forked. An output is kept until a read comes from another local `block`:
+    /// reads in one block agree, and a new block reads again.
+    pub async fn hyperevm_read(
+        &self,
+        address: Address,
+        input: Bytes,
+        block: u64,
+    ) -> Result<Option<Bytes>, TransportError> {
+        let key = (address, input);
+        {
+            let storage = self.storage_read();
+            let reads = &storage.hyperevm_reads;
+            if reads.block == block
+                && let Some(output) = reads.outputs.get(&key)
+            {
+                return Ok(Some(output.clone()));
+            }
+        }
+
+        let tx = TransactionRequest::default().to(address).input(key.1.clone().into());
+        let provider = self.provider();
+        let call = provider.raw_request::<_, Bytes>("eth_call".into(), (tx, BlockId::latest()));
+        let output = match call.await {
+            Ok(output) => output,
+            Err(err)
+                if err.as_error_resp().is_some_and(|payload| {
+                    hyperevm::is_rejected_read(payload.code, &payload.message)
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut storage = self.storage_write();
+        let reads = &mut storage.hyperevm_reads;
+        if reads.block != block {
+            *reads = HyperEvmReads { block, outputs: Default::default() };
+        }
+        reads.outputs.insert(key, output.clone());
+        Ok(Some(output))
+    }
 }
 
 impl ClientFork {
@@ -1302,6 +1349,7 @@ pub struct ForkedStorage<N: Network = AnyNetwork> {
     pub block_receipts: HashMap<u64, Vec<FoundryTxReceipt>>,
     pub code_at: HashMap<(Address, u64), Bytes>,
     pub configurable_account_configs: HashMap<(Address, B256), ConfigurableAccountConfig>,
+    pub hyperevm_reads: HyperEvmReads,
 }
 
 impl<N: Network> Default for ForkedStorage<N> {
@@ -1320,6 +1368,7 @@ impl<N: Network> Default for ForkedStorage<N> {
             block_receipts: Default::default(),
             code_at: Default::default(),
             configurable_account_configs: Default::default(),
+            hyperevm_reads: Default::default(),
         }
     }
 }
@@ -1330,4 +1379,12 @@ impl<N: Network> ForkedStorage<N> {
         // simply replace with a completely new, empty instance
         *self = Self::default()
     }
+}
+
+/// Outputs of HyperEVM's read precompiles, by address and input, and the local block they were
+/// read in.
+#[derive(Clone, Debug, Default)]
+pub struct HyperEvmReads {
+    pub block: u64,
+    pub outputs: HashMap<(Address, Bytes), Bytes>,
 }

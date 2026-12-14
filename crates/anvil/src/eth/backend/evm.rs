@@ -12,6 +12,7 @@ use crate::{
             cheats::CheatsManager,
             db::{DatabaseRef, EvmDb},
             env::{EvmEnv, SpecId},
+            fork::ClientFork,
         },
         error::BlockchainError,
     },
@@ -19,7 +20,7 @@ use crate::{
 use alloy_consensus::{Signed, Transaction as _, TxEip7702, transaction::Recovered};
 use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_primitives::{
-    Address, B256, Bytes, U256,
+    Address, B256, Bytes, KECCAK256_EMPTY, U256,
     map::{AddressMap, AddressSet},
 };
 use anvil_core::eth::transaction::PendingTransaction;
@@ -38,6 +39,7 @@ use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{
     arbitrum::{ARB_BLOCK_NUMBER_SELECTOR, ARB_SYS_ADDRESS, arb_block_number_call},
     celo::transfer::{CELO_TRANSFER_ADDRESS, CELO_TRANSFER_PRECOMPILE_NAME},
+    hyperevm,
 };
 use foundry_primitives::FoundryTxEnvelope;
 use std::{collections::BTreeMap, fmt, sync::Arc};
@@ -492,6 +494,8 @@ pub struct EvmOptions {
     pub fork_source_chain_id: Option<u64>,
     /// Base activation registry admin.
     pub base_activation_admin: Option<Address>,
+    /// The HyperEVM fork whose endpoint answers the read precompiles.
+    pub hyperevm_fork: Option<ClientFork>,
 }
 
 /// Precompile changes requested by state overrides.
@@ -515,6 +519,7 @@ impl Default for EvmOptions {
             precompile_overrides: PrecompileOverrides::default(),
             fork_source_chain_id: None,
             base_activation_admin: None,
+            hyperevm_fork: None,
         }
     }
 }
@@ -598,10 +603,16 @@ pub fn build_evm<'a, N: AnvilEvmNetwork>(
     let factory = N::factory(opts);
     let version = version::<N>(&factory, spec, env);
     let net_env = foundry_evm_core::evm::EvmEnv::new(spec, version, block_env::<TypesFor<N>>(env));
+    let hyperevm = opts.hyperevm_fork.clone().map(|fork| HyperEvmReadPrecompiles {
+        fork,
+        db,
+        block: env.block_env.number.saturating_to(),
+    });
     let db = EvmDb::new(db, env.cfg_env.spec, opts.fork_source_chain_id);
     let mut evm = factory.new_evm(db, net_env);
     let inner = factory.precompiles(&net_env, evm.ext());
     let mut precompiles = AnvilPrecompiles::new(inner, opts);
+    precompiles.hyperevm = hyperevm;
     let PrecompileOverrides { moves, code } = &opts.precompile_overrides;
     if !moves.is_empty() {
         precompiles.move_precompiles(moves).map_err(
@@ -761,6 +772,8 @@ struct AnvilPrecompiles<'a, T: evm2::EvmTypes> {
     moved_from: AddressSet,
     /// Network precompiles the chain has not activated, such as BSC's `P256VERIFY` before Haber.
     removed: AddressSet,
+    /// HyperEVM's read precompiles, on a HyperEVM fork.
+    hyperevm: Option<HyperEvmReadPrecompiles<'a>>,
 }
 
 impl<'a, T: evm2::EvmTypes> AnvilPrecompiles<'a, T> {
@@ -796,12 +809,14 @@ impl<'a, T: evm2::EvmTypes> AnvilPrecompiles<'a, T> {
             moved_to: Default::default(),
             moved_from: Default::default(),
             removed,
+            hyperevm: None,
         }
     }
 
     fn contains_unmoved(&self, address: &Address) -> bool {
         self.extra.contains_key(address)
             || (!self.removed.contains(address) && self.inner.contains(address))
+            || self.hyperevm.as_ref().is_some_and(|reads| reads.serves(*address))
     }
 }
 
@@ -817,6 +832,7 @@ impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
             .into_iter()
             .filter(|address| !self.removed.contains(address))
             .chain(self.extra.keys().copied())
+            .chain(self.hyperevm.iter().flat_map(|_| hyperevm::read_precompiles()))
             .collect::<Vec<_>>();
         addresses.sort_unstable();
         addresses.dedup();
@@ -892,6 +908,11 @@ impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
         if let Some(extra) = self.extra.get(&address).cloned() {
             return Some(execute_extra(&extra, evm, message, address, gas));
         }
+        if let Some(reads) = &self.hyperevm
+            && hyperevm::is_read_precompile(address)
+        {
+            return Some(reads.execute(address, evm.message_input(message), gas));
+        }
         if self.removed.contains(&address) {
             return None;
         }
@@ -903,6 +924,49 @@ impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
         moved.code_address = address;
         moved.destination = address;
         self.inner.execute(evm, &moved, gas)
+    }
+}
+
+/// HyperEVM's read precompiles, answered by the fork endpoint.
+struct HyperEvmReadPrecompiles<'a> {
+    fork: ClientFork,
+    /// State the EVM executes on.
+    db: &'a dyn DatabaseRef,
+    /// Number of the executed block.
+    block: u64,
+}
+
+impl HyperEvmReadPrecompiles<'_> {
+    /// Returns whether `address` is a read precompile. Code set at the address, such as a mock,
+    /// takes its place.
+    fn serves(&self, address: Address) -> bool {
+        hyperevm::is_read_precompile(address)
+            && !self.db.basic_ref(address).is_ok_and(|account| {
+                account.is_some_and(|account| account.code_hash != KECCAK256_EMPTY)
+            })
+    }
+
+    /// Reads the precompile at `address` from the fork endpoint.
+    ///
+    /// An input the precompile rejects halts the call, as on chain. Any other endpoint error
+    /// aborts execution like a failed state read, so that it is not taken for a result.
+    fn execute(&self, address: Address, input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+        let read = self.fork.hyperevm_read(address, Bytes::copy_from_slice(input), self.block);
+        // Fork state reads already block here.
+        let output =
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(read))
+                .map_err(|err| {
+                    PrecompileError::fatal(BlockchainError::Message(format!(
+                        "failed to read HyperEVM precompile {address}: {err}"
+                    )))
+                })?;
+        let Some(output) = output else {
+            return Err(PrecompileError::Halt(evm2::precompiles::PrecompileHalt::Other(
+                "rejected HyperEVM read".into(),
+            )));
+        };
+        gas.spend(hyperevm::read_precompile_gas(input.len(), output.len()))?;
+        Ok(PrecompileOutput::new(output))
     }
 }
 

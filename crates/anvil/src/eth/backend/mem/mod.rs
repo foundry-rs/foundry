@@ -161,7 +161,7 @@ use foundry_evm_core::{
     utils::{get_blob_base_fee_update_fraction_by_spec_id, get_blob_params_by_hardfork},
 };
 use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
-use foundry_evm_networks::{NetworkConfigs, arbitrum};
+use foundry_evm_networks::{NetworkConfigs, arbitrum, hyperevm};
 use foundry_evm_traces::CallTraceDecoder;
 use foundry_primitives::{
     FoundryHeader, FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest,
@@ -3062,6 +3062,7 @@ impl<N: Network> Backend<N> {
         };
         #[cfg(not(feature = "base"))]
         let base_activation_admin = None;
+        let fork = self.get_fork();
         EvmOptions {
             hardfork,
             celo_transfer: self.networks.is_celo(),
@@ -3070,8 +3071,9 @@ impl<N: Network> Backend<N> {
             arbitrum_block_number: self.arbitrum_block_number(evm_env),
             bsc_p256: bsc_p256(self.protocol_chain_id_at(evm_env), timestamp),
             precompile_overrides: PrecompileOverrides::default(),
-            fork_source_chain_id: self.get_fork().map(|fork| fork.chain_id()),
+            fork_source_chain_id: fork.as_ref().map(|fork| fork.chain_id()),
             base_activation_admin,
+            hyperevm_fork: fork.filter(|fork| hyperevm::is_hyperevm_chain(fork.chain_id())),
         }
     }
 

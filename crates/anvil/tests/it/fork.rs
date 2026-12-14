@@ -60,8 +60,8 @@ use foundry_test_utils::rpc::{
     self, next_http_rpc_endpoint, next_rpc_endpoint, spawn_rpc_proxy_canned_method,
     spawn_rpc_proxy_failing_account, spawn_rpc_proxy_failing_method_when_enabled,
     spawn_rpc_proxy_internal_error_after, spawn_rpc_proxy_mapping_method,
-    spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
-    spawn_rpc_proxy_rejecting_method_when_enabled,
+    spawn_rpc_proxy_method_error, spawn_rpc_proxy_method_not_found_before,
+    spawn_rpc_proxy_rejecting_method_after, spawn_rpc_proxy_rejecting_method_when_enabled,
     spawn_rpc_proxy_retyping_first_block_transaction, spawn_rpc_proxy_unreachable_account,
 };
 use futures::{
@@ -6647,4 +6647,90 @@ async fn test_fork_automine_skips_tx_when_upstream_rejects_account() {
     // left out of one block and not retried.
     assert_eq!(provider.get_block_number().await.unwrap(), block_number + 1);
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_hyperevm_read_precompile() {
+    let oracle_px = address!("0x0000000000000000000000000000000000000807");
+    let px = Bytes::from(B256::from(U256::from(1234)));
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let (fork_url, reads) =
+        spawn_rpc_proxy_canned_method(origin.http_endpoint(), "eth_call", json!(px)).await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let read = WithOtherFields::new(
+        TransactionRequest::default()
+            .from(from)
+            .to(oracle_px)
+            .input(Bytes::from(B256::with_last_byte(1)).into()),
+    );
+
+    // Reads in one block agree and reach the endpoint once.
+    for _ in 0..2 {
+        assert_eq!(provider.call(read.clone()).await.unwrap(), px);
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    // A new block reads again. The transaction uses 21000, 140 for the calldata and
+    // 1000 + 33 * 64 in the precompile, which is warm.
+    let receipt =
+        provider.send_transaction(read.clone()).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.gas_used(), 24_252);
+    assert_eq!(provider.call(read.clone()).await.unwrap(), px);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    // The precompile is warm for a contract as well. This one returns the gas its call to the
+    // precompile takes: 100 for the call, 3 for memory, 3112 in the precompile and 21 around it.
+    let caller = Address::random();
+    api.anvil_set_code(caller, bytes!("5a60206000602060006108075afa505a900360005260206000f3"))
+        .await
+        .unwrap();
+    let call = WithOtherFields::new(TransactionRequest::default().to(caller));
+    assert_eq!(provider.call(call).await.unwrap(), Bytes::from(B256::from(U256::from(3236))));
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+
+    // Code set at the address takes the precompile's place.
+    api.anvil_set_code(oracle_px, bytes!("600760005260206000f3")).await.unwrap();
+    assert_eq!(provider.call(read).await.unwrap(), Bytes::from(B256::with_last_byte(7)));
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_hyperevm_read_precompile_errors() {
+    let oracle_px = address!("0x0000000000000000000000000000000000000807");
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let fork = async |message| {
+        let fork_url =
+            spawn_rpc_proxy_method_error(origin.http_endpoint(), "eth_call", -32003, message).await;
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await
+    };
+
+    // An input the precompile rejects fails the call and uses all of its gas.
+    let (_api, handle) = fork("EVM error: PrecompileError").await;
+    let provider = handle.http_provider();
+    let read = WithOtherFields::new(
+        TransactionRequest::default()
+            .from(handle.dev_accounts().next().unwrap())
+            .to(oracle_px)
+            .gas_limit(50_000),
+    );
+    let err = provider.call(read.clone()).await.unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().message, "EVM error PrecompileError");
+    let receipt = provider.send_transaction(read).await.unwrap().get_receipt().await.unwrap();
+    assert!(!receipt.status());
+    assert_eq!(receipt.gas_used(), 50_000);
+
+    // Any other endpoint error is reported and not taken for a result.
+    let (_api, handle) = fork("state unavailable").await;
+    let read = WithOtherFields::new(TransactionRequest::default().to(oracle_px));
+    let err = handle.http_provider().call(read).await.unwrap_err();
+    assert_eq!(
+        err.as_error_resp().unwrap().message,
+        "failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807: server \
+         returned an error response: error code -32003: state unavailable"
+    );
 }
