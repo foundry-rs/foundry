@@ -711,7 +711,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 frontier_new_coverage,
             );
             let patches = if new_coverage && self.config.corpus.mutates_evm_comparisons() {
-                input_to_state_patches(state.0, &tx, func, &cmp_values)
+                input_to_state_patches(state.0, &tx, func, &cmp_values, false)
             } else {
                 Vec::new()
             };

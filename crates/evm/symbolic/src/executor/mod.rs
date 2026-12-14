@@ -628,13 +628,16 @@ impl SymbolicExecutor {
         Ok(outcomes)
     }
 
-    /// Like Forge, a sequence call that reverts still fails if an assertion failed in it.
+    /// Like Forge, a sequence call that reverts still fails if an assertion failed in it or it
+    /// restored away a failure with `vm.revertToState`.
     const fn failed_call_status(
         kind: CallPathKind,
         state: &PathState,
         status: CallStatus,
     ) -> CallStatus {
-        if matches!(kind, CallPathKind::Sequence) && state.assertion_failed {
+        if matches!(kind, CallPathKind::Sequence)
+            && (state.assertion_failed || state.state_snapshot_failure)
+        {
             CallStatus::Failure
         } else {
             status

@@ -487,19 +487,18 @@ async fn ots_get_block_transactions() {
 
     api.mine_one().await.unwrap();
 
+    // Pages start from the end of the block and keep block order within a page.
     let page_size = 3;
-    for page in 0..4 {
+    for (page, len) in [3, 3, 3, 1, 0].into_iter().enumerate() {
         let result = api.ots_get_block_transactions(1, page, page_size).await.unwrap();
 
-        assert!(result.receipts.len() <= page_size);
-        let len = result.receipts.len();
-        assert!(len <= page_size);
+        assert_eq!(result.receipts.len(), len);
         assert_eq!(result.fullblock.transaction_count, 10);
 
-        result.receipts.iter().enumerate().for_each(|(i, receipt)| {
-            let expected = hashes.pop_front();
-            assert_eq!(expected, Some(receipt.receipt.transaction_hash));
-            assert_eq!(expected, result.fullblock.block.transactions.hashes().nth(i));
+        let expected = hashes.split_off(hashes.len() - len);
+        result.receipts.iter().zip(&expected).enumerate().for_each(|(i, (receipt, hash))| {
+            assert_eq!(*hash, receipt.receipt.transaction_hash);
+            assert_eq!(Some(*hash), result.fullblock.block.transactions.hashes().nth(i));
         });
     }
 

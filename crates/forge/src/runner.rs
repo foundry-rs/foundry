@@ -6351,11 +6351,13 @@ fn replay_ran_out_of_gas<FEN: FoundryEvmNetwork>(raw: &RawCallResult<FEN>) -> bo
 
 /// Returns whether a replay reverted in a way symbolic execution prunes, such as a `require` the
 /// concrete inputs fail before the modeled failure, so it does not confirm the counterexample. A
-/// failed `vm.assert*` still fails the test when the call reverts afterwards.
+/// failed `vm.assert*`, or a failure that `vm.revertToState` restored away, still fails the test
+/// when the call reverts afterwards.
 fn replay_reverted_without_symbolic_failure<FEN: FoundryEvmNetwork>(
     raw: &RawCallResult<FEN>,
 ) -> bool {
     raw.failed_assertion.is_none()
+        && !raw.has_state_snapshot_failure
         && raw.exit_reason == Some(InstrStop::Revert)
         && !is_symbolic_failure_revert(&raw.result)
 }

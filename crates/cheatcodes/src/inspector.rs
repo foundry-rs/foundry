@@ -24,7 +24,7 @@ use alloy_consensus::{BlobTransactionSidecarVariant, transaction::Recovered};
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_network::{Ethereum, Network, TransactionBuilder};
 use alloy_primitives::{
-    Address, B256, Bytes, Log, TxKind, U256, hex, keccak256,
+    Address, B256, Bytes, Log, TxKind, U256, hex,
     map::{AddressHashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;

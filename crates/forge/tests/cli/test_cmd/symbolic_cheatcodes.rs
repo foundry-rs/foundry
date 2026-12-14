@@ -1,5 +1,6 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref, z3_available,
+    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, json_test_result,
+    read_artifact_ref, z3_available,
 };
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
@@ -2802,10 +2803,157 @@ contract SymbolicStateSnapshots is Test {
 
     receive() external payable {}
 }
+
+// Like Forge, a failure recorded before `vm.revertToState` fails the test.
+contract SymbolicSnapshotFailures is Test {
+    function checkFailBeforeRevert(uint256 x) public {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+    }
+
+    function failThenRevert() external {
+        uint256 snapshotId = vm.snapshotState();
+        fail();
+        vm.revertToState(snapshotId);
+        revert("boom");
+    }
+
+    function checkFailBeforeRevertInRevertedCall() public {
+        try this.failThenRevert() {} catch {}
+    }
+
+    // A test that reverts after restoring a failure fails instead of pruning the path.
+    function checkFailBeforeRevertThenTestReverts() public {
+        this.failThenRevert();
+    }
+
+    // The restore still clears the slot itself.
+    function checkFailSlotClearedByRevert() public {
+        uint256 snapshotId = vm.snapshotState();
+        fail();
+        vm.revertToState(snapshotId);
+        assertEq(vm.load(address(vm), bytes32("failed")), bytes32(0));
+    }
+}
+
+contract SnapshotFailureHandler is Test {
+    function restoreFailure(uint256 x) external {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+    }
+
+    function restoreFailureThenRevert(uint256 x) external {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+        revert("boom");
+    }
+}
+
+contract SnapshotFailureTargets is Test {
+    function targetHandler(bytes4 selector) internal {
+        SnapshotFailureHandler handler = new SnapshotFailureHandler();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+    }
+}
+
+contract SymbolicSnapshotInvariant is SnapshotFailureTargets {
+    function setUp() public {
+        targetHandler(SnapshotFailureHandler.restoreFailure.selector);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_holds() public pure {}
+}
+
+// Like Forge, a handler call that reverts after restoring a failure still fails.
+contract SymbolicSnapshotRevertingInvariant is SnapshotFailureTargets {
+    function setUp() public {
+        targetHandler(SnapshotFailureHandler.restoreFailureThenRevert.selector);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_holds() public pure {}
+}
+
+/// forge-config: default.assertions_revert = false
+contract SymbolicSnapshotSoftAssertions is Test {
+    function checkSoftAssertBeforeRevert(uint256 x) public {
+        uint256 snapshotId = vm.snapshotState();
+        vm.assertTrue(x != 5);
+        vm.revertToState(snapshotId);
+    }
+}
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
+    assert_symbolic_engine_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "-j1",
+        "--match-contract",
+        "SymbolicSnapshot",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 4 tests for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotFailures
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevert(uint256) ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevertInRevertedCall() ([METRICS])
+[FAIL: boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevertThenTestReverts() ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailSlotClearedByRevert() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotInvariant
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: <empty revert data>] test/SymbolicStateSnapshots.t.sol:SnapshotFailureHandler::restoreFailure
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=restoreFailure(uint256) [ARGS]
+ invariant_holds() (runs: 1, calls: 1, reverts: 0)
+
+╭------------------------+----------------+-------+---------+----------╮
+| Contract               | Selector       | Calls | Reverts | Discards |
++======================================================================+
+| SnapshotFailureHandler | restoreFailure | 1     | 0       | 0        |
+╰------------------------+----------------+-------+---------+----------╯
+
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotRevertingInvariant
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: boom] test/SymbolicStateSnapshots.t.sol:SnapshotFailureHandler::restoreFailureThenRevert
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=restoreFailureThenRevert(uint256) [ARGS]
+ invariant_holds() (runs: 1, calls: 1, reverts: 1)
+
+╭------------------------+--------------------------+-------+---------+----------╮
+| Contract               | Selector                 | Calls | Reverts | Discards |
++================================================================================+
+| SnapshotFailureHandler | restoreFailureThenRevert | 1     | 1       | 0        |
+╰------------------------+--------------------------+-------+---------+----------╯
+
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotSoftAssertions
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSoftAssertBeforeRevert(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 4 test suites [ELAPSED]: 0 tests passed, 7 failed, 0 skipped (7 total tests)
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
         "--match-test",
@@ -6969,14 +7117,81 @@ contract SymbolicMockCall is Test {
         );
         assertEq(IMockedTarget(target).value(1), 20);
     }
+
+    // Like Forge, the latest of two mocks with the same calldata answers, even when the
+    // calldata is only equal for some inputs.
+    function checkAliasedMockLatestWins(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 2 : 1);
+    }
+
+    function checkAliasedMockEarlierFails(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(id), 1);
+    }
+
+    // Registering a mock again makes it the latest.
+    function checkAliasedMockRegisteredAgain(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(7)));
+        assertEq(IMockedTarget(target).value(5), id == 5 ? 7 : 2);
+    }
+
+    function checkAliasedSelectorMock(bytes4 selector) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodePacked(selector), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodePacked(IMockedTarget.value.selector), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(3), 2);
+    }
+
+    // A later mock replaces the queue of an earlier `vm.mockCalls` with the same calldata.
+    function checkAliasedMockCallsQueue(uint256 id) public {
+        address target = address(0x1234);
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encode(uint256(1));
+        data[1] = abi.encode(uint256(2));
+        vm.mockCalls(target, abi.encodeCall(IMockedTarget.value, (id)), data);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(3)));
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 3 : 1);
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 3 : 2);
+    }
 }
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkMockCall"]))
-            .success()
-            .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkAliased"]))
+        .failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
+[PASS] checkAliasedMockCallsQueue(uint256) ([METRICS])
+[FAIL: assertion failed: 2 != 1; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAliasedMockEarlierFails(uint256) ([METRICS])
+[PASS] checkAliasedMockLatestWins(uint256) ([METRICS])
+[PASS] checkAliasedMockRegisteredAgain(uint256) ([METRICS])
+[PASS] checkAliasedSelectorMock(bytes4) ([METRICS])
+Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 4 tests passed, 1 failed, 0 skipped (5 total tests)
+...
+"#]]);
+
+    let stdout = assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMockCall",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
 ...
 Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 [PASS] checkMockCall(uint256) ([METRICS])
@@ -6987,8 +7202,8 @@ Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-            .get_output()
-            .stdout_lossy();
+    .get_output()
+    .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.mockCall"), "{stdout}");
@@ -7448,6 +7663,19 @@ contract SymbolicCallDataCheatcodes is Test {
 
         assertEq(ISymbolicDataTarget(actual).value(input), input + 10);
     }
+
+    // Registering a function mock again makes it the latest, as in Forge.
+    function checkMockFunctionRegisteredAgain(uint256 input) public {
+        address mocked = address(0xF00D);
+        bytes memory data = abi.encodeWithSelector(ISymbolicDataTarget.value.selector, input);
+        bytes memory five = abi.encodeWithSelector(ISymbolicDataTarget.value.selector, uint256(5));
+
+        vm.mockFunction(mocked, address(target), data);
+        vm.mockFunction(mocked, address(functionTarget), five);
+        vm.mockFunction(mocked, address(target), data);
+
+        assertEq(ISymbolicDataTarget(mocked).value(5), input == 5 ? 5 : 15);
+    }
 }
 "#,
     );
@@ -7461,7 +7689,7 @@ contract SymbolicCallDataCheatcodes is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 7 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
+Ran 8 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
 [PASS] checkExpectCallAcceptsSymbolicData(uint256) ([METRICS])
 [PASS] checkMockCallAcceptsSymbolicBytes4Selector(bytes4) ([METRICS])
 [PASS] checkMockCallAcceptsSymbolicDataAndReturn(uint256) ([METRICS])
@@ -7469,7 +7697,8 @@ Ran 7 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
 [PASS] checkMockCallsEmptyQueueRunsRealCode(uint256) ([METRICS])
 [PASS] checkMockFunctionAcceptsSymbolicCallee(address,uint256) ([METRICS])
 [PASS] checkMockFunctionAcceptsSymbolicData(uint256) ([METRICS])
-Suite result: FAILED. 6 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkMockFunctionRegisteredAgain(uint256) ([METRICS])
+Suite result: FAILED. 7 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
     .get_output()

@@ -93,12 +93,16 @@ impl SymbolicExecutor {
         None
     }
 
-    /// Returns whether the path can end with the global fail slot set, keeping that case.
+    /// Returns whether the path can end with the global fail slot set, keeping that case. A
+    /// failure that `vm.revertToState` restored away still counts, as in Forge.
     pub(super) fn global_fail_slot_set(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<bool, SymbolicError> {
+        if state.state_snapshot_failure {
+            return Ok(true);
+        }
         let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
         let failed = failed.nonzero_bool(&mut self.cx);
         let (constraints, sat) = self.constraints_with_condition(state, failed)?;
@@ -1218,16 +1222,16 @@ impl SymbolicExecutor {
             // A symbolic callee may be codeless, and that check would prune a path Forge runs.
             None => self.defer_incomplete("symbolic vm.mockCall callee"),
         }
-        // Replace identical definitions in place to preserve mock precedence.
-        if let Some(existing) = state.call_mocks.iter_mut().find(|mock| {
+        // Keep mocks in registration order, so the latest of equally specific mocks answers, as
+        // in Forge, where it replaces an earlier one with the same calldata and value.
+        if let Some(position) = state.call_mocks.iter().position(|mock| {
             mock.callee == callee
                 && mock.value() == value
                 && mock.data.same_bytes(&mut self.cx, &data)
         }) {
-            *existing = CallMock::new(callee, value, data, returns, reverts);
-        } else {
-            state.call_mocks.push(CallMock::new(callee, value, data, returns, reverts));
+            state.call_mocks.remove(position);
         }
+        state.call_mocks.push(CallMock::new(callee, value, data, returns, reverts));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 
@@ -1238,15 +1242,15 @@ impl SymbolicExecutor {
         target: Address,
         data: SymBytes,
     ) -> CheatcodeOutcome {
-        if let Some(mock) = state
+        // Like `vm.mockCall`, a definition registered again becomes the latest.
+        if let Some(position) = state
             .function_mocks
-            .iter_mut()
-            .find(|mock| mock.matches_definition(&mut self.cx, &callee, &data))
+            .iter()
+            .position(|mock| mock.matches_definition(&mut self.cx, &callee, &data))
         {
-            mock.set_target(target);
-        } else {
-            state.function_mocks.push(FunctionMock::new(callee, target, data));
+            state.function_mocks.remove(position);
         }
+        state.function_mocks.push(FunctionMock::new(callee, target, data));
         CheatcodeOutcome::Continue(Vec::new())
     }
 
@@ -2295,9 +2299,16 @@ impl SymbolicExecutor {
                             .map(move |word| (word, account))
                     })
                     .collect::<Vec<_>>();
+                let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
                 let restored = state.world.restore_snapshot(id);
                 let success = restored.is_some();
                 if let Some((block, gas_price)) = restored {
+                    // Like Forge, a test that failed before the restore stays failed.
+                    match failed.as_const() {
+                        Some(value) if !value.is_zero() => state.state_snapshot_failure = true,
+                        Some(_) => {}
+                        None => self.defer_incomplete("symbolic fail slot before vm.revertToState"),
+                    }
                     for (word, account) in persistent_aliases {
                         if !state.world.has_alias(&word) {
                             state.world.alias_symbolic_address(word, account);

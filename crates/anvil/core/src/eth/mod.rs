@@ -298,6 +298,11 @@ pub enum EthRequest {
     #[serde(rename = "eth_getTransactionByHash", with = "sequence")]
     EthGetTransactionByHash(TxHash),
 
+    /// Base's `base_transactionStatus` endpoint.
+    #[cfg(feature = "base")]
+    #[serde(rename = "base_transactionStatus", with = "sequence")]
+    BaseTransactionStatus(TxHash),
+
     #[serde(rename = "eth_pendingTransactions", with = "empty_params")]
     EthPendingTransactions(()),
 
