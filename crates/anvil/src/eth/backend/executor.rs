@@ -18,7 +18,9 @@ use crate::{
     },
     mem::inspector::{AnvilInspector, InspectorTxConfig},
 };
-use alloy_consensus::{Eip658Value, Receipt, Transaction, TransactionEnvelope};
+use alloy_consensus::{
+    Eip658Value, Receipt, Transaction, TransactionEnvelope, conditional::BlockConditionalAttributes,
+};
 use alloy_eips::{
     eip2935::HISTORY_SERVE_WINDOW,
     eip6110::DEPOSIT_REQUEST_TYPE,
@@ -30,6 +32,7 @@ use alloy_eips::{
 };
 use alloy_hardforks::EthereumHardfork;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, map::HashSet};
+use alloy_rpc_types::erc4337::{AccountStorage, TransactionConditional};
 use alloy_sol_types::{SolEvent, sol};
 use anvil_core::eth::{
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
@@ -385,6 +388,35 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         Ok(true)
     }
 
+    /// Returns the attributes of this block that a transaction condition is checked against.
+    fn conditional_attributes(&self) -> BlockConditionalAttributes {
+        let block = self.evm.block();
+        BlockConditionalAttributes::new(
+            block.number.saturating_to(),
+            block.timestamp.saturating_to(),
+        )
+    }
+
+    /// Returns whether `conditional` holds for the next transaction of this block.
+    fn conditional_holds(
+        &mut self,
+        conditional: &TransactionConditional,
+    ) -> Result<bool, BlockchainError> {
+        if !conditional.matches_block_attributes(&self.conditional_attributes()) {
+            return Ok(false);
+        }
+        for (&address, storage) in &conditional.known_accounts {
+            // Submission rejects storage-root conditions, so only slots reach the pool.
+            let AccountStorage::Slots(slots) = storage else { return Ok(false) };
+            for (&slot, &value) in slots {
+                if B256::from(self.storage(address, slot)?) != value {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Returns the ecrecover cheat overrides that the block executes with.
     #[cfg_attr(not(feature = "monad"), allow(dead_code))]
     pub(crate) const fn cheats(&self) -> Option<&CheatsManager> {
@@ -728,9 +760,15 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 continue;
             }
 
-            // A transaction whose predicates don't hold stays in the pool and is retried later,
-            // since later blocks or state changes may satisfy them.
-            match self.validity_holds(&pool_tx.validity) {
+            // A transaction whose predicates or condition don't hold stays in the pool and is
+            // retried later, since later blocks or state changes may satisfy them.
+            let holds = self.validity_holds(&pool_tx.validity).and_then(|holds| {
+                match &pool_tx.conditional {
+                    Some(conditional) if holds => self.conditional_holds(conditional),
+                    _ => Ok(holds),
+                }
+            });
+            match holds {
                 Ok(true) => {}
                 Ok(false) => {
                     trace!(target: "backend", "[{:?}] validity predicates not satisfied, will retry later", pool_tx.hash());
@@ -892,6 +930,12 @@ pub(crate) fn is_expired(
 ) -> bool {
     if ValidityPredicate::last_block(&pool_tx.validity)
         .is_some_and(|(_, last_block)| last_block < number)
+        || pool_tx.conditional.as_ref().is_some_and(|conditional| {
+            conditional.has_exceeded_block_attributes(&BlockConditionalAttributes::new(
+                number.saturating_to(),
+                timestamp.saturating_to(),
+            ))
+        })
     {
         return true;
     }

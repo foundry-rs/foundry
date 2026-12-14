@@ -46,6 +46,7 @@ use crate::{
 use alloy_chains::NamedChain;
 use alloy_consensus::{
     Blob, BlockHeader, Transaction, TrieAccount, TxEip4844Variant, TxReceipt, Typed2718,
+    conditional::BlockConditionalAttributes,
     transaction::{Recovered, SignerRecoverable},
 };
 use alloy_dyn_abi::TypedData;
@@ -75,7 +76,7 @@ use alloy_rpc_types::{
         ForkedNetwork, Forking, Metadata, MineOptions, NodeEnvironment, NodeForkConfig, NodeInfo,
     },
     debug::ExecutionWitness,
-    erc4337::TransactionConditional,
+    erc4337::{AccountStorage, TransactionConditional},
     pubsub::TransactionReceiptsParams,
     request::TransactionRequest,
     serde_helpers::JsonStorageKey,
@@ -3494,14 +3495,15 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `eth_sendRawTransaction`
     pub async fn send_raw_transaction(&self, tx: Bytes) -> Result<TxHash> {
         rpc_info!("eth_sendRawTransaction");
-        self.send_raw_transaction_with_validity(tx, Vec::new()).await
+        self.send_raw_transaction_with_validity(tx, Vec::new(), None).await
     }
 
-    /// Sends a signed transaction that is only included where `validity` holds.
+    /// Sends a signed transaction that is only included where `validity` and `conditional` hold.
     async fn send_raw_transaction_with_validity(
         &self,
         tx: Bytes,
         validity: Vec<ValidityPredicate>,
+        conditional: Option<TransactionConditional>,
     ) -> Result<TxHash> {
         if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
@@ -3551,7 +3553,7 @@ impl EthApi<FoundryNetwork> {
 
         let pending_transaction = new_pending_transaction(transaction)?;
 
-        self.add_pending_transaction_with_validity(pending_transaction, validity).await
+        self.add_pending_transaction_with_validity(pending_transaction, validity, conditional).await
     }
 
     /// Sends a signed transaction that is only included where its validity predicates hold: at
@@ -3589,19 +3591,25 @@ impl EthApi<FoundryNetwork> {
             };
         ValidityPredicate::validate_batch(&options.validity, next_block, block_interval_millis)
             .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-        self.send_raw_transaction_with_validity(tx, options.validity).await
+        self.send_raw_transaction_with_validity(tx, options.validity, None).await
     }
 
-    /// Sends a signed transaction with an ignored transaction condition.
+    /// Sends a signed transaction that is only included where `condition` holds.
+    ///
+    /// The condition must hold against the latest block and state when the transaction is sent,
+    /// and again at the state the transaction would execute on, in the block being built. A
+    /// transaction whose condition doesn't hold there stays in the pool until it does, or is
+    /// dropped once its `blockNumberMax` or `timestampMax` has passed. Storage-root conditions
+    /// are rejected, since a fork only holds the storage it has touched.
     ///
     /// Handler for ETH RPC call: `eth_sendRawTransactionConditional`
     pub async fn send_raw_transaction_conditional(
         &self,
         tx: Bytes,
-        _condition: TransactionConditional,
+        condition: TransactionConditional,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendRawTransactionConditional");
-        self.send_raw_transaction(tx).await
+        self.send_raw_transaction_with_validity(tx, Vec::new(), Some(condition)).await
     }
 
     /// Classifies a raw transaction with the Tempo payment-lane rules of the active hardfork.
@@ -5833,17 +5841,22 @@ impl EthApi<FoundryNetwork> {
         &self,
         pending_transaction: PendingTransaction<FoundryTxEnvelope>,
     ) -> Result<TxHash> {
-        self.add_pending_transaction_with_validity(pending_transaction, Vec::new()).await
+        self.add_pending_transaction_with_validity(pending_transaction, Vec::new(), None).await
     }
 
-    /// Adds the given transaction to the pool, to be included where `validity` holds.
+    /// Adds the given transaction to the pool, to be included where `validity` and `conditional`
+    /// hold.
     async fn add_pending_transaction_with_validity(
         &self,
         pending_transaction: PendingTransaction<FoundryTxEnvelope>,
         validity: Vec<ValidityPredicate>,
+        conditional: Option<TransactionConditional>,
     ) -> Result<TxHash> {
         let _mining = self.backend.lock_mining().await;
         self.backend.validate_pool_transaction(&pending_transaction).await?;
+        if let Some(conditional) = &conditional {
+            self.check_transaction_conditional(conditional).await?;
+        }
 
         let from = *pending_transaction.sender();
         // Like Base, keep delegation out of validity transactions: reject one that delegates an
@@ -5900,10 +5913,53 @@ impl EthApi<FoundryNetwork> {
             priority,
             is_replay: false,
             validity,
+            conditional,
         };
         let tx = self.pool.add_transaction(pool_transaction)?;
         trace!(target: "node", "Added transaction: [{:?}] sender={:?}", tx.hash(), from);
         Ok(*tx.hash())
+    }
+
+    /// Checks a transaction condition against the latest block and state, failing with ERC-7796's
+    /// `-32003` error when it doesn't hold.
+    async fn check_transaction_conditional(
+        &self,
+        conditional: &TransactionConditional,
+    ) -> Result<()> {
+        if conditional.known_accounts.values().any(AccountStorage::is_root) {
+            return Err(RpcError::invalid_params(
+                "storage root conditions in knownAccounts are not supported",
+            )
+            .into());
+        }
+        let rejected = |message: String| -> BlockchainError {
+            RpcError { code: ErrorCode::ServerError(-32003), message: message.into(), data: None }
+                .into()
+        };
+        // A fork stores no block until it mines one, so its head is then the fork block.
+        let timestamp = self
+            .backend
+            .get_block_by_hash(self.backend.best_hash())
+            .map(|block| block.header.timestamp())
+            .or_else(|| self.backend.get_fork().map(|fork| fork.timestamp()))
+            .ok_or(BlockchainError::BlockNotFound)?;
+        let latest = BlockConditionalAttributes::new(self.backend.best_number(), timestamp);
+        if !conditional.matches_block_attributes(&latest) {
+            return Err(rejected(
+                "transaction conditional failed: block number or timestamp out of range".into(),
+            ));
+        }
+        for (&address, storage) in &conditional.known_accounts {
+            let AccountStorage::Slots(slots) = storage else { continue };
+            for (&slot, &value) in slots {
+                if self.backend.storage_at(address, slot, None).await? != value {
+                    return Err(rejected(format!(
+                        "transaction conditional failed: storage slot {slot} of {address} does not match"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns Tempo lane/replay markers when the transaction does not use the protocol nonce.
