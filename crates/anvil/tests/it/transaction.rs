@@ -22,7 +22,7 @@ use alloy_rpc_types::{
 use alloy_serde::WithOtherFields;
 use alloy_signer::Signer;
 use alloy_sol_types::SolValue;
-use anvil::{NodeConfig, spawn};
+use anvil::{NodeConfig, eth::pool::transactions::TransactionOrder, spawn};
 use anvil_core::eth::block::Block;
 use eyre::Ok;
 use foundry_common::provider::RetryProvider;
@@ -265,11 +265,17 @@ async fn can_order_transactions_by_tip_at_mining_base_fee() {
 #[tokio::test(flavor = "multi_thread")]
 async fn keeps_transactions_with_fee_cap_below_base_fee() {
     let gwei = 1_000_000_000u128;
+    // Auto mining selects one transaction at a time, in arrival order.
+    let config = || {
+        NodeConfig::test()
+            .with_max_transactions(Some(1))
+            .with_transaction_order(TransactionOrder::Fifo)
+    };
     // The second config skips pool validation, so execution rejects the fee cap.
-    for config in [NodeConfig::test(), NodeConfig::test().with_disable_pool_balance_checks(true)] {
+    for config in [config(), config().with_disable_pool_balance_checks(true)] {
         let (api, handle) = spawn(config).await;
         let provider = handle.http_provider();
-        api.anvil_set_auto_mine(false).await.unwrap();
+        api.anvil_set_mining_paused(true).await.unwrap();
 
         let accounts = handle.dev_wallets().collect::<Vec<_>>();
         let send = async |from: Address, nonce: u64, max_fee: u128| {
@@ -292,15 +298,15 @@ async fn keeps_transactions_with_fee_cap_below_base_fee() {
         let status = api.txpool_status().await.unwrap();
         assert_eq!((status.pending, status.queued), (2, 0));
 
-        // Auto mining a transaction doesn't mine another block for the waiting ones.
-        api.anvil_set_auto_mine(true).await.unwrap();
+        // Auto mining skips the waiting transactions, without extra blocks for them.
+        let number = provider.get_block_number().await.unwrap();
+        api.anvil_set_mining_paused(false).await.unwrap();
         let next = send(accounts[1].address(), 1, 100 * gwei).await;
-        let receipt = PendingTransactionBuilder::new(provider.root().clone(), next)
-            .get_receipt()
-            .await
-            .unwrap();
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), next).get_receipt();
+        let receipt = timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+        assert_eq!(receipt.block_number, Some(number + 1));
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(provider.get_block_number().await.unwrap(), receipt.block_number.unwrap());
+        assert_eq!(provider.get_block_number().await.unwrap(), number + 1);
         let status = api.txpool_status().await.unwrap();
         assert_eq!((status.pending, status.queued), (2, 0));
 

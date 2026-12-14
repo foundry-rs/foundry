@@ -38,7 +38,10 @@ use crate::{
     mem::storage::MinedBlockOutcome,
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, TxHash, map::AddressMap};
+use alloy_primitives::{
+    Address, TxHash,
+    map::{AddressMap, HashSet},
+};
 use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
 use futures::channel::mpsc::{Receiver, Sender, channel};
@@ -126,6 +129,34 @@ impl<T> Pool<T> {
     /// Returns an iterator that yields all transactions that are currently ready
     pub fn ready_transactions(&self) -> TransactionsIterator<T> {
         self.inner.read().ready_transactions(self.base_fee())
+    }
+
+    /// Returns the ready transactions that can pay the next block's fees, in mining order.
+    ///
+    /// A transaction whose fee cap is below the next block's base fee or blob base fee waits in
+    /// the pool for a lower one, like its sender's later transactions.
+    pub fn mineable_transactions(&self) -> impl Iterator<Item = Arc<PoolTransaction<T>>>
+    where
+        T: Transaction,
+    {
+        let base_fee = self.base_fee() as u128;
+        let blob_base_fee = self.fees.as_ref().map_or(0, FeeManager::base_fee_per_blob_gas);
+        let mut underpriced = HashSet::<TxMarker>::default();
+        self.ready_transactions().filter(move |tx| {
+            let transaction = &tx.pending_transaction.transaction;
+            #[cfg(any(feature = "base", feature = "optimism"))]
+            if transaction.ty() == DEPOSIT_TX_TYPE_ID {
+                return true;
+            }
+            if transaction.max_fee_per_gas() < base_fee
+                || transaction.max_fee_per_blob_gas().is_some_and(|fee| fee < blob_base_fee)
+                || tx.requires.iter().any(|marker| underpriced.contains(marker))
+            {
+                underpriced.extend(tx.provides.iter().cloned());
+                return false;
+            }
+            true
+        })
     }
 
     /// Returns all transactions that are not ready to be included in a block yet
@@ -290,8 +321,6 @@ impl<T: Transaction + Clone> Pool<T> {
     /// Returns after how long mining should select the ready transactions again, if at all: right
     /// away when the block left some behind, e.g. because it hit `max_transactions` or ran out of
     /// gas, and after [`NOT_YET_VALID_RETRY_DELAY`] when it skipped not-yet-valid transactions.
-    /// Transactions left behind only because their fee cap is below the base fee wait for a later
-    /// block instead.
     pub fn on_mined_block(&self, outcome: MinedBlockOutcome<T>) -> Option<Duration> {
         let MinedBlockOutcome {
             block_number,
@@ -299,7 +328,6 @@ impl<T: Transaction + Clone> Pool<T> {
             stale,
             invalid,
             not_yet_valid,
-            underpriced,
             account_nonces,
         } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
@@ -324,10 +352,7 @@ impl<T: Transaction + Clone> Pool<T> {
             // Let time advance, or the fork recover, before the next attempt.
             return Some(NOT_YET_VALID_RETRY_DELAY);
         }
-        // Underpriced txs wait in the pool for a lower base fee, so they alone don't warrant
-        // another block.
-        (made_progress && self.inner.read().ready_transactions.len() > underpriced)
-            .then_some(Duration::ZERO)
+        (made_progress && self.mineable_transactions().next().is_some()).then_some(Duration::ZERO)
     }
 
     /// Removes ready transactions for the given iterator of identifying markers.
@@ -906,7 +931,6 @@ mod tests {
             stale: Vec::new(),
             invalid: Vec::new(),
             not_yet_valid: vec![tx],
-            underpriced: 0,
             account_nonces: Default::default(),
         });
 

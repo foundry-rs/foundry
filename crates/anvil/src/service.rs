@@ -206,7 +206,8 @@ where
                     if miner.is_stale(pause_epoch) {
                         return (Ok(None), backend, generation, block_time);
                     }
-                    let transactions = pool.ready_transactions().take(selected).collect::<Vec<_>>();
+                    let transactions =
+                        pool.mineable_transactions().take(selected).collect::<Vec<_>>();
                     if selected > 0 && transactions.is_empty() {
                         return (Ok(None), backend, generation, block_time);
                     }
