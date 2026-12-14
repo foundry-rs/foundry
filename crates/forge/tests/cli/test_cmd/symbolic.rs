@@ -2768,6 +2768,103 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     assert_eq!(result["symbolic"]["status"], "pass");
 }
 
+// `vm.assertEq` and `assertNotEq` compare `bytes` with symbolic contents byte by byte, and strings
+// for equality only: Forge decodes strings lossily, so different bytes can be equal strings.
+#[forgetest_init]
+fn symbolic_handles_bytes_assertions_from_symbolic_memory(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_handles_bytes_assertions_from_symbolic_memory");
+
+    prj.add_test(
+        "SymbolicBytesAssertions.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicBytesAssertions is Test {
+    function checkBytesMismatch(uint256 x) public pure {
+        vm.assertEq(abi.encode(x), abi.encode(uint256(7)));
+    }
+
+    function checkBytesSame(uint256 x) public pure {
+        vm.assertEq(abi.encode(x), abi.encode(x));
+    }
+
+    function checkBytesNotEq(uint256 x) public pure {
+        unchecked {
+            vm.assertNotEq(abi.encode(x), abi.encode(x + 1));
+        }
+    }
+
+    function checkPackedNotEq(bytes1 b) public pure {
+        vm.assertNotEq(abi.encodePacked(b), hex"07");
+    }
+
+    function checkStdBytesEq(uint256 x) public pure {
+        assertEq(abi.encode(x), abi.encode(uint256(7)), "words");
+    }
+
+    function checkStringEq(bytes1 b) public pure {
+        vm.assertEq(string(abi.encodePacked(b)), "a");
+    }
+
+    function checkStringNotEq(bytes1 b) public pure {
+        vm.assertNotEq(string(abi.encodePacked(b)), "a");
+    }
+
+    function checkSymbolicLength(uint8 n) public pure {
+        vm.assertEq(new bytes(n), new bytes(0));
+    }
+
+    // An argument that ends past the call input is rejected, as Forge's decoder rejects it.
+    function checkTruncatedInput(bytes1 b) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(bytes,bytes)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0x40)
+            mstore(add(p, 0x24), 0x80)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), b)
+            mstore(add(p, 0x84), 0x20)
+            if iszero(staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)) {
+                revert(0, 0)
+            }
+        }
+    }
+
+    function checkInvalidUtf8() public pure {
+        bytes memory left = hex"ff";
+        bytes memory right = hex"fe";
+        vm.assertEq(string(left), string(right));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicBytesAssertions",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 10 tests for test/SymbolicBytesAssertions.t.sol:SymbolicBytesAssertions
+[FAIL: assertion failed: 0x0000000000000000000000000000000000000000000000000000000000000000 != 0x0000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBytesMismatch(uint256) ([METRICS])
+[PASS] checkBytesNotEq(uint256) ([METRICS])
+[PASS] checkBytesSame(uint256) ([METRICS])
+[PASS] checkInvalidUtf8() ([METRICS])
+[FAIL: assertion failed: 0x07 == 0x07; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedNotEq(bytes1) ([METRICS])
+[FAIL: words: 0x0000000000000000000000000000000000000000000000000000000000000000 != 0x0000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStdBytesEq(uint256) ([METRICS])
+[FAIL: assertion failed:  != a; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStringEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic memory read] checkStringNotEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input offset] checkSymbolicLength(uint8) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkTruncatedInput(bytes1) ([METRICS])
+Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_uses_legacy_halmos_array_lengths(prj: _, cmd: _) {
     if !z3_available() {

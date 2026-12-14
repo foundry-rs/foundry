@@ -3080,9 +3080,45 @@ impl SymbolicExecutor {
             | assertNotEq_25Call::SELECTOR
             | assertNotEq_26Call::SELECTOR
             | assertNotEq_27Call::SELECTOR => {
-                let values =
-                    decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
                 let expect_equal = VmCalls::name_by_selector(selector) == Some("assertEq");
+                let values = match decode_cheatcode_args(
+                    &mut self.cx,
+                    state,
+                    selector,
+                    in_offset,
+                    in_size,
+                ) {
+                    Ok(values) => values,
+                    // Bytes that are not concrete are compared byte by byte. Forge decodes
+                    // strings lossily, so different bytes can be equal strings: only string
+                    // equality is checked this way.
+                    Err(err) => {
+                        let arg_count = match selector {
+                            assertEq_10Call::SELECTOR
+                            | assertEq_12Call::SELECTOR
+                            | assertNotEq_12Call::SELECTOR => 2,
+                            assertEq_11Call::SELECTOR
+                            | assertEq_13Call::SELECTOR
+                            | assertNotEq_13Call::SELECTOR => 3,
+                            _ => return Err(err),
+                        };
+                        let equal = abi_dynamic_bytes_args_equal(
+                            &mut self.cx,
+                            state,
+                            args_offset,
+                            arg_count,
+                            in_offset + in_size,
+                        )?;
+                        let condition = if expect_equal { equal } else { equal.not(&mut self.cx) };
+                        return self.handle_assertion(
+                            executor,
+                            state,
+                            condition,
+                            selector,
+                            Some(args_offset),
+                        );
+                    }
+                };
                 let condition =
                     SymBoolExpr::constant(&mut self.cx, (values[0] == values[1]) == expect_equal);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
