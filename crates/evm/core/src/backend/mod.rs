@@ -60,7 +60,7 @@ use evm2::{
     },
 };
 use eyre::WrapErr;
-use foundry_common::{SYSTEM_TRANSACTION_TYPE, is_known_system_sender};
+use foundry_common::{SYSTEM_TRANSACTION_TYPE, is_known_system_transaction};
 use foundry_evm_networks::NetworkConfigs;
 pub use foundry_fork_db::{
     AccountFetchPolicy, BlockchainDb, ForkBlock, ForkBlockEnv, SharedBackend,
@@ -1566,7 +1566,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         let mut evm = self.lifecycle.factory().create_evm(db.clone_backing(), env);
         for (position, rpc_tx) in transactions[..index].iter().enumerate() {
             let is_system =
-                is_known_system_sender(rpc_tx.from()) || rpc_tx.ty() == SYSTEM_TRANSACTION_TYPE;
+                is_known_system_transaction(rpc_tx) || rpc_tx.ty() == SYSTEM_TRANSACTION_TYPE;
             let tx = match TypesFor::<FEN>::tx_from_any_rpc(rpc_tx) {
                 Ok(tx) => tx,
                 // Deposits of networks without deposit support, and system envelopes without a

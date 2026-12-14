@@ -391,7 +391,9 @@ async fn base_standalone_mines_ordinary_transaction() {
     assert_eq!(receipt.from(), from);
     assert_eq!(receipt.to(), Some(to));
     assert_eq!(provider.get_balance(to).await.unwrap(), before + value);
-    assert!(provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap() > U256::ZERO);
+    let l1_fee_vault = provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap();
+    assert!(l1_fee_vault > U256::ZERO);
+    assert_eq!(receipt.other.get_deserialized::<U256>("l1Fee").unwrap().unwrap(), l1_fee_vault);
 }
 
 #[tokio::test(flavor = "multi_thread")]

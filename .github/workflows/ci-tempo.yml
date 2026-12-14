@@ -204,6 +204,7 @@ jobs:
           TEMPO_RPC_URL: https://rpc.moderato.tempo.xyz
           MPP_TOKEN: "0x20c0000000000000000000000000000000000000"
         run: |
+          set -o pipefail
           for attempt in 1 2 3; do
             export TEMPO_HOME="${TEMPO_HOME_BASE}-${attempt}"
             log="${RUNNER_TEMP}/tempo-mpp-${attempt}.log"

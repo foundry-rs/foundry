@@ -212,6 +212,7 @@ impl SymbolicExecutor {
 
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
+            reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
             parent.constraints = std::mem::take(&mut outcome.state.constraints);
             parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);
@@ -550,6 +551,9 @@ impl SymbolicExecutor {
                 | opcode::SELFDESTRUCT
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
+        }
+        if self.split_concrete_ite_operands(state, worklist, op) {
+            return Ok(StepOutcome::Forked);
         }
 
         match op {
@@ -1199,7 +1203,7 @@ impl SymbolicExecutor {
                     }
                     Some(false) => {}
                     None => {
-                        let true_cond = cond.nonzero_bool(&mut self.cx);
+                        let true_cond = cond.clone().nonzero_bool(&mut self.cx);
                         let dest = match self.resolve_jump_destination(
                             state,
                             code,
@@ -1230,6 +1234,20 @@ impl SymbolicExecutor {
                         }
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
+                        // A forward branch whose arms only compute stack words continues as one
+                        // path. A pending branch target may constrain the comparisons they run.
+                        // A condition the constraints already fix forks, so the arm that cannot
+                        // run is dropped instead of counted against the depth limit.
+                        if dest > op_pc
+                            && state.satisfies_branch_target()
+                            && state.constrained_word(&mut self.cx, &cond).is_none()
+                            && state.constrained_bool(&mut self.cx, &true_cond).is_none()
+                            && self.try_merge_jumpi_diamond(
+                                executor, code, state, used_paths, &true_cond, dest,
+                            )
+                        {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let false_cond = true_cond.clone().not(&mut self.cx);
                         let fallthrough = state.pc;
                         let (true_seed_models, false_seed_models) =
