@@ -391,14 +391,12 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         )
     }
 
-    /// Returns whether `conditional` holds for the next transaction of this block.
-    fn conditional_holds(
+    /// Returns whether the `knownAccounts` of `conditional` match the state the next transaction
+    /// of this block runs on.
+    fn known_accounts_match(
         &mut self,
         conditional: &TransactionConditional,
     ) -> Result<bool, BlockchainError> {
-        if !conditional.matches_block_attributes(&self.conditional_attributes()) {
-            return Ok(false);
-        }
         for (&address, storage) in &conditional.known_accounts {
             // Submission rejects storage-root conditions, so only slots reach the pool.
             let AccountStorage::Slots(slots) = storage else { return Ok(false) };
@@ -780,13 +778,14 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 continue;
             }
 
-            // A transaction whose predicates or condition don't hold stays in the pool and is
-            // retried later, since later blocks or state changes may satisfy them.
-            let holds = self.validity_holds(&pool_tx.validity).and_then(|holds| {
-                match &pool_tx.conditional {
-                    Some(conditional) if holds => self.conditional_holds(conditional),
-                    _ => Ok(holds),
-                }
+            // A transaction whose predicates don't hold, or whose condition's minimum block number
+            // or timestamp isn't reached, stays in the pool and is retried later, since
+            // later blocks or state changes may satisfy them.
+            let holds = self.validity_holds(&pool_tx.validity).map(|holds| {
+                holds
+                    && pool_tx.conditional.as_ref().is_none_or(|conditional| {
+                        conditional.matches_block_attributes(&self.conditional_attributes())
+                    })
             });
             match holds {
                 Ok(true) => {}
@@ -805,6 +804,30 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
+                }
+            }
+
+            // Storage rarely changes back, so like a sequencer, drop a transaction whose
+            // `knownAccounts` don't match instead of retrying it in empty blocks.
+            if let Some(conditional) = &pool_tx.conditional {
+                match self.known_accounts_match(conditional) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(target: "backend", "Skipping tx with unmatched known accounts [{:?}]", pool_tx.hash());
+                        invalid.push(pool_tx.clone());
+                        unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(target: "backend", ?err, "[{:?}] failed to read known accounts, will retry later", pool_tx.hash());
+                        not_yet_valid.push(pool_tx.clone());
+                        if err.is_fork_transport_error() {
+                            deferred_senders.insert(sender);
+                            fork_error.get_or_insert(err);
+                        }
+                        unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                        continue;
+                    }
                 }
             }
 

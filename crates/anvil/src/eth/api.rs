@@ -3589,10 +3589,10 @@ impl EthApi<FoundryNetwork> {
     /// Sends a signed transaction that is only included where `condition` holds.
     ///
     /// The condition must hold against the latest block and state when the transaction is sent,
-    /// and again at the state the transaction would execute on, in the block being built. A
-    /// transaction whose condition doesn't hold there stays in the pool until it does, or is
-    /// dropped once its `blockNumberMax` or `timestampMax` has passed. Storage-root conditions
-    /// are rejected, since a fork only holds the storage it has touched.
+    /// and again at the state the transaction would execute on, in the block being built. Like a
+    /// sequencer, the pool drops a transaction whose `knownAccounts` don't match there, or whose
+    /// `blockNumberMax` or `timestampMax` has passed. Storage-root conditions are rejected, since a
+    /// fork only holds the storage it has touched.
     ///
     /// Handler for ETH RPC call: `eth_sendRawTransactionConditional`
     pub async fn send_raw_transaction_conditional(

@@ -1141,10 +1141,9 @@ async fn enforces_raw_transaction_conditional() {
 
     let wallet = handle.dev_wallets().next().unwrap();
     let fees = provider.estimate_eip1559_fees().await.unwrap();
-    let sign = |nonce| {
+    let sign = || {
         let mut tx = TxEip1559 {
             chain_id: CHAIN_ID,
-            nonce,
             gas_limit: 21_000,
             max_fee_per_gas: fees.max_fee_per_gas,
             max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
@@ -1156,46 +1155,79 @@ async fn enforces_raw_transaction_conditional() {
         tx.into_signed(signature).eip2718_encode(&mut encoded);
         Bytes::from(encoded)
     };
-    let account = Address::repeat_byte(0x42);
-    let slot_is = |value: u64| TransactionConditional {
+    let slot_is_one = TransactionConditional {
         known_accounts: AddressHashMap::from_iter([(
-            account,
-            AccountStorage::Slots(HashMap::from_iter([(
-                U256::ZERO,
-                B256::from(U256::from(value)),
-            )])),
+            Address::repeat_byte(0x42),
+            AccountStorage::Slots(HashMap::from_iter([(U256::ZERO, B256::from(U256::ONE))])),
         )]),
         ..Default::default()
     };
-    let set_slot =
-        |value: u64| api.anvil_set_storage_at(account, U256::ZERO, B256::from(U256::from(value)));
     let send = |tx, condition| {
         provider.raw_request::<_, B256>("eth_sendRawTransactionConditional".into(), (tx, condition))
     };
 
     // A condition that doesn't hold against the latest block or state is rejected.
     for condition in
-        [slot_is(1), TransactionConditional { block_number_min: Some(1), ..Default::default() }]
+        [slot_is_one, TransactionConditional { block_number_min: Some(1), ..Default::default() }]
     {
-        let err = send(sign(0), condition).await.unwrap_err();
+        let err = send(sign(), condition).await.unwrap_err();
         assert_eq!(err.as_error_resp().unwrap().code, -32003, "{err}");
     }
 
-    // A transaction waits in the pool while its condition doesn't hold.
-    let tx_hash = send(sign(0), slot_is(0)).await.unwrap();
-    set_slot(1).await.unwrap();
-    api.evm_mine(None).await.unwrap();
-    assert!(provider.get_transaction_receipt(tx_hash).await.unwrap().is_none());
-    set_slot(0).await.unwrap();
-    api.evm_mine(None).await.unwrap();
-    let receipt = provider.get_transaction_receipt(tx_hash).await.unwrap().unwrap();
-    assert_eq!(receipt.block_number, Some(2));
-
     // A transaction whose `blockNumberMax` has passed is dropped.
-    let condition = TransactionConditional { block_number_max: Some(2), ..Default::default() };
-    let tx_hash = send(sign(1), condition).await.unwrap();
+    let condition = TransactionConditional { block_number_max: Some(0), ..Default::default() };
+    let tx_hash = send(sign(), condition).await.unwrap();
     api.evm_mine(None).await.unwrap();
     assert!(provider.get_transaction_by_hash(tx_hash).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drops_raw_transaction_conditional_with_changed_known_accounts() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    // Sets its storage slot 0 to 1 when called.
+    let contract = Address::repeat_byte(0x42);
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let sign = |index: usize| {
+        let mut tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            gas_limit: 100_000,
+            max_fee_per_gas: fees.max_fee_per_gas,
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+            to: alloy_primitives::TxKind::Call(contract),
+            ..Default::default()
+        };
+        let signature = wallets[index].sign_transaction_sync(&mut tx).unwrap();
+        let mut encoded = Vec::new();
+        tx.into_signed(signature).eip2718_encode(&mut encoded);
+        Bytes::from(encoded)
+    };
+
+    // The write runs first in the block, so the condition holds when sent but not at inclusion.
+    let write_hash = *provider.send_raw_transaction(&sign(0)).await.unwrap().tx_hash();
+    let condition = TransactionConditional {
+        known_accounts: AddressHashMap::from_iter([(
+            contract,
+            AccountStorage::Slots(HashMap::from_iter([(U256::ZERO, B256::ZERO)])),
+        )]),
+        ..Default::default()
+    };
+    let conditional_hash = provider
+        .raw_request::<_, B256>("eth_sendRawTransactionConditional".into(), (sign(1), condition))
+        .await
+        .unwrap();
+    api.anvil_set_auto_mine(true).await.unwrap();
+
+    // Automine mines the write without producing empty blocks to retry the conditional.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(provider.get_block_number().await.unwrap(), 1);
+    assert!(provider.get_transaction_receipt(write_hash).await.unwrap().is_some());
+    assert!(provider.get_transaction_by_hash(conditional_hash).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
