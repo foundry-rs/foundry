@@ -1249,8 +1249,6 @@ Ran 1 test for test/SymbolicVmAssert.t.sol:SymbolicCaughtAssertionInvariant
 // delta that is undefined for a zero `right` or does not fit in a word.
 #[forgetest_init]
 fn symbolic_vm_approx_and_decimal_assertions(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_approx_and_decimal_assertions");
-
     prj.add_test(
         "SymbolicApproxAssert.t.sol",
         r#"
