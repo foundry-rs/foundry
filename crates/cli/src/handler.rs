@@ -77,11 +77,6 @@ pub fn install() {
             std::env::set_var("RUST_BACKTRACE", "1");
         }
     }
-    if std::env::var_os("RUST_MIN_STACK").is_none() {
-        unsafe {
-            std::env::set_var("RUST_MIN_STACK", "8388608");
-        }
-    }
 
     let panic_section =
         "This is a bug. Consider reporting it at https://github.com/foundry-rs/foundry";
