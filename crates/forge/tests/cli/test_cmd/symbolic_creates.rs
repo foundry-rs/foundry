@@ -1432,6 +1432,35 @@ contract SetUpDeployCollision is Test {
     function checkArgsCollide(uint256 x) public {
         assert(deploy(0, x) != address(0));
     }
+
+    /// forge-config: default.symbolic.use_fuzz_corpus = true
+    function testInlineSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+}
+
+contract BeforeTestSetupDeploy {
+    function deploy(bytes32 salt) public returns (address created) {
+        bytes memory code = hex"00";
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function beforeTestSetup(bytes4 testSelector) public view returns (bytes[] memory calls) {
+        if (testSelector == this.checkHookedCollides.selector) {
+            calls = new bytes[](1);
+            calls[0] = abi.encodeCall(this.deploy, (bytes32(0)));
+        }
+    }
+
+    function checkHookedCollides(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+
+    function checkUnhooked(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
 }
 "#,
     );
@@ -1464,6 +1493,38 @@ contract SetUpDeployCollision is Test {
 [FAIL: incomplete symbolic execution [..]] checkArgsCollide(uint256) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // So does a fuzz test that only its own inline config runs symbolically.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--match-contract",
+        "SetUpDeployCollision",
+        "--match-test",
+        "testInline",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] testInlineSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // A `beforeTestSetup` deployment collides only in the test it was made for.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "BeforeTestSetupDeploy",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCollides(bytes32) ([METRICS])
+[PASS] checkUnhooked(bytes32) ([METRICS])
 ...
 "#]]);
 

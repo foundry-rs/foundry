@@ -713,7 +713,7 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub create2_preimages: AddressHashMap<(Address, B256, B256)>,
 
     /// Whether CREATE2s add to `create2_preimages`, which Forge enables only while it deploys
-    /// and sets up a symbolic test contract.
+    /// and sets up a symbolic test contract or runs `beforeTestSetup` for a symbolic test.
     pub record_create2_preimages: bool,
 
     /// Revertible changes to creation bindings made by EVM create frames.
