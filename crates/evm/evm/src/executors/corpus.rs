@@ -988,6 +988,7 @@ fn replay_call<FEN: FoundryEvmNetwork>(
                 tx,
                 &function,
                 result.evm_cmp_values.as_deref().unwrap_or_default(),
+                target.fuzzed_contracts.is_some(),
             )
         });
         (new_coverage, new_edge, patches)
