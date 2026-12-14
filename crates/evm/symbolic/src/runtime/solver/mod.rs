@@ -1815,7 +1815,6 @@ fn run_solver_commands(
         // The first invalid model's error, and how many later ones repeated it.
         let mut invalid_model = None::<SymbolicError>;
         let mut repeated_invalid_models = 0;
-        let mut invalid_keccak_models = 0;
         let mut decisive = None;
         let mut summaries = Vec::new();
         let mut delivered = Vec::new();
@@ -1914,8 +1913,6 @@ fn run_solver_commands(
                             .with_detail(err.to_string()),
                         );
                         saw_invalid_sat_model = true;
-                        invalid_keccak_models +=
-                            usize::from(matches!(err, SymbolicError::InvalidKeccakModel));
                         errors.push(format!("{display}: {err}"));
                         match &invalid_model {
                             Some(first) if first.to_string() == err.to_string() => {
@@ -2007,13 +2004,19 @@ fn run_solver_commands(
 
         let output = if let Some(output) = decisive {
             Ok(output)
-        } else if saw_invalid_sat_model && invalid_keccak_models == errors.len() {
-            // Every solver error was a model that contradicts the Keccak heuristic.
-            Err(SymbolicError::InvalidKeccakModel)
         } else if saw_invalid_sat_model {
             // One message serves when several solvers' models failed the same check and nothing
-            // else went wrong.
+            // else went wrong. A solver that answered unsat disagrees with a model that only
+            // contradicts the Keccak heuristic, so that disagreement stays a solver error.
             match invalid_model {
+                Some(SymbolicError::InvalidKeccakModel) if saw_unsat => {
+                    Err(SymbolicError::Solver(errors.join("; ")))
+                }
+                Some(SymbolicError::InvalidKeccakModel)
+                    if repeated_invalid_models + 1 == errors.len() =>
+                {
+                    Err(SymbolicError::InvalidKeccakModel)
+                }
                 Some(err)
                     if repeated_invalid_models > 0
                         && repeated_invalid_models + 1 == errors.len() =>
@@ -2577,8 +2580,17 @@ fn validate_parsed_model(
     if eval_model_constraints(constraints, &model) {
         return Ok(model);
     }
-    debug!(constraint_count = constraints.len(), "solver model does not satisfy path constraints");
-    if constraints.iter().any(SymBoolExpr::contains_keccak) {
+    // Blame the Keccak heuristic only when every constraint the model fails depends on it, so an
+    // unrelated encoding bug on a path that also hashes still fails loudly.
+    let keccak_only = constraints
+        .iter()
+        .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), &model))
+        .all(SymBoolExpr::contains_keccak);
+    debug!(
+        constraint_count = constraints.len(),
+        keccak_only, "solver model does not satisfy path constraints"
+    );
+    if keccak_only {
         Err(SymbolicError::InvalidKeccakModel)
     } else {
         Err(SymbolicError::Solver("solver model does not satisfy path constraints".to_string()))
