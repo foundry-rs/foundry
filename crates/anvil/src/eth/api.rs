@@ -141,6 +141,8 @@ use tokio::{
 #[cfg(feature = "base")]
 use crate::eth::backend::mem::eip8130_max_fee_charge;
 #[cfg(feature = "base")]
+use alloy_eips::eip7702::constants::EIP7702_DELEGATION_DESIGNATOR;
+#[cfg(feature = "base")]
 use anvil_core::eth::validity::SendRawTransactionValidityOptions;
 #[cfg(feature = "base")]
 use base_common_base_tx::{IntrinsicGas, NonceManagerSlots as NonceManagerStorage};
@@ -5737,6 +5739,33 @@ impl EthApi<FoundryNetwork> {
         self.backend.validate_pool_transaction(&pending_transaction).await?;
 
         let from = *pending_transaction.sender();
+        // Like Base, keep delegation out of validity transactions: reject one that delegates an
+        // account or comes from a sender with code.
+        #[cfg(feature = "base")]
+        if !validity.is_empty() {
+            let transaction = pending_transaction.transaction.as_ref();
+            let delegates = transaction.authorization_list().is_some()
+                || matches!(
+                    transaction,
+                    FoundryTxEnvelope::Eip8130(tx) if !tx.tx().account_changes.is_empty()
+                );
+            if delegates
+                || self
+                    .backend
+                    .get_code(from, None)
+                    .await?
+                    .starts_with(&EIP7702_DELEGATION_DESIGNATOR)
+            {
+                return Err(RpcError {
+                    code: ErrorCode::ServerError(-32000),
+                    message: "validity predicates are not allowed on EIP-7702 transactions or \
+                              delegated senders"
+                        .into(),
+                    data: None,
+                }
+                .into());
+            }
+        }
         #[cfg(feature = "base")]
         let base_markers = self.eip8130_nonce_markers(&pending_transaction).await?;
         #[cfg(not(feature = "base"))]

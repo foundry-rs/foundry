@@ -2197,7 +2197,8 @@ async fn base_validity_transaction_automines_once_predicates_hold() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
     let (api, handle) = spawn(config).await;
     let provider = handle.http_provider();
-    let signer = handle.dev_wallets().next().unwrap();
+    let mut wallets = handle.dev_wallets();
+    let (signer, delegated) = (wallets.next().unwrap(), wallets.next().unwrap());
     let target = Address::with_last_byte(0x42);
     let transfer = |signer: &PrivateKeySigner| {
         let mut tx = TxEip1559 {
@@ -2222,6 +2223,19 @@ async fn base_validity_transaction_automines_once_predicates_hold() {
             (raw, validity.clone()),
         )
     };
+
+    // Base keeps delegation out of validity transactions.
+    let mut code = vec![0xef, 0x01, 0x00];
+    code.extend_from_slice(target.as_slice());
+    api.anvil_set_code(delegated.address(), code.into()).await.unwrap();
+    let err = send(transfer(&delegated)).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "server returned an error response: error code -32000: validity predicates are not allowed on EIP-7702 transactions or delegated senders"
+    );
+    let smart_account = wallets.next().unwrap();
+    api.anvil_set_code(smart_account.address(), Bytes::from_static(&[0x00])).await.unwrap();
+    send(transfer(&smart_account)).await.unwrap();
 
     // Auto mining retries the parked transaction, so it is mined once the storage is set.
     let hash = send(transfer(&signer)).await.unwrap();
