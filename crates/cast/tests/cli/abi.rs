@@ -466,6 +466,22 @@ fn calldata_decode_trailing_bytes(cmd: _) {
 Warning: ignoring 2 trailing bytes after the ABI-encoded arguments
 
 "#]]);
+    cmd.cast_fuse()
+        .args(["abi-decode", "--input", sig, &format!("0x{}ff", &calldata[10..])])
+        .assert_success()
+        .stdout_eq(expected)
+        .stderr_eq(str![[r#"
+Warning: ignoring 1 trailing byte after the ABI-encoded arguments
+
+"#]]);
+    cmd.cast_fuse()
+        .args(["--json", "calldata-decode", sig, &format!("{calldata}dead")])
+        .assert_success()
+        .stderr_eq("")
+        .stdout_eq(str![[r#"
+{"schema_version":1,"success":true,"data":["0x0000000000000000000000000000000000000001","42"],"errors":[],"warnings":[{"level":"warning","code":"cast.trailing_bytes","message":"ignoring 2 trailing bytes after the ABI-encoded arguments"}]}
+
+"#]]);
 }
 
 #[casttest]
