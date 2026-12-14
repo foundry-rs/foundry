@@ -20,6 +20,7 @@ class TempoVerifierRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(match)
         script = match.group() + r'''
 set -euo pipefail
+scenario=$1
 ETH_RPC_URL="https://example.invalid"
 VERIFIER_URL="https://example.invalid/verify"
 FEE_TOKEN="0x20c0000000000000000000000000000000000000"
