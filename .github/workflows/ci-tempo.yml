@@ -211,7 +211,7 @@ jobs:
             if ./.github/scripts/tempo-mpp.sh "$(which cast | xargs dirname)" 2>&1 | tee "$log"; then
               exit 0
             fi
-            if ! grep -Eq 'HTTP error 402|replaced reusable channel|did not reuse channel' "$log"; then
+            if ! grep -Eq 'HTTP error 402|replaced reusable channel|did not reuse channel|paymentauth\.org/problems/internal-error' "$log"; then
               exit 1
             fi
             echo "Transient MPP gateway failure on attempt ${attempt}/3"
