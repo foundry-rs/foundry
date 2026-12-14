@@ -9,7 +9,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
-  cancel-in-progress: false
+  # An Editors completion must not replace a pending wallet run on mixed PRs.
+  queue: max
 
 jobs:
   context:
