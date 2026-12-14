@@ -3845,6 +3845,48 @@ async fn test_tempo_trace_call_many_distinguishes_expiring_nonce_transactions() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_debug_trace_call_many_distinguishes_expiring_nonce_transactions() {
+    for hardfork in [TempoHardfork::T1, TempoHardfork::T1B] {
+        let (_api, handle) = spawn(
+            NodeConfig::test_tempo()
+                .with_hardfork(Some(hardfork.into()))
+                .with_genesis_timestamp(Some(1u64)),
+        )
+        .await;
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        let request = |target| {
+            serde_json::json!({
+                "from": from,
+                "type": "0x76",
+                "nonceKey": U256::MAX,
+                "gas": "0x1e8480",
+                "validBefore": 25,
+                "calls": [{"to": target, "value": "0x0", "input": "0x"}],
+            })
+        };
+
+        let response = provider
+            .raw_request::<_, serde_json::Value>(
+                "debug_traceCallMany".into(),
+                (
+                    serde_json::json!([{
+                        "transactions": [request(Address::random()), request(Address::random())],
+                    }]),
+                    serde_json::json!({}),
+                    serde_json::json!({"tracer": "callTracer"}),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let traces = response[0].as_array().unwrap();
+        assert_eq!(traces.len(), 2, "{hardfork:?}: {response}");
+        assert!(traces.iter().all(|trace| trace["error"].is_null()), "{hardfork:?}: {response}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_call_supports_top_level_create() {
     let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
     let provider = handle.http_provider();

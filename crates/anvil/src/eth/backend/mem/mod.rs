@@ -7919,12 +7919,17 @@ where
             &precompile_overrides,
             monad_context.as_mut(),
             historical_execution.as_ref(),
+            false,
         )?;
         Ok(trace)
     }
 
     /// Traces `request` on `cache_db` and returns the trace with the state changes of the call,
     /// which are not committed.
+    ///
+    /// With `tempo_envelope_identity`, a simulated Tempo call gets the identity of its envelope
+    /// instead of the fixed simulation context, so calls that see each other's state changes do
+    /// not collide.
     #[allow(clippy::too_many_arguments)]
     fn trace_call_on_db(
         &self,
@@ -7936,12 +7941,21 @@ where
         precompile_overrides: &PrecompileOverrides,
         monad_context: Option<&mut MonadReplayContext>,
         historical_execution: Option<&(EvmEnv, FoundryHardfork)>,
+        tempo_envelope_identity: bool,
     ) -> Result<(GethTrace, PendingState), BlockchainError> {
         let GethDebugTracingOptions { config, tracer, tracer_config, .. } = tracing_options;
         let block_number = block.number;
         let base_evm_env = historical_execution.map(|(evm_env, _)| evm_env);
         let hardfork =
             historical_execution.map(|(_, hardfork)| *hardfork).unwrap_or_else(|| self.hardfork());
+        let prepare = || -> Result<_, BlockchainError> {
+            let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
+                .prepare_call_env_from_base(cache_db, request, fee_details, block, base_evm_env)?;
+            if tempo_envelope_identity {
+                apply_tempo_envelope_identity(&mut tx, simulated_tempo_tx.as_ref());
+            }
+            Ok((evm_env, tx))
+        };
 
         if let Some(tracer) = tracer {
             return match tracer {
@@ -7954,13 +7968,7 @@ where
                             TracingInspectorConfig::from_geth_call_config(&call_config),
                         );
 
-                        let PreparedCall { evm_env, tx, .. } = self.prepare_call_env_from_base(
-                            cache_db,
-                            request,
-                            fee_details,
-                            block,
-                            base_evm_env,
-                        )?;
+                        let (evm_env, tx) = prepare()?;
                         let executed = self.transact_call_with_inspector_ref_at_hardfork(
                             cache_db,
                             &evm_env,
@@ -7993,13 +8001,7 @@ where
                             TracingInspectorConfig::from_geth_prestate_config(&pre_state_config),
                         );
 
-                        let PreparedCall { evm_env, tx, .. } = self.prepare_call_env_from_base(
-                            cache_db,
-                            request,
-                            fee_details,
-                            block,
-                            base_evm_env,
-                        )?;
+                        let (evm_env, tx) = prepare()?;
                         let executed = self.transact_call_with_inspector_ref_at_hardfork(
                             cache_db,
                             &evm_env,
@@ -8037,13 +8039,7 @@ where
                 GethDebugTracerType::JsTracer(code) => {
                     let mut inspector = JsInspector::new(code, tracer_config.into_json())
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
-                    let PreparedCall { evm_env, tx, .. } = self.prepare_call_env_from_base(
-                        cache_db,
-                        request,
-                        fee_details,
-                        block,
-                        base_evm_env,
-                    )?;
+                    let (evm_env, tx) = prepare()?;
                     let executed = self.transact_call_with_inspector_ref_at_hardfork(
                         cache_db,
                         &evm_env,
@@ -8067,8 +8063,7 @@ where
             .build_inspector()
             .with_tracing_config(TracingInspectorConfig::from_geth_config(&config));
 
-        let PreparedCall { evm_env, tx, .. } =
-            self.prepare_call_env_from_base(cache_db, request, fee_details, block, base_evm_env)?;
+        let (evm_env, tx) = prepare()?;
         let executed = self.transact_call_with_inspector_ref_at_hardfork(
             cache_db,
             &evm_env,
@@ -10335,6 +10330,7 @@ impl Backend<FoundryNetwork> {
                             &precompile_overrides,
                             monad_context.as_mut(),
                             historical_execution.as_ref(),
+                            true,
                         )?;
                         commit_pending(&mut cache_db, &state);
                         bundle_traces.push(trace);
