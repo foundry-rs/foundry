@@ -140,6 +140,9 @@ pub enum SymbolicError {
     /// The completed paths of a run reached the path-width budget.
     #[error("symbolic path limit exceeded ({0})")]
     PathLimit(usize),
+    /// The solver model failed path constraints that rely on the symbolic Keccak heuristic.
+    #[error("solver model does not satisfy path constraints involving symbolic Keccak heuristic")]
+    InvalidKeccakModel,
 }
 
 impl SymbolicError {
@@ -150,7 +153,8 @@ impl SymbolicError {
             | Self::UnsupportedOpcode(_)
             | Self::SolverQueryLimit(_)
             | Self::CallPathLimit
-            | Self::PathLimit(_) => SymbolicStopReason::Stuck,
+            | Self::PathLimit(_)
+            | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
             Self::SolverUnknown | Self::Timeout(_) => SymbolicStopReason::Timeout,
             Self::Solver(_)
             | Self::MissingAccount(_)

@@ -1,5 +1,4 @@
 use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -10,8 +9,6 @@ use foundry_test_utils::{forgetest_init, str};
 // engine on modular / divisibility reasoning (`bv-urem` over bounded `n`).
 #[forgetest_init]
 fn devdacian_rarely_false_parity(prj: _, cmd: _) {
-    skip_unless_z3!("devdacian_rarely_false_parity");
-
     prj.add_test(
         "DevdacianRarelyFalse.t.sol",
         r#"

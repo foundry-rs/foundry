@@ -1,5 +1,4 @@
 use super::assert_symbolic;
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -10,8 +9,6 @@ use foundry_test_utils::{forgetest_init, str};
 // engine should find the magic value directly via Z3.
 #[forgetest_init]
 fn medusa_assertion_magic_constant(prj: _, cmd: _) {
-    skip_unless_z3!("medusa_assertion_magic_constant");
-
     prj.add_test(
         "MedusaAssertionParity.t.sol",
         r#"
