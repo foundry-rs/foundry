@@ -13,8 +13,10 @@
 //! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
 //! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
 //! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
-//! proxy slots are never searched, and each contract skips its own ERC-7201 namespace members. An
-//! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
+//! proxy slots and registered ERC-7201 namespace members are never searched, even when accessed
+//! through another contract or test harness, and are also recorded as fixed slots for comparisons
+//! inside mapping preimages, where an unresolved large constant otherwise stays a word equality.
+//! An explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
 //! still be searched.
 
 use super::*;
@@ -58,8 +60,6 @@ struct FoldedContract {
     layout: Arc<StorageLayout>,
     keys: Vec<U256>,
     constants: HashSet<U256>,
-    /// Fixed storage slots occupied by ERC-7201 namespace members.
-    namespace_slots: HashSet<U256>,
 }
 
 impl FoldedSlots {
@@ -105,6 +105,8 @@ impl FoldedSlots {
                 );
                 first_level_keys.sort_unstable();
                 first_level_keys.dedup();
+                let namespace_slots = namespace_slots(layout);
+                cx.record_namespace_slots(namespace_slots.iter().copied());
                 for entry in &layout.storage {
                     if let Ok(slot) = entry.slot.parse::<U256>()
                         && !walk_mapping_slots(
@@ -123,17 +125,11 @@ impl FoldedSlots {
                         return folded;
                     }
                 }
-                let namespace_slots = namespace_slots(layout);
                 folded.has_three_level_mapping |= layout
                     .storage
                     .iter()
                     .any(|entry| has_nested_mapping(layout, &entry.storage_type, 3));
-                folded.contracts.push(FoldedContract {
-                    layout: layout.clone(),
-                    keys,
-                    constants,
-                    namespace_slots,
-                });
+                folded.contracts.push(FoldedContract { layout: layout.clone(), keys, constants });
             }
         }
         folded
@@ -166,6 +162,7 @@ impl FoldedSlots {
         if high.is_zero()
             || high == U256::MAX >> 128
             || is_eip1967_slot(slot)
+            || cx.is_namespace_slot(slot)
             || self.searched.contains(&slot)
             || (mapping_root && self.searched_roots.contains(&slot))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
@@ -178,11 +175,7 @@ impl FoldedSlots {
             (&mut self.nested_hashes, MAX_NESTED_MAPPING_HASHES)
         };
         let mut found = false;
-        'search: for contract in self
-            .contracts
-            .iter()
-            .filter(|c| c.constants.contains(&slot) && !c.namespace_slots.contains(&slot))
-        {
+        'search: for contract in self.contracts.iter().filter(|c| c.constants.contains(&slot)) {
             for entry in &contract.layout.storage {
                 let Ok(root) = entry.slot.parse::<U256>() else { continue };
                 if mapping_root && !has_nested_mapping(&contract.layout, &entry.storage_type, 3) {

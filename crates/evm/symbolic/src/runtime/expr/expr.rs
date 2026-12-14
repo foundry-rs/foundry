@@ -290,10 +290,13 @@ fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
 /// with no recorded hash base, other than near the root of the chain of `entry`. Below `2^128`
-/// that needs a hash with 128 leading zero or one bits.
+/// that needs a hash with 128 leading zero or one bits. An ERC-7201 namespace member is a fixed
+/// slot: its root is a hash of the namespace ID, so a folded entry equal to it needs a
+/// near-preimage, which the hash assumptions already exclude.
 fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
     let Some(slot) = slot.as_const() else { return false };
     slot >= U256::ONE << 128
+        && !cx.is_namespace_slot(slot)
         && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
         && !is_near_chain_root(cx, slot, entry)
 }
