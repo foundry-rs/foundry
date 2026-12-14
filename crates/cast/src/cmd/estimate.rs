@@ -65,6 +65,9 @@ pub struct EstimateArgs {
 
     /// Calculate the cost of a transaction using the network gas price.
     ///
+    /// On OP-stack networks such as Optimism and Base, the cost also includes the L1 data fee and
+    /// operator fee reported by the `GasPriceOracle` predeploy.
+    ///
     /// If not specified the amount of gas will be estimated.
     #[arg(long)]
     cost: bool,
@@ -262,9 +265,8 @@ impl EstimateArgs {
         if cost {
             let gas_price = provider.get_gas_price().await?;
             let mut cost = gas_price * gas as u128;
-            if let Some(request) = fee_request
-                && let Some(fees) = op_stack_fees(&provider, request, gas, gas_price, block).await
-            {
+            if let Some(request) = fee_request {
+                let fees = op_stack_fees(&provider, request, gas, gas_price, block).await?;
                 cost = cost.saturating_add(fees.saturating_to());
             }
             print_result_line(cost as f64 / 1e18)
@@ -275,14 +277,14 @@ impl EstimateArgs {
 }
 
 /// Returns the L1 data fee and operator fee that an OP-stack chain charges for `request` on top of
-/// its execution fee, or `None` if the chain's `GasPriceOracle` cannot be queried.
+/// its execution fee.
 async fn op_stack_fees<N: Network, P: Provider<N>>(
     provider: &P,
     mut request: N::TransactionRequest,
     gas: u64,
     gas_price: u128,
     block: BlockId,
-) -> Option<U256>
+) -> Result<U256>
 where
     N::UnsignedTx: SignableTransaction<Signature>,
 {
@@ -300,11 +302,33 @@ where
             request.set_max_priority_fee_per_gas(0);
         }
     }
-    let data = request.build_unsigned().ok()?.encoded_for_signing();
+    let data =
+        request.build_unsigned().map_err(|err| eyre::eyre!("{}", err.error))?.encoded_for_signing();
     let oracle = IGasPriceOracle::new(GAS_PRICE_ORACLE, provider);
     let l1_fee = oracle.getL1Fee(data.into()).block(block);
     let operator_fee = oracle.getOperatorFee(U256::from(gas)).block(block);
     let (l1_fee, operator_fee) = tokio::join!(l1_fee.call(), operator_fee.call());
-    // Oracles deployed before Isthmus have no `getOperatorFee`, and charge no operator fee.
-    Some(l1_fee.ok()?.saturating_add(operator_fee.unwrap_or_default()))
+    let l1_fee = match l1_fee {
+        // Local nodes such as Anvil in Optimism mode have no oracle.
+        Err(alloy_contract::Error::ZeroData(..)) => {
+            sh_warn!(
+                "no GasPriceOracle at {GAS_PRICE_ORACLE}, so the cost includes only the execution fee"
+            )?;
+            return Ok(U256::ZERO);
+        }
+        l1_fee => l1_fee?,
+    };
+    // Oracles deployed before Isthmus have no `getOperatorFee`, so a reverted call counts as no
+    // operator fee.
+    let operator_fee = match operator_fee {
+        Err(alloy_contract::Error::TransportError(err))
+            if err
+                .as_error_resp()
+                .is_some_and(|err| err.message.to_ascii_lowercase().contains("revert")) =>
+        {
+            U256::ZERO
+        }
+        operator_fee => operator_fee?,
+    };
+    Ok(l1_fee.saturating_add(operator_fee))
 }
