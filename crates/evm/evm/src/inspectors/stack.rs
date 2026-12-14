@@ -9,6 +9,7 @@ use alloy_primitives::{
     Address, B256, Bytes, Log, TxKind, U256, keccak256,
     map::{AddressHashMap, AddressMap, AddressSet, HashSet},
 };
+use alloy_sol_types::{Revert, SolError};
 use evm2::{
     EvmFeatures, ExecutedTx, ExecutionError, Inspector, InspectorConfig, OpcodeSet,
     TxResultWithState,
@@ -24,7 +25,7 @@ use foundry_cheatcodes::{
 use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
-    backend::transaction_error,
+    backend::{Backend, transaction_error},
     constants::{CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER_CODEHASH},
     evm::{
         BlockEnvFor, DestructedAccount, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
@@ -39,7 +40,7 @@ use foundry_evm_core::{
     utils::tx_warm_addresses,
 };
 use foundry_evm_coverage::HitMaps;
-use foundry_evm_networks::arbitrum;
+use foundry_evm_networks::{arbitrum, hyperevm};
 use foundry_evm_traces::{SparsedTraceArena, TraceRequirements};
 use std::{
     mem,
@@ -1811,6 +1812,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     /// Invoked at the beginning of a new top-level frame, at the EVM's initial call depth.
     fn top_level_frame_start(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         warm_arbitrum_system_contract::<FEN>(interp);
+        warm_hyperevm_read_precompiles::<FEN>(interp);
         // A transaction that ended with an error skipped the end hooks that pop the suspended
         // steps; keep only the entry this frame's message just pushed.
         let stale = self.inner.suspended_stepped.len().saturating_sub(1);
@@ -1876,6 +1878,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             return false;
         };
         warm_arbitrum_system_contract::<FEN>(interp);
+        warm_hyperevm_read_precompiles::<FEN>(interp);
         if let Some(origin) = root.origin {
             interp.host().tx_env_mut().origin = origin;
         }
@@ -2416,6 +2419,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             message,
             self.backend.backend().active_fork_block_number(),
         ) {
+            return Some(outcome);
+        }
+
+        if let Some(outcome) =
+            handle_hyperevm_read_precompile::<FEN>(interp, message, self.backend.backend())
+        {
             return Some(outcome);
         }
 
@@ -3065,11 +3074,70 @@ fn handle_arbitrum_system_call<FEN: FoundryEvmNetwork>(
     Some(result)
 }
 
+/// Warms HyperEVM's read precompiles, as the chain does, on HyperEVM chains.
+fn warm_hyperevm_read_precompiles<FEN: FoundryEvmNetwork>(
+    interp: &mut InterpreterFor<'_, '_, FEN>,
+) {
+    let evm = interp.host();
+    if !hyperevm::is_hyperevm_chain(evm.version().chain_id) {
+        return;
+    }
+    for address in hyperevm::read_precompiles() {
+        evm.state_mut().prewarm(&address);
+    }
+}
+
+/// Answers HyperEVM's read precompiles from the endpoint of the active fork.
+///
+/// They return HyperCore state, which the fork does not have. Code at the address, such as a mock
+/// a test etched, runs instead.
+fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
+    interp: &mut InterpreterFor<'_, '_, FEN>,
+    message: &MessageFor<FEN>,
+    backend: &Backend<FEN>,
+) -> Option<MessageResultFor<FEN>> {
+    let address = message.call_target;
+    if !hyperevm::is_read_precompile(address)
+        || !message.code.is_empty()
+        || !hyperevm::is_hyperevm_chain(interp.host().version().chain_id)
+    {
+        return None;
+    }
+    let input = Bytes::copy_from_slice(message.input.as_bytes(interp.memory()));
+    let input_len = input.len();
+    let output = match backend.hyperevm_read_precompile(address, input)? {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            let mut result = message_result(message, InstrStop::PrecompileError, Bytes::new());
+            result.gas.spend_all();
+            return Some(result);
+        }
+        // The endpoint could not answer, which says nothing about the call.
+        Err(err) => {
+            let error = format!("failed to read HyperEVM precompile {address}: {err}");
+            return Some(message_result(
+                message,
+                InstrStop::Revert,
+                Revert::from(error).abi_encode().into(),
+            ));
+        }
+    };
+
+    let gas_cost = hyperevm::read_precompile_gas(input_len, output.len());
+    if message.gas_limit < gas_cost {
+        let mut result = message_result(message, InstrStop::PrecompileOOG, Bytes::new());
+        result.gas.spend_all();
+        return Some(result);
+    }
+    let mut result = message_result(message, InstrStop::Return, output);
+    let _ = result.gas.spend(gas_cost);
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::executors::default_env;
-    use foundry_evm_core::backend::Backend;
     use foundry_evm_traces::InternalTraceMode;
 
     #[test]

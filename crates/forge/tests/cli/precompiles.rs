@@ -1,8 +1,16 @@
 //! Contains various tests for `forge test` with precompiles.
 
 use alloy_chains::NamedChain;
+use alloy_primitives::{B256, U256};
+use anvil::{NodeConfig, spawn};
 use foundry_evm_networks::NetworkConfigs;
-use foundry_test_utils::{rpc::next_rpc_endpoint, str, util::OutputExt};
+use foundry_test_utils::{
+    rpc::{self, next_rpc_endpoint},
+    str,
+    util::OutputExt,
+};
+use serde_json::json;
+use std::sync::atomic::Ordering;
 
 #[forgetest_init]
 fn precompile_trace_decoding(prj: _, cmd: _) {
@@ -997,4 +1005,101 @@ Ran 4 tests for test/ArbSysGas.t.sol:ArbSysGasTest
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// HyperEVM's read precompiles return HyperCore state, which a fork reads from its endpoint. A call
+// pays the warm account access cost and 1000 gas plus 33 per byte of input and output.
+#[forgetest_init]
+async fn hyperevm_fork_read_precompile(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let anvil = handle.http_endpoint();
+    let (answering, calls) = rpc::spawn_rpc_proxy_canned_method(
+        anvil.clone(),
+        "eth_call",
+        json!(B256::from(U256::from(1234))),
+    )
+    .await;
+    let error = async |code, message| {
+        rpc::spawn_rpc_proxy_method_error(anvil.clone(), "eth_call", code, message).await
+    };
+    let rejecting = error(-32003, "EVM error: PrecompileError").await;
+    let unavailable = error(-32003, "state unavailable").await;
+
+    prj.add_test(
+        "HyperEvmRead.t.sol",
+        &r#"
+import "forge-std/Test.sol";
+
+address constant ORACLE_PX = 0x0000000000000000000000000000000000000807;
+
+function oraclePx(uint256 gasLimit) view returns (bool success, uint256 px, uint256 gasUsed) {
+    assembly {
+        mstore(0, 1)
+        let before := gas()
+        success := staticcall(gasLimit, ORACLE_PX, 0, 32, 0, 32)
+        gasUsed := sub(before, gas())
+        px := mload(0)
+    }
+}
+
+contract HyperEvmReadTest is Test {
+    // The precompiles are warm in calls that start on the fork.
+    function setUp() public {
+        vm.createSelectFork("<answering>");
+    }
+
+    function test_read() public {
+        (bool success, uint256 px, uint256 gasUsed) = oraclePx(gasleft());
+        assertTrue(success);
+        assertEq(px, 1234);
+        // 100 for the warm access and 3112 inside the precompile, plus the surrounding stack
+        // operations. A cold access alone would cost 2600.
+        assertGe(gasUsed, 3212);
+        assertLt(gasUsed, 3300);
+
+        (success, px,) = oraclePx(3112);
+        assertTrue(success);
+        assertEq(px, 1234);
+        (success,,) = oraclePx(3111);
+        assertFalse(success);
+
+        // Code at the address runs instead: `PUSH1 7 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN`.
+        vm.etch(ORACLE_PX, hex"600760005260206000f3");
+        (success, px,) = oraclePx(gasleft());
+        assertTrue(success);
+        assertEq(px, 7);
+    }
+
+    function test_rejected_input_uses_all_gas() public {
+        vm.createSelectFork("<rejecting>");
+
+        (bool success,, uint256 gasUsed) = oraclePx(50000);
+        assertFalse(success);
+        assertGe(gasUsed, 50000);
+    }
+
+    function test_endpoint_error_reverts() public {
+        vm.createSelectFork("<unavailable>");
+
+        (bool success, bytes memory output) = ORACLE_PX.staticcall(abi.encode(1));
+        assertFalse(success);
+        assertEq(
+            output,
+            abi.encodeWithSignature(
+                "Error(string)",
+                "failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807: error code -32003: state unavailable"
+            )
+        );
+    }
+}
+   "#
+        .replace("<answering>", &answering)
+        .replace("<rejecting>", &rejecting)
+        .replace("<unavailable>", &unavailable),
+    );
+
+    cmd.args(["test"]).assert_success();
+    // Equal calls are read from the endpoint once.
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
