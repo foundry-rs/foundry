@@ -957,7 +957,7 @@ impl SymbolicExecutor {
                     .into_iter()
                     .map(|word| state.link_known_symbolic_address_alias(&mut self.cx, &word))
                     .collect::<Vec<_>>();
-                words = self.known_guarded_words(executor, state, &pranked, words);
+                words = self.known_guarded_prank_words(executor, state, &pranked, words);
                 // An alias without code, guarded or not, stands for an empty account, which a
                 // precompile nothing touched yet differs from only once a call runs it. An
                 // equivalence check abstracts calls to unknown code, precompiles included.
@@ -1137,16 +1137,41 @@ impl SymbolicExecutor {
         Ok(self.known_guarded_words(executor, state, &args, words))
     }
 
-    /// Adds to `words` the guarded words that `exprs`, the pranked caller and origin or
-    /// cheatcode arguments, mention, with only the candidates the run knows. A precompile
-    /// nothing touched yet acts like an empty account there, and only a call to the word, which
-    /// decides it over the precompiles, tells them apart.
+    /// Adds to `words` the guarded words that `exprs`, cheatcode arguments, mention, with only the
+    /// candidates from each word's guard that the run knows. A precompile nothing touched yet acts
+    /// like an empty account there, and only a call to the word, which decides it over the
+    /// precompiles, tells them apart.
     fn known_guarded_words(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
         exprs: &[SymExpr],
+        words: Vec<(SymExpr, Vec<Address>)>,
+    ) -> Vec<(SymExpr, Vec<Address>)> {
+        self.collect_known_guarded_words(executor, state, exprs, words, false)
+    }
+
+    /// Adds to `words` the guarded words that `exprs`, the pranked caller and origin, mention,
+    /// extended with every concrete account the run currently knows (matching `pranked_words` so
+    /// accounts deployed after a guarded write to the prank word are still checked when the prank
+    /// is applied).
+    fn known_guarded_prank_words(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        exprs: &[SymExpr],
+        words: Vec<(SymExpr, Vec<Address>)>,
+    ) -> Vec<(SymExpr, Vec<Address>)> {
+        self.collect_known_guarded_words(executor, state, exprs, words, true)
+    }
+
+    fn collect_known_guarded_words(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        exprs: &[SymExpr],
         mut words: Vec<(SymExpr, Vec<Address>)>,
+        include_all_known: bool,
     ) -> Vec<(SymExpr, Vec<Address>)> {
         let mut guarded = Vec::new();
         for expr in exprs {
@@ -1160,9 +1185,11 @@ impl SymbolicExecutor {
             candidates.retain(|address| {
                 !is_precompile_for_spec(*address, executor.spec_id) || known.contains(address)
             });
-            candidates.extend(known.iter().copied());
-            candidates.sort_unstable();
-            candidates.dedup();
+            if include_all_known {
+                candidates.extend(known.iter().copied());
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
             if !candidates.is_empty() && !words.iter().any(|(other, _)| *other == word) {
                 words.push((word, candidates));
             }
@@ -1229,7 +1256,7 @@ impl SymbolicExecutor {
         mut words: Vec<(SymExpr, Vec<Address>)>,
     ) -> Vec<(SymExpr, Vec<Address>)> {
         let pranked = state.prank.words().cloned().collect::<Vec<_>>();
-        words = self.known_guarded_words(executor, state, &pranked, words);
+        words = self.known_guarded_prank_words(executor, state, &pranked, words);
         self.pranked_words(executor, state, words, true, self.equivalence.is_some())
     }
 

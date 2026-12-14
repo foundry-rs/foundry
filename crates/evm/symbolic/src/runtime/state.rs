@@ -2190,6 +2190,10 @@ impl PathState {
             } else {
                 let resolved = self
                     .constrained_word(cx, word)
+                    .or_else(|| {
+                        let addr = word.clone().address_operand(cx);
+                        self.constrained_word(cx, &addr)
+                    })
                     .map(word_to_address)
                     .or_else(|| self.world.resolve_address(word));
                 if resolved.is_none() {
@@ -4376,6 +4380,7 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.state_reads.extend(&current.state_reads);
         state.code_write_history.extend(&current.code_write_history);
+        state.pranked_symbolic_addresses.extend(current.pranked_symbolic_addresses.iter().cloned());
         Some(restored)
     }
 
