@@ -6,6 +6,7 @@ use super::{
     rpc_provider,
     transaction::SafeSendOpts,
 };
+use crate::tx::poll_interval_parser;
 use alloy_network::Ethereum;
 use alloy_primitives::{Address, Bytes, U256, keccak256, map::AddressHashSet};
 use alloy_provider::Provider;
@@ -55,7 +56,7 @@ pub struct CreateArgs {
     timeout: Option<u64>,
 
     /// Polling interval for the deployment receipt, in seconds.
-    #[arg(long, env = "ETH_POLL_INTERVAL")]
+    #[arg(long, env = "ETH_POLL_INTERVAL", value_parser = poll_interval_parser())]
     poll_interval: Option<u64>,
 
     #[command(flatten)]
