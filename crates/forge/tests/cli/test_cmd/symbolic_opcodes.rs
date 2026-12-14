@@ -1109,3 +1109,100 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+#[forgetest_init]
+fn symbolic_packed_word_shifted_mask_folds_constant_fields_without_solver(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedWordFields.t.sol",
+        r#"
+contract SymbolicPackedWordFields {
+    function checkPackedFieldFoldsWithoutSolver(uint224 lanes) public pure {
+        uint256 word = uint256(
+            bytes32(
+                abi.encodePacked(
+                    uint96(lanes >> 128),
+                    uint32(lanes >> 96),
+                    uint32(lanes >> 64),
+                    uint32(lanes >> 32),
+                    uint32(lanes),
+                    uint16(2),
+                    uint16(1)
+                )
+            )
+        );
+        uint256 low = word & type(uint16).max;
+        uint256 mid = (word >> 16) & type(uint16).max;
+        assert(low == 1);
+        assert(mid == 2);
+
+        uint256 sum = 0;
+        for (uint256 i = 0; i < mid; ++i) {
+            sum += i + 1;
+        }
+        assert(sum == 3);
+
+        uint256 updated = (word & ~(uint256(type(uint16).max) << 16)) | (uint256(5) << 16);
+        assert(((updated >> 16) & type(uint16).max) == 5);
+        assert((updated & type(uint16).max) == 1);
+    }
+
+    function checkSymbolicPackedFieldPreserved(uint224 lanes, uint16 midIn, uint16 lowIn) public pure {
+        uint256 word = (uint256(lanes) << 32) | (uint256(midIn) << 16) | uint256(lowIn);
+        assert(((word >> 16) & type(uint16).max) == midIn);
+        assert((word & type(uint16).max) == lowIn);
+    }
+
+    function checkSymbolicPackedFieldFindsCounterexample(uint224 lanes, uint16 midIn, uint16 lowIn) public pure {
+        uint256 word = (uint256(lanes) << 32) | (uint256(midIn) << 16) | uint256(lowIn);
+        assert(((word >> 16) & type(uint16).max) != 7);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkPackedFieldFoldsWithoutSolver|checkSymbolicPackedFieldPreserved",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicPackedWordFields.t.sol:SymbolicPackedWordFields
+[PASS] checkPackedFieldFoldsWithoutSolver(uint224) ([METRICS])
+[PASS] checkSymbolicPackedFieldPreserved(uint224,uint16,uint16) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(
+        stdout.lines().any(|line| line.contains("checkPackedFieldFoldsWithoutSolver")
+            && line.contains("paths: 1,")
+            && line.contains("smt: 0,")),
+        "expected constant packed middle field to fold without SMT calls:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.contains("checkSymbolicPackedFieldPreserved")
+            && line.contains("paths: 1,")
+            && line.contains("smt: 0,")),
+        "expected symbolic packed middle field to simplify without SMT calls:\n{stdout}"
+    );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkSymbolicPackedFieldFindsCounterexample",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicPackedWordFields.t.sol:SymbolicPackedWordFields
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicPackedFieldFindsCounterexample(uint224,uint16,uint16) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
