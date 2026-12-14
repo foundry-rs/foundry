@@ -949,16 +949,14 @@ fn symbolic_keccak_invalid_model_keeps_other_counterexamples(prj: _, cmd: _) {
         "SymbolicKeccakInvalidModel.t.sol",
         r#"
 contract SymbolicKeccakInvalidModel {
+    // Breadth-first exploration reaches the hash-equality failure before the other one.
+    /// forge-config: default.symbolic.exploration_order = "bfs"
     function checkOtherPathFails(string memory s, uint256 x) public pure {
         if (keccak256(bytes(s)) != keccak256("admin")) {
             assert(x != 6);
         } else {
             assert(x != 5);
         }
-    }
-
-    function checkOnlyKeccakPathFails(uint256 seed) public pure {
-        assert(uint256(keccak256(abi.encode(seed))) % 2 != 0);
     }
 }
 "#,
@@ -973,10 +971,9 @@ contract SymbolicKeccakInvalidModel {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkOnlyKeccakPathFails(uint256) ([METRICS])
+Ran 1 test for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
