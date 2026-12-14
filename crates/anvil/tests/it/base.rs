@@ -2169,6 +2169,18 @@ async fn base_transaction_status_reports_pool_and_mined_transactions() {
     assert_eq!(status(B256::repeat_byte(0x42)).await.unwrap(), unknown);
     assert_eq!(fork_status(hash).await.unwrap(), unknown);
 
+    // Forked after the transaction was mined, so it is part of this chain's history.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    assert_eq!(
+        fork_handle
+            .http_provider()
+            .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+            .await
+            .unwrap(),
+        known
+    );
+
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let error = handle
         .http_provider()

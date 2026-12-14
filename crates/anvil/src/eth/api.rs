@@ -2376,7 +2376,7 @@ impl EthApi<FoundryNetwork> {
             }
             #[cfg(feature = "base")]
             EthRequest::BaseTransactionStatus(hash) => {
-                self.base_transaction_status(hash).to_rpc_result()
+                self.base_transaction_status(hash).await.to_rpc_result()
             }
             EthRequest::EthPendingTransactions(_) => {
                 self.pending_transactions().await.to_rpc_result()
@@ -4108,7 +4108,10 @@ impl EthApi<FoundryNetwork> {
     ///
     /// Handler for RPC call: `base_transactionStatus`
     #[cfg(feature = "base")]
-    pub fn base_transaction_status(&self, hash: B256) -> Result<BaseTransactionStatusResponse> {
+    pub async fn base_transaction_status(
+        &self,
+        hash: B256,
+    ) -> Result<BaseTransactionStatusResponse> {
         rpc_info!("base_transactionStatus");
         if !self.backend.is_base() {
             return Err(RpcError::invalid_params(
@@ -4116,9 +4119,9 @@ impl EthApi<FoundryNetwork> {
             )
             .into());
         }
-        // Only local state counts: a fork's remote knows transactions this chain never included.
+        // Receipts include fork-block transactions but not ones the remote mined after the fork.
         let known =
-            self.pool.contains(&hash) || self.backend.mined_transaction_by_hash(hash).is_some();
+            self.pool.contains(&hash) || self.backend.transaction_receipt(hash).await?.is_some();
         let status =
             if known { BaseTransactionStatus::Known } else { BaseTransactionStatus::Unknown };
         Ok(BaseTransactionStatusResponse { status })
