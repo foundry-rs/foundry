@@ -1,7 +1,10 @@
 //! CLI tests for send commands.
 
 use super::*;
+use foundry_evm::core::tempo::ALPHA_USD_ADDRESS;
+use foundry_test_utils::{TestProject, assert_data_eq};
 use std::{process::Stdio, time::Duration};
+use tokio::io::AsyncBufReadExt;
 
 #[casttest]
 async fn send_rejects_invalid_eip1559_fees_before_access_list(cmd: _) {
@@ -899,4 +902,153 @@ async fn publish_raw_transaction(cmd: _) {
         .args(["publish", &raw, "--async", "--rpc-url", &handle.http_endpoint()])
         .assert_success()
         .stdout_eq(format!("{hash}\n"));
+}
+
+// A browser wallet signs standard EVM transactions, so on Tempo a call and a CREATE reach the
+// wallet page without Tempo fields. The sender's stored fee token is left to the protocol.
+#[casttest]
+async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let from = handle.dev_accounts().next().unwrap();
+    api.anvil_set_fee_token(from, ALPHA_USD_ADDRESS).await.unwrap();
+
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let call = browser_wallet_request(&prj, &rpc, from, &[to, "0x"]).await;
+    assert_data_eq!(
+        call.to_string(),
+        str![[r#"
+{
+  "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "to": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+  "maxFeePerGas": "[..]",
+  "maxPriorityFeePerGas": "[..]",
+  "gas": "[..]",
+  "input": "0x",
+  "data": "0x",
+  "nonce": "0x0",
+  "chainId": "0x7a69",
+  "type": "0x2"
+}
+"#]]
+        .is_json()
+    );
+
+    let create = browser_wallet_request(&prj, &rpc, from, &["--create", "0x00"]).await;
+    assert_data_eq!(
+        create.to_string(),
+        str![[r#"
+{
+  "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "maxFeePerGas": "[..]",
+  "maxPriorityFeePerGas": "[..]",
+  "gas": "[..]",
+  "input": "0x00",
+  "data": "0x00",
+  "nonce": "0x0",
+  "chainId": "0x7a69",
+  "type": "0x2"
+}
+"#]]
+        .is_json()
+    );
+}
+
+/// Runs `cast send <args> --browser` as the wallet page does with `from` connected, and returns the
+/// transaction request the page receives. The page rejects it, so nothing is sent.
+async fn browser_wallet_request(
+    prj: &TestProject,
+    rpc: &str,
+    from: Address,
+    args: &[&str],
+) -> serde_json::Value {
+    let flow = browser_wallet_flow(prj, rpc, from, args);
+    tokio::time::timeout(Duration::from_secs(120), flow)
+        .await
+        .expect("browser wallet flow timed out")
+}
+
+async fn browser_wallet_flow(
+    prj: &TestProject,
+    rpc: &str,
+    from: Address,
+    args: &[&str],
+) -> serde_json::Value {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut child = tokio::process::Command::from(prj.cast_bin())
+        .env("FOUNDRY_NETWORK", "tempo")
+        .arg("send")
+        .args(["--rpc-url", rpc, "--browser", "--browser-disable-open"])
+        .args(["--browser-port", &port.to_string()])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut output = String::new();
+    let token = loop {
+        let Some(line) = stderr.next_line().await.unwrap() else {
+            panic!("cast exited before serving the page:\n{output}");
+        };
+        if let Some((_, token)) = line.split_once("#token=") {
+            break token.split_whitespace().next().unwrap().to_string();
+        }
+        output.push_str(&line);
+        output.push('\n');
+    };
+
+    let api = format!("http://127.0.0.1:{port}/api");
+    let client = reqwest::Client::builder()
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-session-token"),
+            token.parse().unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+    let chain_id = provider.get_chain_id().await.unwrap();
+    client
+        .post(format!("{api}/connection"))
+        .json(&json!({ "address": from, "chainId": chain_id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let request = async {
+        loop {
+            let response = client.get(format!("{api}/transaction/request")).send().await;
+            if let Ok(response) = response
+                && let Ok(response) = response.json::<serde_json::Value>().await
+                && response["status"] == "ok"
+            {
+                break response["data"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let pending = tokio::select! {
+        pending = request => pending,
+        _ = child.wait() => {
+            while let Ok(Some(line)) = stderr.next_line().await {
+                output.push_str(&line);
+                output.push('\n');
+            }
+            panic!("cast exited before asking the page to send a transaction:\n{output}");
+        }
+    };
+
+    client
+        .post(format!("{api}/transaction/response"))
+        .json(&json!({ "id": pending["id"], "hash": null, "error": "rejected" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    pending["request"].clone()
 }

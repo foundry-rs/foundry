@@ -324,10 +324,11 @@ impl SendTxArgs {
         // The provider is not consulted for fee tokens in `--curl` mode.
         let fee_provider = (!config.eth_rpc_curl).then_some(&provider);
 
-        // An unsponsored sender's fee token is resolved while building the transaction, alongside
-        // its nonce and fees, unless the request is only rendered as `curl`. A browser wallet send
-        // attaches its fee payment after building, which leaves legacy requests without one.
         let browser_wallet = send_tx.browser.browser || pre_resolved_browser.is_some();
+
+        // An unsponsored sender's fee token is resolved while building the transaction, alongside
+        // its nonce and fees, unless the request is only rendered as `curl`. A browser wallet
+        // sends a standard EVM transaction, which pins no fee token.
         let build_resolves_fee_token =
             !config.eth_rpc_curl && !tx.tempo.is_sponsored() && !browser_wallet;
 
@@ -503,14 +504,6 @@ impl SendTxArgs {
             else {
                 return Ok(());
             };
-            tempo::apply_fee_payment::<N, _>(
-                tempo_sponsor.as_ref(),
-                fee_provider,
-                &mut tx_request,
-                from,
-            )
-            .await?;
-
             if chain.id() != browser.chain_id() {
                 sh_warn!("Switching browser wallet to chain {}", chain)?;
                 browser.switch_chain(chain.id()).await?;

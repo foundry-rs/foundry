@@ -15,7 +15,7 @@ mod tests {
     use std::time::Duration;
 
     use alloy_dyn_abi::TypedData;
-    use alloy_network::{Ethereum, Network, TransactionBuilder};
+    use alloy_network::{AnyNetwork, Ethereum, Network, TransactionBuilder};
     use alloy_primitives::{Address, Bytes, TxHash, TxKind, U256, address};
     use alloy_signer::Signer;
     use axum::http::{HeaderMap, HeaderValue};
@@ -34,13 +34,6 @@ mod tests {
                 BrowserTransactionResponse, Connection, SessionInfo, SignRequest, SignType,
             },
         },
-    };
-    #[cfg(feature = "tempo")]
-    use {
-        crate::wallet_browser::types::{
-            BrowserKeyAuthorizationRequest, BrowserKeyAuthorizationResponse,
-        },
-        alloy_primitives::B256,
     };
 
     const ALICE: Address = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
@@ -1174,51 +1167,6 @@ mod tests {
         assert!(!info.alive, "session must be marked as shutting down after stop()");
     }
 
-    #[cfg(feature = "tempo")]
-    #[tokio::test]
-    async fn test_key_authorization_round_trips_payload_and_signed_bytes() {
-        let mut server = create_server::<Ethereum>();
-        let client = client_with_token(&server);
-        server.start().await.unwrap();
-        connect_wallet(&client, &server, Connection::new(ALICE, 1)).await;
-
-        let authorization = serde_json::json!({ "chainId": "0x1", "keyId": BOB, "expiry": "0x7b" });
-        let digest = B256::repeat_byte(0x42);
-        let handle =
-            wait_for_key_authorization(&server, authorization.clone(), digest, ALICE).await;
-        let resp = client
-            .get(format!("http://localhost:{}/api/key-authorization/request", server.port()))
-            .send()
-            .await
-            .unwrap();
-        let BrowserApiResponse::Ok(pending) =
-            resp.json::<BrowserApiResponse<BrowserKeyAuthorizationRequest>>().await.unwrap()
-        else {
-            panic!("expected BrowserApiResponse::Ok with a pending key authorization request");
-        };
-        assert_eq!(pending.root_account, ALICE);
-        assert_eq!(pending.key_authorization, authorization);
-        assert_eq!(pending.digest, digest);
-
-        client
-            .post(format!("http://localhost:{}/api/key-authorization/response", server.port()))
-            .json(&BrowserKeyAuthorizationResponse {
-                id: pending.id,
-                signed_hex: Some("0xf80102".to_string()),
-                error: None,
-            })
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-
-        let signed = handle.await.expect("key authorization flow panicked").unwrap();
-        assert_eq!(signed, Bytes::from_static(&[0xf8, 0x01, 0x02]));
-
-        server.stop().await.unwrap();
-    }
-
     async fn respond_to_signing_request(
         client: &reqwest::Client,
         port: u16,
@@ -1454,6 +1402,25 @@ mod tests {
         assert!(error.contains(&ALICE.to_string()), "unexpected error: {error}");
     }
 
+    // The page hands the request to the wallet as `eth_sendTransaction` parameters, so fields a
+    // network's request type leaves unset must not reach it, even as `null` or `[]`.
+    #[test]
+    fn test_transaction_request_omits_unset_fields() {
+        let mut request = <AnyNetwork as Network>::TransactionRequest::default()
+            .with_from(ALICE)
+            .with_deploy_code(Bytes::from_static(&[0x00]))
+            .with_access_list(Default::default());
+        request.other.insert("feeToken".to_string(), serde_json::Value::Null);
+        request.other.insert("calls".to_string(), serde_json::json!([]));
+        request.other.insert("nonceKey".to_string(), serde_json::json!("0x1"));
+
+        let request = BrowserTransactionRequest::<AnyNetwork> { id: Uuid::nil(), request };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["request"],
+            serde_json::json!({ "from": ALICE, "input": "0x00", "nonceKey": "0x1" })
+        );
+    }
+
     /// Helper to create a default browser wallet server.
     fn create_server<N: Network>() -> BrowserWalletServer<N> {
         BrowserWalletServer::new(0, false, DEFAULT_TIMEOUT, DEFAULT_DEVELOPMENT)
@@ -1529,24 +1496,6 @@ mod tests {
         let browser_server = server.clone();
         let join_handle =
             tokio::spawn(async move { browser_server.request_chain_switch(chain_id).await });
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        join_handle
-    }
-
-    #[cfg(feature = "tempo")]
-    async fn wait_for_key_authorization<N: Network>(
-        server: &BrowserWalletServer<N>,
-        key_authorization: serde_json::Value,
-        digest: B256,
-        root_account: Address,
-    ) -> JoinHandle<Result<Bytes, BrowserWalletError>> {
-        let browser_server = server.clone();
-        let join_handle = tokio::spawn(async move {
-            browser_server.request_key_authorization(key_authorization, digest, root_account).await
-        });
-        // Let the spawned flow enqueue its pending request before the test polls the API.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
