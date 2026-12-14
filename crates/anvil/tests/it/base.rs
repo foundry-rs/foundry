@@ -2130,3 +2130,47 @@ async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
     assert_eq!((status.pending, status.queued), (1, 0));
     assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_transaction_status_reports_pool_and_mined_transactions() {
+    let (api, handle) = spawn(NodeConfig::test_base().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let status = |hash: B256| {
+        provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+
+    let pending = provider
+        .send_transaction(
+            TransactionRequest::default()
+                .with_from(accounts[0].address())
+                .with_to(accounts[1].address())
+                .with_value(U256::ONE)
+                .into(),
+        )
+        .await
+        .unwrap();
+    let hash = *pending.tx_hash();
+    let known = serde_json::json!({ "status": "Known" });
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    api.mine_one().await.unwrap();
+    assert!(pending.get_receipt().await.unwrap().status());
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    assert_eq!(
+        status(B256::repeat_byte(0x42)).await.unwrap(),
+        serde_json::json!({ "status": "Unknown" })
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let error = handle
+        .http_provider()
+        .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "server returned an error response: error code -32602: base_transactionStatus is only supported on Base networks"
+    );
+}
