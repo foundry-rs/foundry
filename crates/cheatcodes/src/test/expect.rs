@@ -1345,6 +1345,60 @@ mod tests {
     }
 
     #[test]
+    fn expect_call_counted_conflicts_across_filters() {
+        let calldata = bytes!("c290d691");
+        let one = Some(U256::from(1));
+        let two = Some(U256::from(2));
+        for (first, second, message) in [
+            (
+                ExpectedCallType::Count,
+                ExpectedCallType::Count,
+                "counted expected calls can only bet set once",
+            ),
+            (
+                ExpectedCallType::NonCount,
+                ExpectedCallType::Count,
+                "counted expected calls can only bet set once",
+            ),
+            (
+                ExpectedCallType::Count,
+                ExpectedCallType::NonCount,
+                "cannot overwrite a counted expectCall with a non-counted expectCall",
+            ),
+        ] {
+            let mut state = CheatcodesCore::default();
+            expect_call(
+                &mut state,
+                &TARGET,
+                &calldata,
+                None,
+                expected(one, None, None, 1, first.clone()),
+            )
+            .unwrap();
+            let err = expect_call(
+                &mut state,
+                &TARGET,
+                &calldata,
+                None,
+                expected(two, Some(50_000), None, 1, second.clone()),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), message, "{first:?} then {second:?}");
+
+            // A different call scheme is a separate expectation.
+            let scheme = Some(ExpectedCallScheme::Call);
+            expect_call(
+                &mut state,
+                &TARGET,
+                &calldata,
+                scheme,
+                expected(two, None, None, 1, second),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn expect_call_tracks_overlapping_gas_filters() {
         let calldata = bytes!("771602f7");
         let mut state = CheatcodesCore::default();
