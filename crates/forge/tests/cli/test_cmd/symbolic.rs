@@ -2772,8 +2772,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // for equality only: Forge decodes strings lossily, so different bytes can be equal strings.
 #[forgetest_init]
 fn symbolic_handles_bytes_assertions_from_symbolic_memory(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_handles_bytes_assertions_from_symbolic_memory");
-
     prj.add_test(
         "SymbolicBytesAssertions.t.sol",
         r#"
