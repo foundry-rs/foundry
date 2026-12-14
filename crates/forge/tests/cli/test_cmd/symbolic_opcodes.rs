@@ -1206,3 +1206,100 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+#[forgetest_init]
+fn symbolic_or_zero_and_bit_bounds_fold_without_solver(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicBitwiseBoolFolding.t.sol",
+        r#"
+contract BoolCallee {
+    function isNonZero(uint256 x) external pure returns (bool) {
+        return x != 0;
+    }
+}
+
+contract SymbolicBitwiseBoolFolding {
+    BoolCallee immutable callee;
+
+    constructor() {
+        callee = new BoolCallee();
+    }
+
+    function checkCombinedOrZeroImpliesTermZero(uint256 a, uint256 b) public pure {
+        if (((a >> 32) | (b >> 32)) != 0) return;
+        assert((a >> 32) == 0);
+        assert((b >> 32) == 0);
+    }
+
+    function checkBoolReturnDecodeDoesNotFork(uint256 x) public view {
+        bool ok = callee.isNonZero(x);
+        if (x != 0) {
+            assert(ok);
+        } else {
+            assert(!ok);
+        }
+    }
+
+    function checkBitBoundedComparisonsFold(uint8 a, uint16 b) public pure {
+        uint256 wideA = uint256(a);
+        uint256 wideB = uint256(b);
+        assert(wideA <= 0xff);
+        assert(!(wideA > 0xff));
+        assert(wideA != 0x100);
+        assert(wideB <= 0xffff);
+        assert(!(0xffff < wideB));
+    }
+
+    function checkOrZeroFindsCounterexample(uint256 a, uint256 b) public pure {
+        if (((a >> 32) | (b >> 32)) == 0) return;
+        assert((a >> 32) != 0);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkCombinedOrZeroImpliesTermZero|checkBoolReturnDecodeDoesNotFork|checkBitBoundedComparisonsFold",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicBitwiseBoolFolding.t.sol:SymbolicBitwiseBoolFolding
+[PASS] checkBitBoundedComparisonsFold(uint8,uint16) ([METRICS])
+[PASS] checkBoolReturnDecodeDoesNotFork(uint256) ([METRICS])
+[PASS] checkCombinedOrZeroImpliesTermZero(uint256,uint256) ([METRICS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    for name in [
+        "checkCombinedOrZeroImpliesTermZero",
+        "checkBoolReturnDecodeDoesNotFork",
+        "checkBitBoundedComparisonsFold",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line.contains(name) && line.contains("smt: 0,")),
+            "expected {name} to fold without SMT calls:\n{stdout}"
+        );
+    }
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkOrZeroFindsCounterexample",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicBitwiseBoolFolding.t.sol:SymbolicBitwiseBoolFolding
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOrZeroFindsCounterexample(uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

@@ -120,7 +120,7 @@ impl SymBoolExpr {
                         Self::constant(cx, left == right)
                     }
                     (_, SymExprKind::Const(right_value)) => {
-                        if let Some(condition) = Self::bool_word_eq_const(cx, &left, *right_value) {
+                        if let Some(condition) = Self::word_eq_const(cx, &left, *right_value) {
                             return condition;
                         }
                         if let Some(left_value) = left.known_word() {
@@ -132,7 +132,7 @@ impl SymBoolExpr {
                         Self::from_kind(cx, SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right))
                     }
                     (SymExprKind::Const(left_value), _) => {
-                        if let Some(condition) = Self::bool_word_eq_const(cx, &right, *left_value) {
+                        if let Some(condition) = Self::word_eq_const(cx, &right, *left_value) {
                             return condition;
                         }
                         if let Some(right_value) = right.known_word() {
@@ -208,8 +208,10 @@ impl SymBoolExpr {
                 }
                 // `a < 0 => false`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::constant(cx, false),
-                // `MAX < a => false`.
-                (SymExprKind::Const(value), _) if *value == U256::MAX => Self::constant(cx, false),
+                // `const < a => false` when `a <= possible_one_bits(a) <= const`.
+                (SymExprKind::Const(value), _) if right.possible_one_bits(8) <= *value => {
+                    Self::constant(cx, false)
+                }
                 // `a < a & low_mask => false`.
                 _ if low_masked_source_any(&right) == Some(&left) => Self::constant(cx, false),
                 _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
@@ -223,8 +225,10 @@ impl SymBoolExpr {
                 }
                 // `0 > a => false`.
                 (SymExprKind::Const(value), _) if value.is_zero() => Self::constant(cx, false),
-                // `a > MAX => false`.
-                (_, SymExprKind::Const(value)) if *value == U256::MAX => Self::constant(cx, false),
+                // `a > const => false` when `a <= possible_one_bits(a) <= const`.
+                (_, SymExprKind::Const(value)) if left.possible_one_bits(8) <= *value => {
+                    Self::constant(cx, false)
+                }
                 // `a & low_mask > a => false`.
                 _ if low_masked_source_any(&left) == Some(&right) => Self::constant(cx, false),
                 _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
@@ -238,8 +242,10 @@ impl SymBoolExpr {
                 }
                 // `0 <= a => true`.
                 (SymExprKind::Const(value), _) if value.is_zero() => Self::constant(cx, true),
-                // `a <= MAX => true`.
-                (_, SymExprKind::Const(value)) if *value == U256::MAX => Self::constant(cx, true),
+                // `a <= const => true` when `a <= possible_one_bits(a) <= const`.
+                (_, SymExprKind::Const(value)) if left.possible_one_bits(8) <= *value => {
+                    Self::constant(cx, true)
+                }
                 // `a & low_mask <= a => true`.
                 _ if low_masked_source_any(&left) == Some(&right) => Self::constant(cx, true),
                 _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
@@ -253,8 +259,10 @@ impl SymBoolExpr {
                 }
                 // `a >= 0 => true`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::constant(cx, true),
-                // `MAX >= a => true`.
-                (SymExprKind::Const(value), _) if *value == U256::MAX => Self::constant(cx, true),
+                // `const >= a => true` when `a <= possible_one_bits(a) <= const`.
+                (SymExprKind::Const(value), _) if right.possible_one_bits(8) <= *value => {
+                    Self::constant(cx, true)
+                }
                 // `a >= a & low_mask => true`.
                 _ if low_masked_source_any(&right) == Some(&left) => Self::constant(cx, true),
                 _ => Self::from_kind(cx, SymBoolExprKind::Cmp(op, left, right)),
@@ -328,6 +336,35 @@ impl SymBoolExpr {
             SymBoolExprKind::Not(value) => value.clone(),
             _ => Self::from_kind(cx, SymBoolExprKind::Not(value)),
         }
+    }
+
+    fn word_eq_const(cx: &mut SymCx, word: &SymExpr, value: U256) -> Option<Self> {
+        if let Some(condition) = Self::bool_word_eq_const(cx, word, value) {
+            return Some(condition);
+        }
+        if (word.possible_one_bits(8) & value) != value {
+            // `a == const => false` when `const` sets a bit that `a` can never set.
+            return Some(Self::constant(cx, false));
+        }
+        if value.is_zero() && matches!(word.kind(), SymExprKind::BinOp(SymBinOp::Or, _, _)) {
+            // `(a | b) == 0 => a == 0 && b == 0` for non-constant, non-boolean word operands.
+            // Leave `x | const` (such as `SIGNEXTEND` negative arms `x | !mask`) and
+            // `bool_word(a) | bool_word(b)` intact so solver normalizers and the integer encoder
+            // keep recognizing sign extensions and checked-multiplication overflow guards.
+            let mut terms = Vec::new();
+            word.push_or_terms(&mut terms);
+            if terms
+                .iter()
+                .all(|term| term.as_const().is_none() && term.bool_word_condition().is_none())
+            {
+                let terms = terms.into_iter().cloned().collect::<Vec<_>>();
+                let zero = SymExpr::zero(cx);
+                let conditions =
+                    terms.into_iter().map(|term| Self::eq(cx, term, zero.clone())).collect();
+                return Some(Self::and(cx, conditions));
+            }
+        }
+        None
     }
 
     fn bool_word_eq_const(cx: &mut SymCx, word: &SymExpr, value: U256) -> Option<Self> {
