@@ -150,7 +150,10 @@ pub struct PubSubConnection<Handler: PubSubRpcHandler, Connection> {
     processing: Vec<Pin<Box<dyn Future<Output = Option<Response>> + Send>>>,
     /// pending messages to send
     pending: PendingMessages,
-    /// Whether the client closed its write half, so no more requests arrive.
+    /// Whether reads ended at EOF or on a read error, so no more requests arrive.
+    ///
+    /// Only IPC reaches this: a WS connection returns on the client's close frame instead, since
+    /// tungstenite rejects sends after it.
     read_closed: bool,
 }
 
@@ -558,6 +561,7 @@ mod tests {
         disconnected: bool,
         eof_after_requests: bool,
         read_error_after_requests: bool,
+        flush_pending: bool,
     }
 
     impl Stream for TestConnection {
@@ -617,7 +621,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
+            if self.flush_pending { Poll::Pending } else { Poll::Ready(Ok(())) }
         }
 
         fn poll_close(
@@ -1014,6 +1018,24 @@ mod tests {
             assert_eq!(handler.requests.load(Ordering::Relaxed), 1);
             assert_eq!(connection.connection.sent.len(), 1);
         }
+    }
+
+    #[test]
+    fn connection_closes_after_eof_only_once_flushed() {
+        let transport = TestConnection {
+            ready: true,
+            requests: [method_call(1)].into(),
+            eof_after_requests: true,
+            flush_pending: true,
+            ..Default::default()
+        };
+        let mut connection = PubSubConnection::new(transport, TestHandler::default());
+
+        assert!(poll_once(&mut connection).is_pending());
+        assert_eq!(connection.connection.sent.len(), 1);
+
+        connection.connection.flush_pending = false;
+        assert!(poll_once(&mut connection).is_ready());
     }
 
     fn connection() -> PubSubConnection<TestHandler, TestConnection> {
