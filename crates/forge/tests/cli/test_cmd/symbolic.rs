@@ -1,6 +1,4 @@
-use crate::skip_unless_z3;
 use alloy_primitives::{U256, hex, keccak256};
-use foundry_common::sh_eprintln;
 use foundry_config::SymbolicIntegerEncoding;
 use foundry_test_utils::{
     TestProject, forgetest_init,
@@ -9,10 +7,7 @@ use foundry_test_utils::{
     util::{OutputExt, SOLC_VERSION},
 };
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
@@ -23,10 +18,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
-
-fn z3_available() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
-}
 
 fn read_artifact(symbolic: &Value) -> Value {
     read_artifact_ref(&symbolic["artifact"])
@@ -152,13 +143,6 @@ Warning: No tests found in project! Forge looks for functions that start with `t
 
 #[forgetest_init]
 fn symbolic_contract_inline_config_enables_check_entrypoints(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_contract_inline_config_enables_check_entrypoints because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicContractInlineConfig.t.sol",
         r#"
@@ -187,13 +171,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_check_entrypoints_only_run_in_test_dir(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_check_entrypoints_only_run_in_test_dir because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_source(
         "Vault.sol",
         r#"
@@ -390,13 +367,6 @@ contract SymbolicSingleCallArtifactEnv is Test {
 
 #[forgetest_init]
 fn symbolic_emits_stateless_solidity_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_stateless_solidity_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionSingle.t.sol",
         r#"
@@ -433,13 +403,6 @@ contract SymbolicRegressionSingle {
 
 #[forgetest_init]
 fn symbolic_emits_regression_for_contract_with_receive(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_regression_for_contract_with_receive because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionReceive.t.sol",
         r#"
@@ -476,13 +439,6 @@ contract SymbolicRegressionReceive {
 
 #[forgetest_init]
 fn symbolic_emit_regression_rerun_reuses_existing_file(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_rerun_reuses_existing_file because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionRerun.t.sol",
         r#"
@@ -525,13 +481,6 @@ contract SymbolicRegressionRerun {
 
 #[forgetest_init]
 fn symbolic_emits_regression_under_custom_test_dir(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_regression_under_custom_test_dir because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| config.test = "tests".into());
     let tests_dir = prj.root().join("tests");
     std::fs::create_dir_all(&tests_dir).unwrap();
@@ -571,13 +520,6 @@ contract SymbolicRegressionCustomDir {{
 
 #[forgetest_init]
 fn symbolic_json_reports_solidity_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_reports_solidity_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionJson.t.sol",
         r#"
@@ -617,8 +559,6 @@ contract SymbolicRegressionJson {
 // STOP succeeds.
 #[forgetest_init]
 fn symbolic_basic_path_outcomes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_basic_path_outcomes");
-
     prj.add_test(
         "SymbolicPass.t.sol",
         r#"
@@ -702,13 +642,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cli_accepts_zero_init_storage_layout(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cli_accepts_zero_init_storage_layout because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicZeroInit.t.sol",
         r#"
@@ -792,13 +725,6 @@ contract SymbolicZeroInit {
 
 #[forgetest_init]
 fn symbolic_proves_bounded_carry_after_shift(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_bounded_carry_after_shift because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBoundedCarry.t.sol",
         r#"
@@ -905,13 +831,6 @@ contract SymbolicBoundedCarry {
 
 #[forgetest_init]
 fn symbolic_proves_fixed_point_fee_bounds(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_fixed_point_fee_bounds because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFixedPointFee.t.sol",
         r#"
@@ -1007,13 +926,6 @@ contract SymbolicFixedPointFee {
 
 #[forgetest_init]
 fn symbolic_proves_quadratic_quote_domain(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_quadratic_quote_domain because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicQuadraticQuote.t.sol",
         r#"
@@ -1054,13 +966,6 @@ contract SymbolicQuadraticQuote {
 
 #[forgetest_init]
 fn symbolic_retries_deferred_nested_arithmetic(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_retries_deferred_nested_arithmetic because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicDeferredExternalCall.t.sol",
         r#"
@@ -1198,13 +1103,6 @@ contract SymbolicDeferredExternalCall {
 
 #[forgetest_init]
 fn symbolic_preserves_completed_external_call_counterexamples(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_preserves_completed_external_call_counterexamples because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicDeferredExternalPriority.t.sol",
         r#"
@@ -1294,13 +1192,6 @@ contract SymbolicDeferredExternalPriority {
 
 #[forgetest_init]
 fn symbolic_proves_saturating_mul_equivalence(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_saturating_mul_equivalence because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSaturatingMul.t.sol",
         r#"
@@ -1386,8 +1277,6 @@ contract SymbolicSaturatingMul {
 
 #[forgetest_init]
 fn symbolic_shares_nested_narrow_divisors(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_shares_nested_narrow_divisors");
-
     let steps = "q := add(1, div(x, q))\n".repeat(12);
     let source = format!(
         r#"
@@ -1424,12 +1313,6 @@ contract SymbolicNestedDivisors {{
 
 #[forgetest_init]
 fn symbolic_proves_p256_normalization(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_proves_p256_normalization because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicP256.t.sol",
         r#"
@@ -1467,13 +1350,6 @@ contract SymbolicP256 {
 
 #[forgetest_init]
 fn symbolic_proves_branchless_operation_state(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_branchless_operation_state because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicOperationState.t.sol",
         r#"
@@ -1525,8 +1401,6 @@ contract SymbolicOperationState {
 
 #[forgetest_init]
 fn symbolic_proves_branchless_select_over_scaled_value(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_branchless_select_over_scaled_value");
-
     prj.add_test(
         "SymbolicBranchlessSelect.t.sol",
         r#"
@@ -1682,12 +1556,6 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_pass(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_json_schema_reports_pass because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonPass.t.sol",
         r#"
@@ -1720,13 +1588,6 @@ contract SymbolicJsonPass {
 
 #[forgetest_init]
 fn symbolic_loop_bound_limits_symbolic_unrolling(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_loop_bound_limits_symbolic_unrolling because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicLoopBound.t.sol",
         r#"
@@ -1790,13 +1651,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_finds_assert_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_finds_assert_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAssert.t.sol",
         r#"
@@ -1863,13 +1717,6 @@ Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_replayed_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_schema_reports_replayed_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonCounterexample.t.sol",
         r#"
@@ -1989,13 +1836,6 @@ contract SymbolicJsonCounterexample {
 
 #[forgetest_init]
 fn symbolic_minimizes_replayed_counterexample_artifact(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_minimizes_replayed_counterexample_artifact because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMinimizeCounterexample.t.sol",
         r#"
@@ -2056,13 +1896,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_minimizer_skips_reasonless_failure_flag(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_minimizer_skips_reasonless_failure_flag because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMinimizeFailureFlag.t.sol",
         r#"
@@ -2113,8 +1946,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_minimizer_keeps_non_reverting_assertion_failure(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_minimizer_keeps_non_reverting_assertion_failure");
-
     // The failed soft assertion is followed by a revert that `x == 0` also hits, so the zero
     // candidate fails with the same reason without failing the assertion.
     prj.add_test(
@@ -2144,13 +1975,6 @@ Ran 1 test for test/SymbolicMinimizeSoftAssert.t.sol:SymbolicMinimizeSoftAssert
 
 #[forgetest_init]
 fn symbolic_minimizes_echidna_address_array_duplicate_fixture(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_minimizes_echidna_address_array_duplicate_fixture because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMinimizeAddressArrayDuplicate.t.sol",
         r#"
@@ -2216,13 +2040,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_replay_skip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_schema_reports_replay_skip because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonReplaySkip.t.sol",
         r#"
@@ -2265,13 +2082,6 @@ contract SymbolicJsonReplaySkip is Test {
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_schema_reports_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonIncomplete.t.sol",
         r#"
@@ -2313,13 +2123,6 @@ contract SymbolicJsonIncomplete {
 
 #[forgetest_init]
 fn symbolic_finds_wrapping_arithmetic_riddle_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_finds_wrapping_arithmetic_riddle_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRiddle.t.sol",
         r#"
@@ -2371,8 +2174,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_requires_successful_path(prj: _, cmd: _) {
-    crate::skip_unless_z3!("symbolic_requires_successful_path");
-
     prj.add_test(
         "SymbolicEmptyDomain.t.sol",
         r#"
@@ -2491,13 +2292,6 @@ Ran 12 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 
 #[forgetest_init]
 fn symbolic_finds_bytes_counterexample_with_native_inline_config(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_finds_bytes_counterexample_with_native_inline_config because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBytes.t.sol",
         r#"
@@ -2525,13 +2319,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_replays_string_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_replays_string_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicString.t.sol",
         r#"
@@ -2560,12 +2347,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_uses_native_array_lengths(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_uses_native_array_lengths because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicNativeArrayLengths.t.sol",
         r#"
@@ -2591,13 +2372,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_handles_array_assertions_from_symbolic_memory(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_handles_array_assertions_from_symbolic_memory because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicArrayAssertions.t.sol",
         r#"
@@ -2770,13 +2544,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_uses_legacy_halmos_array_lengths(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_uses_legacy_halmos_array_lengths because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicHalmosLengths.t.sol",
         r#"
@@ -2803,8 +2570,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // Dynamic calldata shapes: nested structs and shorter variants with positional inner lengths.
 #[forgetest_init]
 fn symbolic_dynamic_input_shapes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_dynamic_input_shapes");
-
     prj.add_test(
         "SymbolicNestedStruct.t.sol",
         r#"
@@ -2864,13 +2629,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_reports_calldata_variant_width_exhaustion(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_reports_calldata_variant_width_exhaustion because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicVariantLimit.t.sol",
         r#"
@@ -2921,13 +2679,6 @@ Error: Inline config error at test/SymbolicMalformedHalmos.t.sol:5:5: invalid @c
 
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_self_beneficiary_halts(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_cancun_self_beneficiary_halts because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestructCancun.t.sol",
         r#"
@@ -2983,13 +2734,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 #[forgetest_init]
 fn symbolic_invariant_finds_single_step_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_finds_single_step_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantSingle.t.sol",
         r#"
@@ -3049,13 +2793,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_reports_sequence_counterexample_artifact(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_reports_sequence_counterexample_artifact because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantSequenceArtifact.t.sol",
         r#"
@@ -3138,13 +2875,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_emits_stateful_solidity_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_stateful_solidity_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionSequence.t.sol",
         r#"
@@ -3218,13 +2948,6 @@ contract SymbolicRegressionSequence is Test {
 
 #[forgetest_init]
 fn symbolic_emits_stateful_regression_with_after_invariant(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_stateful_regression_with_after_invariant because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionAfterInvariant.t.sol",
         r#"
@@ -3307,12 +3030,6 @@ contract SymbolicRegressionAfterInvariant is Test {
 
 #[forgetest_init]
 fn symbolic_emits_regression_with_setup_storage(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_regression_with_setup_storage because z3 is not available"
-        );
-        return;
-    }
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -3448,13 +3165,6 @@ contract OverwriteStorageRegression is StorageRegressionBase {
 
 #[forgetest_init]
 fn symbolic_emits_handler_assertion_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_handler_assertion_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
     });
@@ -3525,13 +3235,6 @@ contract SymbolicRegressionHandler is Test {
 
 #[forgetest_init]
 fn symbolic_emits_multiple_handler_assertion_regressions(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_multiple_handler_assertion_regressions because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
     });
@@ -3615,13 +3318,6 @@ contract SymbolicRegressionMultipleHandlers is Test {
 
 #[forgetest_init]
 fn symbolic_emit_regression_stale_file_preserves_json_output(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_stale_file_preserves_json_output because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionStaleJson.t.sol",
         r#"
@@ -3668,13 +3364,6 @@ contract SymbolicRegressionStaleJson {
 
 #[forgetest_init]
 fn symbolic_regression_contract_runs_only_generated_tests(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_regression_contract_runs_only_generated_tests because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionCollection.t.sol",
         r#"
@@ -3757,13 +3446,6 @@ contract Real_SymbolicRegression is Test {
 
 #[forgetest_init]
 fn symbolic_emit_regression_rejects_explicit_output_collision(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_rejects_explicit_output_collision because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionCollisionFile.t.sol",
         r#"
@@ -3804,13 +3486,6 @@ contract SymbolicRegressionCollisionFileSecond {
 
 #[forgetest_init]
 fn symbolic_emit_regression_rejects_default_path_collision(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_rejects_default_path_collision because z3 is not available"
-        );
-        return;
-    }
-
     let test_dir = prj.root().join("test");
     std::fs::create_dir_all(test_dir.join("a")).unwrap();
     std::fs::create_dir_all(test_dir.join("b")).unwrap();
@@ -3852,13 +3527,6 @@ contract SameName {
 
 #[forgetest_init]
 fn symbolic_json_reports_minimized_sequence_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_reports_minimized_sequence_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     // `check_interval = 0` makes the symbolic engine check the invariant only at the terminal
     // depth, so the symbolic sequence budget is kept at two calls to stay within `max_paths`.
     prj.add_test(
@@ -3979,13 +3647,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_seed_corpus_persists_non_failing_fuzz_input(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_seed_corpus_persists_non_failing_fuzz_input because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzCorpusSeed.t.sol",
         r#"
@@ -4122,13 +3783,6 @@ Ran 1 test for test/SymbolicFuzzCorpusSeed.t.sol:SymbolicFuzzCorpusSeed
 
 #[forgetest_init]
 fn symbolic_seed_corpus_is_best_effort_for_symbolic_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_seed_corpus_is_best_effort_for_symbolic_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzCorpusBestEffort.t.sol",
         r#"
@@ -4161,13 +3815,6 @@ contract SymbolicFuzzCorpusBestEffort {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_persists_branch_flipping_input(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_persists_branch_flipping_input because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzFrontierSeed.t.sol",
         r#"
@@ -4301,13 +3948,6 @@ contract SymbolicFuzzFrontierSeed {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_ignores_pre_target_counterexamples(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_ignores_pre_target_counterexamples because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzFrontierTargetGate.t.sol",
         r#"
@@ -4394,13 +4034,6 @@ contract SymbolicFuzzFrontierTargetGate {
 // reads a slot `setUp` wrote at a raw keccak, so seeding falls back to the earlier one.
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzFrontierFallback.t.sol",
         r#"
@@ -4481,13 +4114,6 @@ contract SymbolicFuzzFrontierFallback {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_keeps_deploy_code_target_progress(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_keeps_deploy_code_target_progress because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzDeployCodeFrontier.t.sol",
         r#"
@@ -4587,13 +4213,6 @@ contract SymbolicFuzzDeployCodeFrontier is Test {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_keeps_callee_target_progress(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_keeps_callee_target_progress because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzCalleeFrontierSeed.t.sol",
         r#"
@@ -4680,13 +4299,6 @@ contract SymbolicFuzzCalleeFrontierSeed {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_solves_stalled_handler_call(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_solves_stalled_handler_call because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantFrontierSeed.t.sol",
         r#"
@@ -5048,13 +4660,6 @@ contract SymbolicInvariantFrontierSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_replays_reverted_prefix(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_replays_reverted_prefix because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantRevertedPrefix.t.sol",
         r#"
@@ -5152,13 +4757,6 @@ contract SymbolicInvariantRevertedPrefixTest is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_keeps_fail_on_revert_branch(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_keeps_fail_on_revert_branch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantRevertSeed.t.sol",
         r#"
@@ -5294,13 +4892,6 @@ contract SymbolicInvariantRevertSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_prefers_assertion_candidate(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_prefers_assertion_candidate because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantAssertionSeed.t.sol",
         r#"
@@ -5407,13 +4998,6 @@ contract SymbolicInvariantAssertionSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_retains_property_breaking_candidate(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_retains_property_breaking_candidate because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantCandidateSeed.t.sol",
         r#"
@@ -5706,13 +5290,6 @@ contract SymbolicInvariantCandidateSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_checks_hook_after_objective_revert(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_checks_hook_after_objective_revert because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantOptimizationSeed.t.sol",
         r#"
@@ -5818,13 +5395,6 @@ contract SymbolicInvariantOptimizationSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_checks_property_from_prefix(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_checks_property_from_prefix because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| config.assertions_revert = false);
     prj.add_test(
         "SymbolicInvariantPropertySeed.t.sol",
@@ -6068,13 +5638,6 @@ contract SymbolicInvariantPropertySeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_defers_hook(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_defers_hook because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantHookSeed.t.sol",
         r#"
@@ -6204,13 +5767,6 @@ contract SymbolicInvariantHookSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_tracks_checkpoint_failures(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_tracks_checkpoint_failures because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantCheckpointSeed.t.sol",
         r#"
@@ -6326,13 +5882,6 @@ contract SymbolicInvariantCheckpointSeed is Test {
 
 #[forgetest_init]
 fn symbolic_import_fuzz_corpus_guides_bounded_symbolic_path(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_import_fuzz_corpus_guides_bounded_symbolic_path because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicImportFuzzCorpus.t.sol",
         r#"
@@ -6418,13 +5967,6 @@ contract SymbolicImportFuzzCorpus {
 
 #[forgetest_init]
 fn symbolic_import_fuzz_corpus_prioritizes_seeded_calldata_variant(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_import_fuzz_corpus_prioritizes_seeded_calldata_variant because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicImportFuzzCorpusVariants.t.sol",
         r#"
@@ -6510,13 +6052,6 @@ contract SymbolicImportFuzzCorpusVariants {
 
 #[forgetest_init]
 fn symbolic_import_fuzz_corpus_honors_function_inline_config(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_import_fuzz_corpus_honors_function_inline_config because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInlineImportFuzzCorpus.t.sol",
         r#"
@@ -7417,13 +6952,6 @@ contract SymbolicArtifactNetworkReplay is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_respects_sequence_depth(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_respects_sequence_depth because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantDepth.t.sol",
         r#"
@@ -7478,13 +7006,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_invariant_uses_target_sender(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_uses_target_sender because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantSender.t.sol",
         r#"
@@ -7544,13 +7065,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 #[forgetest_init]
 fn symbolic_soundness_hardening_regressions(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_soundness_hardening_regressions because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSoundnessHardening.t.sol",
         r#"
@@ -7624,13 +7138,6 @@ Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_invalid_jumps_revert_current_frame(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invalid_jumps_revert_current_frame because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvalidJump.t.sol",
         r#"
@@ -7705,12 +7212,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_bounded_fixed_point_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_bounded_fixed_point_round_trip because z3 is not available"
-        );
-        return;
-    }
     prj.add_test(
         "FixedPointRoundTrip.t.sol",
         r#"
@@ -7955,12 +7456,6 @@ contract FixedPointRoundTripTest {
 
 #[forgetest_init]
 fn symbolic_independently_bounded_fixed_point_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_independently_bounded_fixed_point_round_trip because z3 is not available"
-        );
-        return;
-    }
     prj.add_test(
         "FixedPointRoundTrip.t.sol",
         r#"
@@ -7983,11 +7478,6 @@ contract FixedPointRoundTripTest {
 
 #[forgetest_init]
 fn symbolic_rounded_product_relations(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_rounded_product_relations because z3 is not available");
-        return;
-    }
     prj.add_test(
         "RoundedProduct.t.sol",
         r#"
@@ -8384,12 +7874,6 @@ contract RoundedProductTest {
 // into a false PASS.
 #[forgetest_init]
 fn symbolic_normalizer_keeps_boundary_counterexamples(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_normalizer_keeps_boundary_counterexamples because z3 is not available"
-        );
-        return;
-    }
     prj.add_test(
         "NormalizerBoundaries.t.sol",
         r#"
@@ -8513,7 +7997,6 @@ contract NormalizerBoundariesTest {
 
 #[forgetest_init]
 fn symbolic_checked_xor_specialist(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_checked_xor_specialist");
     prj.add_test(
         "CheckedXor.t.sol",
         r#"
@@ -8639,7 +8122,6 @@ contract CheckedXorTest {
 // solver, for systems mixing equalities, disequalities, repeated terms, and two-bit constants.
 #[forgetest_init]
 fn symbolic_xor_matches_exhaustive_models(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_xor_matches_exhaustive_models");
     let mut source = String::from("contract XorOracleTest {\n");
     let mut expected = Vec::new();
     for case in 0..48usize {
@@ -8707,7 +8189,6 @@ fn symbolic_xor_matches_exhaustive_models(prj: _, cmd: _) {
 
 #[forgetest_init]
 fn symbolic_xor_specialist_limits_fall_back(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_xor_specialist_limits_fall_back");
     let mut source = String::from("contract XorLimitsTest {\n");
     source.push_str("function checkRows(uint256 a, uint256 b) external pure {\n");
     for index in 0..260 {
@@ -8745,7 +8226,6 @@ fn symbolic_xor_specialist_limits_fall_back(prj: _, cmd: _) {
 // `ite` condition. Normalizing those words must stay polynomial in the loop depth.
 #[forgetest_init]
 fn symbolic_normalizes_nested_division_loop(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_normalizes_nested_division_loop");
     prj.add_test(
         "SymbolicSqrt.t.sol",
         r#"
@@ -8799,7 +8279,6 @@ contract SymbolicSqrt {
 // divisor, or another rate in the guard.
 #[forgetest_init]
 fn symbolic_proves_scaled_order(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_scaled_order");
     prj.add_test(
         "SymbolicScaledOrder.t.sol",
         r#"
@@ -9273,8 +8752,6 @@ contract SymbolicScaledOrderVault is Test {
 // in v4 and a selector multiply in v5.
 #[forgetest_init]
 fn symbolic_proves_ceil_div_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_ceil_div_bounds");
-
     prj.add_test(
         "SymbolicCeilDiv.t.sol",
         r#"
@@ -9369,8 +8846,6 @@ contract SymbolicCeilDivTest {
 // multiple can overflow.
 #[forgetest_init]
 fn symbolic_proves_ceil_multiple_covers_dividend(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_ceil_multiple_covers_dividend");
-
     prj.add_test(
         "SymbolicCeilMultiple.t.sol",
         r#"
@@ -9665,7 +9140,6 @@ contract SymbolicCeilMultipleTest {
 // is not bounded by half the reserve, and an unchecked sum may still wrap below its summands.
 #[forgetest_init]
 fn symbolic_proves_uniswap_v2_amount_out_below_reserve(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_uniswap_v2_amount_out_below_reserve");
     prj.add_test(
         "SymbolicUniswapV2.t.sol",
         r#"
@@ -9785,7 +9259,6 @@ contract SymbolicUniswapV2 {
 // update and outlives the symbolic timeout.
 #[forgetest_init]
 fn symbolic_bounds_chained_sum_divisor_updates(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_bounds_chained_sum_divisor_updates");
     let updates = "        x -= x * y / (uint256(y) + z);\n".repeat(24);
     let rounded_up_updates = "        x -= (x * bps + 9_999) / 10_000;\n".repeat(24);
     prj.add_test(
@@ -9838,7 +9311,6 @@ ROUNDED_UP_UPDATES        assert(x < 2 ** 128);
 // as do a remainder of another dividend or by another divisor, which are not ceilings.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_fee_bound(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_rounded_up_fee_bound");
     prj.add_test(
         "SymbolicRoundedUpFee.t.sol",
         r#"
@@ -10069,7 +9541,6 @@ contract SymbolicRoundedUpFee {
 // and defers a miss behind paths that already have witnesses.
 #[forgetest_init]
 fn symbolic_finds_both_branches_of_min_ratio(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_finds_both_branches_of_min_ratio");
     prj.add_test(
         "SymbolicMinRatio.t.sol",
         r#"
@@ -10243,7 +9714,6 @@ contract SymbolicMinRatioNested {
 // Without the guard the average exceeds `m`.
 #[forgetest_init]
 fn symbolic_finds_twap_ceiling_guard_witness(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_finds_twap_ceiling_guard_witness");
     prj.add_test(
         "SymbolicTwapCeiling.t.sol",
         r#"
@@ -10556,7 +10026,6 @@ contract SymbolicUnknownNotRevertAll {
 // solver, which finds the pair, so the remembered miss never turns into a pass.
 #[forgetest_init]
 fn symbolic_repeated_hard_arith_miss_reaches_solver(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_repeated_hard_arith_miss_reaches_solver");
     prj.add_test(
         "SymbolicRepeatedMiss.t.sol",
         r#"
@@ -10625,7 +10094,6 @@ contract SymbolicRepeatedMiss {
 // most the bound.
 #[forgetest_init]
 fn symbolic_proves_weighted_average_bound(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_weighted_average_bound");
     prj.add_test(
         "SymbolicWeightedAverage.t.sol",
         r#"
@@ -11318,7 +10786,6 @@ contract SymbolicWeightedAverage {
 // offset of a whole unit, and an unchecked product or offset that wraps all fail.
 #[forgetest_init]
 fn symbolic_proves_half_up_unit_identity(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_half_up_unit_identity");
     prj.add_test(
         "SymbolicHalfUpIdentity.t.sol",
         r#"
@@ -11470,7 +10937,6 @@ contract SymbolicHalfUpIdentity {
 // `start <= t1 <= t2` also orders `start` before `t2`.
 #[forgetest_init]
 fn symbolic_proves_vesting_schedule_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_vesting_schedule_bounded");
     prj.add_test(
         "SymbolicVestingSchedule.t.sol",
         r#"
@@ -11748,7 +11214,6 @@ contract SymbolicVestingSchedule {
 // unchecked product wraps. A larger factor or a rounding addend of a whole unit can exceed it.
 #[forgetest_init]
 fn symbolic_proves_repayment_below_strict_cap(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_repayment_below_strict_cap");
     prj.add_test(
         "SymbolicStrictCap.t.sol",
         r#"
@@ -11878,7 +11343,6 @@ contract SymbolicStrictCap {
 // mask keeps it.
 #[forgetest_init]
 fn symbolic_proves_downcast_share_fits(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_downcast_share_fits");
     prj.add_test(
         "SymbolicDowncastShare.t.sol",
         r#"
@@ -11925,7 +11389,6 @@ contract SymbolicDowncastShare {
 // walk them as a tree.
 #[forgetest_init]
 fn symbolic_proves_chained_share_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_chained_share_bounded");
     prj.add_test(
         "SymbolicChainedShare.t.sol",
         r#"
@@ -12056,7 +11519,6 @@ contract SymbolicChainedShare {
 // factor one above `2**k`, a strict comparison, or a bound on the other factor proves nothing.
 #[forgetest_init]
 fn symbolic_proves_shifted_product_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_shifted_product_bounded");
     prj.add_test(
         "SymbolicShiftedProduct.t.sol",
         r#"
@@ -12143,7 +11605,6 @@ contract SymbolicShiftedProduct {
 // is a delta of an earlier index. A delta of an unrelated index, or one that wraps, is not.
 #[forgetest_init]
 fn symbolic_proves_accrued_delta_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_accrued_delta_bounded");
     prj.add_test(
         "SymbolicAccruedDelta.t.sol",
         r#"
@@ -12236,7 +11697,6 @@ contract SymbolicAccruedDelta {
 // that count first, which orders it as the divisor's addend opposite the supply.
 #[forgetest_init]
 fn symbolic_proves_converted_shares_below_total(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_converted_shares_below_total");
     prj.add_test(
         "SymbolicConvertedShares.t.sol",
         r#"
@@ -12424,7 +11884,6 @@ contract SymbolicConvertedShares {
 // too.
 #[forgetest_init]
 fn symbolic_decides_unoptimized_constant_multiply_guard(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_decides_unoptimized_constant_multiply_guard");
     prj.add_test(
         "SymbolicConstantMultiplyGuard.t.sol",
         r#"
@@ -12515,7 +11974,6 @@ contract SymbolicConstantMultiplyGuard {
 // shifted round trip all fail.
 #[forgetest_init]
 fn symbolic_proves_scaled_remainder_zero(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_scaled_remainder_zero");
     prj.add_test(
         "SymbolicScaledRemainder.t.sol",
         r#"
@@ -12625,7 +12083,6 @@ contract SymbolicScaledRemainder {
 // wraps all fail.
 #[forgetest_init]
 fn symbolic_proves_preview_mint_round_trip(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_preview_mint_round_trip");
     prj.add_test(
         "SymbolicPreviewMint.t.sol",
         r#"
@@ -12750,7 +12207,6 @@ contract SymbolicPreviewMint {
 // `MAX / y <= x` still holds at `x == MAX / y`.
 #[forgetest_init]
 fn symbolic_proves_remaining_ratio_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_remaining_ratio_bounded");
     prj.add_test(
         "SymbolicRemainingRatio.t.sol",
         r#"
@@ -12959,7 +12415,6 @@ contract SymbolicRemainingRatio {
 // bounds the payout.
 #[forgetest_init]
 fn symbolic_proves_payout_share_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_payout_share_bounded");
     prj.add_test(
         "SymbolicPayoutShare.t.sol",
         r#"
@@ -13084,7 +12539,6 @@ contract SymbolicPayoutShare {
 // an operand past `int256.max`.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_signed_position_pnl");
     prj.add_test(
         "SymbolicSignedPnl.t.sol",
         r#"
@@ -13380,7 +12834,6 @@ contract SymbolicSignedPnl {
 // `2**127`, one below `int128.min`, or far below it still changes it.
 #[forgetest_init]
 fn symbolic_proves_sign_extension_of_fitting_value(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_sign_extension_of_fitting_value");
     prj.add_test(
         "SymbolicSignExtension.t.sol",
         r#"
@@ -13471,7 +12924,6 @@ contract SymbolicSignExtension {
 // admits negative answers, which are huge unsigned values.
 #[forgetest_init]
 fn symbolic_proves_signed_price_scales(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_signed_price_scales");
     prj.add_test(
         "SymbolicSignedPrice.t.sol",
         r#"
@@ -13578,7 +13030,6 @@ contract SymbolicSignedPrice {
 // overflows. The quotient equals that factor, not another value, and not for a zero factor.
 #[forgetest_init]
 fn symbolic_proves_signed_constant_product(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_signed_constant_product");
     prj.add_test(
         "SymbolicSignedConstantProduct.t.sol",
         r#"
@@ -13694,7 +13145,6 @@ contract SymbolicSignedConstantProduct {
 // scale that can be zero breaks the strict bound.
 #[forgetest_init]
 fn symbolic_proves_balance_times_per_token_rate(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_balance_times_per_token_rate");
     prj.add_test(
         "SymbolicRewardAccrual.t.sol",
         r#"
@@ -13835,7 +13285,6 @@ contract SymbolicRewardAccrual {
 // collateral equal to the debt reaches a ratio of exactly `WAD`.
 #[forgetest_init]
 fn symbolic_proves_collateral_ratio_covers_debt(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_collateral_ratio_covers_debt");
     prj.add_test(
         "SymbolicCollateralRatio.t.sol",
         r#"
@@ -13956,7 +13405,6 @@ contract SymbolicCollateralRatio {
 // floor, as is any addend up to the divisor once `n / d + 1` cannot wrap.
 #[forgetest_init]
 fn symbolic_proves_additive_ceiling_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_additive_ceiling_bounds");
     prj.add_test(
         "SymbolicCeilingBounds.t.sol",
         r#"
@@ -14176,7 +13624,6 @@ contract SymbolicCeilingBounds {
 // deduction wraps past the balance.
 #[forgetest_init]
 fn symbolic_proves_payout_minus_fee_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_payout_minus_fee_bounded");
     prj.add_test(
         "SymbolicPayoutMinusFee.t.sol",
         r#"
@@ -14329,7 +13776,6 @@ contract SymbolicPayoutMinusFee {
 // wrap.
 #[forgetest_init]
 fn symbolic_proves_shares_within_whole(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_shares_within_whole");
     prj.add_test(
         "SymbolicShares.t.sol",
         r#"
@@ -14489,7 +13935,6 @@ contract SymbolicShares {
 // quote: `x * y / (r + x) <= x * y / r`.
 #[forgetest_init]
 fn symbolic_orders_quotients_by_divisor(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_orders_quotients_by_divisor");
     prj.add_test(
         "SymbolicDivisorOrder.t.sol",
         r#"
@@ -14571,7 +14016,6 @@ contract SymbolicDivisorOrder {
 // wraps.
 #[forgetest_init]
 fn symbolic_orders_earned_rewards_by_index(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_orders_earned_rewards_by_index");
     prj.add_test(
         "SymbolicEarnedOrder.t.sol",
         r#"
@@ -14730,7 +14174,6 @@ contract SymbolicEarnedOrder {
 // cannot wrap the sum.
 #[forgetest_init]
 fn symbolic_proves_indexed_balance_growth(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_indexed_balance_growth");
     prj.add_test(
         "SymbolicIndexedBalance.t.sol",
         r#"
@@ -14884,7 +14327,6 @@ contract SymbolicIndexedBalance {
 // product keeps the EVM `DIV` zero-divisor guard until the path facts resolve it.
 #[forgetest_init]
 fn symbolic_proves_price_round_trip(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_price_round_trip");
     prj.add_test(
         "SymbolicPriceRoundTrip.t.sol",
         r#"
@@ -14938,7 +14380,6 @@ contract SymbolicPriceRoundTrip {
 // on the complement of a rate.
 #[forgetest_init]
 fn symbolic_bounds_fee_on_remainder(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_bounds_fee_on_remainder");
     prj.add_test(
         "SymbolicFeeOnRemainder.t.sol",
         r#"
@@ -15275,7 +14716,6 @@ library FixedPointMathLib {
 // product sharing one factor says nothing.
 #[forgetest_init]
 fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_full_precision_mul_div");
     add_full_precision_mul_div_sources(&prj);
     prj.add_test(
         "FullPrecisionMulDiv.t.sol",
@@ -15887,7 +15327,6 @@ contract FullPrecisionMulDivTest {
 // counterexamples.
 #[forgetest_init]
 fn symbolic_decides_full_precision_mul_div_zero_checks(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_decides_full_precision_mul_div_zero_checks");
     add_full_precision_mul_div_sources(&prj);
     prj.add_test(
         "FullPrecisionMulDivZeroCheck.t.sol",
@@ -16123,8 +15562,6 @@ contract FullPrecisionMulDivZeroCheckTest {
 // whose lower branch is below `x` and one whose upper branch wraps to zero.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_quotient_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_rounded_up_quotient_bounds");
-
     prj.add_test(
         "SymbolicRoundedUp.t.sol",
         r#"
@@ -16240,7 +15677,6 @@ contract SymbolicRoundedUpTest {
 // possibly zero multiplier and a full-width product or shift that wraps all fail.
 #[forgetest_init]
 fn symbolic_proves_product_at_least_factor(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_product_at_least_factor");
     prj.add_test(
         "SymbolicProductLowerBound.t.sol",
         r#"
@@ -16329,8 +15765,6 @@ contract SymbolicProductLowerBound {
 
 #[forgetest_init]
 fn symbolic_proves_checked_mul_of_symbolic_quotient(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_checked_mul_of_symbolic_quotient");
-
     prj.add_test(
         "SymbolicQuotientMul.t.sol",
         r#"
@@ -16415,8 +15849,6 @@ contract SymbolicQuotientMulTest {
 
 #[forgetest_init]
 fn symbolic_proves_checked_mul_monotone(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_checked_mul_monotone");
-
     prj.add_test(
         "SymbolicCheckedMulMonotone.t.sol",
         r#"
@@ -16620,8 +16052,6 @@ contract SymbolicCheckedMulMonotoneTest is Test {
 
 #[forgetest_init]
 fn symbolic_proves_bounded_complement_comparisons(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_bounded_complement_comparisons");
-
     prj.add_test(
         "SymbolicBoundedComplement.t.sol",
         r#"
@@ -16861,8 +16291,6 @@ contract SymbolicBoundedComplementTest {
 
 #[forgetest_init]
 fn symbolic_shares_negated_complement_comparisons(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_shares_negated_complement_comparisons");
-
     prj.add_test(
         "SymbolicNegatedComplement.t.sol",
         r#"
@@ -16932,8 +16360,6 @@ contract SymbolicNegatedComplementTest {
 // rules out for every candidate.
 #[forgetest_init]
 fn symbolic_fallback_backjumps_past_unrelated_vars(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_fallback_backjumps_past_unrelated_vars");
-
     prj.add_test(
         "SymbolicFallbackBackjump.t.sol",
         r#"
@@ -16964,8 +16390,6 @@ contract SymbolicFallbackBackjump {
 // mirror must keep the difference on the side it was on, and needs both subtrahends bounded.
 #[forgetest_init]
 fn symbolic_orders_guarded_difference_comparisons(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_orders_guarded_difference_comparisons");
-
     prj.add_test(
         "SymbolicGuardedDifference.t.sol",
         r#"
@@ -17061,8 +16485,6 @@ contract SymbolicGuardedDifference {
 // Wrapping addition and subtraction cancel, so these identities need no solver.
 #[forgetest_init]
 fn symbolic_cancels_wrapping_add_and_sub(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cancels_wrapping_add_and_sub");
-
     prj.add_test(
         "SymbolicAddSubCancel.t.sol",
         r#"
@@ -17116,8 +16538,6 @@ contract SymbolicAddSubCancel {
 // words separately finds the overflow without the solver.
 #[forgetest_init]
 fn symbolic_decides_independent_constraint_groups_separately(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_decides_independent_constraint_groups_separately");
-
     prj.add_test(
         "SymbolicIndependentGroups.t.sol",
         r#"
@@ -17174,8 +16594,6 @@ contract SymbolicIndependentGroups is Test {
 // query: the power of ten is never zero and `0 / x` is zero.
 #[forgetest_init]
 fn symbolic_finds_witnesses_beside_pinned_packed_fields(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_finds_witnesses_beside_pinned_packed_fields");
-
     prj.add_test(
         "SymbolicPinnedPackedFields.t.sol",
         r#"
@@ -17268,8 +16686,6 @@ contract SymbolicPinnedPackedFields is Test {
 
 #[forgetest_init]
 fn symbolic_preserves_whole_query_witnesses(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_preserves_whole_query_witnesses");
-
     prj.add_test(
         "WholeQueryWitnesses.t.sol",
         r#"
@@ -17310,7 +16726,6 @@ contract WholeQueryWitnesses {
 // span of slack in the floor all fail.
 #[forgetest_init]
 fn symbolic_proves_ordered_word_span(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_ordered_word_span");
     prj.add_test(
         "SymbolicOrderedSpan.t.sol",
         r#"
@@ -17414,7 +16829,6 @@ contract SymbolicOrderedSpan {
 // counterexample.
 #[forgetest_init]
 fn symbolic_proves_later_vesting_claim(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_later_vesting_claim");
     prj.add_test(
         "SymbolicLaterVestingClaim.t.sol",
         r#"
@@ -17490,7 +16904,6 @@ contract SymbolicLaterVestingClaim {
 // quadrupled target, and quotients shifted by different amounts.
 #[forgetest_init]
 fn symbolic_proves_reward_period_leftover(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_reward_period_leftover");
     prj.add_test(
         "SymbolicRewardPeriodLeftover.t.sol",
         r#"
@@ -17646,7 +17059,6 @@ contract SymbolicRewardPeriodLeftover {
 // and so do quoting with a mismatched reserve and bounding the quote by an unrelated value.
 #[forgetest_init]
 fn symbolic_proves_crossed_liquidity_quotes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_crossed_liquidity_quotes");
     prj.add_test(
         "SymbolicCrossedLiquidityQuotes.t.sol",
         r#"
@@ -17775,7 +17187,6 @@ contract SymbolicCrossedLiquidityQuotes {
 // drop the outer mask, and a wrapping increase of the packed field fail.
 #[forgetest_init]
 fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_fee_from_accrued_interest");
     prj.add_test(
         "SymbolicFeeFromAccruedInterest.t.sol",
         r#"
@@ -17954,8 +17365,6 @@ contract SymbolicFeeFromAccruedInterest {
 // `10^k` overflows, and so does an exponent in the middle.
 #[forgetest_init]
 fn symbolic_solves_trailing_zeros_loop(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_solves_trailing_zeros_loop");
-
     prj.add_test(
         "SymbolicTrailingZeros.t.sol",
         r#"
@@ -18062,7 +17471,6 @@ contract SymbolicTrailingZeros {
 // bound one lower fails, and so does the error against a different divisor or dividend.
 #[forgetest_init]
 fn symbolic_proves_division_remainder_error(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_division_remainder_error");
     prj.add_test(
         "SymbolicDivisionRemainderError.t.sol",
         r#"
@@ -18148,7 +17556,6 @@ contract SymbolicDivisionRemainderError {
 // elsewhere and a split sum that wraps.
 #[forgetest_init]
 fn symbolic_proves_split_span(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_split_span");
     prj.add_test(
         "SymbolicSplitSpan.t.sol",
         r#"
@@ -18268,7 +17675,6 @@ contract SymbolicSplitSpan {
 // range of its operand. The guard comparing the two must not prove itself, also with a shifted cap.
 #[forgetest_init]
 fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_capped_multiple");
     prj.add_test(
         "SymbolicCappedMultiple.t.sol",
         r#"
@@ -18452,7 +17858,6 @@ contract SymbolicCappedMultiple {
 // pass, and the false properties fail with counterexamples confirmed by replay.
 #[forgetest_init]
 fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_integer_encoding_decides_products_and_quotients");
     // Plain z3 times out on these products, so a race that never starts fails fast.
     prj.update_config(|config| config.symbolic.timeout = Some(10));
     prj.add_test(
@@ -18567,7 +17972,6 @@ contract SymbolicIntegerEncoding {
 // keeps its own policy, and `integer_encoding = "off"`.
 #[forgetest_init]
 fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_integer_encoding_skips_unencodable_queries_and_portfolios");
     prj.add_test(
         "SymbolicIntegerSkips.t.sol",
         r#"
@@ -18637,8 +18041,6 @@ contract SymbolicIntegerSkips {
 // path is not solved a second time.
 #[forgetest_init]
 fn symbolic_reuses_branch_model_for_counterexample(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_reuses_branch_model_for_counterexample");
-
     prj.add_test(
         "SymbolicBranchModel.t.sol",
         r#"

@@ -3,21 +3,7 @@ use foundry_test_utils::{
     snapbox::{Data, IntoData, assert_data_eq, cmd::OutputAssert},
 };
 use serde_json::Value;
-use std::{path::PathBuf, process::Command};
-
-pub fn z3_available() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
-}
-
-#[macro_export]
-macro_rules! skip_unless_z3 {
-    ($name:literal) => {
-        if !$crate::test_cmd::symbolic_helpers::z3_available() {
-            let _ = foundry_common::sh_eprintln!("skipping {} because z3 is not available", $name);
-            return;
-        }
-    };
-}
+use std::path::PathBuf;
 
 /// Run a symbolic test with redactions that mask solver-dependent / wall-clock
 /// noise so the snapshot is stable across solver versions and runs.

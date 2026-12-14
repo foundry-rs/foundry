@@ -1,5 +1,4 @@
 use super::symbolic_helpers::json_test_result;
-use crate::skip_unless_z3;
 use foundry_config::InvariantDepthMode;
 use foundry_test_utils::forgetest_init;
 
@@ -48,7 +47,6 @@ contract LiveTwoStep is Test {
 
 #[forgetest_init]
 fn symbolic_live_two_step(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_two_step");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = 1_000;
@@ -102,7 +100,6 @@ fn symbolic_live_two_step(prj: _, cmd: _) {
 // instead of rejecting the frontier.
 #[forgetest_init]
 fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_solves_delayed_calls");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = u32::MAX;
@@ -128,7 +125,6 @@ fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
 
 #[forgetest_init]
 fn symbolic_live_parallel_random_depth(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_parallel_random_depth");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = u32::MAX;
@@ -232,7 +228,6 @@ exec sleep 10
 
 #[forgetest_init]
 fn symbolic_live_one_second_budget(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_one_second_budget");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = u32::MAX;
@@ -256,7 +251,6 @@ fn symbolic_live_one_second_budget(prj: _, cmd: _) {
 // not crowd the gates out of the worker's backlog.
 #[forgetest_init]
 fn symbolic_live_wide_target(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_wide_target");
     let handlers = (0..24)
         .map(|i| {
             format!(
@@ -295,7 +289,6 @@ fn symbolic_live_wide_target(prj: _, cmd: _) {
 // Random depths end some runs right after a solve, so resumed runs must also retry the gate.
 #[forgetest_init]
 fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_retries_shared_gate");
     let source = TWO_STEP
         .replacen(
             "    uint256 public stage;\n",
@@ -350,8 +343,6 @@ fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
 // hold, as the zero storage preference only applies to counterexamples.
 #[forgetest_init]
 fn symbolic_live_query_cap_counts_storage_preference(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_query_cap_counts_storage_preference");
-
     prj.add_test(
         "LiveStoragePreference.t.sol",
         r#"

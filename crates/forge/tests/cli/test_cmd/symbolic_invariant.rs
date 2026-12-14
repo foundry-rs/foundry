@@ -2,7 +2,6 @@ use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_engine, assert_symbolic_engine_witness,
     assert_symbolic_witness, json_test_result, read_artifact_ref,
 };
-use crate::skip_unless_z3;
 use alloy_primitives::address;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
@@ -11,7 +10,6 @@ use std::os::unix::fs::PermissionsExt;
 
 #[forgetest_init]
 fn symbolic_invariant_runs_before_fuzz_campaign(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_runs_before_fuzz_campaign");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -71,7 +69,6 @@ Encountered 1 failing test in test/SymbolicInvariantRuns.t.sol:SymbolicInvariant
 
 #[forgetest_init]
 fn symbolic_invariant_ignores_bool_return(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_ignores_bool_return");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -120,8 +117,6 @@ contract SymbolicInvariantBoolReturn is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_safe_still_runs_fuzz_campaign(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_safe_still_runs_fuzz_campaign");
-
     prj.add_test(
         "SymbolicInvariantSafeRunsFuzz.t.sol",
         r#"
@@ -174,7 +169,6 @@ contract SymbolicInvariantSafeRunsFuzz is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_replays_setup_arbitrary_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_replays_setup_arbitrary_storage");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -301,7 +295,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_secondary_replay_preserves_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_secondary_replay_preserves_storage");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -416,7 +409,6 @@ contract SymbolicSecondaryStorage is Test {
 
 #[forgetest_init]
 fn symbolic_predicate_artifact_rejects_handler_assertion_replay(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_predicate_artifact_rejects_handler_assertion_replay");
     prj.update_config(|config| config.invariant.runs = 0);
 
     let test_path = prj.add_test(
@@ -537,7 +529,6 @@ contract SymbolicPredicateArtifactOrigin is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_handler_failure_stays_handler(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_handler_failure_stays_handler");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.invariant.fail_on_revert = false;
@@ -752,7 +743,6 @@ contract SymbolicInvariantHandlerFailure is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_suite_checks_each_predicate_after_failure(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_suite_checks_each_predicate_after_failure");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 1;
@@ -831,7 +821,6 @@ contract SymbolicInvariantMultiPredicate is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_replays_copied_arbitrary_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_replays_copied_arbitrary_storage");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -912,7 +901,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // earlier call wrote back to zero is cold and zero again.
 #[forgetest_init]
 fn symbolic_invariant_copy_reads_draw_again(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_copy_reads_draw_again");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1020,7 +1008,6 @@ contract SymbolicInvariantZeroedCopy is CopyDrawsBase {
 
 #[forgetest_init]
 fn symbolic_invariant_replays_initial_state_failure(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_replays_initial_state_failure");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.sender = address!("0x000000000000000000000000000000000000ABCD");
@@ -1089,7 +1076,6 @@ contract SymbolicInvariantInitialState is Test {
 
 #[forgetest_init]
 fn symbolic_after_invariant_runs_only_at_terminal_depth(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_after_invariant_runs_only_at_terminal_depth");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1138,7 +1124,6 @@ contract SymbolicAfterInvariantTerminal is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_checks_preserve_storage_hook_registration(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_checks_preserve_storage_hook_registration");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1272,7 +1257,6 @@ contract SymbolicInvariantStorageHookRegistration is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_respects_excluded_fallback_sender(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_respects_excluded_fallback_sender");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1326,8 +1310,6 @@ contract SymbolicExcludedFallbackSender is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_replay_mismatch_falls_back_to_fuzz(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_replay_mismatch_falls_back_to_fuzz");
-
     prj.add_test(
         "SymbolicInvariantReplayMismatch.t.sol",
         r#"
@@ -1381,8 +1363,6 @@ contract SymbolicInvariantReplayMismatch is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_incomplete_still_runs_fuzz_campaign(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_incomplete_still_runs_fuzz_campaign");
-
     prj.add_test(
         "SymbolicInvariantIncompleteRunsFuzz.t.sol",
         r#"
@@ -1441,8 +1421,6 @@ contract SymbolicInvariantIncompleteRunsFuzz is Test {
 // `poke(sentinel)` calls preceded it.
 #[forgetest_init]
 fn symbolic_transient_storage_clears_between_sequence_steps(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_transient_storage_clears_between_sequence_steps");
-
     prj.add_test(
         "SymbolicTransientStorageInvariant.t.sol",
         r#"
@@ -1500,8 +1478,6 @@ Ran 1 test for test/SymbolicTransientStorageInvariant.t.sol:SymbolicTransientSto
 // under-approximate and miss the counter increment below.
 #[forgetest_init]
 fn symbolic_revert_branches_do_not_swallow_non_revert_paths(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_revert_branches_do_not_swallow_non_revert_paths");
-
     prj.add_test(
         "SymbolicRevertBranchInvariant.t.sol",
         r#"
@@ -1564,7 +1540,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // state at the configured sequence end.
 #[forgetest_init]
 fn symbolic_revert_branch_preserves_end_only_invariant_check(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_revert_branch_preserves_end_only_invariant_check");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1623,8 +1598,6 @@ contract SymbolicTerminalRevertInvariant is Test {
 // for the next invariant call.
 #[forgetest_init]
 fn symbolic_reverted_handler_effect_replays_counterexample(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_reverted_handler_effect_replays_counterexample");
-
     prj.add_test(
         "SymbolicRevertedCheatcodeEffects.t.sol",
         r#"
@@ -1684,7 +1657,6 @@ contract SymbolicRevertedCheatcodeEffects is Test {
 // the logs it emitted are discarded.
 #[forgetest_init]
 fn symbolic_reverted_handler_discards_recorded_logs(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_reverted_handler_discards_recorded_logs");
     prj.update_config(|config| config.invariant.runs = 10);
 
     prj.add_test(
@@ -1738,8 +1710,6 @@ contract SymbolicRevertedHandlerLogs is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_does_not_inherit_prank_into_nested_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_does_not_inherit_prank_into_nested_call");
-
     prj.add_test(
         "SymbolicSetupMappingStorageInvariant.t.sol",
         r#"
@@ -2209,7 +2179,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 #[forgetest_init]
 fn symbolic_invariant_zeroes_created_account_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_zeroes_created_account_storage");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -2281,7 +2250,6 @@ contract SymbolicCreatedStorageInvariant is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_aliases_concrete_mapping_write_to_symbolic_read(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_aliases_concrete_mapping_write_to_symbolic_read");
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -2338,8 +2306,6 @@ contract SymbolicMappingAliasInvariant is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_solves_multicall_hard_arithmetic(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_solves_multicall_hard_arithmetic");
-
     prj.add_test(
         "SymbolicInvariantHardArithmetic.t.sol",
         r#"
@@ -2514,8 +2480,6 @@ contract SymbolicInvariantDeferredSibling is Test {
 // (intentionally false) invariant would silently hold.
 #[forgetest_init]
 fn symbolic_invariant_sees_etched_code_via_overlay(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_sees_etched_code_via_overlay");
-
     prj.add_test(
         "SymbolicOverlayCodeInvariant.t.sol",
         r#"
@@ -2597,7 +2561,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 #[forgetest_init]
 fn symbolic_predicate_assumptions_report_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_predicate_assumptions_report_incomplete");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 1;
@@ -2761,7 +2724,6 @@ contract AfterPredicateAssumption is PredicateAssumptionBase {
 
 #[forgetest_init]
 fn symbolic_predicate_assumptions_preserve_handler_filtering(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_predicate_assumptions_preserve_handler_filtering");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 2;
@@ -2828,7 +2790,6 @@ contract SymbolicHandlerAssumptions is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_replays_generic_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_replays_generic_storage");
     prj.update_config(|config| config.invariant.runs = 0);
     prj.add_test(
         "SymbolicGenericReplay.t.sol",
@@ -2885,7 +2846,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // may give them other values, which would report a handler failure concrete execution cannot reach.
 #[forgetest_init]
 fn symbolic_invariant_replay_keeps_stored_arbitrary_slots(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_replay_keeps_stored_arbitrary_slots");
     prj.update_config(|config| config.invariant.runs = 0);
     prj.add_test(
         "SymbolicStoredSlotReplay.t.sol",
@@ -2933,7 +2893,6 @@ contract SymbolicStoredSlotReplay is Test {
 // post-handler state rather than the predicate's.
 #[forgetest_init]
 fn symbolic_after_invariant_ignores_predicate_writes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_after_invariant_ignores_predicate_writes");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 1;
@@ -3025,7 +2984,6 @@ contract AfterInvariantExpectsPredicateState is AfterInvariantStateBase {
 // concrete invariant campaigns without `fail_on_revert`.
 #[forgetest_init]
 fn symbolic_invariant_handler_unmet_expect_revert_is_revert(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_handler_unmet_expect_revert_is_revert");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 1;
@@ -3092,7 +3050,6 @@ contract SymbolicHandlerUnmetExpectRevert is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_suite_checks_non_anchor_predicate(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_suite_checks_non_anchor_predicate");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 1;
@@ -3161,7 +3118,6 @@ contract SymbolicSuite is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_suite_preserves_predicate_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_suite_preserves_predicate_bounds");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.enabled = true;
@@ -3239,7 +3195,6 @@ contract SymbolicSuiteBounds is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_suite_honors_non_anchor_inline_enable(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_suite_honors_non_anchor_inline_enable");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.symbolic.invariant_depth = 1;
@@ -3310,7 +3265,6 @@ contract SymbolicSuiteInline is Test {
 // clock still confirms it, even with shrinking disabled.
 #[forgetest_init]
 fn symbolic_invariant_confirms_witness_with_host_reads(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_confirms_witness_with_host_reads");
     prj.update_config(|config| {
         config.invariant.runs = 0;
         config.invariant.shrink_run_limit = 0;
@@ -3362,7 +3316,6 @@ contract SymbolicHostReads is Test {
 // original failure does not depend on executing a busy loop within the campaign's timeout.
 #[forgetest_init]
 fn symbolic_invariant_keeps_minimization_at_shrink_deadline(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invariant_keeps_minimization_at_shrink_deadline");
     prj.update_config(|config| {
         config.invariant.timeout = Some(1);
         config.invariant.workers =

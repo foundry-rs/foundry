@@ -1,26 +1,16 @@
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, json_test_result,
-    read_artifact_ref, z3_available,
+    read_artifact_ref,
 };
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
-use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, rpc, snapbox::IntoData, str, util::OutputExt};
-
-use crate::skip_unless_z3;
 
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[forgetest_init]
 fn symbolic_cheatcodes_accept_symbolic_address_targets(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cheatcodes_accept_symbolic_address_targets because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAddressCheatcodes.t.sol",
         r#"
@@ -137,13 +127,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_prank_accepts_symbolic_sender(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_prank_accepts_symbolic_sender because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrankSender.t.sol",
         r#"
@@ -356,13 +339,6 @@ Suite result: FAILED. 10 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_balance_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_balance_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBalance.t.sol",
         r#"
@@ -418,8 +394,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // A balance the fork backend fails to read makes the run incomplete instead of reading zero.
 #[forgetest_init]
 async fn symbolic_fork_balance_read_error_is_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_fork_balance_read_error_is_incomplete");
-
     let (api, handle) = spawn(NodeConfig::test()).await;
     let account = address!("0x000000000000000000000000000000000000bEEF");
     api.anvil_set_balance(account, U256::from(10).pow(U256::from(18))).await.unwrap();
@@ -456,13 +430,6 @@ contract SymbolicForkBalance is Test {
 
 #[forgetest_init]
 fn symbolic_extcodesize_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_extcodesize_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExtcodeSize.t.sol",
         r#"
@@ -522,13 +489,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_extcodehash_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_extcodehash_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExtcodeHash.t.sol",
         r#"
@@ -594,13 +554,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_extcodecopy_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_extcodecopy_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExtcodeCopy.t.sol",
         r#"
@@ -650,8 +603,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // also keep cheatcode accounts, whose balances `vm.deal` can set.
 #[forgetest_init]
 fn symbolic_account_queries_see_setup_accounts(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_account_queries_see_setup_accounts");
-
     prj.add_test(
         "SymbolicSetupAccounts.t.sol",
         r#"
@@ -888,8 +839,6 @@ Suite result: FAILED. 0 passed; 21 failed; 0 skipped; [ELAPSED]
 // Cheatcodes that shape external calls: prank, expectRevert, mockFunction and assumeNoRevert.
 #[forgetest_init]
 fn symbolic_call_shaping_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_shaping_cheatcodes");
-
     prj.add_test(
         "SymbolicPrank.t.sol",
         r#"
@@ -1094,12 +1043,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_assert_cheatcodes_find_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_assert_cheatcodes_find_counterexample because z3 is not available"
-        );
-        return;
-    }
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1247,13 +1190,6 @@ Ran 1 test for test/SymbolicVmAssert.t.sol:SymbolicCaughtAssertionInvariant
 
 #[forgetest_init]
 fn symbolic_vm_recorded_logs_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_recorded_logs_round_trip because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRecordedLogs.t.sol",
         r#"
@@ -1400,13 +1336,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_env_crypto_and_console_helpers(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_env_crypto_and_console_helpers because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicEnvCryptoConsole.t.sol",
         r#"
@@ -1612,8 +1541,6 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 #[cfg(unix)]
 #[forgetest_init]
 fn symbolic_vm_env_or_rejects_non_unicode(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_env_or_rejects_non_unicode");
-
     prj.add_test(
         "SymbolicEnvNonUnicode.t.sol",
         r#"
@@ -1669,12 +1596,6 @@ Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_ffi_is_config_gated(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_vm_ffi_is_config_gated because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicFfiDisabled.t.sol",
         r#"
@@ -1703,13 +1624,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_ffi_success_when_enabled(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_ffi_success_when_enabled because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFfiEnabled.t.sol",
         r#"
@@ -1754,13 +1668,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_etch_and_get_deployed_code(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_etch_and_get_deployed_code because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicEtch.t.sol",
         r#"
@@ -1845,8 +1752,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_etch_rejects_malformed_eip7702_code(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_etch_rejects_malformed_eip7702_code");
-
     prj.add_test(
         "SymbolicEtchEip7702.t.sol",
         r#"
@@ -1895,8 +1800,6 @@ Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 // EXTCODEHASH, CODECOPY and EXTCODECOPY with symbolic offsets and bounded sizes are modeled.
 #[forgetest_init]
 fn symbolic_code_ops_accept_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_code_ops_accept_symbolic_operands");
-
     prj.add_test(
         "SymbolicCodeHash.t.sol",
         r#"
@@ -2089,13 +1992,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_selfdestruct_updates_account_overlay(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_updates_account_overlay because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestruct.t.sol",
         r#"
@@ -2166,13 +2062,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_symbolic_beneficiary_reports_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_cancun_symbolic_beneficiary_reports_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestructBeneficiary.t.sol",
         r#"
@@ -2233,8 +2122,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // end of the transaction.
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_selfdestruct_cancun_semantics");
-
     prj.add_test(
         "SymbolicSelfdestructCancunExisting.t.sol",
         r#"
@@ -2338,13 +2225,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_wrong_delete_assertion_fails(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_cancun_wrong_delete_assertion_fails because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestructCancunWrongDelete.t.sol",
         r#"
@@ -2399,8 +2279,6 @@ contract SymbolicSelfdestructCancunWrongDelete is Test {
 // BLOCKHASH with symbolic block numbers and `vm.setBlockhash` with concrete and symbolic hashes.
 #[forgetest_init]
 fn symbolic_blockhash_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_blockhash_cheatcodes");
-
     prj.add_test(
         "SymbolicBlockhash.t.sol",
         r#"
@@ -2511,8 +2389,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // Block environment cheatcodes and the prepared executor environment.
 #[forgetest_init]
 fn symbolic_block_environment_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_block_environment_cheatcodes");
-
     prj.add_test(
         "SymbolicBlockEnvironment.t.sol",
         r#"
@@ -2689,8 +2565,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range.
 #[forgetest_init]
 fn symbolic_blob_base_fee_checks_hard_fork_first(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_blob_base_fee_checks_hard_fork_first");
-
     prj.add_test(
         "SymbolicPreCancunBlobBaseFee.t.sol",
         r#"
@@ -2733,11 +2607,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_state_snapshots(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic_vm_state_snapshots because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicStateSnapshots.t.sol",
         r#"
@@ -2974,8 +2843,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // cases Forge rejects or fixes.
 #[forgetest_init]
 fn symbolic_vm_random_bytes_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_random_bytes_cheatcodes");
-
     prj.add_test(
         "SymbolicRandomBytes.t.sol",
         r#"
@@ -3056,13 +2923,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_accept_constrained_scalar_args(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cheatcodes_accept_constrained_scalar_args because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicConstrainedCheatcodes.t.sol",
         r#"
@@ -3142,8 +3002,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_address_inputs_may_alias(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_address_inputs_may_alias");
-
     prj.add_test(
         "SymbolicAddressAlias.t.sol",
         r#"
@@ -3232,8 +3090,6 @@ Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
 // may name.
 #[forgetest_init]
 fn symbolic_free_address_writes_do_not_fork(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_free_address_writes_do_not_fork");
-
     prj.add_test(
         "SymbolicFreeAddressWrites.t.sol",
         r#"
@@ -3488,8 +3344,6 @@ Suite result: FAILED. 4 passed; 15 failed; 0 skipped; [ELAPSED]
 // must not run against an empty account.
 #[forgetest_init]
 fn symbolic_pranked_address_may_name_known_account(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_pranked_address_may_name_known_account");
-
     prj.add_test(
         "SymbolicPrankedAddress.t.sol",
         r#"
@@ -3763,8 +3617,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 // `vm.prank` takes the address but before the pranked call.
 #[forgetest_init]
 fn symbolic_free_address_may_name_precompile_or_later_account(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_free_address_may_name_precompile_or_later_account");
-
     prj.add_test(
         "SymbolicLaterCandidates.t.sol",
         r#"
@@ -3861,8 +3713,6 @@ Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 // the address to.
 #[forgetest_init]
 fn symbolic_fixed_address_keeps_cheatcode_state(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_fixed_address_keeps_cheatcode_state");
-
     prj.add_test(
         "SymbolicFixedAddress.t.sol",
         r#"
@@ -4037,8 +3887,6 @@ Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
 // settling onto it, while a read of state that the written state would change still does.
 #[forgetest_init]
 fn symbolic_fixed_address_settles_after_code_read(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_fixed_address_settles_after_code_read");
-
     prj.add_test(
         "SymbolicSettleAfterRead.t.sol",
         r#"
@@ -4297,8 +4145,6 @@ Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcode_state_survives_reverting_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheatcode_state_survives_reverting_call");
-
     prj.add_test(
         "SymbolicRevertKeepsCheatcodes.t.sol",
         r#"
@@ -4515,8 +4361,6 @@ Suite result: FAILED. 2 passed; 10 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheat_writes_survive_reverting_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheat_writes_survive_reverting_call");
-
     prj.add_test(
         "SymbolicCheatWritesSurviveRevert.t.sol",
         r#"
@@ -4837,8 +4681,6 @@ Suite result: FAILED. 7 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_expect_call_follows_function_mock_redirect(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_expect_call_follows_function_mock_redirect");
-
     prj.add_test(
         "SymbolicExpectCallRedirect.t.sol",
         r#"
@@ -4900,8 +4742,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_reject_gas_deal_value(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheatcodes_reject_gas_deal_value");
-
     prj.add_test(
         "SymbolicDealGasValue.t.sol",
         r#"
@@ -4932,8 +4772,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_reject_derived_gas_deal_value(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheatcodes_reject_derived_gas_deal_value");
-
     prj.add_test(
         "SymbolicDerivedDealGasValue.t.sol",
         r#"
@@ -4965,13 +4803,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_accept_bounded_symbolic_input_size(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cheatcodes_accept_bounded_symbolic_input_size because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCheatcodeInputSize.t.sol",
         r#"
@@ -5043,11 +4874,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_svm_creator_breadth(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic_svm_creator_breadth because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmCreators.t.sol",
         r#"
@@ -5247,8 +5073,6 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 }
 #[forgetest_init]
 fn symbolic_vm_expect_revert_double_registration_is_rejected(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_double_registration_is_rejected");
-
     prj.add_test(
         "DoubleExpectRevert.t.sol",
         r#"
@@ -5298,8 +5122,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // cannot set another, while storage hook callbacks run with it set aside.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_nested_registration_is_rejected(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_nested_registration_is_rejected");
-
     prj.add_test(
         "NestedExpectRevert.t.sol",
         r#"
@@ -5425,13 +5247,6 @@ Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_missing_is_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_missing_is_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertMissing.t.sol",
         r#"
@@ -5474,13 +5289,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_mismatch_is_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_mismatch_is_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertMismatch.t.sol",
         r#"
@@ -5527,13 +5335,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_accepts_symbolic_data(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_accepts_symbolic_data because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertSymbolicData.t.sol",
         r#"
@@ -5612,13 +5413,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_symbolic_data_mismatch_fails(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_symbolic_data_mismatch_fails because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertSymbolicMismatch.t.sol",
         r#"
@@ -5695,8 +5489,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // the caller may catch, and a call that succeeded keeps its state changes.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_unmet_reverts_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_unmet_reverts_call");
-
     prj.add_test(
         "SymbolicExpectRevertUnmet.t.sol",
         r#"
@@ -5848,8 +5640,6 @@ Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 // address.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_matches_like_forge(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_matches_like_forge");
-
     prj.add_test(
         "SymbolicExpectRevertMatch.t.sol",
         r#"
@@ -5959,8 +5749,6 @@ Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
 // `vm.deployCode` reverts as the cheatcode.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_reverter_like_forge(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_reverter_like_forge");
-
     prj.add_test(
         "SymbolicExpectRevertReverter.t.sol",
         r#"
@@ -6159,8 +5947,6 @@ Suite result: FAILED. 10 passed; 7 failed; 0 skipped; [ELAPSED]
 // saturates the recipient balance, as does a `SELFDESTRUCT` beneficiary.
 #[forgetest_init]
 fn symbolic_vm_assume_no_revert_transfer_overflow_saturates(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_assume_no_revert_transfer_overflow_saturates");
-
     prj.add_test(
         "SymbolicTransferOverflow.t.sol",
         r#"
@@ -6225,8 +6011,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // callee code: a mock, a precompile, an account without code or a failed value transfer.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_applies_to_codeless_calls(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_applies_to_codeless_calls");
-
     prj.add_test(
         "SymbolicExpectRevertCodeless.t.sol",
         r#"
@@ -6366,8 +6150,6 @@ Suite result: FAILED. 8 passed; 4 failed; 0 skipped; [ELAPSED]
 // a depth error, so a later revert cannot match it.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_create_failing_before_frame(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_create_failing_before_frame");
-
     prj.add_test(
         "SymbolicExpectRevertCreateFailure.t.sol",
         r#"
@@ -6465,13 +6247,6 @@ Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_emit_matches_external_logs(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_emit_matches_external_logs because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectEmit.t.sol",
         r#"
@@ -6600,13 +6375,6 @@ Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_emit_mismatch_is_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_emit_mismatch_is_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectEmitMismatch.t.sol",
         r#"
@@ -6682,13 +6450,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_call_matches_and_reports_missing(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_call_matches_and_reports_missing because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectCall.t.sol",
         r#"
@@ -6985,13 +6746,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_mock_call_returns_and_reverts(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_mock_call_returns_and_reverts because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMockCall.t.sol",
         r#"
@@ -7289,13 +7043,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_call_expectations_allow_symbolic_value_when_unpinned(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_call_expectations_allow_symbolic_value_when_unpinned because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicUnpinnedCallValue.t.sol",
         r#"
@@ -7370,13 +7117,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_call_expectations_branch_symbolic_pinned_value(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_call_expectations_branch_symbolic_pinned_value because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPinnedCallValue.t.sol",
         r#"
@@ -7546,13 +7286,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_and_mock_call_accept_symbolic_data(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_and_mock_call_accept_symbolic_data because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCallDataCheatcodes.t.sol",
         r#"
@@ -7711,13 +7444,6 @@ Suite result: FAILED. 7 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_call_data_match_branches_find_mismatch(prj: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_call_data_match_branches_find_mismatch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCallDataMismatch.t.sol",
         r#"
@@ -7834,13 +7560,6 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_record_accesses_tracks_symbolic_slots(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_record_accesses_tracks_symbolic_slots because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRecordAccesses.t.sol",
         r#"
@@ -8020,13 +7739,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_bound_skip_and_gas_noops(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_bound_skip_and_gas_noops because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBoundSkip.t.sol",
         r#"
@@ -8223,13 +7935,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_bound_invalid_range_fails_without_stuck because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBoundInvalid.t.sol",
         r#"
@@ -8310,12 +8015,6 @@ Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_assume_no_revert_filters_revert_matches(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_assume_no_revert_filters_revert_matches because z3 is not available"
-        );
-        return;
-    }
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -8667,13 +8366,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // Unsupported rather than silently behaving like the address-only overload.
 #[forgetest_init]
 fn symbolic_vm_prank_delegatecall_overload_reports_unsupported(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_prank_delegatecall_overload_reports_unsupported because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrankDelegateCall.t.sol",
         r#"
@@ -8718,13 +8410,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_deploy_code_models_constructor_outcomes(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_deploy_code_models_constructor_outcomes because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicDeployCodeCheatcode.t.sol",
         r#"
@@ -9554,13 +9239,6 @@ contract StorageHooksTest is Test {
         );
     }
 
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic half of storage_hook_cheatcodes_concrete_and_symbolic because z3 is not available"
-        );
-        return;
-    }
-
     assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
@@ -9763,7 +9441,6 @@ contract StorageHookFuzzGuidanceTest is Test {
 
 #[forgetest_init]
 fn symbolic_mapping_storage_hooks(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_mapping_storage_hooks");
     prj.update_config(|config| config.invariant.runs = 0);
     prj.add_test(
         "SymbolicMappingStorageHooks.t.sol",
@@ -10458,8 +10135,6 @@ contract SymbolicMappingStorageHooksSymbolicSize is Test {
 // call must emit a pending `vm.expectEmit` or fail with `log != expected log`.
 #[forgetest_init]
 fn symbolic_stop_record_and_expect_emit_count_zero_match_forge(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_stop_record_and_expect_emit_count_zero_match_forge");
-
     prj.add_test(
         "SymbolicRecordAndEmitCount.t.sol",
         r#"
@@ -10790,8 +10465,6 @@ Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
 // always `0xff` never matches the target, while `~x` can match it.
 #[forgetest_init]
 fn symbolic_expect_call_matches_complemented_address(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_expect_call_matches_complemented_address");
-
     prj.add_test(
         "SymbolicExpectCallComplement.t.sol",
         r#"
@@ -10849,8 +10522,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // matched, and fails otherwise.
 #[forgetest_init]
 fn symbolic_expect_revert_settles_on_test_frame_revert(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_expect_revert_settles_on_test_frame_revert");
-
     prj.add_test(
         "TestFrameExpectRevert.t.sol",
         r#"
@@ -10980,8 +10651,6 @@ Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
 // reason.
 #[forgetest_init]
 fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_svm_helper_in_setup_explains_failure");
-
     prj.add_test(
         "SvmSetUp.t.sol",
         r#"
