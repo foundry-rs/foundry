@@ -321,6 +321,9 @@ pub(crate) struct PathState {
     pub(crate) first_reverted_callee: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
+    /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
+    pub(crate) state_snapshot_failure: bool,
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
@@ -409,6 +412,7 @@ impl PathState {
             first_failed_callee: None,
             first_reverted_callee: None,
             assertion_failed: false,
+            state_snapshot_failure: false,
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
             expected_emit: None,
@@ -869,6 +873,7 @@ impl PathState {
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
+        self.state_snapshot_failure |= child.state_snapshot_failure;
         self.expected_emit = child.expected_emit.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
@@ -914,6 +919,7 @@ impl PathState {
         self.first_failed_callee = reverted.first_failed_callee;
         self.first_reverted_callee = reverted.first_reverted_callee;
         self.assertion_failed = reverted.assertion_failed;
+        self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
         self.expected_emit = reverted.expected_emit;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is

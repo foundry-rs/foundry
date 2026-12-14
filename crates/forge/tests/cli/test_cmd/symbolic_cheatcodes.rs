@@ -1,5 +1,6 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref, z3_available,
+    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, json_test_result,
+    read_artifact_ref, z3_available,
 };
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
@@ -2802,10 +2803,157 @@ contract SymbolicStateSnapshots is Test {
 
     receive() external payable {}
 }
+
+// Like Forge, a failure recorded before `vm.revertToState` fails the test.
+contract SymbolicSnapshotFailures is Test {
+    function checkFailBeforeRevert(uint256 x) public {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+    }
+
+    function failThenRevert() external {
+        uint256 snapshotId = vm.snapshotState();
+        fail();
+        vm.revertToState(snapshotId);
+        revert("boom");
+    }
+
+    function checkFailBeforeRevertInRevertedCall() public {
+        try this.failThenRevert() {} catch {}
+    }
+
+    // A test that reverts after restoring a failure fails instead of pruning the path.
+    function checkFailBeforeRevertThenTestReverts() public {
+        this.failThenRevert();
+    }
+
+    // The restore still clears the slot itself.
+    function checkFailSlotClearedByRevert() public {
+        uint256 snapshotId = vm.snapshotState();
+        fail();
+        vm.revertToState(snapshotId);
+        assertEq(vm.load(address(vm), bytes32("failed")), bytes32(0));
+    }
+}
+
+contract SnapshotFailureHandler is Test {
+    function restoreFailure(uint256 x) external {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+    }
+
+    function restoreFailureThenRevert(uint256 x) external {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+        revert("boom");
+    }
+}
+
+contract SnapshotFailureTargets is Test {
+    function targetHandler(bytes4 selector) internal {
+        SnapshotFailureHandler handler = new SnapshotFailureHandler();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+    }
+}
+
+contract SymbolicSnapshotInvariant is SnapshotFailureTargets {
+    function setUp() public {
+        targetHandler(SnapshotFailureHandler.restoreFailure.selector);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_holds() public pure {}
+}
+
+// Like Forge, a handler call that reverts after restoring a failure still fails.
+contract SymbolicSnapshotRevertingInvariant is SnapshotFailureTargets {
+    function setUp() public {
+        targetHandler(SnapshotFailureHandler.restoreFailureThenRevert.selector);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_holds() public pure {}
+}
+
+/// forge-config: default.assertions_revert = false
+contract SymbolicSnapshotSoftAssertions is Test {
+    function checkSoftAssertBeforeRevert(uint256 x) public {
+        uint256 snapshotId = vm.snapshotState();
+        vm.assertTrue(x != 5);
+        vm.revertToState(snapshotId);
+    }
+}
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
+    assert_symbolic_engine_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "-j1",
+        "--match-contract",
+        "SymbolicSnapshot",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 4 tests for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotFailures
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevert(uint256) ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevertInRevertedCall() ([METRICS])
+[FAIL: boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevertThenTestReverts() ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailSlotClearedByRevert() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotInvariant
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: <empty revert data>] test/SymbolicStateSnapshots.t.sol:SnapshotFailureHandler::restoreFailure
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=restoreFailure(uint256) [ARGS]
+ invariant_holds() (runs: 1, calls: 1, reverts: 0)
+
+╭------------------------+----------------+-------+---------+----------╮
+| Contract               | Selector       | Calls | Reverts | Discards |
++======================================================================+
+| SnapshotFailureHandler | restoreFailure | 1     | 0       | 0        |
+╰------------------------+----------------+-------+---------+----------╯
+
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotRevertingInvariant
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: boom] test/SymbolicStateSnapshots.t.sol:SnapshotFailureHandler::restoreFailureThenRevert
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=restoreFailureThenRevert(uint256) [ARGS]
+ invariant_holds() (runs: 1, calls: 1, reverts: 1)
+
+╭------------------------+--------------------------+-------+---------+----------╮
+| Contract               | Selector                 | Calls | Reverts | Discards |
++================================================================================+
+| SnapshotFailureHandler | restoreFailureThenRevert | 1     | 1       | 0        |
+╰------------------------+--------------------------+-------+---------+----------╯
+
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotSoftAssertions
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSoftAssertBeforeRevert(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 4 test suites [ELAPSED]: 0 tests passed, 7 failed, 0 skipped (7 total tests)
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
         "--match-test",

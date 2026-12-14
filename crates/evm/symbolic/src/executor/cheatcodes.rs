@@ -93,12 +93,16 @@ impl SymbolicExecutor {
         None
     }
 
-    /// Returns whether the path can end with the global fail slot set, keeping that case.
+    /// Returns whether the path can end with the global fail slot set, keeping that case. A
+    /// failure that `vm.revertToState` restored away still counts, as in Forge.
     pub(super) fn global_fail_slot_set(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<bool, SymbolicError> {
+        if state.state_snapshot_failure {
+            return Ok(true);
+        }
         let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
         let failed = failed.nonzero_bool(&mut self.cx);
         let (constraints, sat) = self.constraints_with_condition(state, failed)?;
@@ -2291,9 +2295,16 @@ impl SymbolicExecutor {
                         state.world.symbolic_word_for_address(account).map(|word| (word, account))
                     })
                     .collect::<Vec<_>>();
+                let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
                 let restored = state.world.restore_snapshot(id);
                 let success = restored.is_some();
                 if let Some((block, gas_price)) = restored {
+                    // Like Forge, a test that failed before the restore stays failed.
+                    match failed.as_const() {
+                        Some(value) if !value.is_zero() => state.state_snapshot_failure = true,
+                        Some(_) => {}
+                        None => self.defer_incomplete("symbolic fail slot before vm.revertToState"),
+                    }
                     for (word, account) in persistent_aliases {
                         if state.world.symbolic_word_for_address(account).is_none() {
                             state.world.alias_symbolic_address(word, account);
