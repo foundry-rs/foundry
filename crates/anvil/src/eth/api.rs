@@ -140,6 +140,8 @@ use tokio::{
 #[cfg(feature = "base")]
 use crate::eth::backend::mem::eip8130_max_fee_charge;
 #[cfg(feature = "base")]
+use anvil_core::types::{BaseTransactionStatus, BaseTransactionStatusResponse};
+#[cfg(feature = "base")]
 use base_common_base_tx::{IntrinsicGas, NonceManagerSlots as NonceManagerStorage};
 #[cfg(feature = "base")]
 use base_common_consensus::{
@@ -2372,6 +2374,10 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthGetTransactionByHash(hash) => {
                 self.transaction_by_hash(hash).await.to_rpc_result()
             }
+            #[cfg(feature = "base")]
+            EthRequest::BaseTransactionStatus(hash) => {
+                self.base_transaction_status(hash).await.to_rpc_result()
+            }
             EthRequest::EthPendingTransactions(_) => {
                 self.pending_transactions().await.to_rpc_result()
             }
@@ -4096,6 +4102,28 @@ impl EthApi<FoundryNetwork> {
         }
 
         Ok(tx)
+    }
+
+    /// Returns whether the transaction is in the pool or mined.
+    ///
+    /// Handler for RPC call: `base_transactionStatus`
+    #[cfg(feature = "base")]
+    pub async fn base_transaction_status(
+        &self,
+        hash: B256,
+    ) -> Result<BaseTransactionStatusResponse> {
+        rpc_info!("base_transactionStatus");
+        if !self.backend.is_base() {
+            return Err(RpcError::invalid_params(
+                "base_transactionStatus is only supported on Base networks",
+            )
+            .into());
+        }
+        let known =
+            self.pool.contains(&hash) || self.backend.transaction_by_hash(hash).await?.is_some();
+        let status =
+            if known { BaseTransactionStatus::Known } else { BaseTransactionStatus::Unknown };
+        Ok(BaseTransactionStatusResponse { status })
     }
 
     fn build_pool_transaction(
