@@ -252,6 +252,11 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
         CompilerCache::read_joined(&self.paths)
     }
 
+    /// Returns the maximum number of parallel `solc` processes to run simultaneously.
+    pub const fn solc_jobs(&self) -> usize {
+        self.solc_jobs
+    }
+
     /// Sets the maximum number of parallel `solc` processes to run simultaneously.
     ///
     /// # Panics

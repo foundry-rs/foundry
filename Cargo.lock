@@ -6466,6 +6466,7 @@ dependencies = [
  "op-alloy-rpc-types",
  "p256 0.13.2",
  "path-slash",
+ "rayon",
  "regex",
  "reqwest 0.13.5",
  "semver 1.0.28",

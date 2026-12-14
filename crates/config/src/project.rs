@@ -232,6 +232,7 @@ impl Config {
             .restrictions(self.restrictions(&paths)?)
             .settings(settings)
             .paths(paths)
+            .solc_jobs(rayon::current_num_threads())
             .ignore_error_codes(
                 self.ignored_error_codes.iter().copied().map(Into::into).chain(solar_codes),
             )
