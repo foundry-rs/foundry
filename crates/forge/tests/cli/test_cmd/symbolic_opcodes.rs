@@ -916,7 +916,7 @@ contract SymbolicKeccakHeuristic {
     .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
-[FAIL: incomplete symbolic execution (Error): solver error: solver model does not satisfy path constraints involving symbolic Keccak heuristic] checkKeccakNeverZero(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkKeccakNeverZero(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
@@ -937,6 +937,48 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
         has_keccak_signal,
         "expected Keccak-heuristic taint or warning in output, got:\n{stdout}"
     );
+}
+
+// A failing path whose only model contradicts the symbolic Keccak heuristic leaves the run
+// incomplete without hiding counterexamples that other paths find.
+#[forgetest_init]
+fn symbolic_keccak_invalid_model_keeps_other_counterexamples(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_keccak_invalid_model_keeps_other_counterexamples");
+
+    prj.add_test(
+        "SymbolicKeccakInvalidModel.t.sol",
+        r#"
+contract SymbolicKeccakInvalidModel {
+    function checkOtherPathFails(string memory s, uint256 x) public pure {
+        if (keccak256(bytes(s)) != keccak256("admin")) {
+            assert(x != 6);
+        } else {
+            assert(x != 5);
+        }
+    }
+
+    function checkOnlyKeccakPathFails(uint256 seed) public pure {
+        assert(uint256(keccak256(abi.encode(seed))) % 2 != 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicKeccakInvalidModel",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkOnlyKeccakPathFails(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 #[forgetest_init]
