@@ -1071,6 +1071,25 @@ contract HyperEvmReadTest is Test {
         assertEq(px, 7);
     }
 
+    function test_mock_leaves_other_inputs_to_the_endpoint() public {
+        vm.mockCall(ORACLE_PX, abi.encode(2), abi.encode(42));
+
+        (, bytes memory output) = ORACLE_PX.staticcall(abi.encode(2));
+        assertEq(abi.decode(output, (uint256)), 42);
+        (, output) = ORACLE_PX.staticcall(abi.encode(3));
+        assertEq(abi.decode(output, (uint256)), 1234);
+    }
+
+    // An endpoint without a precompile at the address answers without data.
+    function test_unused_address_is_an_empty_account() public {
+        vm.createSelectFork("<origin>");
+
+        (bool success, uint256 px, uint256 gasUsed) = oraclePx(gasleft());
+        assertTrue(success);
+        assertEq(px, 1);
+        assertLt(gasUsed, 200);
+    }
+
     function test_rejected_input_uses_all_gas() public {
         vm.createSelectFork("<rejecting>");
 
@@ -1095,11 +1114,12 @@ contract HyperEvmReadTest is Test {
 }
    "#
         .replace("<answering>", &answering)
+        .replace("<origin>", &anvil)
         .replace("<rejecting>", &rejecting)
         .replace("<unavailable>", &unavailable),
     );
 
     cmd.args(["test"]).assert_success();
-    // Equal calls are read from the endpoint once.
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    // Equal calls are read from the endpoint once: the two tests on this fork read one input each.
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
