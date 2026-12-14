@@ -773,10 +773,10 @@ pub struct Config {
     /// Extra HTTP headers sent with every RPC request, each written as `name:value`.
     ///
     /// Each entry is split at its first `:`, and the name and value are trimmed; an entry without
-    /// a `:` or with an invalid header name is an error. The headers also apply to forks, except a
-    /// cheatcode fork whose `rpc_endpoints` entry sets `auth`, which sends only its
-    /// `Authorization` header. The `cast` flag `--rpc-headers` (or the `ETH_RPC_HEADERS`
-    /// environment variable, with comma-separated entries) overrides it.
+    /// a `:` or with an invalid header name is an error. The headers also apply to forks, except
+    /// where an `rpc_endpoints` entry's `auth` applies, which sends only its `Authorization`
+    /// header. The `cast` flag `--rpc-headers` (or the `ETH_RPC_HEADERS` environment variable,
+    /// with comma-separated entries) overrides it.
     ///
     /// ```toml
     /// [profile.default]
@@ -1461,11 +1461,13 @@ pub struct Config {
     /// - `endpoints`: an array of URLs, instead of `endpoint`. `anvil --fork-url <alias>`
     ///   load-balances across all of them with failover; other users take the first.
     /// - `auth`: a value sent as the `Authorization` header, such as `"Bearer <token>"`, to forks
-    ///   created by cheatcodes and to `chisel` forks.
+    ///   created by cheatcodes, to `chisel` forks, and to `cast` requests and `forge script`
+    ///   broadcasts sent to the entry's endpoint, replacing `eth_rpc_headers` and `eth_rpc_jwt`.
     /// - `retries`: number of retries for forks created by cheatcodes, overriding
-    ///   `--fork-retries`.
+    ///   `--fork-retries`, and for `cast` requests and `forge script` broadcasts to the entry.
     /// - `retry_backoff`: initial retry backoff in milliseconds for forks created by cheatcodes,
-    ///   overriding `--fork-retry-backoff`.
+    ///   overriding `--fork-retry-backoff`, and for `cast` requests and `forge script` broadcasts
+    ///   to the entry.
     /// - `compute_units_per_second`: assumed compute units per second for forks created by
     ///   cheatcodes, used only when the run sets none.
     ///

@@ -1,6 +1,7 @@
 //! Support for multiple RPC-endpoints
 
 use crate::resolve::{RE_PLACEHOLDER, UnresolvedEnvVarError, interpolate};
+use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use std::{
     collections::BTreeMap,
@@ -41,6 +42,16 @@ impl RpcEndpoints {
         ResolvedRpcEndpoints {
             endpoints: self.endpoints.into_iter().map(|(name, e)| (name, e.resolve())).collect(),
         }
+    }
+
+    /// Returns the resolved entry whose primary URL resolves to `url`, if every such entry agrees.
+    pub fn resolve_by_url(&self, url: &str) -> Option<ResolvedRpcEndpoint> {
+        self.endpoints
+            .values()
+            .map(|endpoint| endpoint.clone().resolve())
+            .filter(|endpoint| endpoint.endpoint.as_ref().is_ok_and(|resolved| resolved == url))
+            .all_equal_value()
+            .ok()
     }
 }
 
