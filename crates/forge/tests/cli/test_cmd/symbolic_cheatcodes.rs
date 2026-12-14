@@ -11140,6 +11140,21 @@ contract SymbolicStartPrankStatefulFollowup is Test {
             assert(vm.getNonce(address(fundedPeer)) != nonceBefore + 1);
         }
     }
+
+    function checkDealDeployThenExpectCallFindsCounterexample(address x) public {
+        vm.deal(x, 10);
+        new Peer();
+        vm.expectCall(x, "");
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkDealDeployThenExpectCallFindsVmCounterexample(address x) public {
+        vm.deal(x, 10);
+        new Peer();
+        vm.expectCall(x, "");
+        (bool ok,) = x.call("");
+        assertTrue(ok);
+    }
 }
 "#,
     );
@@ -11173,12 +11188,14 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 6 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+[FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
+[FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenCreateAliasesFundedCreator(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
