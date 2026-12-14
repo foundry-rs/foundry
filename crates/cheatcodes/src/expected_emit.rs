@@ -1,7 +1,8 @@
 //! Engine-free matching for the `expectEmit` cheatcodes.
 
 use crate::Error;
-use alloy_dyn_abi::EventExt;
+use alloy_dyn_abi::{DynSolValue, EventExt};
+use alloy_json_abi::Event;
 use alloy_primitives::{
     Address, Bytes, Log, LogData as RawLog, hex,
     map::{AddressHashMap, HashMap, hash_map::Entry},
@@ -11,7 +12,7 @@ use foundry_common::{
     abi::{get_indexed_event, reconstruct_event_params},
     fmt::format_token,
 };
-use foundry_evm_traces::{DecodedCallLog, identifier::SignaturesIdentifier};
+use foundry_evm_traces::identifier::SignaturesIdentifier;
 use std::collections::VecDeque;
 
 #[derive(Clone, Debug)]
@@ -63,23 +64,8 @@ impl EmitMismatch {
                 let Some(expected) = expected else {
                     return "log != expected log".to_string();
                 };
-                let (expected_decoded, actual_decoded) = if anonymous {
-                    (None, None)
-                } else {
-                    identifier()
-                        .map(|identifier| {
-                            (decode_event(identifier, expected), decode_event(identifier, actual))
-                        })
-                        .unwrap_or_default()
-                };
-                get_emit_mismatch_message(
-                    checks,
-                    expected,
-                    actual,
-                    anonymous,
-                    expected_decoded.as_ref(),
-                    actual_decoded.as_ref(),
-                )
+                let identifier = if anonymous { None } else { identifier() };
+                get_emit_mismatch_message(checks, expected, actual, anonymous, identifier)
             }
             Self::Emitter { expected, actual } => {
                 format!("log emitter mismatch: expected={expected:#x}, got={actual:#x}")
@@ -311,9 +297,9 @@ fn checks_topics_and_data(checks: [bool; 5], expected: &RawLog, log: &RawLog) ->
 }
 
 fn decode_event(
-    identifier: &foundry_evm_traces::identifier::SignaturesIdentifier,
+    identifier: &SignaturesIdentifier,
     log: &RawLog,
-) -> Option<DecodedCallLog> {
+) -> Option<(Event, Vec<DynSolValue>)> {
     let topics = log.topics();
     if topics.is_empty() {
         return None;
@@ -329,40 +315,27 @@ fn decode_event(
     // Only use get_indexed_event if the event doesn't have indexing info
     let indexed_event = if has_indexed_info { event } else { get_indexed_event(event, log) };
 
-    // Try to decode the event
-    if let Ok(decoded) = indexed_event.decode_log(log) {
-        let params = reconstruct_event_params(&indexed_event, &decoded);
-
-        let decoded_params = params
-            .into_iter()
-            .zip(indexed_event.inputs.iter())
-            .map(|(param, input)| (input.name.clone(), format_token(&param)))
-            .collect();
-
-        return Some(DecodedCallLog {
-            name: Some(indexed_event.name),
-            params: Some(decoded_params),
-        });
-    }
-
-    None
+    let decoded = indexed_event.decode_log(log).ok()?;
+    let params = reconstruct_event_params(&indexed_event, &decoded);
+    Some((indexed_event, params))
 }
 
-/// Gets a detailed mismatch message for emit assertions
-pub(crate) fn get_emit_mismatch_message(
+/// Gets a detailed mismatch message for emit assertions.
+fn get_emit_mismatch_message(
     checks: [bool; 5],
     expected: &RawLog,
     actual: &RawLog,
     is_anonymous: bool,
-    expected_decoded: Option<&DecodedCallLog>,
-    actual_decoded: Option<&DecodedCallLog>,
+    identifier: Option<&SignaturesIdentifier>,
 ) -> String {
-    // Early return for completely different events or incompatible structures
+    let expected_decoded = identifier.and_then(|id| decode_event(id, expected));
+    let actual_decoded = identifier.and_then(|id| decode_event(id, actual));
+    let expected_name = expected_decoded.as_ref().map_or("log", |(event, _)| event.name.as_str());
+    let actual_name = actual_decoded.as_ref().map_or("log", |(event, _)| event.name.as_str());
+    let name_mismatch = || format!("{actual_name} != expected {expected_name}");
 
     // 1. Different number of topics
     if actual.topics().len() != expected.topics().len() {
-        let expected_name = expected_decoded.and_then(|d| d.name.as_deref()).unwrap_or("log");
-        let actual_name = actual_decoded.and_then(|d| d.name.as_deref()).unwrap_or("log");
         let expected_topics = checked_topic_count(expected, is_anonymous);
         let actual_topics = checked_topic_count(actual, is_anonymous);
 
@@ -372,7 +345,7 @@ pub(crate) fn get_emit_mismatch_message(
             );
         }
 
-        return name_mismatched_logs(expected_decoded, actual_decoded);
+        return name_mismatch();
     }
 
     // 2. Different event signatures (for non-anonymous events)
@@ -381,20 +354,45 @@ pub(crate) fn get_emit_mismatch_message(
         && (!expected.topics().is_empty() && !actual.topics().is_empty())
         && expected.topics()[0] != actual.topics()[0]
     {
-        return name_mismatched_logs(expected_decoded, actual_decoded);
+        return name_mismatch();
+    }
+
+    // ABI inputs are in declaration order. Only indexed inputs consume a topic check.
+    if let (Some((event, expected_params)), Some((_, actual_params))) =
+        (&expected_decoded, &actual_decoded)
+    {
+        let mut topic_checks = checks[1..4].iter().copied();
+        let mut mismatches = Vec::new();
+        for (i, ((input, expected), actual)) in
+            event.inputs.iter().zip(expected_params).zip(actual_params).enumerate()
+        {
+            let checked =
+                if input.indexed { topic_checks.next().unwrap_or(false) } else { checks[4] };
+            if checked && expected != actual {
+                let name = if input.name.is_empty() { &format!("param{i}") } else { &input.name };
+                mismatches.push(format!(
+                    "{name}: expected={}, got={}",
+                    format_token(expected),
+                    format_token(actual)
+                ));
+            }
+        }
+        if !mismatches.is_empty() {
+            return format!("{expected_name} param mismatch at {}", mismatches.join(", "));
+        }
     }
 
     let expected_data = expected.data.as_ref();
     let actual_data = actual.data.as_ref();
 
-    // 3. Check data
+    // Fall back to raw topics and data when decoding cannot explain the mismatch.
     if checks[4] && expected_data != actual_data {
         // Different lengths or not ABI-encoded
         if expected_data.len() != actual_data.len()
             || !expected_data.len().is_multiple_of(32)
             || expected_data.is_empty()
         {
-            return name_mismatched_logs(expected_decoded, actual_decoded);
+            return name_mismatch();
         }
     }
 
@@ -446,72 +444,11 @@ pub(crate) fn get_emit_mismatch_message(
     }
 
     if mismatches.is_empty() {
-        name_mismatched_logs(expected_decoded, actual_decoded)
+        name_mismatch()
     } else {
-        // Build the error message with event names if available
-        let event_prefix = match (expected_decoded, actual_decoded) {
-            (Some(expected_dec), Some(actual_dec)) if expected_dec.name == actual_dec.name => {
-                format!(
-                    "{} param mismatch",
-                    expected_dec.name.as_ref().unwrap_or(&"log".to_string())
-                )
-            }
-            _ => {
-                if is_anonymous {
-                    "anonymous log mismatch".to_string()
-                } else {
-                    "log mismatch".to_string()
-                }
-            }
-        };
-
-        // Add parameter details if available from decoded events
-        let detailed_mismatches = if let (Some(expected_dec), Some(actual_dec)) =
-            (expected_decoded, actual_decoded)
-            && let (Some(expected_params), Some(actual_params)) =
-                (&expected_dec.params, &actual_dec.params)
-        {
-            mismatches
-                .into_iter()
-                .map(|basic_mismatch| {
-                    // Try to find the parameter name and decoded value
-                    if let Some(param_idx) = basic_mismatch
-                        .split(' ')
-                        .nth(1)
-                        .and_then(|s| s.trim_end_matches(':').parse::<usize>().ok())
-                        && param_idx < expected_params.len()
-                        && param_idx < actual_params.len()
-                    {
-                        let (expected_name, expected_value) = &expected_params[param_idx];
-                        let (_actual_name, actual_value) = &actual_params[param_idx];
-                        let param_name = if expected_name.is_empty() {
-                            &format!("param{param_idx}")
-                        } else {
-                            expected_name
-                        };
-                        return format!(
-                            "{param_name}: expected={expected_value}, got={actual_value}",
-                        );
-                    }
-                    basic_mismatch
-                })
-                .collect::<Vec<_>>()
-        } else {
-            mismatches
-        };
-
-        format!("{} at {}", event_prefix, detailed_mismatches.join(", "))
+        let prefix = if is_anonymous { "anonymous log" } else { "log" };
+        format!("{prefix} mismatch at {}", mismatches.join(", "))
     }
-}
-
-/// Formats the generic mismatch message: "log != expected log" to include event names if available
-fn name_mismatched_logs(
-    expected_decoded: Option<&DecodedCallLog>,
-    actual_decoded: Option<&DecodedCallLog>,
-) -> String {
-    let expected_name = expected_decoded.and_then(|d| d.name.as_deref()).unwrap_or("log");
-    let actual_name = actual_decoded.and_then(|d| d.name.as_deref()).unwrap_or("log");
-    format!("{actual_name} != expected {expected_name}")
 }
 
 fn checked_topic_count(log: &RawLog, is_anonymous: bool) -> usize {
