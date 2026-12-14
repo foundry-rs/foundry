@@ -1,12 +1,9 @@
 use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 use serde_json::Value;
 
 #[forgetest_init]
 fn symbolic_false_pass_prevention(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_false_pass_prevention");
-
     prj.add_test(
         "SymbolicFalsePassPrevention.t.sol",
         r#"
@@ -179,8 +176,6 @@ Suite result: FAILED. 1 passed; 17 failed; 0 skipped; [ELAPSED]
 // A merged ternary must keep both arms: each failing check below is only violated on one arm.
 #[forgetest_init]
 fn merged_ternary_keeps_both_arms(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_keeps_both_arms");
-
     prj.add_test(
         "MergedTernary.t.sol",
         r#"
@@ -221,8 +216,6 @@ Ran 3 tests for test/MergedTernary.t.sol:MergedTernary
 // Merged `&&` and `||` must keep the outcomes decided by either operand.
 #[forgetest_init]
 fn merged_short_circuit_keeps_both_arms(prj: _, cmd: _) {
-    skip_unless_z3!("merged_short_circuit_keeps_both_arms");
-
     prj.add_test(
         "MergedShortCircuit.t.sol",
         r#"
@@ -300,8 +293,6 @@ Ran 6 tests for test/MergedShortCircuit.t.sol:MergedShortCircuit
 // constant flag leaves the constants `0` and `1`, which fork.
 #[forgetest_init]
 fn merged_toggle_loop_stays_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("merged_toggle_loop_stays_bounded");
-
     prj.add_test(
         "MergedToggleLoop.t.sol",
         r#"
@@ -350,8 +341,6 @@ Ran 2 tests for test/MergedToggleLoop.t.sol:MergedToggleLoop
 // through a nonzero unwritten slot would not replay.
 #[forgetest_init]
 fn merged_ternary_storage_keys_replay(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_storage_keys_replay");
-
     prj.add_test(
         "MergedTernaryKeys.t.sol",
         r#"
@@ -435,8 +424,6 @@ contract MergedTernaryKeys is Test {
 // merged condition is known, must still read zero from an unwritten slot of the test contract.
 #[forgetest_init]
 fn merged_ternary_storage_key_reads_agree(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_storage_key_reads_agree");
-
     prj.add_test(
         "MergedKeyReads.t.sol",
         r#"
@@ -512,7 +499,6 @@ Ran 6 tests for test/MergedKeyReads.t.sol:MergedKeyReads
 // optimizer.
 #[forgetest_init]
 fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_arithmetic_counterexample_canaries");
     prj.add_test(
         "SymbolicArithmeticCanaries.t.sol",
         include_str!("../../fixtures/SymbolicArithmeticCanaries.t.sol"),

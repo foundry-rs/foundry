@@ -1,18 +1,10 @@
 use super::symbolic_helpers::json_test_result;
-use crate::skip_unless_z3;
 use foundry_config::InvariantDepthMode;
 use foundry_test_utils::forgetest_init;
 
-#[cfg(unix)]
-use std::{
-    os::unix::fs::PermissionsExt,
-    process::Command,
-    time::{Duration, Instant},
-};
-
 // Two wide arithmetic gates keep this regression outside ordinary random input coverage.
 // The second gate is only visible after replaying a candidate for the first gate.
-const TWO_STEP: &str = r#"
+pub const TWO_STEP: &str = r#"
 import "forge-std/Test.sol";
 
 contract LiveTarget {
@@ -48,7 +40,6 @@ contract LiveTwoStep is Test {
 
 #[forgetest_init]
 fn symbolic_live_two_step(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_two_step");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = 1_000;
@@ -102,7 +93,6 @@ fn symbolic_live_two_step(prj: _, cmd: _) {
 // instead of rejecting the frontier.
 #[forgetest_init]
 fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_solves_delayed_calls");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = u32::MAX;
@@ -128,7 +118,6 @@ fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
 
 #[forgetest_init]
 fn symbolic_live_parallel_random_depth(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_parallel_random_depth");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = u32::MAX;
@@ -157,82 +146,7 @@ fn symbolic_live_parallel_random_depth(prj: _, cmd: _) {
 }
 
 #[forgetest_init]
-fn symbolic_live_frontier_and_time_budgets(prj: _, cmd: _) {
-    prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
-    for (frontiers, queries, timeout) in [(0, 100, 10), (100, 100, 0), (100, 0, 10), (1, 1, 10)] {
-        prj.update_config(|config| {
-            config.invariant.runs = 100;
-            config.invariant.depth = 2;
-            config.invariant.dictionary.dictionary_weight = 0;
-            config.symbolic.frontier_limit = frontiers;
-            config.symbolic.max_solver_queries = queries;
-            config.symbolic.timeout = Some(timeout);
-        });
-        cmd.forge_fuse().env("FOUNDRY_SYMBOLIC_LIVE", "true");
-        let output = cmd
-            .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
-            .assert_success()
-            .get_output()
-            .stdout
-            .clone();
-        let result = json_test_result(&output, "invariant_a()");
-        let stats = &result["symbolic_live"];
-        assert!(stats["submitted"].as_u64().unwrap() <= frontiers as u64);
-        assert!(stats["solver_queries"].as_u64().unwrap() <= queries as u64);
-        if frontiers == 0 || queries == 0 || timeout == 0 {
-            assert_eq!(stats["completed"], 0);
-            assert_eq!(stats["scheduled"], 0);
-        }
-    }
-}
-
-#[cfg(unix)]
-#[forgetest_init]
-fn symbolic_live_bounds_solver_version_probe(prj: _, cmd: _) {
-    let solver = prj.root().join("slow-version-solver");
-    std::fs::write(
-        &solver,
-        r#"#!/bin/sh
-echo $$ > "$0.pid"
-exec sleep 10
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
-    prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
-    prj.update_config(|config| {
-        config.invariant.runs = u32::MAX;
-        config.invariant.timeout = Some(2);
-        config.invariant.depth = 2;
-        config.symbolic.live = true;
-        config.symbolic.timeout = Some(2);
-        config.symbolic.frontier_limit = 1;
-        config.symbolic.solver_command = Some(solver.display().to_string());
-    });
-    // Keep compiler installation and compilation outside the shutdown measurement.
-    cmd.arg("build").assert_success();
-    let started = Instant::now();
-    let output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    assert!(started.elapsed() < Duration::from_secs(5), "worker shutdown exceeded its budget");
-    let result = json_test_result(&output, "invariant_a()");
-    assert_eq!(result["symbolic_live"]["completed"], 1);
-    assert_eq!(result["symbolic_live"]["scheduled"], 0);
-    let pid = std::fs::read_to_string(solver.with_extension("pid")).unwrap();
-    assert!(
-        !Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success(),
-        "solver version probe survived campaign shutdown"
-    );
-}
-
-#[forgetest_init]
 fn symbolic_live_one_second_budget(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_one_second_budget");
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
         config.invariant.runs = u32::MAX;
@@ -256,7 +170,6 @@ fn symbolic_live_one_second_budget(prj: _, cmd: _) {
 // not crowd the gates out of the worker's backlog.
 #[forgetest_init]
 fn symbolic_live_wide_target(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_wide_target");
     let handlers = (0..24)
         .map(|i| {
             format!(
@@ -295,7 +208,6 @@ fn symbolic_live_wide_target(prj: _, cmd: _) {
 // Random depths end some runs right after a solve, so resumed runs must also retry the gate.
 #[forgetest_init]
 fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_retries_shared_gate");
     let source = TWO_STEP
         .replacen(
             "    uint256 public stage;\n",
@@ -350,8 +262,6 @@ fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
 // hold, as the zero storage preference only applies to counterexamples.
 #[forgetest_init]
 fn symbolic_live_query_cap_counts_storage_preference(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_live_query_cap_counts_storage_preference");
-
     prj.add_test(
         "LiveStoragePreference.t.sol",
         r#"

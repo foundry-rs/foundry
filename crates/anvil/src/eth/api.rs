@@ -4119,8 +4119,9 @@ impl EthApi<FoundryNetwork> {
             )
             .into());
         }
+        // Receipts include fork-block transactions but not ones the remote mined after the fork.
         let known =
-            self.pool.contains(&hash) || self.backend.transaction_by_hash(hash).await?.is_some();
+            self.pool.contains(&hash) || self.backend.transaction_receipt(hash).await?.is_some();
         let status =
             if known { BaseTransactionStatus::Known } else { BaseTransactionStatus::Unknown };
         Ok(BaseTransactionStatusResponse { status })
