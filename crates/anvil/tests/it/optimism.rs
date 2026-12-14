@@ -2,7 +2,8 @@
 
 use crate::utils::{http_provider, http_provider_with_signer};
 use alloy_consensus::{
-    Eip658Value, Receipt, SidecarBuilder, SimpleCoder, proofs::calculate_receipt_root,
+    EMPTY_ROOT_HASH, Eip658Value, Receipt, SidecarBuilder, SimpleCoder,
+    proofs::calculate_receipt_root,
 };
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip2718::Encodable2718};
 use alloy_network::{
@@ -1156,4 +1157,47 @@ fn deposit_request(from: Address, to: Address) -> WithOtherFields<TransactionReq
         .with_value(U256::ONE)
         .with_gas_limit(21000);
     WithOtherFields { inner, other }
+}
+
+// From Isthmus, the header's `withdrawalsRoot` is the storage root of the `L2ToL1MessagePasser`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_isthmus_withdrawals_root_is_message_passer_storage_root() {
+    let message_passer = address!("0x4200000000000000000000000000000000000016");
+    let mut configs = vec![
+        (NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Isthmus.into())), true),
+        (
+            NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Holocene.into())),
+            false,
+        ),
+        (NodeConfig::test(), false),
+    ];
+    #[cfg(feature = "base")]
+    configs.extend([
+        (NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Isthmus.into())), true),
+        (NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Holocene.into())), false),
+    ]);
+    for (config, commits_storage) in configs {
+        let (api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        let from = handle.dev_wallets().next().unwrap().address();
+        // Records the caller like a sent message: `sstore(caller(), 1)`.
+        api.anvil_set_code(message_passer, bytes!("6001335500")).await.unwrap();
+
+        let tx = TransactionRequest::default().with_from(from).with_to(message_passer);
+        provider
+            .send_transaction(WithOtherFields::new(tx))
+            .await
+            .unwrap()
+            .get_receipt()
+            .await
+            .unwrap();
+
+        let storage_root = provider.get_proof(message_passer, vec![]).await.unwrap().storage_hash;
+        assert_ne!(storage_root, EMPTY_ROOT_HASH);
+        let expected = if commits_storage { storage_root } else { EMPTY_ROOT_HASH };
+        for block in [BlockId::latest(), BlockId::pending()] {
+            let block = provider.get_block(block).await.unwrap().unwrap();
+            assert_eq!(block.header.withdrawals_root, Some(expected));
+        }
+    }
 }

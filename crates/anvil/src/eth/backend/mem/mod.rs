@@ -885,6 +885,9 @@ const DEFAULT_BASE_L1_BASE_FEE: u64 = 1_000_000_000;
 /// Standalone Base L1 base-fee scalar, with six decimal places.
 #[cfg(feature = "base")]
 const DEFAULT_BASE_L1_FEE_SCALAR: u32 = 1_000_000;
+/// The OP Stack `L2ToL1MessagePasser` predeploy.
+#[cfg(any(feature = "optimism", feature = "base"))]
+const L2_TO_L1_MESSAGE_PASSER: Address = address!("4200000000000000000000000000000000000016");
 
 fn tempo_nonce(
     state: &dyn DatabaseRef,
@@ -1975,6 +1978,31 @@ impl<N: Network> Backend<N> {
         _decoded: Option<bool>,
     ) -> bool {
         false
+    }
+
+    /// Returns the `withdrawalsRoot` of a block executed on `db` once OP Stack Isthmus is active:
+    /// the storage root of the `L2ToL1MessagePasser` predeploy after the block.
+    ///
+    /// Returns `None` on a fork, where the local state only holds the slots used since the fork
+    /// and the header keeps the empty withdrawals root, like it keeps no state root.
+    #[cfg(any(feature = "optimism", feature = "base"))]
+    fn isthmus_withdrawals_root(&self, db: &dyn MaybeFullDatabase) -> Option<B256> {
+        let isthmus = match self.hardfork() {
+            #[cfg(feature = "optimism")]
+            FoundryHardfork::Optimism(hardfork) => hardfork >= OpHardfork::Isthmus,
+            #[cfg(feature = "base")]
+            FoundryHardfork::Base(upgrade) => upgrade >= BaseUpgrade::Isthmus,
+            _ => false,
+        };
+        if !isthmus || self.get_fork().is_some() {
+            return None;
+        }
+        db.maybe_full_account(L2_TO_L1_MESSAGE_PASSER).map(|account| storage_root(&account.storage))
+    }
+
+    #[cfg(not(any(feature = "optimism", feature = "base")))]
+    const fn isthmus_withdrawals_root(&self, _db: &dyn MaybeFullDatabase) -> Option<B256> {
+        None
     }
 
     /// Returns an error if EIP1559 is not active (pre Berlin)
@@ -7244,7 +7272,12 @@ where
                 );
                 match &mut block_info.block.header {
                     FoundryHeader::Tempo(header) => header.inner.state_root = state_root,
-                    FoundryHeader::Ethereum(header) => header.state_root = state_root,
+                    FoundryHeader::Ethereum(header) => {
+                        header.state_root = state_root;
+                        if let Some(root) = self.isthmus_withdrawals_root(&**db) {
+                            header.withdrawals_root = Some(root);
+                        }
+                    }
                 }
 
                 // Update the new blockhash in the db itself.
@@ -7504,8 +7537,11 @@ where
         self.with_pending_execution(
             pool_transactions,
             BlockExecutionKind::Complete,
-            |state, header, pool, receipts| {
+            |state, mut header, pool, receipts| {
                 let root = state.maybe_state_root().unwrap_or_default();
+                if let Some(root) = self.isthmus_withdrawals_root(&state) {
+                    header.withdrawals_root = Some(root);
+                }
                 let mut block =
                     self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
                 // Report the millisecond timestamp the next mined block will use.
