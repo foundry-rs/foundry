@@ -60,31 +60,32 @@ impl ValidityPredicate {
                 return Err(ValidityPredicateError::StorageValueOutsideMask(index));
             }
         }
-        let Some(last_block) = Self::last_block(predicates) else {
+        let Some((index, last_block)) = Self::last_block(predicates) else {
             return Err(ValidityPredicateError::MissingBlockExpiry);
         };
         if last_block < U256::from(next_block) {
-            return Err(ValidityPredicateError::ExpiredBlockBound(last_block));
+            return Err(ValidityPredicateError::ExpiredBlockBound(index, last_block));
         }
         Ok(())
     }
 
-    /// Returns the last block the block-number predicates can hold in, or `None` if they allow
-    /// every later block.
-    pub fn last_block(predicates: &[Self]) -> Option<U256> {
+    /// Returns the index of the tightest block-number upper bound and the last block it holds in,
+    /// or `None` if the predicates allow every later block.
+    pub fn last_block(predicates: &[Self]) -> Option<(usize, U256)> {
         predicates
             .iter()
-            .filter_map(|predicate| match predicate {
+            .enumerate()
+            .filter_map(|(index, predicate)| match predicate {
                 Self::BlockNumber { op: ValidityOperator::LessThan, value } => {
-                    Some(value.saturating_sub(U256::from(1)))
+                    Some((index, value.saturating_sub(U256::from(1))))
                 }
                 Self::BlockNumber {
                     op: ValidityOperator::LessThanOrEqual | ValidityOperator::Equal,
                     value,
-                } => Some(*value),
+                } => Some((index, *value)),
                 _ => None,
             })
-            .min()
+            .min_by_key(|(_, last_block)| *last_block)
     }
 }
 
@@ -131,11 +132,33 @@ pub enum ValidityPredicateError {
     #[error("validity transactions require a block-number predicate with an upper bound")]
     MissingBlockExpiry,
     #[error(
-        "block-number predicate already expired: last satisfiable block {0} has already been built"
+        "block-number predicate at index {0} already expired: last satisfiable block {1} has already been built"
     )]
-    ExpiredBlockBound(U256),
+    ExpiredBlockBound(usize, U256),
 }
 
 const fn full_mask() -> U256 {
     U256::MAX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_block_bound_reports_tightest_bound() {
+        let block =
+            |op, value: u64| ValidityPredicate::BlockNumber { op, value: U256::from(value) };
+        let predicates = [
+            block(ValidityOperator::GreaterThan, 0),
+            block(ValidityOperator::LessThanOrEqual, 10),
+            block(ValidityOperator::LessThan, 2),
+        ];
+        let err = ValidityPredicate::validate_batch(&predicates, 3).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "block-number predicate at index 2 already expired: last satisfiable block 1 has already been built"
+        );
+        assert_eq!(ValidityPredicate::validate_batch(&predicates, 1), Ok(()));
+    }
 }

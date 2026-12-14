@@ -727,7 +727,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             // since running that one can't reopen its validity window.
             if is_expired(transaction, timestamp)
                 || ValidityPredicate::last_block(&pool_tx.validity)
-                    .is_some_and(|last_block| last_block < self.evm.block().number)
+                    .is_some_and(|(_, last_block)| last_block < self.evm.block().number)
             {
                 warn!(target: "backend", "Skipping expired tx [{:?}]", pool_tx.hash());
                 invalid.push(pool_tx.clone());
