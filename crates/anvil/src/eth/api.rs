@@ -3743,16 +3743,16 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<Vec<Vec<EthCallResponse>>> {
         rpc_info!("eth_callMany");
         let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
-        if transaction_index.is_some_and(|index| index.index().is_some()) {
-            return Err(BlockchainError::RpcError(RpcError::invalid_params(
-                "transactionIndex is not supported for eth_callMany yet".to_string(),
-            )));
-        }
+        let tx_index = transaction_index.and_then(|index| index.index());
 
         let block_request = self.block_request(block_number).await?;
         if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
+            // The transactions of the fork block itself are only known to the fork.
+            && (fork.predates_fork(number)
+                || (tx_index.is_some()
+                    && fork.predates_fork_inclusive(number)
+                    && self.backend.get_block(number).is_none()))
         {
             return Ok(fork
                 .call_many(
@@ -3764,7 +3764,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         self.on_blocking_task(|this| async move {
-            this.backend.call_many(bundles, Some(block_request), state_override).await
+            this.backend.call_many(bundles, Some(block_request), tx_index, state_override).await
         })
         .await
     }

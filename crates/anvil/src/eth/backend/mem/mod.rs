@@ -8244,6 +8244,89 @@ where
         Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
     }
 
+    /// Executes a closure with the state and network context of a block after its first
+    /// `transaction_index` transactions, or after the whole block for `None` and for an index
+    /// that covers all of its transactions.
+    ///
+    /// A transaction prefix is replayed on the parent state and runs in the block's environment,
+    /// before the block's post-execution transitions. It needs a mined block stored locally. With
+    /// any index, the closure also receives the environment and hardfork the block executed with.
+    async fn with_database_at_transaction_and_context<F, T>(
+        &self,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            &dyn DatabaseRef,
+            BlockEnv,
+            Option<MonadReplayContext>,
+            Option<(EvmEnv, FoundryHardfork)>,
+        ) -> Result<T, BlockchainError>,
+    {
+        let Some(index) = transaction_index else {
+            return self
+                .with_database_at_and_context(block_request, |state, block_env, context| {
+                    f(&*state, block_env, context, None)
+                })
+                .await;
+        };
+        let number = match block_request {
+            Some(BlockRequest::Pending(_)) => {
+                return Err(BlockchainError::RpcError(RpcError::invalid_params(
+                    "transactionIndex is not supported for the pending block".to_string(),
+                )));
+            }
+            Some(BlockRequest::Number(number)) => number,
+            None => self.best_number(),
+        };
+        let block = self.get_block(number).ok_or(BlockchainError::BlockNotFound)?;
+        let mined = self.mined_block_transactions(&block)?;
+        if index >= block.body.transactions.len() {
+            let (evm_env, hardfork) = self.tx_replay_evm_env(&block, &mined);
+            return self
+                .with_database_at_and_context(
+                    Some(BlockRequest::Number(number)),
+                    |state, _, context| {
+                        f(&*state, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+                    },
+                )
+                .await;
+        }
+
+        let context = self.active_monad_context_before_mined_transaction(
+            block.header.parent_hash,
+            &block.body.transactions,
+            mined.iter().map(|tx| &tx.info),
+            index,
+        )?;
+        let replay = |parent_state: &StateDb| -> Result<T, BlockchainError> {
+            let (mut cache_db, evm_env, hardfork) =
+                self.prepare_block_replay_with_db(&block, &mined, parent_state)?;
+            self.replay_mined_transaction_prefix(
+                &mut cache_db,
+                &evm_env,
+                hardfork,
+                &block,
+                &mined,
+                index,
+            )?;
+            f(&cache_db, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+        };
+
+        let read_guard = self.states.upgradable_read();
+        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
+            replay(state)
+        } else {
+            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+            let state = write_guard
+                .get_on_disk_state(&block.header.parent_hash)
+                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
+            replay(state)
+        }
+    }
+
     pub async fn storage_at(
         &self,
         address: Address,
@@ -10061,10 +10144,14 @@ impl Backend<FoundryNetwork> {
     }
 
     /// Executes bundles of call requests and returns each call output.
+    ///
+    /// With a `transaction_index` the calls run on the state before that transaction of the
+    /// block.
     pub async fn call_many(
         &self,
         bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
         state_override: Option<alloy_rpc_types::state::StateOverride>,
     ) -> Result<Vec<Vec<EthCallResponse>>, BlockchainError> {
         if bundles.is_empty() {
@@ -10079,10 +10166,16 @@ impl Backend<FoundryNetwork> {
             .map(|request| request.from)
             .collect::<Vec<_>>();
         self.prefetch_impersonated_configurable_accounts(senders).await;
-        self.with_database_at_and_context(
+        self.with_database_at_transaction_and_context(
             block_request,
-            |state, mut block_env, mut monad_context| {
-                let mut cache_db = CacheDB::new(&*state);
+            transaction_index,
+            |state, mut block_env, mut monad_context, historical_execution| {
+                let base_evm_env = historical_execution.as_ref().map(|(evm_env, _)| evm_env);
+                let hardfork = historical_execution
+                    .as_ref()
+                    .map(|(_, hardfork)| *hardfork)
+                    .unwrap_or_else(|| self.hardfork());
+                let mut cache_db = CacheDB::new(state);
                 if let Some(state_override) = state_override {
                     apply_state_overrides(state_override, &mut cache_db)?;
                 }
@@ -10104,17 +10197,26 @@ impl Backend<FoundryNetwork> {
                         )?
                         .or_zero_fees();
                         let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
-                            .prepare_call_env(&cache_db, request, fee_details, block_env.clone())?;
+                            .prepare_call_env_from_base(
+                                &cache_db,
+                                request,
+                                fee_details,
+                                block_env.clone(),
+                                base_evm_env,
+                            )?;
                         apply_tempo_envelope_identity(&mut tx, simulated_tempo_tx.as_ref());
 
                         let mut inspector = self.build_inspector();
-                        let Executed { result, state } = self.transact_call_with_inspector_ref(
-                            &cache_db,
-                            &evm_env,
-                            &mut inspector,
-                            &tx,
-                            monad_context.as_mut().map(next_monad_context),
-                        )?;
+                        let Executed { result, state } = self
+                            .transact_call_with_inspector_ref_at_hardfork(
+                                &cache_db,
+                                &evm_env,
+                                &mut inspector,
+                                &tx,
+                                monad_context.as_mut().map(next_monad_context),
+                                hardfork,
+                                &PrecompileOverrides::default(),
+                            )?;
 
                         let output = result.output.clone();
                         let response = if result.status {
