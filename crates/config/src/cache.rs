@@ -29,7 +29,10 @@ pub struct StorageCachingConfig {
     /// Directory the fork state is cached in, instead of `~/.foundry/cache/rpc`.
     ///
     /// A relative path is resolved against the project root, so the cache of pinned fork blocks
-    /// can be kept with the project. `forge cache` only manages the default directory.
+    /// can be kept with the project. To commit it, choose a directory that is not ignored, for
+    /// example not inside `cache/`. A cached block is reused only by forks of the same RPC URL,
+    /// headers and JWT; a fork from another source fetches the state again and overwrites the
+    /// cached block. `forge cache` only manages the default directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
 }

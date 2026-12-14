@@ -1374,24 +1374,24 @@ pub struct Config {
     /// Which chains and RPC endpoints have their fork state cached on disk.
     ///
     /// Fork data (accounts, storage and block data) is cached per chain and block under
-    /// `~/.foundry/cache/rpc/<chain>/<block>/`, so later runs of the same fork block reuse it
+    /// `~/.foundry/cache/rpc/<chain>/<block>`, so later runs of the same fork block reuse it
     /// instead of fetching it again. A fork is cached only if both `chains` and `endpoints` match
     /// it. Local development chains (chain IDs 99, 1337 and 31337) are never cached.
-    /// `no_storage_caching` disables caching regardless of this table, and `forge cache clean`
-    /// removes the cache. `path` stores the cache in another directory, such as one inside the
-    /// project.
+    /// `no_storage_caching` disables caching regardless of this table. `path` stores the cache in
+    /// another directory, such as one inside the project; `forge cache clean` only removes the
+    /// cache in the default directory.
     ///
     /// ```toml
     /// [profile.default.rpc_storage_caching]
     /// chains = ["mainnet", "optimism"]
     /// endpoints = "remote"
-    /// path = "cache/rpc"
+    /// path = "fork-cache"
     /// ```
     pub rpc_storage_caching: StorageCachingConfig,
     /// Whether to disable on-disk caching of fork state entirely.
     ///
     /// When enabled, every account and storage slot is fetched from the endpoint and nothing is
-    /// read from or written to `~/.foundry/cache/rpc`, overriding `rpc_storage_caching`. This also
+    /// read from or written to the fork cache, overriding `rpc_storage_caching`. This also
     /// applies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork
     /// block from an older cache. The `--no-storage-caching` flag enables it for a single run.
     pub no_storage_caching: bool,

@@ -2815,7 +2815,7 @@
       "type": "table",
       "table": true,
       "default": null,
-      "description": "Which chains and RPC endpoints have their fork state cached on disk.\n\nFork data (accounts, storage and block data) is cached per chain and block under\n`~/.foundry/cache/rpc/<chain>/<block>/`, so later runs of the same fork block reuse it\ninstead of fetching it again. A fork is cached only if both `chains` and `endpoints` match\nit. Local development chains (chain IDs 99, 1337 and 31337) are never cached.\n`no_storage_caching` disables caching regardless of this table, and `forge cache clean`\nremoves the cache. `path` stores the cache in another directory, such as one inside the\nproject.\n\n```toml\n[profile.default.rpc_storage_caching]\nchains = [\"mainnet\", \"optimism\"]\nendpoints = \"remote\"\npath = \"cache/rpc\"\n```"
+      "description": "Which chains and RPC endpoints have their fork state cached on disk.\n\nFork data (accounts, storage and block data) is cached per chain and block under\n`~/.foundry/cache/rpc/<chain>/<block>`, so later runs of the same fork block reuse it\ninstead of fetching it again. A fork is cached only if both `chains` and `endpoints` match\nit. Local development chains (chain IDs 99, 1337 and 31337) are never cached.\n`no_storage_caching` disables caching regardless of this table. `path` stores the cache in\nanother directory, such as one inside the project; `forge cache clean` only removes the\ncache in the default directory.\n\n```toml\n[profile.default.rpc_storage_caching]\nchains = [\"mainnet\", \"optimism\"]\nendpoints = \"remote\"\npath = \"fork-cache\"\n```"
     },
     {
       "key": "rpc_storage_caching.chains",
@@ -2839,7 +2839,7 @@
       "type": "string (path)",
       "table": false,
       "default": null,
-      "description": "Directory the fork state is cached in, instead of `~/.foundry/cache/rpc`.\n\nA relative path is resolved against the project root, so the cache of pinned fork blocks\ncan be kept with the project. `forge cache` only manages the default directory."
+      "description": "Directory the fork state is cached in, instead of `~/.foundry/cache/rpc`.\n\nA relative path is resolved against the project root, so the cache of pinned fork blocks\ncan be kept with the project. To commit it, choose a directory that is not ignored, for\nexample not inside `cache/`. A cached block is reused only by forks of the same RPC URL,\nheaders and JWT; a fork from another source fetches the state again and overwrites the\ncached block. `forge cache` only manages the default directory."
     },
     {
       "key": "no_storage_caching",
@@ -2852,7 +2852,7 @@
         "DAPP_NO_STORAGE_CACHING",
         "DAPP_TEST_NO_STORAGE_CACHING"
       ],
-      "description": "Whether to disable on-disk caching of fork state entirely.\n\nWhen enabled, every account and storage slot is fetched from the endpoint and nothing is\nread from or written to `~/.foundry/cache/rpc`, overriding `rpc_storage_caching`. This also\napplies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork\nblock from an older cache. The `--no-storage-caching` flag enables it for a single run."
+      "description": "Whether to disable on-disk caching of fork state entirely.\n\nWhen enabled, every account and storage slot is fetched from the endpoint and nothing is\nread from or written to the fork cache, overriding `rpc_storage_caching`. This also\napplies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork\nblock from an older cache. The `--no-storage-caching` flag enables it for a single run."
     },
     {
       "key": "no_fork_bal",
