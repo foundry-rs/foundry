@@ -50,6 +50,11 @@ const VYPER_KEYS: &[&str] = &[
 const DOC_KEYS: &[&str] =
     &["out", "title", "book", "homepage", "repository", "commit", "path", "ignore"];
 
+/// Allowed keys for StorageCachingConfig.
+/// Required because `path` uses `skip_serializing_if = "Option::is_none"` and is excluded from the
+/// default serialization.
+const RPC_STORAGE_CACHING_KEYS: &[&str] = &["chains", "endpoints", "path"];
+
 /// Allowed keys for SymbolicConfig.
 /// Required because some compatibility aliases and empty length collections are skipped by default
 /// serialization, but they are still valid user-facing config keys.
@@ -378,6 +383,8 @@ impl<P: Provider> WarningsProvider<P> {
                 SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
             } else if key == "tracing" {
                 TRACING_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if key == "rpc_storage_caching" {
+                RPC_STORAGE_CACHING_KEYS.iter().map(|s| s.to_string()).collect()
             } else {
                 let Some(default_value) = default_dict.get(key) else {
                     continue;

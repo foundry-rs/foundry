@@ -12189,6 +12189,7 @@ mod tests {
             let dir = foundry_compilers::utils::canonicalize(jail.directory())
                 .expect("Could not canonicalize jail path");
             assert_eq!(loaded.rpc_storage_caching.path, Some(dir.join("cache/rpc")));
+            assert_eq!(loaded.warnings, vec![]);
 
             Ok(())
         });
