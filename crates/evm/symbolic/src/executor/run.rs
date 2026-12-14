@@ -712,7 +712,7 @@ impl SymbolicExecutor {
             });
         }
 
-        // Like Forge, a test that skips on every feasible path that does not revert is skipped.
+        // Like Forge, a test is skipped when no path succeeds or reverts and a feasible path skips.
         if normal_paths == 0 {
             for mut state in skipped_paths {
                 if self.deferred_path_is_feasible(&mut state)? {

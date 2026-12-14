@@ -249,7 +249,7 @@ pub enum SymbolicRunResult {
         /// Execution counters collected before execution stopped.
         stats: SymbolicStats,
     },
-    /// Every feasible path that did not revert called `vm.skip(true)` at the test level.
+    /// No path succeeded or reverted, and a feasible path called `vm.skip(true)` at the test level.
     Skipped {
         /// The reason the first skipping path gave, if any.
         reason: Option<String>,

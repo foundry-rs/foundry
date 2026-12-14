@@ -558,8 +558,8 @@ In this style:
 - `require(...)` prunes paths when the condition is false.
 - `vm.assume(...)` also prunes paths. If assumptions reject every path, Forge
   reports an incomplete result instead of a proof.
-- `vm.skip(true)` prunes the path too. If every feasible path that does not
-  revert skips, Forge reports the test as skipped, which is not a proof.
+- `vm.skip(true)` prunes the path too. If no path succeeds or reverts and a
+  feasible path skips, Forge reports the test as skipped, which is not a proof.
 - `assert`, forge-std assertions, and DSTest failure signals are treated as
   properties to disprove.
 - User reverts terminate the current path. If every path reverts, Forge reports
@@ -1262,8 +1262,8 @@ At the crate boundary, symbolic execution returns:
 - `Counterexample`: the solver found a model for a failing path. Forge must
   replay this before reporting it to the user.
 - `Incomplete`: execution stopped before a proof or replayed counterexample.
-- `Skipped`: every feasible path that did not revert called `vm.skip(true)` at
-  the test level.
+- `Skipped`: no path succeeded or reverted, and a feasible path called
+  `vm.skip(true)` at the test level.
 
 Incomplete runs carry a stop reason:
 
