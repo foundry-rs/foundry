@@ -843,27 +843,30 @@ async fn call_many_at_transaction_index() {
         assert_eq!(SimpleStorage::getValueCall::abi_decode_returns(&output).unwrap(), expected);
     }
 
-    // Calls at a transaction index keep the chain ID the block executed with.
+    // Calls at a transaction index keep the chain ID the block executed with, also at an index
+    // that covers the whole block.
     api.anvil_set_chain_id(999).await.unwrap();
     // CHAINID PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
     let chain_id =
         WithOtherFields::new(TransactionRequest::default().with_input(bytes!("0x465f5260205ff3")));
-    let response: Vec<Vec<EthCallResponse>> = provider
-        .client()
-        .request(
-            "eth_callMany",
-            (
-                vec![Bundle { transactions: vec![chain_id], block_override: None }],
-                StateContext {
-                    block_number: Some(block.into()),
-                    transaction_index: Some(TransactionIndex::Index(1)),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let output = response[0][0].clone().ensure_ok().unwrap();
-    assert_eq!(U256::from_be_slice(&output), U256::from(CHAIN_ID));
+    for index in [1, 2] {
+        let response: Vec<Vec<EthCallResponse>> = provider
+            .client()
+            .request(
+                "eth_callMany",
+                (
+                    vec![Bundle { transactions: vec![chain_id.clone()], block_override: None }],
+                    StateContext {
+                        block_number: Some(block.into()),
+                        transaction_index: Some(TransactionIndex::Index(index)),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let output = response[0][0].clone().ensure_ok().unwrap();
+        assert_eq!(U256::from_be_slice(&output), U256::from(CHAIN_ID));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

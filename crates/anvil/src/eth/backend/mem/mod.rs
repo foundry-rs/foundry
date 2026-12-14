@@ -8249,8 +8249,8 @@ where
     /// that covers all of its transactions.
     ///
     /// A transaction prefix is replayed on the parent state and runs in the block's environment,
-    /// before the block's post-execution transitions. It needs a mined block stored locally. The
-    /// closure then also receives the environment and hardfork the block executed with.
+    /// before the block's post-execution transitions. It needs a mined block stored locally. With
+    /// any index, the closure also receives the environment and hardfork the block executed with.
     async fn with_database_at_transaction_and_context<F, T>(
         &self,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
@@ -8282,16 +8282,19 @@ where
             None => self.best_number(),
         };
         let block = self.get_block(number).ok_or(BlockchainError::BlockNotFound)?;
+        let mined = self.mined_block_transactions(&block)?;
         if index >= block.body.transactions.len() {
+            let (evm_env, hardfork) = self.tx_replay_evm_env(&block, &mined);
             return self
                 .with_database_at_and_context(
                     Some(BlockRequest::Number(number)),
-                    |state, block_env, context| f(&*state, block_env, context, None),
+                    |state, _, context| {
+                        f(&*state, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+                    },
                 )
                 .await;
         }
 
-        let mined = self.mined_block_transactions(&block)?;
         let context = self.active_monad_context_before_mined_transaction(
             block.header.parent_hash,
             &block.body.transactions,
