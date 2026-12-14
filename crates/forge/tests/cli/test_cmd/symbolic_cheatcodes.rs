@@ -11171,6 +11171,19 @@ contract SymbolicLazyAddressAliasingCounterexamples is Test {
         assertTrue(vm.isPersistent(a));
     }
 }
+
+contract SymbolicFourAddressDealBenchmark is Test {
+    function checkFourAddressDealChain(address a, address b, address c, address d) public {
+        vm.deal(a, 1);
+        vm.deal(b, 2);
+        vm.deal(c, 4);
+        vm.deal(d, 8);
+        assertEq(d.balance, 8);
+        assertEq(c.balance, c == d ? 8 : 4);
+        assertEq(b.balance, b == d ? 8 : (b == c ? 4 : 2));
+        assertEq(a.balance, a == d ? 8 : (a == c ? 4 : (a == b ? 2 : 1)));
+    }
+}
 "#,
     );
 
@@ -11219,4 +11232,33 @@ Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
         ]))
         .failure();
     }
+
+    let bench_output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicFourAddressDealBenchmark",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let bench = json_test_result(
+        &bench_output,
+        "checkFourAddressDealChain(address,address,address,address)",
+    );
+    assert_eq!(bench["symbolic"]["status"], "pass", "{bench}");
+    let stats = &bench["symbolic"]["solver"]["stats"];
+    assert_eq!(stats["paths"], 15, "{bench}");
+    assert!(
+        stats["solver_queries"].as_u64().is_some_and(|queries| queries <= 10),
+        "expected <= 10 solver queries on four-address vm.deal chain, got {stats}"
+    );
+    assert_eq!(
+        stats["smt_queries"], 0,
+        "expected 0 SMT queries on four-address vm.deal chain, got {stats}"
+    );
 }

@@ -43,7 +43,17 @@ impl SymbolicExecutor {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
             state.resolve_prank_addresses(&mut self.cx, executor);
+            let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some((canonical, existing_words)) = recorded_alias_split {
+                self.fork_current_step_on_address_aliases(
+                    &prank_pre_state,
+                    worklist,
+                    canonical,
+                    existing_words,
+                );
+                return Ok(StepOutcome::Forked);
+            }
             if let Some(cond) = recorded_split
                 && prank_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
             {

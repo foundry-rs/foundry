@@ -30,6 +30,14 @@ pub(crate) struct SymCx {
     /// Scoped recorder used during cheatcode dispatch to capture the first splittable `Ite`
     /// condition encountered by `PathState::constrained_word`.
     pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
+    /// Scoped recorder used during call, create, and cheatcode dispatch to capture all undecided
+    /// existing non-created symbolic address aliases for a new address word.
+    pending_address_alias_split: Option<Option<(SymExpr, Vec<SymExpr>)>>,
+}
+
+pub(crate) struct SavedConcreteSplitRecorder {
+    ite: Option<Option<SymBoolExpr>>,
+    alias: Option<Option<(SymExpr, Vec<SymExpr>)>>,
 }
 
 struct SymCxCache {
@@ -68,6 +76,7 @@ impl SymCx {
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
             pending_concrete_ite_split: None,
+            pending_address_alias_split: None,
         }
     }
 
@@ -200,41 +209,78 @@ impl SymCx {
         self.solver_normalized_words.insert(expr, normalized);
     }
 
-    /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`.
+    /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`
+    /// or undecided symbolic address alias set hit by `PathState::symbolic_address_slot`.
     pub(crate) fn start_recording_concrete_ite_split(&mut self) {
         self.pending_concrete_ite_split = Some(None);
+        self.pending_address_alias_split = Some(None);
+    }
+
+    /// Stops recording and returns any captured multi-way symbolic address alias split.
+    pub(crate) const fn finish_recording_address_alias_split(
+        &mut self,
+    ) -> Option<(SymExpr, Vec<SymExpr>)> {
+        self.pending_address_alias_split.take().flatten()
     }
 
     /// Stops recording and returns any captured `Ite` split condition.
-    pub(crate) const fn finish_recording_concrete_ite_split(&mut self) -> Option<SymBoolExpr> {
+    pub(crate) fn finish_recording_concrete_ite_split(&mut self) -> Option<SymBoolExpr> {
+        self.pending_address_alias_split = None;
         self.pending_concrete_ite_split.take().flatten()
     }
 
     /// Suspends recording while a nested frame executes, returning the saved recorder state.
     pub(crate) const fn suspend_recording_concrete_ite_split(
         &mut self,
-    ) -> Option<Option<SymBoolExpr>> {
-        self.pending_concrete_ite_split.take()
+    ) -> SavedConcreteSplitRecorder {
+        SavedConcreteSplitRecorder {
+            ite: self.pending_concrete_ite_split.take(),
+            alias: self.pending_address_alias_split.take(),
+        }
     }
 
     /// Restores a recorder state previously returned by
     /// [`Self::suspend_recording_concrete_ite_split`].
     pub(crate) fn restore_recording_concrete_ite_split(
         &mut self,
-        saved: Option<Option<SymBoolExpr>>,
+        saved: SavedConcreteSplitRecorder,
     ) {
-        self.pending_concrete_ite_split = saved;
+        self.pending_concrete_ite_split = saved.ite;
+        self.pending_address_alias_split = saved.alias;
     }
 
     /// Returns whether recording is active and has not captured a split condition yet.
     pub(in crate::runtime) const fn is_recording_concrete_ite_split(&self) -> bool {
         matches!(self.pending_concrete_ite_split, Some(None))
+            && matches!(self.pending_address_alias_split, None | Some(None))
+    }
+
+    /// Returns whether address-alias split recording is active and has not captured a split yet.
+    pub(in crate::runtime) const fn is_recording_address_alias_split(&self) -> bool {
+        matches!(self.pending_address_alias_split, Some(None))
+            && matches!(self.pending_concrete_ite_split, None | Some(None))
     }
 
     /// Records the first splittable `Ite` condition encountered in the current scope.
     pub(in crate::runtime) fn record_concrete_ite_split(&mut self, cond: SymBoolExpr) {
-        if let Some(slot @ None) = &mut self.pending_concrete_ite_split {
+        if self.is_recording_concrete_ite_split()
+            && let Some(slot @ None) = &mut self.pending_concrete_ite_split
+        {
             *slot = Some(cond);
+        }
+    }
+
+    /// Records all undecided existing symbolic address aliases for `canonical` in the current
+    /// scope.
+    pub(in crate::runtime) fn record_address_alias_split(
+        &mut self,
+        canonical: SymExpr,
+        existing_words: Vec<SymExpr>,
+    ) {
+        if self.is_recording_address_alias_split()
+            && let Some(slot @ None) = &mut self.pending_address_alias_split
+        {
+            *slot = Some((canonical, existing_words));
         }
     }
 }

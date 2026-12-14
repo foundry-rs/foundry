@@ -64,7 +64,17 @@ impl SymbolicExecutor {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
             state.resolve_prank_addresses(&mut self.cx, executor);
+            let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some((canonical, existing_words)) = recorded_alias_split {
+                self.fork_current_step_on_address_aliases(
+                    &prank_pre_state,
+                    worklist,
+                    canonical,
+                    existing_words,
+                );
+                return Ok(StepOutcome::Forked);
+            }
             if let Some(cond) = recorded_split
                 && prank_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
             {
@@ -1386,7 +1396,24 @@ impl SymbolicExecutor {
                 state.stack.push(SymExpr::one(&mut self.cx))?;
                 Ok(StepOutcome::Continue)
             })();
+            let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let mut recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some((canonical, existing_words)) = recorded_alias_split
+                && let Some(pre_state) = cheatcode_pre_state
+            {
+                self.deferred_incomplete = prev_deferred;
+                self.deadline = prev_deadline;
+                self.solver.set_deadline(prev_deadline);
+                self.stateless_retry_safe = prev_stateless_retry_safe;
+                worklist.truncate(prev_worklist_len);
+                self.fork_current_step_on_address_aliases(
+                    pre_state,
+                    worklist,
+                    canonical,
+                    existing_words,
+                );
+                return Ok(StepOutcome::Forked);
+            }
             if recorded_split.is_none()
                 && matches!(result, Err(SymbolicError::Unsupported(_)))
                 && let Some(pre_state) = cheatcode_pre_state
@@ -2230,7 +2257,19 @@ impl SymbolicExecutor {
                 // A target that is none of the known contracts is unknown code.
                 self.cx.start_recording_concrete_ite_split();
                 let to = branch.symbolic_address_slot(&mut self.cx, target.clone());
+                let recorded_alias_split = self.cx.finish_recording_address_alias_split();
                 let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                if let (Some(pre_state), Some((canonical, existing_words))) =
+                    (symbolic_call_pre_state, recorded_alias_split)
+                {
+                    self.fork_current_step_on_address_aliases(
+                        pre_state,
+                        worklist,
+                        canonical,
+                        existing_words,
+                    );
+                    return Ok(StepOutcome::Forked);
+                }
                 if let (Some(pre_state), Some(cond)) = (symbolic_call_pre_state, recorded_split)
                     && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
                 {
@@ -2279,7 +2318,19 @@ impl SymbolicExecutor {
                     }
                     self.cx.start_recording_concrete_ite_split();
                     let to = branch.symbolic_address_slot(&mut self.cx, target);
+                    let recorded_alias_split = self.cx.finish_recording_address_alias_split();
                     let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                    if let (Some(pre_state), Some((canonical, existing_words))) =
+                        (symbolic_call_pre_state, recorded_alias_split)
+                    {
+                        self.fork_current_step_on_address_aliases(
+                            pre_state,
+                            worklist,
+                            canonical,
+                            existing_words,
+                        );
+                        return Ok(StepOutcome::Forked);
+                    }
                     if let (Some(pre_state), Some(cond)) = (symbolic_call_pre_state, recorded_split)
                         && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
                     {
