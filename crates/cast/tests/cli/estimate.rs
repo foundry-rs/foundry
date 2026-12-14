@@ -351,3 +351,45 @@ curl -X POST -H 'Content-Type: application/json' --data-raw '{"method":"eth_esti
 
 "#]]);
 }
+
+// On an OP-stack chain the cost includes the L1 data and operator fees of the gas price oracle.
+#[cfg(feature = "optimism")]
+#[casttest]
+async fn estimate_cost_includes_op_stack_fees(cmd: _) {
+    let oracle = address!("0x420000000000000000000000000000000000000F");
+    // Returns 0.001 ether for every call.
+    let oracle_code = bytes!("0x66038d7ea4c680005f5260205ff3");
+    let args = [
+        "estimate",
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "--from",
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "--cost",
+        "--rpc-url",
+    ];
+
+    let (api, handle) = anvil::spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(10u64))
+            .with_networks(foundry_evm_networks::NetworkConfigs::with_optimism()),
+    )
+    .await;
+    // Without an oracle the cost is the execution fee alone.
+    cmd.args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.000042
+
+"#]]);
+    api.anvil_set_code(oracle, oracle_code.clone()).await.unwrap();
+    cmd.cast_fuse().args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.002042
+
+"#]]);
+
+    // Other networks leave the oracle out.
+    let (api, handle) = anvil::spawn(NodeConfig::test()).await;
+    api.anvil_set_code(oracle, oracle_code).await.unwrap();
+    cmd.cast_fuse().args(args).arg(handle.http_endpoint()).assert_success().stdout_eq(str![[r#"
+0.000042
+
+"#]]);
+}

@@ -6,11 +6,13 @@ use crate::{
     tempo,
     tx::{CastTxBuilder, SenderKind, read_only_sender},
 };
+use alloy_consensus::SignableTransaction;
 use alloy_ens::NameOrAddress;
-use alloy_network::{Ethereum, Network};
-use alloy_primitives::U256;
+use alloy_network::{Ethereum, Network, NetworkTransactionBuilder, TransactionBuilder};
+use alloy_primitives::{Address, Signature, U256, address};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
+use alloy_sol_types::sol;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
@@ -29,6 +31,17 @@ use tempo_alloy::TempoNetwork;
 
 #[cfg(feature = "base")]
 use base_common_network::Base;
+
+/// The OP-stack `GasPriceOracle` predeploy.
+const GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
+
+sol! {
+    #[sol(rpc)]
+    interface IGasPriceOracle {
+        function getL1Fee(bytes memory _data) external view returns (uint256);
+        function getOperatorFee(uint256 _gasUsed) external view returns (uint256);
+    }
+}
 
 /// CLI arguments for `cast estimate`.
 #[derive(Debug, Parser)]
@@ -109,19 +122,21 @@ impl EstimateArgs {
             || self.wallet.tempo_access_key.is_some();
         let network = super::resolve_transaction_network(&config, requires_tempo).await?;
         if network.is_tempo() {
-            return self.run_with_network::<TempoNetwork>(config).await;
+            return self.run_with_network::<TempoNetwork>(config, false).await;
         }
         #[cfg(feature = "base")]
         if network.is_base() {
             super::validate_base_transaction_options(&self.tx)?;
-            return self.run_with_network::<Base>(config).await;
+            return self.run_with_network::<Base>(config, true).await;
         }
-        self.run_with_network::<Ethereum>(config).await
+        self.run_with_network::<Ethereum>(config, network.is_optimism()).await
     }
 
-    async fn run_with_network<N: Network>(self, config: Config) -> Result<()>
+    /// `op_stack` adds the fees an OP-stack chain charges on top of execution to `--cost`.
+    async fn run_with_network<N: Network>(self, config: Config, op_stack: bool) -> Result<()>
     where
         N::TransactionRequest: FoundryTransactionBuilder<N>,
+        N::UnsignedTx: SignableTransaction<Signature>,
     {
         let Self {
             to,
@@ -237,6 +252,7 @@ impl EstimateArgs {
 
         let tx = if is_browser { tx.browser_wallet_gas_estimation_request() } else { tx };
         let block = block.unwrap_or_default();
+        let fee_request = (cost && op_stack).then(|| tx.clone());
         // Estimated as `cast send` estimates a sponsored transaction.
         let gas = if sponsored {
             estimate_sponsored_gas(&provider, tx, sponsor, Some(block)).await?.0
@@ -244,10 +260,51 @@ impl EstimateArgs {
             provider.estimate_gas(tx).block(block).await?
         };
         if cost {
-            let cost = provider.get_gas_price().await? * gas as u128;
+            let gas_price = provider.get_gas_price().await?;
+            let mut cost = gas_price * gas as u128;
+            if let Some(request) = fee_request
+                && let Some(fees) = op_stack_fees(&provider, request, gas, gas_price, block).await
+            {
+                cost = cost.saturating_add(fees.saturating_to());
+            }
             print_result_line(cost as f64 / 1e18)
         } else {
             print_result_line(gas)
         }
     }
+}
+
+/// Returns the L1 data fee and operator fee that an OP-stack chain charges for `request` on top of
+/// its execution fee, or `None` if the chain's `GasPriceOracle` cannot be queried.
+async fn op_stack_fees<N: Network, P: Provider<N>>(
+    provider: &P,
+    mut request: N::TransactionRequest,
+    gas: u64,
+    gas_price: u128,
+    block: BlockId,
+) -> Option<U256>
+where
+    N::UnsignedTx: SignableTransaction<Signature>,
+{
+    // The oracle prices the unsigned EIP-2718 encoding, so fill the fields the estimate left unset.
+    // A missing nonce only shifts the encoded size by a few bytes.
+    request.set_gas_limit(gas);
+    if request.nonce().is_none() {
+        request.set_nonce(0);
+    }
+    if request.gas_price().is_none() {
+        if request.max_fee_per_gas().is_none() {
+            request.set_max_fee_per_gas(gas_price);
+        }
+        if request.max_priority_fee_per_gas().is_none() {
+            request.set_max_priority_fee_per_gas(0);
+        }
+    }
+    let data = request.build_unsigned().ok()?.encoded_for_signing();
+    let oracle = IGasPriceOracle::new(GAS_PRICE_ORACLE, provider);
+    let l1_fee = oracle.getL1Fee(data.into()).block(block);
+    let operator_fee = oracle.getOperatorFee(U256::from(gas)).block(block);
+    let (l1_fee, operator_fee) = tokio::join!(l1_fee.call(), operator_fee.call());
+    // Oracles deployed before Isthmus have no `getOperatorFee`, and charge no operator fee.
+    Some(l1_fee.ok()?.saturating_add(operator_fee.unwrap_or_default()))
 }
