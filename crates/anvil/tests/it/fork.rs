@@ -6667,18 +6667,23 @@ async fn test_fork_hyperevm_read_precompile() {
             .input(Bytes::from(B256::with_last_byte(1)).into()),
     );
 
-    // Reads in one block agree and reach the endpoint once.
+    // Reads in one block agree and reach the endpoint once. A call on the latest state runs as the
+    // next block, which the transaction is then mined in. It uses 21000, 140 for the calldata and
+    // 1000 + 33 * 64 in the precompile, which is warm.
     for _ in 0..2 {
         assert_eq!(provider.call(read.clone()).await.unwrap(), px);
     }
-    assert_eq!(reads.load(Ordering::Relaxed), 1);
-
-    // A new block reads again. The transaction uses 21000, 140 for the calldata and
-    // 1000 + 33 * 64 in the precompile, which is warm.
     let receipt =
         provider.send_transaction(read.clone()).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
     assert_eq!(receipt.gas_used(), 24_252);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    // The block after it reads again. A read at an earlier block uses that block's reads and
+    // leaves the latest block's alone.
+    let mined = BlockId::number(receipt.block_number.unwrap());
+    assert_eq!(provider.call(read.clone()).await.unwrap(), px);
+    assert_eq!(provider.call(read.clone()).block(mined).await.unwrap(), px);
     assert_eq!(provider.call(read.clone()).await.unwrap(), px);
     assert_eq!(reads.load(Ordering::Relaxed), 2);
 
@@ -6696,6 +6701,49 @@ async fn test_fork_hyperevm_read_precompile() {
     api.anvil_set_code(oracle_px, bytes!("600760005260206000f3")).await.unwrap();
     assert_eq!(provider.call(read).await.unwrap(), Bytes::from(B256::with_last_byte(7)));
     assert_eq!(reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_retries_tx_after_hyperevm_read_error() {
+    let oracle_px = address!("0x0000000000000000000000000000000000000807");
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let (fork_url, fail_reads) =
+        spawn_rpc_proxy_failing_method_when_enabled(origin.http_endpoint(), "eth_call").await;
+    let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    fail_reads.store(true, Ordering::SeqCst);
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(oracle_px)
+        .nonce(nonce)
+        .gas_limit(100_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The transaction waits for the endpoint and is not left out of an empty block.
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+
+    fail_reads.store(false, Ordering::SeqCst);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("automine did not retry the skipped transaction");
+    // The origin has no precompile at the address and answers without data, which costs nothing.
+    assert!(receipt.status());
+    assert_eq!(receipt.gas_used(), 21_000);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6730,7 +6778,8 @@ async fn test_fork_hyperevm_read_precompile_errors() {
     let err = handle.http_provider().call(read).await.unwrap_err();
     assert_eq!(
         err.as_error_resp().unwrap().message,
-        "failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807: server \
-         returned an error response: error code -32003: state unavailable"
+        "failed to process AnyRequest: failed to read HyperEVM precompile \
+         0x0000000000000000000000000000000000000807: server returned an error response: error \
+         code -32003: state unavailable"
     );
 }

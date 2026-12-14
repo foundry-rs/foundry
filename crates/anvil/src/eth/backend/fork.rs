@@ -63,7 +63,7 @@ use parking_lot::{
     RawRwLock, RwLock,
     lock_api::{RwLockReadGuard, RwLockWriteGuard},
 };
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
 
@@ -905,8 +905,8 @@ impl<N: Network> ClientFork<N> {
     /// precompile rejects `input`.
     ///
     /// The endpoint serves HyperCore state only for its head, so this reads the latest block
-    /// whatever block was forked. An output is kept until a read comes from another local `block`:
-    /// reads in one block agree, and a new block reads again.
+    /// whatever block was forked. An output is kept for the local `block` it was read in: reads in
+    /// one block agree, and a new block reads again.
     pub async fn hyperevm_read(
         &self,
         address: Address,
@@ -914,14 +914,8 @@ impl<N: Network> ClientFork<N> {
         block: u64,
     ) -> Result<Option<Bytes>, TransportError> {
         let key = (address, input);
-        {
-            let storage = self.storage_read();
-            let reads = &storage.hyperevm_reads;
-            if reads.block == block
-                && let Some(output) = reads.outputs.get(&key)
-            {
-                return Ok(Some(output.clone()));
-            }
+        if let Some(output) = self.storage_read().hyperevm_reads.get(block, &key) {
+            return Ok(Some(output));
         }
 
         let tx = TransactionRequest::default().to(address).input(key.1.clone().into());
@@ -939,12 +933,7 @@ impl<N: Network> ClientFork<N> {
             Err(err) => return Err(err),
         };
 
-        let mut storage = self.storage_write();
-        let reads = &mut storage.hyperevm_reads;
-        if reads.block != block {
-            *reads = HyperEvmReads { block, outputs: Default::default() };
-        }
-        reads.outputs.insert(key, output.clone());
+        self.storage_write().hyperevm_reads.insert(block, key, output.clone());
         Ok(Some(output))
     }
 }
@@ -1381,10 +1370,25 @@ impl<N: Network> ForkedStorage<N> {
     }
 }
 
-/// Outputs of HyperEVM's read precompiles, by address and input, and the local block they were
-/// read in.
+/// Outputs of HyperEVM's read precompiles, by address and input, for the latest local blocks they
+/// were read in.
 #[derive(Clone, Debug, Default)]
 pub struct HyperEvmReads {
-    pub block: u64,
-    pub outputs: HashMap<(Address, Bytes), Bytes>,
+    blocks: BTreeMap<u64, HashMap<(Address, Bytes), Bytes>>,
+}
+
+impl HyperEvmReads {
+    /// Number of blocks whose outputs are kept.
+    const BLOCKS: usize = 256;
+
+    fn get(&self, block: u64, key: &(Address, Bytes)) -> Option<Bytes> {
+        self.blocks.get(&block)?.get(key).cloned()
+    }
+
+    fn insert(&mut self, block: u64, key: (Address, Bytes), output: Bytes) {
+        self.blocks.entry(block).or_default().insert(key, output);
+        if self.blocks.len() > Self::BLOCKS {
+            self.blocks.pop_first();
+        }
+    }
 }

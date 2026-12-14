@@ -10,7 +10,7 @@ use crate::{
     eth::{
         backend::{
             cheats::CheatsManager,
-            db::{DatabaseRef, EvmDb},
+            db::{DatabaseError, DatabaseRef, EvmDb, evm_db_err},
             env::{EvmEnv, SpecId},
             fork::ClientFork,
         },
@@ -949,23 +949,27 @@ impl HyperEvmReadPrecompiles<'_> {
     /// Reads the precompile at `address` from the fork endpoint.
     ///
     /// An input the precompile rejects halts the call, as on chain. Any other endpoint error
-    /// aborts execution like a failed state read, so that it is not taken for a result.
+    /// aborts execution as a failed state read does, so that it is not taken for a result and a
+    /// transaction is mined once the endpoint answers again.
     fn execute(&self, address: Address, input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
         let read = self.fork.hyperevm_read(address, Bytes::copy_from_slice(input), self.block);
         // Fork state reads already block here.
         let output =
             tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(read))
                 .map_err(|err| {
-                    PrecompileError::fatal(BlockchainError::Message(format!(
-                        "failed to read HyperEVM precompile {address}: {err}"
-                    )))
+                    let context = format!("failed to read HyperEVM precompile {address}: {err}");
+                    let err = eyre::Report::new(err).wrap_err(context);
+                    PrecompileError::Database(evm_db_err(DatabaseError::AnyRequest(Arc::new(err))))
                 })?;
         let Some(output) = output else {
             return Err(PrecompileError::Halt(evm2::precompiles::PrecompileHalt::Other(
                 "rejected HyperEVM read".into(),
             )));
         };
-        gas.spend(hyperevm::read_precompile_gas(input.len(), output.len()))?;
+        // The chain has no precompile at an address that answers without data.
+        if !output.is_empty() {
+            gas.spend(hyperevm::read_precompile_gas(input.len(), output.len()))?;
+        }
         Ok(PrecompileOutput::new(output))
     }
 }
