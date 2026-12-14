@@ -1675,6 +1675,29 @@ fn snapshot_debug_preserves_baseline(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn snapshot_no_matching_tests(prj: _, cmd: _) {
+    prj.add_test("Bench.t.sol", "contract Bench { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Bench:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    let args = ["snapshot", "--match-test", "missing"];
+    cmd.args(args).assert_success();
+    assert_eq!(fs::read(path).unwrap(), baseline);
+
+    cmd.forge_fuse().args(args).args(["--snap", "new.snap"]).assert_success();
+    assert!(!prj.root().join("new.snap").exists());
+
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(args).arg(flag).assert_code(1).stderr_eq(str![[r#"
+...
+Error: cannot compare gas snapshots: no tests were executed
+
+"#]]);
+    }
+}
+
+#[forgetest]
 fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
     prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
     prj.add_test(

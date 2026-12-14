@@ -740,6 +740,20 @@ Script ran successfully.
 "#]]);
 }
 
+#[forgetest]
+fn rejects_script_args_with_raw_calldata(prj: _, cmd: _) {
+    prj.add_source(
+        "Demo",
+        "contract Demo { function run(uint256 amount) external pure { require(amount == 100); } }",
+    );
+    let calldata = "0xa444f5e90000000000000000000000000000000000000000000000000000000000000064";
+    cmd.args(["script", "Demo", "--sig", calldata]).assert_success();
+    cmd.arg("200").assert_failure().stderr_eq(str![[r#"
+Error: Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments.
+
+"#]]);
+}
+
 // Tests that the run command can run functions with arguments without specifying the signature
 // <https://github.com/foundry-rs/foundry/issues/11240>
 #[forgetest]

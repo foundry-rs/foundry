@@ -2265,10 +2265,15 @@ pub(crate) fn register_expected_call(
     cx: &mut SymCx,
     expected: ExpectedCall,
 ) -> Result<(), &'static str> {
-    if let Some(existing) = expected_calls
-        .iter_mut()
-        .find(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
-    {
+    if let Some(existing) = expected_calls.iter_mut().find(|call| {
+        let same_filters = call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas;
+        // An explicit count conflicts even when the filters differ.
+        call.callee == expected.callee
+            && (call.exact || expected.exact || same_filters)
+            && call.data.same_bytes(cx, &expected.data)
+    }) {
         if expected.exact {
             return Err("counted expected calls can only bet set once");
         }

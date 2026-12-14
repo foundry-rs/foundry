@@ -268,6 +268,11 @@ pub fn common_setup() -> Vec<String> {
     install_crypto_provider();
     crate::handler::install();
     let warnings = load_dotenv();
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe {
+            std::env::set_var("RUST_MIN_STACK", "8388608");
+        }
+    }
     enable_paint();
     warnings
 }
