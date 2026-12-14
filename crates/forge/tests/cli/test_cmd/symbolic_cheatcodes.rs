@@ -11224,3 +11224,200 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
         "expected 0 SMT queries on four-address vm.deal chain, got {stats}"
     );
 }
+
+// Zero-value non-isolated pranked calls keep the symbolic caller and origin lazy without forking
+// over concrete accounts, while stateful follow-up calls or CREATEs under `vm.startPrank` still
+// fork and update the aliased concrete account.
+#[forgetest_init]
+fn symbolic_lazy_prank_skips_stateless_caller_fork_and_resolves_stateful_followups(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLazyPrank.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Peer {}
+
+contract CreatedChild {
+    address public creator;
+    address public origin;
+
+    constructor() payable {
+        creator = msg.sender;
+        origin = tx.origin;
+    }
+}
+
+contract LazyPrankTarget {
+    address public lastCaller;
+    address public lastOrigin;
+    uint256 public paid;
+
+    function recordCaller() external returns (address) {
+        lastCaller = msg.sender;
+        lastOrigin = tx.origin;
+        return msg.sender;
+    }
+
+    function inspectCaller() external view returns (address, address, uint256, uint256) {
+        return (msg.sender, tx.origin, msg.sender.code.length, tx.origin.code.length);
+    }
+
+    function pay() external payable {
+        lastCaller = msg.sender;
+        paid += msg.value;
+    }
+}
+
+contract SymbolicLazyPrankSinglePath is Test {
+    LazyPrankTarget target;
+    Peer fundedPeer;
+
+    function setUp() public {
+        target = new LazyPrankTarget();
+        fundedPeer = new Peer();
+        vm.deal(address(fundedPeer), 5);
+        for (uint256 i = 0; i < 36; i++) {
+            new Peer();
+        }
+    }
+
+    /// forge-config: default.isolate = false
+    function checkZeroValuePrankCallExploresOnePath(address who) public {
+        vm.prank(who);
+        address seen = target.recordCaller();
+        assert(seen == who);
+        assert(target.lastCaller() == who);
+    }
+
+    /// forge-config: default.isolate = false
+    function checkZeroValuePrankWithOriginExploresOnePath(address who, uint160 originBits) public {
+        address origin = address(originBits);
+        vm.prank(who, origin);
+        address seen = target.recordCaller();
+        assert(seen == who);
+        assert(target.lastCaller() == who);
+        assert(target.lastOrigin() == origin);
+    }
+
+    /// forge-config: default.isolate = false
+    function checkPrankStaticCallExploresOnePath(address who, uint160 originBits) public {
+        address origin = address(originBits);
+        vm.prank(who, origin);
+        (address callerSeen, address originSeen, uint256 callerCode, uint256 originCode) =
+            target.inspectCaller();
+        assert(callerSeen == who);
+        assert(originSeen == origin);
+        assert(callerCode <= address(this).code.length);
+        assert(originCode <= address(this).code.length);
+    }
+}
+
+contract SymbolicStartPrankStatefulFollowup is Test {
+    LazyPrankTarget target;
+    Peer fundedPeer;
+
+    function setUp() public {
+        target = new LazyPrankTarget();
+        fundedPeer = new Peer();
+        vm.deal(address(fundedPeer), 5);
+        new Peer();
+        new Peer();
+    }
+
+    /// forge-config: default.isolate = false
+    function checkStartPrankStatelessThenValueCallAliasesFundedContract(address who) public {
+        vm.startPrank(who);
+        target.recordCaller();
+        (bool ok,) = address(target).call{value: 3}(abi.encodeCall(LazyPrankTarget.pay, ()));
+        vm.stopPrank();
+        if (ok && who == address(fundedPeer)) {
+            assert(address(fundedPeer).balance != 2 || address(target).balance != 3);
+        }
+    }
+
+    /// forge-config: default.isolate = false
+    function checkStartPrankStatelessThenValueCallPreservesBalances(address who) public {
+        vm.startPrank(who);
+        target.recordCaller();
+        (bool ok,) = address(target).call{value: 3}(abi.encodeCall(LazyPrankTarget.pay, ()));
+        vm.stopPrank();
+        if (who == address(fundedPeer)) {
+            assert(ok && address(fundedPeer).balance == 2 && address(target).balance == 3);
+        }
+    }
+
+    /// forge-config: default.isolate = false
+    function checkStartPrankStatelessThenCreateAliasesFundedCreator(address who, address origin)
+        public
+    {
+        uint64 nonceBefore = vm.getNonce(address(fundedPeer));
+        address predicted = vm.computeCreateAddress(address(fundedPeer), nonceBefore);
+        vm.startPrank(who, origin);
+        target.recordCaller();
+        try new CreatedChild{value: 2}() returns (CreatedChild child) {
+            if (who == address(fundedPeer)) {
+                assert(
+                    address(child) != predicted
+                        || child.creator() != address(fundedPeer)
+                        || child.origin() != origin
+                        || vm.getNonce(address(fundedPeer)) != nonceBefore + 1
+                        || address(fundedPeer).balance != 3
+                );
+            }
+        } catch {}
+        vm.stopPrank();
+    }
+
+    /// forge-config: default.isolate = true
+    function checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address who) public {
+        uint64 nonceBefore = vm.getNonce(address(fundedPeer));
+        vm.startPrank(who);
+        target.inspectCaller();
+        target.recordCaller();
+        vm.stopPrank();
+        if (who == address(fundedPeer)) {
+            assert(vm.getNonce(address(fundedPeer)) != nonceBefore + 1);
+        }
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicLazyPrankSinglePath"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    for signature in [
+        "checkZeroValuePrankCallExploresOnePath(address)",
+        "checkZeroValuePrankWithOriginExploresOnePath(address,uint160)",
+        "checkPrankStaticCallExploresOnePath(address,uint160)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["paths"], 1,
+            "{signature}: expected 1 explored path, got {result}"
+        );
+    }
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicStartPrankStatefulFollowup",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenCreateAliasesFundedCreator(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
+[PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
