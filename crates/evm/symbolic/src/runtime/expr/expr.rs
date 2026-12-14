@@ -1335,26 +1335,14 @@ impl SymExpr {
             return expr;
         }
 
+        if (expr.possible_one_bits(8) & mask).is_zero() {
+            // `a & mask => 0` when no bit of `a` under `mask` can be set.
+            return Self::zero(cx);
+        }
+
         match expr.kind() {
             // `const & mask => const`.
             SymExprKind::Const(value) => Self::constant(cx, *value & mask),
-            SymExprKind::BinOp(SymBinOp::Or, left, right) => {
-                // `(a | b) & mask => (a & mask) | (b & mask)`.
-                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
-                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
-                Self::binop(cx, SymBinOp::Or, left, right)
-            }
-            SymExprKind::BinOp(SymBinOp::Shl, _, shift)
-                if mask_low_bits(mask).is_some_and(|bits| {
-                    shift
-                        .as_const()
-                        .and_then(|shift| usize::try_from(shift).ok())
-                        .is_some_and(|shift| bits <= shift)
-                }) =>
-            {
-                // `(a << n) & low_mask(n) => 0`.
-                Self::zero(cx)
-            }
             SymExprKind::BinOp(SymBinOp::Shr, value, shift)
                 if probe_shr
                     && let Some(shift) =
@@ -1368,13 +1356,44 @@ impl SymExpr {
                 // reading the length of a short `bytes` that shares its slot with symbolic data.
                 Self::constant(cx, bits >> shift)
             }
+            SymExprKind::BinOp(SymBinOp::Shr, inner, shift)
+                if shift.as_const().is_some()
+                    && matches!(inner.kind(), SymExprKind::BinOp(SymBinOp::Or, _, _)) =>
+            {
+                // `((a | b) >> n) & mask => ((a >> n) & mask) | ((b >> n) & mask)` when at least
+                // one term drops out, which reads a field of a packed word without the fields
+                // around it while avoiding eager expansion of broad bit-smearing OR chains.
+                let shift = shift.as_const().expect("checked constant shift");
+                let mut terms = Vec::new();
+                inner.push_or_terms(&mut terms);
+                let terms = terms.into_iter().cloned().collect::<Vec<_>>();
+                let mut acc = Self::zero(cx);
+                let mut dropped = false;
+                for term in terms {
+                    let shifted = Self::shr_const(cx, term, shift);
+                    let masked = Self::and_const_probing(cx, shifted, mask, probe_shr);
+                    if masked.as_const().is_some_and(|value| value.is_zero()) {
+                        dropped = true;
+                        continue;
+                    }
+                    acc = Self::binop(cx, SymBinOp::Or, acc, masked);
+                }
+                if dropped {
+                    acc
+                } else {
+                    let mask = Self::constant(cx, mask);
+                    Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::And, expr, mask))
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Or, left, right) => {
+                // `(a | b) & mask => (a & mask) | (b & mask)`.
+                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
+                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
+                Self::binop(cx, SymBinOp::Or, left, right)
+            }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 let inner = right.as_const();
-                if inner.is_some_and(|inner| (inner & mask).is_zero()) {
-                    // `(a & c1) & c2 => 0` for disjoint masks, as when reading one half of a
-                    // packed slot after writing the other.
-                    Self::zero(cx)
-                } else if inner.is_some_and(|inner| inner & mask == inner) {
+                if inner.is_some_and(|inner| inner & mask == inner) {
                     // `(a & c1) & c2 => a & c1` when `c2` keeps every bit of `c1`. Any other `c2`
                     // keeps the nested form: folding it to `a & (c1 & c2)` would hide the
                     // `a & c1` operand that `low_masked_source_any` matches in `v >= v & low_mask`.
@@ -1985,6 +2004,40 @@ impl SymExpr {
             .fold(0, |mask, index| mask | 1 << index);
         let _ = self.kind.memo().known_bytes.set((bytes.map(Option::unwrap_or_default), known));
         bytes
+    }
+
+    /// A superset of the bits of this word that can be one, looking `depth` operators deep.
+    pub(crate) fn possible_one_bits(&self, depth: usize) -> U256 {
+        if let Some(value) = self.as_const() {
+            return value;
+        }
+        if depth == 0 {
+            return U256::MAX;
+        }
+        match self.kind() {
+            SymExprKind::BinOp(SymBinOp::And, left, right) => {
+                left.possible_one_bits(depth - 1) & right.possible_one_bits(depth - 1)
+            }
+            SymExprKind::BinOp(SymBinOp::Or | SymBinOp::Xor, left, right)
+            | SymExprKind::Ite(_, left, right) => {
+                left.possible_one_bits(depth - 1) | right.possible_one_bits(depth - 1)
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, inner, shift) => match shift.as_const() {
+                Some(shift) if shift < U256::from(256) => {
+                    inner.possible_one_bits(depth - 1) << usize::try_from(shift).expect("small")
+                }
+                Some(_) => U256::ZERO,
+                None => U256::MAX,
+            },
+            SymExprKind::BinOp(SymBinOp::Shr, inner, shift) => match shift.as_const() {
+                Some(shift) if shift < U256::from(256) => {
+                    inner.possible_one_bits(depth - 1) >> usize::try_from(shift).expect("small")
+                }
+                Some(_) => U256::ZERO,
+                None => U256::MAX,
+            },
+            _ => U256::MAX,
+        }
     }
 
     pub(crate) fn unsigned_bits(&self) -> usize {
