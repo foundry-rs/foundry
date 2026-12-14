@@ -376,7 +376,11 @@ impl SmtLibSubprocessSolver {
                         Ok(assignments) => model.extend(assignments),
                         // A group can miss a concrete witness (e.g. for an opaque Keccak) that
                         // the bounded search over the original constraints would find.
-                        Err(SymbolicError::Solver(_) | SymbolicError::SolverUnknown) => {
+                        Err(
+                            SymbolicError::Solver(_)
+                            | SymbolicError::SolverUnknown
+                            | SymbolicError::InvalidKeccakModel,
+                        ) => {
                             return self.model_normalized(cx, constraints, &normalized);
                         }
                         Err(err) => return Err(err),
@@ -2002,8 +2006,17 @@ fn run_solver_commands(
             Ok(output)
         } else if saw_invalid_sat_model {
             // One message serves when several solvers' models failed the same check and nothing
-            // else went wrong.
+            // else went wrong. A solver that answered unsat disagrees with a model that only
+            // contradicts the Keccak heuristic, so that disagreement stays a solver error.
             match invalid_model {
+                Some(SymbolicError::InvalidKeccakModel) if saw_unsat => {
+                    Err(SymbolicError::Solver(errors.join("; ")))
+                }
+                Some(SymbolicError::InvalidKeccakModel)
+                    if repeated_invalid_models + 1 == errors.len() =>
+                {
+                    Err(SymbolicError::InvalidKeccakModel)
+                }
                 Some(err)
                     if repeated_invalid_models > 0
                         && repeated_invalid_models + 1 == errors.len() =>
@@ -2565,18 +2578,22 @@ fn validate_parsed_model(
     model: SymbolicModel,
 ) -> Result<SymbolicModel, SymbolicError> {
     if eval_model_constraints(constraints, &model) {
-        Ok(model)
+        return Ok(model);
+    }
+    // Blame the Keccak heuristic only when every constraint the model fails depends on it, so an
+    // unrelated encoding bug on a path that also hashes still fails loudly.
+    let keccak_only = constraints
+        .iter()
+        .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), &model))
+        .all(SymBoolExpr::contains_keccak);
+    debug!(
+        constraint_count = constraints.len(),
+        keccak_only, "solver model does not satisfy path constraints"
+    );
+    if keccak_only {
+        Err(SymbolicError::InvalidKeccakModel)
     } else {
-        let reason = if constraints.iter().any(SymBoolExpr::contains_keccak) {
-            "solver model does not satisfy path constraints involving symbolic Keccak heuristic"
-        } else {
-            "solver model does not satisfy path constraints"
-        };
-        debug!(
-            constraint_count = constraints.len(),
-            reason, "solver model does not satisfy path constraints"
-        );
-        Err(SymbolicError::Solver(reason.to_string()))
+        Err(SymbolicError::Solver("solver model does not satisfy path constraints".to_string()))
     }
 }
 
