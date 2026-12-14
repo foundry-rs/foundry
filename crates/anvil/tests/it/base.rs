@@ -2139,6 +2139,13 @@ async fn base_transaction_status_reports_pool_and_mined_transactions() {
     let status = |hash: B256| {
         provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
     };
+    // Forked before the transaction exists, so only its remote ever sees it.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    let fork_provider = fork_handle.http_provider();
+    let fork_status = |hash: B256| {
+        fork_provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
 
     let pending = provider
         .send_transaction(
@@ -2158,10 +2165,9 @@ async fn base_transaction_status_reports_pool_and_mined_transactions() {
     assert!(pending.get_receipt().await.unwrap().status());
     assert_eq!(status(hash).await.unwrap(), known);
 
-    assert_eq!(
-        status(B256::repeat_byte(0x42)).await.unwrap(),
-        serde_json::json!({ "status": "Unknown" })
-    );
+    let unknown = serde_json::json!({ "status": "Unknown" });
+    assert_eq!(status(B256::repeat_byte(0x42)).await.unwrap(), unknown);
+    assert_eq!(fork_status(hash).await.unwrap(), unknown);
 
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let error = handle
