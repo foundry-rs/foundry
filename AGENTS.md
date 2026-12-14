@@ -88,8 +88,9 @@ at the outermost boundary, and do not add family checks below that dispatch.
 - Add tests for code changes that fix behavior or add functionality.
 - The symbolic execution tests need [z3](https://github.com/Z3Prover/z3) on `PATH` and fail
   without it. Without z3, exclude them with
-  `-E '!(test(/test_cmd::symbolic/) | (package(=foundry-evm-symbolic) & test(/int_encoding_matches_bit_vectors/)))'`,
-  as CI does on targets without z3 in `.github/scripts/matrices.py`.
+  `-E '!(test(/test_cmd::symbolic/) | test(=context::symbolic_uses_actual_forge_context) | (package(=foundry-evm-symbolic) & test(/int_encoding_matches_bit_vectors/)))'`,
+  as CI does on targets without z3 in `.github/scripts/matrices.py`. Put symbolic tests that need
+  no solver in `test_cmd::no_z3` so those targets still run them.
 - Use focused unit tests for small pure logic.
 - Use integration tests for CLI behavior and larger workflows.
 - Forge integration fixtures live under `testdata/`.

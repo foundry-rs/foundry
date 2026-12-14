@@ -97,8 +97,9 @@ if is_pr:
 else:
     targets = [t_linux_x86, t_linux_arm, t_macos, t_windows]
 
-# Tests that run the z3 solver. They fail without it, so targets without z3 exclude them.
-z3_filter = "test(/test_cmd::symbolic/) | (package(=foundry-evm-symbolic) & test(/int_encoding_matches_bit_vectors/))"
+# Tests that run the z3 solver. They fail without it, so targets without z3 exclude them. Symbolic
+# CLI tests that need no solver live in `test_cmd::no_z3`, outside this filter.
+z3_filter = "test(/test_cmd::symbolic/) | test(=context::symbolic_uses_actual_forge_context) | (package(=foundry-evm-symbolic) & test(/int_encoding_matches_bit_vectors/))"
 
 config = [
     Case(
