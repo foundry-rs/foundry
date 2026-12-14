@@ -30,6 +30,48 @@ wallet_json_field() {
   jq -r --arg field "$field" '(.data // .)[0][$field]' <<<"$wallet_json"
 }
 
+# A verification service can run out of worker containers after the deployment
+# has already succeeded. Do not rerun forge create: that would broadcast a
+# second deployment. Retry only source verification at the deployed address.
+forge_create_with_verifier_recovery() {
+  local output address chain_id constructor_args attempt
+
+  if output=$(forge create "$@" 2>&1); then
+    printf '%s\\n' "$output"
+    return 0
+  fi
+  printf '%s\\n' "$output"
+
+  # Only recover the exact upstream verifier capacity failure. Compilation
+  # errors, transaction failures, and other verification errors remain fatal.
+  if [[ -z "${VERIFIER_URL:-}" ||
+        "$output" != *"There is no Container instance available at this time"* ]]; then
+    return 1
+  fi
+  if [[ ! "$output" =~ Deployed[[:space:]]to:[[:space:]](0x[[:xdigit:]]{40}) ]]; then
+    echo "ERROR: Verifier failed, but no confirmed deployed address was found" >&2
+    return 1
+  fi
+  address="${BASH_REMATCH[1]}"
+  chain_id=$(cast chain-id --rpc-url "$ETH_RPC_URL")
+  constructor_args=$(cast abi-encode 'constructor(address)' "$FEE_TOKEN")
+  echo "Verifier capacity was exhausted; retrying verification of $address without redeploying"
+
+  for attempt in 1 2 3; do
+    sleep 10
+    if forge verify-contract "$address" src/Mail.sol:Mail \\
+      --chain "$chain_id" --verifier sourcify --verifier-url "$VERIFIER_URL" \\
+      --constructor-args "$constructor_args" --watch --retries 5 --delay 5; then
+      echo "Source verification recovered on attempt $attempt"
+      return 0
+    fi
+  done
+
+  echo "ERROR: Verification still failed after three retries; deployment was not repeated" >&2
+  return 1
+}
+
+
 echo -e "\n=== INIT TEMPO PROJECT ==="
 tmp_dir=$(mktemp -d)
 cd "$tmp_dir"
@@ -72,7 +114,7 @@ echo -e "\n=== FORGE SCRIPT DEPLOY WITH FEE TOKEN ==="
 forge script ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"} script/Mail.s.sol --sig "run(string)" "$(date +%s%N)" --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"}
 
 echo -e "\n=== FORGE CREATE DEPLOY ==="
-forge create ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"} src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
+forge_create_with_verifier_recovery ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"} src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
 
 echo -e "\n=== FORGE CREATE DEPLOY WITH FEE TOKEN ==="
 CHAIN_ID=$(cast chain-id --rpc-url "$ETH_RPC_URL")
@@ -81,11 +123,11 @@ if [[ ${#FEE_TOKEN_ARG[@]} -eq 0 ]]; then
     echo "Skipping alternate fee token test on mainnet (chain 4217)"
   else
     # Test alternate fee tokens only on testnet
-    forge create --tempo.fee-token 0x20C0000000000000000000000000000000000002 src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
-    forge create --tempo.fee-token 0x20C0000000000000000000000000000000000003 src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
+    forge_create_with_verifier_recovery --tempo.fee-token 0x20C0000000000000000000000000000000000002 src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
+    forge_create_with_verifier_recovery --tempo.fee-token 0x20C0000000000000000000000000000000000003 src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
   fi
 else
-  forge create ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"} src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
+  forge_create_with_verifier_recovery ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"} src/Mail.sol:Mail --private-key "$PK" --rpc-url "$ETH_RPC_URL" --broadcast ${VERIFY_ARG[@]+"${VERIFY_ARG[@]}"} --constructor-args "$FEE_TOKEN"
 fi
 
 echo -e "\n=== DEPLOYMENT TESTS COMPLETE ==="
