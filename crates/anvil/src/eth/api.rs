@@ -2597,6 +2597,9 @@ impl EthApi<FoundryNetwork> {
             EthRequest::DebugTraceCall(tx, block, opts) => {
                 self.debug_trace_call(tx, block, opts).await.to_rpc_result()
             }
+            EthRequest::DebugTraceCallMany(bundles, state_context, opts) => {
+                self.debug_trace_call_many(bundles, state_context, opts).await.to_rpc_result()
+            }
             EthRequest::DebugCodeByHash(hash, block) => {
                 self.debug_code_by_hash(hash, block).await.to_rpc_result()
             }
@@ -4534,6 +4537,43 @@ impl EthApi<FoundryNetwork> {
         let result: std::result::Result<GethTrace, BlockchainError> =
             self.backend.call_with_tracing(request, fees, Some(block_request), opts).await;
         result
+    }
+
+    /// Traces bundles of calls on top of a block, optionally at a transaction index of it.
+    ///
+    /// Handler for RPC call: `debug_traceCallMany`
+    pub async fn debug_trace_call_many(
+        &self,
+        bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
+        state_context: Option<StateContext>,
+        opts: GethDebugTracingCallOptions,
+    ) -> Result<Vec<Vec<GethTrace>>> {
+        rpc_info!("debug_traceCallMany");
+        let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
+        let tx_index = transaction_index.and_then(|index| index.index());
+
+        let block_request = self.block_request(block_number).await?;
+        if let BlockRequest::Number(number) = block_request
+            && let Some(fork) = self.get_fork()
+            // The transactions of the fork block itself are only known to the fork.
+            && (fork.predates_fork(number)
+                || (tx_index.is_some()
+                    && fork.predates_fork_inclusive(number)
+                    && self.backend.get_block(number).is_none()))
+        {
+            return Ok(fork
+                .debug_trace_call_many(
+                    bundles,
+                    Some(StateContext { transaction_index, block_number: Some(number.into()) }),
+                    opts,
+                )
+                .await?);
+        }
+
+        self.on_blocking_task(|this| async move {
+            this.backend.debug_trace_call_many(bundles, Some(block_request), tx_index, opts).await
+        })
+        .await
     }
 
     /// Traces calls sequentially on top of the same block.

@@ -511,6 +511,17 @@ impl<N: Network> ClientFork<N> {
         self.provider().raw_request("debug_traceCall".into(), (request, block_id, opts)).await
     }
 
+    pub async fn debug_trace_call_many(
+        &self,
+        bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
+        state_context: Option<StateContext>,
+        opts: GethDebugTracingCallOptions,
+    ) -> Result<Vec<Vec<GethTrace>>, TransportError> {
+        self.provider()
+            .raw_request("debug_traceCallMany".into(), (bundles, state_context, opts))
+            .await
+    }
+
     pub async fn debug_code_by_hash(
         &self,
         code_hash: B256,

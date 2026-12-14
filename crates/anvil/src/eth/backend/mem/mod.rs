@@ -7901,14 +7901,6 @@ where
         mut monad_context: Option<MonadReplayContext>,
         historical_execution: Option<(EvmEnv, FoundryHardfork)>,
     ) -> Result<GethTrace, BlockchainError> {
-        let GethDebugTracingOptions { config, tracer, tracer_config, .. } = tracing_options;
-        let block_number = block.number;
-        let base_evm_env = historical_execution.as_ref().map(|(evm_env, _)| evm_env);
-        let hardfork = historical_execution
-            .as_ref()
-            .map(|(_, hardfork)| *hardfork)
-            .unwrap_or_else(|| self.hardfork());
-
         if let Some(block_overrides) = block_overrides {
             apply_block_overrides(block_overrides, &mut cache_db, &mut block);
         }
@@ -7917,6 +7909,39 @@ where
         if let Some(state_overrides) = state_overrides {
             apply_state_overrides(state_overrides, &mut cache_db)?;
         }
+
+        let (trace, _) = self.trace_call_on_db(
+            request,
+            fee_details,
+            block,
+            &cache_db,
+            tracing_options,
+            &precompile_overrides,
+            monad_context.as_mut(),
+            historical_execution.as_ref(),
+        )?;
+        Ok(trace)
+    }
+
+    /// Traces `request` on `cache_db` and returns the trace with the state changes of the call,
+    /// which are not committed.
+    #[allow(clippy::too_many_arguments)]
+    fn trace_call_on_db(
+        &self,
+        request: WithOtherFields<TransactionRequest>,
+        fee_details: FeeDetails,
+        block: BlockEnv,
+        cache_db: &CacheDB<&dyn DatabaseRef>,
+        tracing_options: GethDebugTracingOptions,
+        precompile_overrides: &PrecompileOverrides,
+        monad_context: Option<&mut MonadReplayContext>,
+        historical_execution: Option<&(EvmEnv, FoundryHardfork)>,
+    ) -> Result<(GethTrace, PendingState), BlockchainError> {
+        let GethDebugTracingOptions { config, tracer, tracer_config, .. } = tracing_options;
+        let block_number = block.number;
+        let base_evm_env = historical_execution.map(|(evm_env, _)| evm_env);
+        let hardfork =
+            historical_execution.map(|(_, hardfork)| *hardfork).unwrap_or_else(|| self.hardfork());
 
         if let Some(tracer) = tracer {
             return match tracer {
@@ -7930,20 +7955,20 @@ where
                         );
 
                         let PreparedCall { evm_env, tx, .. } = self.prepare_call_env_from_base(
-                            &cache_db,
+                            cache_db,
                             request,
                             fee_details,
                             block,
                             base_evm_env,
                         )?;
                         let executed = self.transact_call_with_inspector_ref_at_hardfork(
-                            &cache_db,
+                            cache_db,
                             &evm_env,
                             &mut inspector,
                             &tx,
-                            monad_context.as_mut().map(next_monad_context),
+                            monad_context.map(next_monad_context),
                             hardfork,
-                            &precompile_overrides,
+                            precompile_overrides,
                         )?;
 
                         inspector.print_logs();
@@ -7953,11 +7978,11 @@ where
 
                         let tracing_inspector = inspector.tracer.expect("tracer disappeared");
 
-                        Ok(tracing_inspector
+                        let trace = tracing_inspector
                             .with_transaction_gas_limit(tx.tx.gas_limit())
                             .into_geth_builder()
-                            .geth_call_traces(call_config, executed.result.ext.charged_gas)
-                            .into())
+                            .geth_call_traces(call_config, executed.result.ext.charged_gas);
+                        Ok((trace.into(), executed.state))
                     }
                     GethDebugBuiltInTracerType::PreStateTracer => {
                         let pre_state_config = tracer_config
@@ -7969,32 +7994,35 @@ where
                         );
 
                         let PreparedCall { evm_env, tx, .. } = self.prepare_call_env_from_base(
-                            &cache_db,
+                            cache_db,
                             request,
                             fee_details,
                             block,
                             base_evm_env,
                         )?;
                         let executed = self.transact_call_with_inspector_ref_at_hardfork(
-                            &cache_db,
+                            cache_db,
                             &evm_env,
                             &mut inspector,
                             &tx,
-                            monad_context.as_mut().map(next_monad_context),
+                            monad_context.map(next_monad_context),
                             hardfork,
-                            &precompile_overrides,
+                            precompile_overrides,
                         )?;
 
-                        Ok(geth_prestate_traces(
+                        let state = executed.state.clone();
+                        let trace = geth_prestate_traces(
                             inspector,
                             executed,
                             &pre_state_config,
-                            &cache_db,
+                            cache_db,
                             evm_env.cfg_env.spec,
-                        )?
-                        .into())
+                        )?;
+                        Ok((trace.into(), state))
                     }
-                    GethDebugBuiltInTracerType::NoopTracer => Ok(NoopFrame::default().into()),
+                    GethDebugBuiltInTracerType::NoopTracer => {
+                        Ok((NoopFrame::default().into(), PendingState::default()))
+                    }
                     GethDebugBuiltInTracerType::FourByteTracer
                     | GethDebugBuiltInTracerType::MuxTracer
                     | GethDebugBuiltInTracerType::FlatCallTracer
@@ -8010,24 +8038,26 @@ where
                     let mut inspector = JsInspector::new(code, tracer_config.into_json())
                         .map_err(|err| RpcError::invalid_params(err.to_string()))?;
                     let PreparedCall { evm_env, tx, .. } = self.prepare_call_env_from_base(
-                        &cache_db,
+                        cache_db,
                         request,
                         fee_details,
                         block,
                         base_evm_env,
                     )?;
                     let executed = self.transact_call_with_inspector_ref_at_hardfork(
-                        &cache_db,
+                        cache_db,
                         &evm_env,
                         &mut inspector,
                         &tx,
-                        monad_context.as_mut().map(next_monad_context),
+                        monad_context.map(next_monad_context),
                         hardfork,
-                        &precompile_overrides,
+                        precompile_overrides,
                     )?;
-                    with_evm_network!(self.networks.execution_network(), E => {
-                        js_trace_result::<E>(&mut inspector, executed, &tx, &evm_env, &cache_db)
-                    })
+                    let state = executed.state.clone();
+                    let trace = with_evm_network!(self.networks.execution_network(), E => {
+                        js_trace_result::<E>(&mut inspector, executed, &tx, &evm_env, cache_db)
+                    })?;
+                    Ok((trace, state))
                 }
             };
         }
@@ -8038,15 +8068,15 @@ where
             .with_tracing_config(TracingInspectorConfig::from_geth_config(&config));
 
         let PreparedCall { evm_env, tx, .. } =
-            self.prepare_call_env_from_base(&cache_db, request, fee_details, block, base_evm_env)?;
+            self.prepare_call_env_from_base(cache_db, request, fee_details, block, base_evm_env)?;
         let executed = self.transact_call_with_inspector_ref_at_hardfork(
-            &cache_db,
+            cache_db,
             &evm_env,
             &mut inspector,
             &tx,
-            monad_context.as_mut().map(next_monad_context),
+            monad_context.map(next_monad_context),
             hardfork,
-            &precompile_overrides,
+            precompile_overrides,
         )?;
 
         let tracing_inspector = inspector.tracer.expect("tracer disappeared");
@@ -8065,7 +8095,7 @@ where
         // Only the root summary reports the charge; opcode and multidimensional gas stay intact.
         res.gas = charged_gas;
 
-        Ok(res.into())
+        Ok((res.into(), executed.state))
     }
 
     /// Helper function to execute a closure with the database at a specific block
@@ -10233,6 +10263,84 @@ impl Backend<FoundryNetwork> {
                     }
 
                     results.push(bundle_results);
+                    block_env.number = block_env.number.saturating_add(U256::ONE);
+                    block_env.timestamp = block_env.timestamp.saturating_add(U256::ONE);
+                    #[cfg(feature = "monad")]
+                    self::monad::advance_block_context(&mut monad_context);
+                }
+
+                Ok(results)
+            },
+        )
+        .await
+    }
+
+    /// Traces bundles of call requests and returns a trace per call.
+    ///
+    /// Like [`Self::call_many`], each call sees the state changes of the calls before it, and with
+    /// a `transaction_index` the calls run on the state before that transaction of the block.
+    pub async fn debug_trace_call_many(
+        &self,
+        bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
+        opts: GethDebugTracingCallOptions,
+    ) -> Result<Vec<Vec<GethTrace>>, BlockchainError> {
+        if bundles.is_empty() {
+            return Err(BlockchainError::RpcError(RpcError::invalid_params(
+                "bundles are empty.".to_string(),
+            )));
+        }
+        let GethDebugTracingCallOptions { tracing_options, state_overrides, .. } = opts;
+
+        let senders = bundles
+            .iter()
+            .flat_map(|bundle| &bundle.transactions)
+            .map(|request| request.from)
+            .collect::<Vec<_>>();
+        self.prefetch_impersonated_configurable_accounts(senders).await;
+        self.with_database_at_transaction_and_context(
+            block_request,
+            transaction_index,
+            |state, mut block_env, mut monad_context, historical_execution| {
+                let mut cache_db = CacheDB::new(state);
+                let precompile_overrides =
+                    self.call_precompile_overrides(state_overrides.as_ref(), &block_env)?;
+                if let Some(state_overrides) = state_overrides {
+                    apply_state_overrides(state_overrides, &mut cache_db)?;
+                }
+
+                let mut results = Vec::with_capacity(bundles.len());
+                for bundle in bundles {
+                    let Bundle { transactions, block_override } = bundle;
+                    if let Some(block_override) = block_override {
+                        apply_block_overrides(block_override, &mut cache_db, &mut block_env);
+                    }
+
+                    let mut bundle_traces = Vec::with_capacity(transactions.len());
+                    for request in transactions {
+                        let fee_details = FeeDetails::new(
+                            request.gas_price,
+                            request.max_fee_per_gas,
+                            request.max_priority_fee_per_gas,
+                            request.max_fee_per_blob_gas,
+                        )?
+                        .or_zero_fees();
+                        let (trace, state) = self.trace_call_on_db(
+                            request,
+                            fee_details,
+                            block_env.clone(),
+                            &cache_db,
+                            tracing_options.clone(),
+                            &precompile_overrides,
+                            monad_context.as_mut(),
+                            historical_execution.as_ref(),
+                        )?;
+                        commit_pending(&mut cache_db, &state);
+                        bundle_traces.push(trace);
+                    }
+
+                    results.push(bundle_traces);
                     block_env.number = block_env.number.saturating_add(U256::ONE);
                     block_env.timestamp = block_env.timestamp.saturating_add(U256::ONE);
                     #[cfg(feature = "monad")]
