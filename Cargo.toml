@@ -554,6 +554,9 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852
     "reqwest-rustls-tls",
     "ws",
 ] }
+# The `tempo-alloy` that `mpp` links, whose wallet Foundry pins to the key that pays. Keep it the
+# version that `mpp` resolves.
+tempo-alloy-mpp = { package = "tempo-alloy", version = "=1.11.0", default-features = false }
 tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false, features = [
     "serde",
 ] }

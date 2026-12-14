@@ -56,8 +56,8 @@ pub(crate) fn signed_eip7702_authorization() -> String {
 }
 
 fn write_accounts_store(tempo_home: &Path, chain_id: u64) {
-    let wallet = tempo_home.join("wallet");
-    fs::create_dir_all(&wallet).expect("create Tempo wallet dir");
+    let wallet = tempo_home.join("foundry");
+    fs::create_dir_all(&wallet).expect("create Foundry Tempo store dir");
     let store = serde_json::json!({
         "tempo-cli.store": {
             "state": {
@@ -261,7 +261,7 @@ fn create_session_with_scope(
 }
 
 fn assert_accounts_store_key_retired(tempo_home: &Path, context: &str) {
-    let store_file = tempo_home.join("wallet/store.json");
+    let store_file = tempo_home.join("foundry/store.json");
     let contents = fs::read_to_string(&store_file).expect("store.json exists");
     let store: serde_json::Value = serde_json::from_str(&contents).expect("valid store.json");
     let keys =
@@ -274,7 +274,7 @@ fn assert_accounts_store_key_retired(tempo_home: &Path, context: &str) {
 }
 
 fn assert_accounts_store_key_signable(tempo_home: &Path, context: &str) {
-    let store_file = tempo_home.join("wallet/store.json");
+    let store_file = tempo_home.join("foundry/store.json");
     let contents = fs::read_to_string(&store_file).expect("store.json exists");
     let store: serde_json::Value = serde_json::from_str(&contents).expect("valid store.json");
     let keys =
@@ -1447,7 +1447,7 @@ fn tempo_import_access_key_writes_accounts_store(prj: _, cmd: _) {
     ])
     .assert_success();
 
-    let store = TempoAccountsStore::open(tempo_home.join("wallet/store.json"))
+    let store = TempoAccountsStore::open(tempo_home.join("foundry/store.json"))
         .expect("open Accounts store");
     assert_eq!(store.active_account().unwrap().to_string(), accounts::ADDR1);
     let keys = store.access_keys().expect("read imported access key");
@@ -1509,7 +1509,7 @@ async fn keychain_doctor_json_keeps_report_schema_version(cmd: _) {
 #[casttest]
 fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
     let tempo_home = prj.root().join("tempo-home");
-    fs::create_dir_all(tempo_home.join("wallet")).expect("create Tempo wallet dir");
+    fs::create_dir_all(tempo_home.join("foundry")).expect("create Foundry Tempo store dir");
     let store = serde_json::json!({
         "tempo-cli.store": {
             "state": {
@@ -1521,7 +1521,7 @@ fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
         },
     });
     fs::write(
-        tempo_home.join("wallet/store.json"),
+        tempo_home.join("foundry/store.json"),
         serde_json::to_vec(&store).expect("serialize store"),
     )
     .expect("write store.json");
@@ -1541,6 +1541,32 @@ fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
         parsed["data"].as_array().expect("keychain show --json data should be an array").len(),
         0
     );
+}
+
+// Keys in the Tempo Wallet 0.x store carry over to Foundry's store, which leaves the old file.
+#[casttest]
+fn keychain_imports_legacy_tempo_wallet_store(prj: _, cmd: _) {
+    let tempo_home = prj.root().join("tempo-home");
+    write_accounts_store(&tempo_home, 4217);
+    fs::rename(tempo_home.join("foundry"), tempo_home.join("wallet")).unwrap();
+    let legacy = fs::read(tempo_home.join("wallet/store.json")).unwrap();
+
+    cmd.env("TEMPO_HOME", &tempo_home);
+    let output = cmd
+        .args(["keychain", "show", accounts::ADDR1, "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+    let keys = parsed["data"].as_array().expect("keychain show --json data should be an array");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        keys[0]["key_address"].as_str().unwrap().to_lowercase(),
+        accounts::ADDR2.to_lowercase()
+    );
+    assert_eq!(fs::read(tempo_home.join("foundry/store.json")).unwrap(), legacy);
+    assert_eq!(fs::read(tempo_home.join("wallet/store.json")).unwrap(), legacy);
 }
 
 #[casttest]
@@ -1806,7 +1832,7 @@ async fn wallet_session_revoke_local_cleans_key_without_rpc(cmd: _) {
 async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
     let tempo_home = prj.root().join("tempo-home");
     write_accounts_store(&tempo_home, 31337);
-    let before = fs::read_to_string(tempo_home.join("wallet/store.json")).unwrap();
+    let before = fs::read_to_string(tempo_home.join("foundry/store.json")).unwrap();
     let before: serde_json::Value = serde_json::from_str(&before).unwrap();
     let existing = before["tempo-cli.store"]["state"]["accessKeys"][0].clone();
 
@@ -1815,7 +1841,7 @@ async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
     cmd.env("TEMPO_HOME", &tempo_home);
     cmd.args(["--json", "wallet", "session", "revoke", &session_id, "--local"]).assert_success();
 
-    let after = fs::read_to_string(tempo_home.join("wallet/store.json")).unwrap();
+    let after = fs::read_to_string(tempo_home.join("foundry/store.json")).unwrap();
     let after: serde_json::Value = serde_json::from_str(&after).unwrap();
     let keys = after["tempo-cli.store"]["state"]["accessKeys"].as_array().unwrap();
     assert_eq!(keys.len(), 2);
@@ -1880,7 +1906,7 @@ async fn wallet_session_run_for_without_key_use_fails_closed_and_cleans_key_mate
         r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
-store_file="${TEMPO_HOME}/wallet/store.json"
+store_file="${TEMPO_HOME}/foundry/store.json"
 test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
 grep -q '"privateKey":' "${store_file}"
 grep -q '"keyAuthorization":' "${store_file}"
@@ -2144,7 +2170,7 @@ async fn batch_commands_validate_tempo_sender(cmd: _) {
 
     let tempo_home = tempfile::tempdir().unwrap();
     write_accounts_store(tempo_home.path(), 31337);
-    let store_path = tempo_home.path().join("wallet/store.json");
+    let store_path = tempo_home.path().join("foundry/store.json");
     let mut store =
         serde_json::from_slice::<serde_json::Value>(&fs::read(&store_path).unwrap()).unwrap();
     store["tempo-cli.store"]["state"]["accounts"]
@@ -3089,7 +3115,7 @@ async fn wallet_session_run_for_cleans_key_material_when_child_fails(cmd: _) {
         r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
-store_file="${TEMPO_HOME}/wallet/store.json"
+store_file="${TEMPO_HOME}/foundry/store.json"
 test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
 grep -q '"privateKey":' "${store_file}"
 exit 7

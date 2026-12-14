@@ -25,8 +25,8 @@ pub struct TempoOpts {
     /// Use a live Tempo wallet session for signing.
     ///
     /// When set, Foundry resolves the authorization witness from
-    /// `$TEMPO_HOME/wallet/store.json` and signs with that Accounts access key on behalf of its
-    /// root account.
+    /// Foundry's Tempo Accounts store (`~/.foundry/tempo/store.json`) and signs with that access
+    /// key on behalf of its root account.
     #[arg(long = "tempo.session", id = "tempo_session", value_name = "SESSION_ID")]
     pub session: Option<B256>,
 

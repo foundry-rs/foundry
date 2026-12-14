@@ -6468,6 +6468,7 @@ dependencies = [
  "smolgen",
  "solar-compiler",
  "tempfile",
+ "tempo-alloy 1.11.0",
  "tempo-alloy 1.16.0",
  "tempo-primitives 1.16.0",
  "thiserror 2.0.21",

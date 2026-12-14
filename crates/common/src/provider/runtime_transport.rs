@@ -52,7 +52,7 @@ pub enum InnerTransport {
     /// HTTP transport with lazy MPP 402 handling.
     ///
     /// Unless MPP is disabled, for known Tempo endpoints the MPP layer additionally
-    /// runs the `wallet.tempo.xyz` device-code flow on a 402 when no local access key
+    /// runs Tempo ID's device login on a 402 when no local access key
     /// is configured (see [`crate::tempo::ensure_access_key`]).
     Http(LazyMppHttpTransport),
     /// WebSocket transport

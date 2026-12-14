@@ -2,12 +2,14 @@
 
 use alloy_chains::Chain;
 use alloy_json_rpc::{RequestPacket, ResponsePacket, RpcError};
+use alloy_primitives::{Address, U256};
+use alloy_sol_types::SolCall;
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut};
 use alloy_transport_mpp::{MppHttpTransport, MppWsConnect};
 use mpp::{
     MppError, PaymentErrorDetails,
     client::{
-        PaymentContext, PaymentProvider, TempoAccountsProvider,
+        PaymentContext, PaymentProvider, TempoAccountsProvider, channel_ops,
         tempo::{
             autoswap::{AutoswapConfig, DEFAULT_SLIPPAGE_BPS},
             session::store::{SqliteChannelStore, SqliteChannelStoreOptions},
@@ -26,8 +28,13 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task,
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tempo_alloy::accounts::{TempoAccountsError, TempoAccountsStore, TempoAccountsWallet};
+use tempo_alloy::{
+    accounts::TempoAccountsStore,
+    contracts::precompiles::{ITIP20, ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS},
+};
+use tempo_alloy_mpp::accounts::TempoAccountsWallet as MppAccountsWallet;
 use tower::Service;
 use url::Url;
 
@@ -146,8 +153,12 @@ pub(crate) fn lazy_mpp_ws_connect(url: &Url, payments: bool) -> MppWsConnect<Laz
 /// and funding, and session channel configuration.
 #[derive(Clone)]
 pub struct LazyAccountsProvider {
-    inner: Arc<Mutex<HashMap<Option<u64>, TempoAccountsProvider>>>,
+    /// Providers by the key that pays through them.
+    inner: Arc<Mutex<HashMap<PaymentKey, TempoAccountsProvider>>>,
     funding_by_challenge: Arc<Mutex<HashMap<String, FundingContext>>>,
+    /// The provider that paid each challenge, so its commit or rollback reaches that provider even
+    /// after a newer key would be selected.
+    paid_by_challenge: Arc<Mutex<HashMap<String, TempoAccountsProvider>>>,
     origin: String,
     /// Whether 402 challenges from `origin` may be paid.
     payments: bool,
@@ -168,32 +179,52 @@ impl LazyAccountsProvider {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             funding_by_challenge: Arc::new(Mutex::new(HashMap::new())),
+            paid_by_challenge: Arc::new(Mutex::new(HashMap::new())),
             origin,
             payments,
         }
     }
 
-    fn resolve(&self, chain_id: Option<u64>) -> Result<TempoAccountsProvider, MppError> {
+    /// The provider that pays `challenge`, pinned to the key that [`payment_key`] selects for it.
+    fn resolve(&self, challenge: &PaymentChallenge) -> Result<TempoAccountsProvider, MppError> {
+        let accounts_store = crate::tempo::try_open_tempo_accounts_store()
+            .map_err(|error| MppError::InvalidConfig(error.to_string()))?;
+        let key = match &accounts_store {
+            Some(store) => payment_key(store, challenge)?,
+            None => None,
+        };
+        let (Some(accounts_store), Some(key)) = (accounts_store, key) else {
+            return Err(MppError::InvalidConfig(
+                "RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo Accounts \
+                 store has no access key that can pay it\n\nAuthorize an access key with:\n  \
+                 cast tempo login\n\nIn a headless environment, use:\n  \
+                 cast tempo login --no-browser"
+                    .to_owned(),
+            ));
+        };
         let mut providers = lock_map(&self.inner);
-        if let Some(provider) = providers.get(&chain_id) {
+        if let Some(provider) = providers.get(&key) {
             return Ok(provider.clone());
         }
 
-        let mut provider = TempoAccountsProvider::from_default_store().map_err(|error| {
-            MppError::InvalidConfig(format!(
-                "RPC endpoint returned HTTP 402 Payment Required, but the Tempo Accounts store \
-                 could not provide a Charge wallet: {error}\n\nAuthorize an access key with:\n  \
-                 cast tempo login\n\nIn a headless environment, use:\n  cast tempo login --no-browser"
-            ))
-        })?;
-        if let Some(chain_id) = chain_id {
-            provider = provider.with_expected_chain_id(chain_id);
-        }
+        let (account, chain_id, key_address) = key;
+        // A wallet pinned to the key signs sessions and proofs with it, which Tempo Accounts would
+        // not select for them, and pays from its account.
+        let wallet = MppAccountsWallet::from_store(accounts_store.path())
+            .and_then(|wallet| wallet.access_key(account, chain_id, key_address))
+            .map(MppAccountsWallet::from_access_key)
+            .map_err(|error| {
+                MppError::InvalidConfig(format!(
+                    "failed to load Tempo access key {key_address}: {error}"
+                ))
+            })?;
+        let mut provider = TempoAccountsProvider::new(wallet).with_expected_chain_id(chain_id);
         let request_url =
             Url::parse(&self.origin).map_err(|error| MppError::InvalidConfig(error.to_string()))?;
         let store = SqliteChannelStore::open(SqliteChannelStoreOptions {
             namespace: request_url.origin().ascii_serialization(),
-            path: None,
+            // Beside Foundry's key store, whose keys opened the channels.
+            path: Some(accounts_store.path().with_file_name(crate::tempo::CHANNELS_FILE)),
             request_url: Some(redacted_url(&self.origin)),
         })
         .map_err(|error| {
@@ -212,7 +243,7 @@ impl LazyAccountsProvider {
             .with_session_default_deposit(DEFAULT_MPP_SESSION_DEPOSIT)
             .with_session_top_up_amount(DEFAULT_MPP_SESSION_DEPOSIT)
             .with_session_max_deposit(MAX_MPP_SESSION_DEPOSIT);
-        providers.insert(chain_id, provider.clone());
+        providers.insert(key, provider.clone());
         Ok(provider)
     }
 
@@ -220,16 +251,47 @@ impl LazyAccountsProvider {
         lock_map(&self.inner).clear();
     }
 
+    /// Resolve the provider that pays `challenge`, and keep it for the challenge's commit or
+    /// rollback.
+    fn resolve_to_pay(
+        &self,
+        challenge: &PaymentChallenge,
+    ) -> Result<TempoAccountsProvider, MppError> {
+        let provider = self.resolve(challenge)?;
+        let mut paid = lock_map(&self.paid_by_challenge);
+        if paid.len() >= 32
+            && !paid.contains_key(&challenge.id)
+            && let Some(oldest) = paid.keys().next().cloned()
+        {
+            paid.remove(&oldest);
+        }
+        paid.insert(challenge.id.clone(), provider.clone());
+        Ok(provider)
+    }
+
+    /// The provider that paid `challenge`, or the one that would pay it now.
+    fn take_paid_provider(
+        &self,
+        challenge: &PaymentChallenge,
+    ) -> Result<TempoAccountsProvider, MppError> {
+        match lock_map(&self.paid_by_challenge).remove(&challenge.id) {
+            Some(provider) => Ok(provider),
+            None => self.resolve(challenge),
+        }
+    }
+
     fn funding_context(&self, challenge: &PaymentChallenge) -> FundingContext {
         let (chain_id, token) = extract_challenge_chain_and_currency(challenge);
+        let store = crate::tempo::try_open_tempo_accounts_store().ok().flatten();
         let context = FundingContext {
-            wallet_address: lock_map(&self.inner)
-                .values()
-                .next()
-                .and_then(|provider| provider.wallet().active_account().ok())
-                .or_else(|| {
-                    TempoAccountsStore::try_open_default().ok().flatten()?.active_account().ok()
-                }),
+            // The account that pays, or the store's active account when no key can pay yet.
+            wallet_address: store.and_then(|store| {
+                payment_key(&store, challenge)
+                    .ok()
+                    .flatten()
+                    .map(|(account, ..)| account)
+                    .or_else(|| store.active_account().ok())
+            }),
             token,
             chain_id: chain_id.map(Chain::from_id),
         };
@@ -254,7 +316,7 @@ impl LazyAccountsProvider {
                     .and_then(|challenge_id| contexts.remove(&challenge_id))
             });
         context.unwrap_or_else(|| FundingContext {
-            wallet_address: TempoAccountsStore::try_open_default()
+            wallet_address: crate::tempo::try_open_tempo_accounts_store()
                 .ok()
                 .flatten()
                 .and_then(|store| store.active_account().ok()),
@@ -262,19 +324,11 @@ impl LazyAccountsProvider {
         })
     }
 
-    async fn needs_access_key(
-        &self,
-        challenge: &PaymentChallenge,
-        chain_id: u64,
-    ) -> Result<bool, MppError> {
-        match TempoAccountsStore::try_open_default() {
+    /// Whether no key in Foundry's store can pay `challenge`.
+    fn needs_access_key(challenge: &PaymentChallenge) -> Result<bool, MppError> {
+        match crate::tempo::try_open_tempo_accounts_store() {
             Ok(None) => Ok(true),
-            Ok(Some(_)) => {
-                let provider = self.resolve(Some(chain_id))?;
-                has_access_key_for_challenge(&provider, challenge, chain_id)
-                    .await
-                    .map(|has_access_key| !has_access_key)
-            }
+            Ok(Some(store)) => payment_key(&store, challenge).map(|key| key.is_none()),
             Err(error) => Err(MppError::InvalidConfig(format!(
                 "failed to inspect Tempo Accounts store: {error}"
             ))),
@@ -287,9 +341,27 @@ impl PaymentProvider for LazyAccountsProvider {
         self.payments && method == "tempo" && matches!(intent, "session" | "charge")
     }
 
+    /// The first offer, in `Accept-Payment` order, that a stored key can pay, or else the first
+    /// offer, for which a login authorizes a key. A server that offers several currencies is then
+    /// paid from the key that exists instead of asking for another.
+    fn select_challenge<'a>(
+        &self,
+        challenges: &[&'a PaymentChallenge],
+    ) -> Option<&'a PaymentChallenge> {
+        let store = crate::tempo::try_open_tempo_accounts_store().ok().flatten();
+        challenges
+            .iter()
+            .copied()
+            .find(|challenge| {
+                store.as_ref().is_some_and(|store| {
+                    payment_key(store, challenge).is_ok_and(|key| key.is_some())
+                })
+            })
+            .or_else(|| challenges.first().copied())
+    }
+
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
-        let (chain_id, _) = extract_challenge_chain_and_currency(challenge);
-        let provider = self.resolve(chain_id)?;
+        let provider = self.resolve_to_pay(challenge)?;
         match provider.pay(challenge).await {
             Ok(credential) => Ok(credential),
             Err(error @ MppError::InsufficientBalance(_)) => {
@@ -309,8 +381,7 @@ impl PaymentProvider for LazyAccountsProvider {
         challenge: &PaymentChallenge,
         context: PaymentContext,
     ) -> Result<PaymentCredential, MppError> {
-        let (chain_id, _) = extract_challenge_chain_and_currency(challenge);
-        let provider = self.resolve(chain_id)?;
+        let provider = self.resolve_to_pay(challenge)?;
         match provider.pay_with_context(challenge, context.clone()).await {
             Ok(credential) => Ok(credential),
             Err(error @ MppError::InsufficientBalance(_)) => {
@@ -331,7 +402,7 @@ impl PaymentProvider for LazyAccountsProvider {
         _context: PaymentContext,
     ) -> Result<Option<PaymentChallenge>, MppError> {
         self.funding_context(challenge);
-        let (Some(chain_id), _) = extract_challenge_chain_and_currency(challenge) else {
+        let (Some(chain_id), currency) = extract_challenge_chain_and_currency(challenge) else {
             return Ok(Some(challenge.clone()));
         };
         if !interactive_login_allowed()
@@ -341,15 +412,26 @@ impl PaymentProvider for LazyAccountsProvider {
             return Ok(Some(challenge.clone()));
         }
 
-        if !self.needs_access_key(challenge, chain_id).await? {
+        if !Self::needs_access_key(challenge)? {
             return Ok(Some(challenge.clone()));
         }
 
-        let config = crate::tempo::EnsureAccessKeyConfig::from_env(chain_id);
-        crate::tempo::ensure_access_key(config).await.map_err(|error| {
+        let mut config = crate::tempo::EnsureAccessKeyConfig::from_env(chain_id);
+        // The key pays in the challenge's currency, beside the pathUSD that pays its fees.
+        if let Some(currency) = currency.and_then(|currency| currency.parse().ok()) {
+            config = config.with_token(currency);
+        }
+        let outcome = crate::tempo::ensure_access_key(config).await.map_err(|error| {
             MppError::InvalidConfig(format!("Tempo access key authorization failed: {error}"))
         })?;
         self.invalidate();
+        // Another login would end the same way, so a key that cannot pay ends the request here.
+        if Self::needs_access_key(challenge)? {
+            return Err(MppError::InvalidConfig(format!(
+                "Tempo ID authorized access key {} for {}, but it cannot pay this {} challenge",
+                outcome.key_address, outcome.wallet_address, challenge.intent,
+            )));
+        }
         Ok(None)
     }
 
@@ -359,8 +441,7 @@ impl PaymentProvider for LazyAccountsProvider {
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
         lock_map(&self.funding_by_challenge).remove(&challenge.id);
-        let (chain_id, _) = extract_challenge_chain_and_currency(challenge);
-        self.resolve(chain_id)?.commit_payment(challenge, credential).await
+        self.take_paid_provider(challenge)?.commit_payment(challenge, credential).await
     }
 
     async fn rollback_payment(
@@ -368,13 +449,11 @@ impl PaymentProvider for LazyAccountsProvider {
         challenge: &PaymentChallenge,
         credential: &PaymentCredential,
     ) -> Result<(), MppError> {
-        let (chain_id, _) = extract_challenge_chain_and_currency(challenge);
-        self.resolve(chain_id)?.rollback_payment(challenge, credential).await
+        self.take_paid_provider(challenge)?.rollback_payment(challenge, credential).await
     }
 
     fn abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential) {
-        let (chain_id, _) = extract_challenge_chain_and_currency(challenge);
-        if let Ok(provider) = self.resolve(chain_id) {
+        if let Ok(provider) = self.take_paid_provider(challenge) {
             provider.abandon_payment(challenge, credential);
         }
     }
@@ -384,26 +463,90 @@ impl PaymentProvider for LazyAccountsProvider {
     }
 }
 
-async fn has_access_key_for_challenge(
-    provider: &TempoAccountsProvider,
+/// An access key that pays, as `(account, chain ID, key)`.
+type PaymentKey = (Address, u64, Address);
+
+/// The access key that pays `challenge`: the first unexpired,
+/// locally signable key of `store` on the challenge's chain whose scopes and limits allow the
+/// payment.
+///
+/// Without calls to match, Tempo Accounts selects only unscoped keys, so it would never pick a
+/// Tempo ID key, which is always scoped, for a session or a proof. Each login puts its key first,
+/// so the latest login pays, from its account.
+fn payment_key(
+    store: &TempoAccountsStore,
     challenge: &PaymentChallenge,
-    chain_id: u64,
-) -> Result<bool, MppError> {
-    if challenge.intent.as_str() == "charge" {
-        return provider.has_access_key_for_challenge(challenge).await;
-    }
-    // Read the store with Foundry's own `tempo-alloy` rather than through `provider.wallet()`:
-    // mpp may link a different `tempo-alloy`, whose error type Foundry cannot match on.
-    let wallet = TempoAccountsWallet::from_default_store().map_err(|error| {
+) -> Result<Option<PaymentKey>, MppError> {
+    let (chain_id, currency) = extract_challenge_chain_and_currency(challenge);
+    let chain_id = chain_id.unwrap_or_else(|| channel_ops::resolve_chain_id(challenge));
+    let currency = currency.and_then(|currency| currency.parse::<Address>().ok());
+    // The calls that pay, each with the recipient its scope must allow, and the token they spend.
+    // A charge of zero proves the account with a signature and spends nothing.
+    let charge = (challenge.intent.as_str() == "charge")
+        .then(|| challenge.request.decode::<ChargeRequest>().ok())
+        .flatten();
+    let (calls, spends) = match (challenge.intent.as_str(), &charge) {
+        ("session", _) => (
+            vec![
+                (TIP20_CHANNEL_RESERVE_ADDRESS, ITIP20ChannelReserve::openCall::SELECTOR, None),
+                (TIP20_CHANNEL_RESERVE_ADDRESS, ITIP20ChannelReserve::topUpCall::SELECTOR, None),
+            ],
+            currency,
+        ),
+        // mpp attributes each charge with a memo, so it pays with `transferWithMemo`.
+        (_, Some(request))
+            if request.amount.parse::<U256>().is_ok_and(|amount| !amount.is_zero()) =>
+        {
+            let recipient = request.recipient.as_deref().and_then(|to| to.parse::<Address>().ok());
+            let calls = currency.map_or_else(Vec::new, |currency| {
+                vec![(currency, ITIP20::transferWithMemoCall::SELECTOR, recipient)]
+            });
+            (calls, currency)
+        }
+        _ => (Vec::new(), None),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let failed = |error| {
+        MppError::InvalidConfig(format!(
+            "failed to read Foundry's Tempo Accounts store at {}: {error}\nRemove or repair the \
+             entry it names, or log in with a fresh TEMPO_HOME.",
+            store.path().display()
+        ))
+    };
+    let keys = store.access_keys().map_err(failed)?;
+    // The `tempo-alloy` of mpp loads the key that pays, so a key that it refuses, such as one
+    // whose authorization its account did not sign, is skipped.
+    let wallet = MppAccountsWallet::from_store(store.path()).map_err(|error| {
         MppError::InvalidConfig(format!("failed to open Tempo Accounts store: {error}"))
     })?;
-    match wallet.with_chain_id(chain_id).active_access_key() {
-        Ok(_) => Ok(true),
-        Err(TempoAccountsError::MissingAccessKey { .. }) => Ok(false),
-        Err(error) => Err(MppError::InvalidConfig(format!(
-            "failed to inspect Tempo Accounts access key: {error}"
-        ))),
-    }
+    Ok(keys
+        .into_iter()
+        .find(|key| {
+            key.chain_id() == chain_id
+                && key.is_locally_signable()
+                && key.expiry().is_none_or(|expiry| expiry > now)
+                && key.allowed_calls().is_none_or(|scopes| {
+                    calls.iter().all(|(target, selector, recipient)| {
+                        scopes.iter().any(|scope| {
+                            scope.target == *target
+                                && (scope.selector_rules.is_empty()
+                                    || scope.selector_rules.iter().any(|rule| {
+                                        rule.selector == *selector
+                                            && (rule.recipients.is_empty()
+                                                || recipient.is_some_and(|recipient| {
+                                                    rule.recipients.contains(&recipient)
+                                                }))
+                                    }))
+                        })
+                    })
+                })
+                // A key without limits spends any token; a limited key spends only its tokens.
+                && spends.is_none_or(|token| {
+                    key.limits().is_empty() || key.limits().iter().any(|limit| limit.token == token)
+                })
+                && wallet.access_key(key.account(), chain_id, key.address()).is_ok()
+        })
+        .map(|key| (key.account(), chain_id, key.address())))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -562,8 +705,14 @@ fn redacted_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tempo::{
+        EnsureAccessKeyConfig, PATH_USD_ADDRESS, auth::requested_key_authorization,
+    };
+    use alloy_primitives::{B256, address};
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
     use mpp::protocol::core::{Base64UrlJson, IntentName, MethodName};
-    use std::fs;
+    use tempo_primitives::transaction::{KeyAuthorization, PrimitiveSignature};
 
     fn challenge(method: &str, intent: &str) -> PaymentChallenge {
         PaymentChallenge {
@@ -627,21 +776,6 @@ mod tests {
         assert!(!debug.contains("password"));
         assert!(!debug.contains("secret"));
         assert!(debug.contains("https://example.com/rpc"));
-    }
-
-    #[tokio::test]
-    async fn missing_accounts_store_is_detected_before_provider_resolution() {
-        let _guard = crate::tempo::test_env_mutex().lock().await;
-        let directory = tempfile::tempdir().unwrap();
-        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
-        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
-
-        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
-        assert!(provider.needs_access_key(&challenge("tempo", "charge"), 42431).await.unwrap());
-        assert!(lock_map(&provider.inner).is_empty());
-
-        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
-        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
     }
 
     #[test]
@@ -712,35 +846,234 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn rpc_autoswap_only_spends_path_usd() {
+    /// The root key of the account that pays.
+    fn payer() -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(0x42)).unwrap()
+    }
+    const ALPHA_USD: Address = address!("0x20c0000000000000000000000000000000000001");
+
+    /// A Tempo challenge on Moderato to pay `amount` of `currency`.
+    fn paid(intent: &str, amount: &str, currency: Address) -> PaymentChallenge {
+        PaymentChallenge {
+            request: Base64UrlJson::from_value(&serde_json::json!({
+                "amount": amount,
+                "currency": currency,
+                "recipient": "0x0000000000000000000000000000000000000001",
+                "methodDetails": {"chainId": 42431}
+            }))
+            .unwrap(),
+            ..challenge("tempo", intent)
+        }
+    }
+
+    /// Store the key that `cast tempo login` stores for the account of `root` when the user
+    /// approves it as requested for `tokens` on `chain_id`, after `edit`. Returns the key's
+    /// address.
+    fn store_login_key(
+        root: &PrivateKeySigner,
+        chain_id: u64,
+        tokens: &[Address],
+        edit: impl FnOnce(KeyAuthorization) -> KeyAuthorization,
+    ) -> Address {
+        let signer = PrivateKeySigner::random();
+        let cfg = tokens
+            .iter()
+            .fold(EnsureAccessKeyConfig::from_env(chain_id), |cfg, &token| cfg.with_token(token));
+        let authorization = edit(requested_key_authorization(&cfg, signer.address()));
+        let signature = root.sign_hash_sync(&authorization.signature_hash()).unwrap();
+        crate::tempo::tempo_accounts_store()
+            .unwrap()
+            .upsert_secp256k1_access_key(
+                root.address(),
+                &signer,
+                &authorization.into_signed(PrimitiveSignature::Secp256k1(signature)),
+            )
+            .unwrap();
+        signer.address()
+    }
+
+    fn selected(challenge: &PaymentChallenge) -> Option<Address> {
+        let store = crate::tempo::tempo_accounts_store().unwrap();
+        payment_key(&store, challenge).unwrap().map(|(_, _, key)| key)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tempo_id_key_pays_sessions_and_charges_after_login() {
         let _guard = crate::tempo::test_env_mutex().lock().await;
         let directory = tempfile::tempdir().unwrap();
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
-        let path = TempoAccountsStore::default_path().unwrap();
-        fs::create_dir_all(path.path().parent().unwrap()).unwrap();
-        fs::write(
-            path.path(),
-            serde_json::to_vec(&serde_json::json!({
-                "activeAccount": 0,
-                "chainId": 42431,
-                "accounts": [{"address": "0x0000000000000000000000000000000000000042"}],
-                "accessKeys": []
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+        let session = paid("session", "1000", ALPHA_USD);
+        let charge = paid("charge", "1000", ALPHA_USD);
+        let proof = paid("charge", "0", PATH_USD_ADDRESS);
+        let challenges = [&session, &charge, &proof];
 
-        let provider = LazyAccountsProvider::new("https://rpc.example".to_owned(), true);
-        let resolved = provider.resolve(Some(42431));
+        // Before the login, each challenge asks for one.
+        for challenge in challenges {
+            assert!(LazyAccountsProvider::needs_access_key(challenge).unwrap());
+        }
+
+        // The login for the session's currency, whose key Tempo ID always scopes.
+        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        provider.invalidate();
+        for challenge in challenges {
+            // The retry finds the key, so it pays without another login.
+            assert!(!LazyAccountsProvider::needs_access_key(challenge).unwrap());
+            let resolved = provider.resolve(challenge).unwrap();
+            let pinned = resolved.wallet().active_access_key().unwrap();
+            assert_eq!((pinned.account(), pinned.address()), (payer().address(), key));
+            assert_eq!(provider.funding_context(challenge).wallet_address, Some(payer().address()));
+        }
+        // Of several offers, the first that the key can pay is chosen: not a session in another
+        // currency, though `Accept-Payment` ranks it first.
+        let other_currency = PaymentChallenge {
+            id: "other".to_owned(),
+            ..paid("session", "1000", address!("0x20c000000000000000000000b9537d11c60e8b50"))
+        };
+        let charge = PaymentChallenge { id: "charge".to_owned(), ..charge.clone() };
+        let chosen =
+            |offers: &[&PaymentChallenge]| provider.select_challenge(offers).unwrap().id.clone();
+        assert_eq!(chosen(&[&other_currency, &charge, &session]), "charge");
+        // Without a key that can pay, the first offer is chosen, and a login authorizes its
+        // currency.
+        assert_eq!(chosen(&[&other_currency]), "other");
+
+        // One provider pays them all, so the session's channels stay with it.
+        assert_eq!(lock_map(&provider.inner).len(), 1);
+        let resolved = provider.resolve(&session).unwrap();
+        // mpp signs the session with the key that it selects without calls.
+        resolved.session().unwrap();
+        assert!(resolved.has_access_key_for_challenge(&proof).await.unwrap());
+        // Autoswap and session fees spend only pathUSD, which the login's limits name.
+        assert_eq!(resolved.autoswap().unwrap().candidates(), vec![PATH_USD_ADDRESS]);
+
+        // A later login pays from then on, from its account.
+        let other = PrivateKeySigner::random();
+        let newer = store_login_key(&other, 42431, &[ALPHA_USD], |auth| auth);
+        provider.invalidate();
+        let pinned = provider.resolve(&charge).unwrap().wallet().active_access_key().unwrap();
+        assert_eq!((pinned.account(), pinned.address()), (other.address(), newer));
+        assert_eq!(provider.funding_context(&charge).wallet_address, Some(other.address()));
+
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+    }
 
-        assert_eq!(
-            resolved.unwrap().autoswap().unwrap().candidates(),
-            vec![crate::tempo::PATH_USD_ADDRESS]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn payment_key_needs_scopes_limits_and_freshness() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let session = paid("session", "1000", ALPHA_USD);
+        let charge = paid("charge", "1000", ALPHA_USD);
+        let proof = paid("charge", "0", ALPHA_USD);
+        let path_usd_session = paid("session", "1000", PATH_USD_ADDRESS);
+
+        // Keys that cannot pay: expired, on another chain, or for pathUSD only.
+        store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth.with_expiry(1));
+        store_login_key(&payer(), 4217, &[ALPHA_USD], |auth| auth);
+        let path_usd_only = store_login_key(&payer(), 42431, &[], |auth| auth);
+        assert_eq!(selected(&session), None);
+        assert_eq!(selected(&charge), None);
+        // A key without the challenge's currency still pays pathUSD and proofs.
+        assert_eq!(selected(&path_usd_session), Some(path_usd_only));
+        assert_eq!(selected(&proof), Some(path_usd_only));
+
+        // A key that may only transfer pays charges, not sessions.
+        let transfers_only = store_login_key(&payer(), 42431, &[ALPHA_USD], |mut auth| {
+            auth.allowed_calls.as_mut().unwrap().retain(|scope| scope.target == ALPHA_USD);
+            auth
+        });
+        assert_eq!(selected(&charge), Some(transfers_only));
+        assert_eq!(selected(&session), None);
+
+        // A session needs `topUp` beside `open`, and a charge `transferWithMemo`, not `transfer`.
+        let drop = |selector: [u8; 4]| {
+            move |mut auth: KeyAuthorization| {
+                for scope in auth.allowed_calls.as_mut().unwrap() {
+                    scope.selector_rules.retain(|rule| rule.selector != selector);
+                }
+                auth
+            }
+        };
+        store_login_key(
+            &payer(),
+            42431,
+            &[ALPHA_USD],
+            drop(ITIP20ChannelReserve::topUpCall::SELECTOR),
         );
+        assert_eq!(selected(&session), None);
+        let memo_only =
+            store_login_key(&payer(), 42431, &[ALPHA_USD], drop(ITIP20::transferCall::SELECTOR));
+        assert_eq!(selected(&charge), Some(memo_only));
+        let no_memo = store_login_key(
+            &payer(),
+            42431,
+            &[ALPHA_USD],
+            drop(ITIP20::transferWithMemoCall::SELECTOR),
+        );
+        assert_eq!(selected(&charge), Some(memo_only));
+        // The newest key pays what it can, such as a session in pathUSD.
+        assert_eq!(selected(&path_usd_session), Some(no_memo));
+
+        // A newer key whose transfers reach only other recipients is passed over for the charge.
+        store_login_key(&payer(), 42431, &[ALPHA_USD], |mut auth| {
+            for scope in auth.allowed_calls.as_mut().unwrap() {
+                if scope.target == ALPHA_USD {
+                    for rule in &mut scope.selector_rules {
+                        rule.recipients =
+                            vec![address!("0x000000000000000000000000000000000000dead")];
+                    }
+                }
+            }
+            auth
+        });
+        assert_eq!(selected(&charge), Some(memo_only));
+
+        // A key whose transfers reach the charge's recipient pays it.
+        let to_recipient = store_login_key(&payer(), 42431, &[ALPHA_USD], |mut auth| {
+            for scope in auth.allowed_calls.as_mut().unwrap() {
+                if scope.target == ALPHA_USD {
+                    for rule in &mut scope.selector_rules {
+                        rule.recipients =
+                            vec![address!("0x0000000000000000000000000000000000000001")];
+                    }
+                }
+            }
+            auth
+        });
+        assert_eq!(selected(&charge), Some(to_recipient));
+
+        // A newer key that its account did not sign is passed over too.
+        let stranger = PrivateKeySigner::random();
+        let signer = PrivateKeySigner::random();
+        let cfg = EnsureAccessKeyConfig::from_env(42431).with_token(ALPHA_USD);
+        let authorization = requested_key_authorization(&cfg, signer.address());
+        let signature = stranger.sign_hash_sync(&authorization.signature_hash()).unwrap();
+        crate::tempo::tempo_accounts_store()
+            .unwrap()
+            .upsert_secp256k1_access_key(
+                payer().address(),
+                &signer,
+                &authorization.into_signed(PrimitiveSignature::Secp256k1(signature)),
+            )
+            .unwrap();
+        assert_eq!(selected(&charge), Some(to_recipient));
+
+        // An unscoped, unlimited key, such as one imported from Tempo Wallet, pays everything.
+        let unscoped = store_login_key(&payer(), 42431, &[], |mut auth| {
+            auth.allowed_calls = None;
+            auth.limits = None;
+            auth
+        });
+        for challenge in [&session, &charge, &proof] {
+            assert_eq!(selected(challenge), Some(unscoped));
+        }
+
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
     }
 
     #[test]

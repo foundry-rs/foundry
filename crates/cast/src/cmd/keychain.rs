@@ -67,7 +67,7 @@ use yansi::Paint;
 
 /// Tempo keychain management commands.
 ///
-/// Manage access keys stored in `~/.tempo/wallet/store.json` and query or modify
+/// Manage access keys stored in `~/.foundry/tempo/store.json` and query or modify
 /// on-chain key state via the AccountKeychain precompile.
 #[derive(Debug, Parser)]
 pub enum KeychainSubcommand {
@@ -1749,7 +1749,7 @@ fn collect_local_candidates(
             ),
             _ => (
                 "the requested key".to_string(),
-                "run `cast tempo login` to add a key to ~/.tempo/wallet/store.json",
+                "run `cast tempo login` to add a key to the Tempo Accounts store",
             ),
         };
         return Err(DoctorStep::fail(
@@ -3432,9 +3432,8 @@ fn tempo_accounts_store_path_display() -> String {
     if let Some(home) =
         std::env::var_os("HOME").filter(|home| !home.is_empty()).map(std::path::PathBuf::from)
         && let Ok(relative) = path.strip_prefix(&home)
-        && relative == std::path::Path::new(".tempo/wallet/store.json")
     {
-        return "~/.tempo/wallet/store.json".to_string();
+        return format!("~/{}", relative.display());
     }
     path.display().to_string()
 }

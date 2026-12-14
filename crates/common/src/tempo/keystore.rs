@@ -2,16 +2,36 @@
 
 use alloy_primitives::{Address, hex};
 use alloy_rlp::Decodable;
+use foundry_config::Config;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use tempo_alloy::accounts::{TempoAccountsStore, default_accounts_store_path};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tempo_alloy::accounts::{
+    TempoAccountsError, TempoAccountsStore, TempoAccountsWallet, default_accounts_store_path,
+};
 use tempo_primitives::{
     SignatureType,
     transaction::{SignedKeyAuthorization, TokenLimit},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 /// Environment variable to override the Tempo home directory.
 pub const TEMPO_HOME_ENV: &str = "TEMPO_HOME";
+
+/// File name of Foundry's Tempo Accounts store.
+const STORE_FILE: &str = "store.json";
+
+/// File name of the MPP channel database beside the store.
+pub(crate) const CHANNELS_FILE: &str = "channels.db";
+
+/// Marks a store directory into which the Tempo Wallet 0.x store was imported.
+const LEGACY_IMPORT_MARKER: &str = ".imported-tempo-wallet-store";
 
 /// Cryptographic key type used by Tempo Accounts access keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -124,14 +144,56 @@ pub struct AccountsStoreView {
     pub keys: Vec<KeyEntry>,
 }
 
-/// Return the canonical Tempo Accounts `store.json` path.
+/// Return the path of Foundry's Tempo Accounts store.
+///
+/// The store lives in `~/.foundry/tempo/store.json`, beside Foundry's other local signing keys in
+/// `~/.foundry/keystores`. With `TEMPO_HOME` set, it lives in `$TEMPO_HOME/foundry/store.json`, so
+/// one variable relocates all Tempo state. Tempo's own CLI keeps its sessions in `id/store.json`,
+/// which Foundry does not share.
+///
+/// Unlike [`tempo_accounts_store`], this does not import the Tempo Wallet 0.x store.
 pub fn tempo_accounts_store_path() -> Option<PathBuf> {
-    default_accounts_store_path().ok()
+    if let Some(home) = env::var_os(TEMPO_HOME_ENV).filter(|home| !home.is_empty()) {
+        return Some(PathBuf::from(home).join("foundry").join(STORE_FILE));
+    }
+    Config::foundry_dir().map(|dir| dir.join("tempo").join(STORE_FILE))
 }
 
-/// Read non-secret metadata from the canonical Tempo Accounts store.
+/// Return a handle on Foundry's Tempo Accounts store, which may not exist yet.
+///
+/// The first call imports the Tempo Wallet 0.x store, `$TEMPO_HOME/wallet/store.json` or
+/// `~/.tempo/wallet/store.json`, into it. The import copies the file once and leaves the original
+/// in place, so a later edit of either file never reaches the other.
+pub fn tempo_accounts_store() -> eyre::Result<TempoAccountsStore> {
+    let path = tempo_accounts_store_path()
+        .ok_or_else(|| eyre::eyre!("could not find the home directory for the Tempo key store"))?;
+    import_legacy_store(&path)?;
+    Ok(TempoAccountsStore::at(path))
+}
+
+/// Open Foundry's Tempo Accounts store, or return `None` when it does not exist.
+pub fn try_open_tempo_accounts_store() -> eyre::Result<Option<TempoAccountsStore>> {
+    let path = tempo_accounts_store()?.path().to_path_buf();
+    match TempoAccountsStore::open(path) {
+        Ok(store) => Ok(Some(store)),
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Open a wallet over Foundry's Tempo Accounts store, or return `None` when it does not exist.
+pub fn try_tempo_accounts_wallet() -> eyre::Result<Option<TempoAccountsWallet>> {
+    let path = tempo_accounts_store()?.path().to_path_buf();
+    match TempoAccountsWallet::from_store(path) {
+        Ok(wallet) => Ok(Some(wallet)),
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read non-secret metadata from Foundry's Tempo Accounts store.
 pub fn read_tempo_accounts_store() -> Option<AccountsStoreView> {
-    let store = match TempoAccountsStore::try_open_default() {
+    let store = match try_open_tempo_accounts_store() {
         Ok(Some(store)) => store,
         Ok(None) => return None,
         Err(error) => {
@@ -163,6 +225,83 @@ pub fn read_tempo_accounts_store() -> Option<AccountsStoreView> {
     })
 }
 
+/// Copy the Tempo Wallet 0.x store to `path` once, leaving the original in place.
+///
+/// A marker beside `path` records the import, so a store that the user deletes stays deleted.
+/// The copy never replaces an existing file, even one that another process writes meanwhile.
+/// The MPP channel database beside the store moves with it, since its open channels belong to
+/// the store's keys.
+fn import_legacy_store(path: &Path) -> eyre::Result<()> {
+    let Some(dir) = path.parent() else { return Ok(()) };
+    let marker = dir.join(LEGACY_IMPORT_MARKER);
+    if path.try_exists()? || marker.try_exists()? {
+        return Ok(());
+    }
+    let Ok(legacy) = default_accounts_store_path() else { return Ok(()) };
+    // Copy only a store that opens, so a damaged legacy file never breaks Foundry's own store.
+    match TempoAccountsStore::open(&legacy) {
+        Ok(_) => {}
+        Err(error) if is_not_found(&error) => return Ok(()),
+        Err(error) => {
+            // Each command opens the store, so warn once per process.
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                let _ = crate::sh_warn!(
+                    "Not importing the Tempo Wallet key store at {}: {error}",
+                    legacy.display()
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    if !copy_private(&legacy, path)? {
+        return Ok(());
+    }
+    // SQLite keeps the channel database in WAL mode, so its log holds committed writes too. The
+    // log goes first, so the database never opens without it.
+    let channels = legacy.with_file_name(CHANNELS_FILE);
+    let target = path.with_file_name(CHANNELS_FILE);
+    if channels.try_exists()? && !target.try_exists()? {
+        let wal = |path: &Path| path.with_file_name(format!("{CHANNELS_FILE}-wal"));
+        if wal(&channels).try_exists()? {
+            copy_private(&wal(&channels), &wal(&target))?;
+        }
+        copy_private(&channels, &target)?;
+    }
+    fs::write(&marker, b"")?;
+    let _ = crate::sh_status!(
+        "Imported Tempo access keys from {} into {}",
+        legacy.display(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Copy `from` to a new file at `to`, readable only by its owner. Returns `false` when `to`
+/// already exists, which the copy leaves unchanged.
+fn copy_private(from: &Path, to: &Path) -> io::Result<bool> {
+    let contents = fs::read(from)?;
+    let dir = to.parent().ok_or_else(|| io::Error::other("no parent directory"))?;
+    // `NamedTempFile` creates the file readable only by its owner, as the store requires.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&contents)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(to) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
+    }
+}
+
+/// Whether `error` reports a store file that does not exist.
+fn is_not_found(error: &TempoAccountsError) -> bool {
+    matches!(error, TempoAccountsError::Read { source, .. } if source.kind() == io::ErrorKind::NotFound)
+}
+
 /// Decode an RLP key authorization stored by Tempo Accounts.
 pub fn decode_key_authorization<T: Decodable>(encoded: &str) -> eyre::Result<T> {
     let bytes = hex::decode(encoded)?;
@@ -172,4 +311,73 @@ pub fn decode_key_authorization<T: Decodable>(encoded: &str) -> eyre::Result<T> 
         eyre::bail!("key authorization has trailing bytes");
     }
     Ok(authorization)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempo::test_env_mutex;
+
+    const LEGACY_STORE: &str = r#"{"activeAccount":0,"chainId":42431,"accounts":[{"address":"0x0000000000000000000000000000000000000042"}],"accessKeys":[]}"#;
+
+    #[tokio::test]
+    async fn imports_legacy_store_once_and_keeps_it() {
+        let _guard = test_env_mutex().lock().await;
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(TEMPO_HOME_ENV, home.path()) };
+        let legacy = home.path().join("wallet/store.json");
+        let current = home.path().join("foundry/store.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, LEGACY_STORE).unwrap();
+        fs::write(home.path().join("wallet/channels.db"), "db").unwrap();
+        fs::write(home.path().join("wallet/channels.db-wal"), "wal").unwrap();
+
+        // The first access copies the legacy store, which stays in place.
+        let store = try_open_tempo_accounts_store().unwrap().expect("imported store");
+        assert_eq!(store.path(), current);
+        assert_eq!(fs::read_to_string(&current).unwrap(), LEGACY_STORE);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), LEGACY_STORE);
+        // The channel database and its WAL log move with the keys that opened the channels.
+        assert_eq!(fs::read_to_string(home.path().join("foundry/channels.db")).unwrap(), "db");
+        assert_eq!(fs::read_to_string(home.path().join("foundry/channels.db-wal")).unwrap(), "wal");
+        assert!(home.path().join("wallet/channels.db").exists());
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&current).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // A store that the user deletes stays deleted.
+        fs::remove_file(&current).unwrap();
+        assert!(try_open_tempo_accounts_store().unwrap().is_none());
+        assert!(!current.exists());
+
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test]
+    async fn import_never_replaces_existing_store_or_copies_damaged_one() {
+        let _guard = test_env_mutex().lock().await;
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(TEMPO_HOME_ENV, home.path()) };
+        let legacy = home.path().join("wallet/store.json");
+        let current = home.path().join("foundry/store.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
+
+        // An existing Foundry store wins over the legacy one.
+        let own = LEGACY_STORE.replace("42431", "4217");
+        fs::write(&current, &own).unwrap();
+        fs::write(&legacy, LEGACY_STORE).unwrap();
+        tempo_accounts_store().unwrap();
+        assert_eq!(fs::read_to_string(&current).unwrap(), own);
+
+        // A legacy store that does not open is not copied.
+        fs::remove_file(&current).unwrap();
+        fs::write(&legacy, "not json").unwrap();
+        assert!(try_open_tempo_accounts_store().unwrap().is_none());
+
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(TEMPO_HOME_ENV) };
+    }
 }
