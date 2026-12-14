@@ -392,7 +392,7 @@ dependencies = [
  "alloy-sol-types",
  "auto_impl",
  "derive_more",
- "revm 43.0.3",
+ "revm",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -1097,7 +1097,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-mpp"
 version = "0.2.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=fa567a699a70f58fd6852630db332f5443cef068#fa567a699a70f58fd6852630db332f5443cef068"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=e84bc6d6049639354aecc5dd3a233269bb1cb82d#e84bc6d6049639354aecc5dd3a233269bb1cb82d"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -1370,13 +1370,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-alloy",
+ "tempo-contracts",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1462,9 +1462,9 @@ dependencies = [
  "serde_json",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "tokio",
 ]
 
@@ -2628,7 +2628,7 @@ dependencies = [
  "alloy-primitives",
  "auto_impl",
  "base-common-genesis",
- "revm 43.0.3",
+ "revm",
  "spin",
 ]
 
@@ -2652,7 +2652,7 @@ dependencies = [
  "reth-codecs 0.8.2",
  "reth-primitives-traits 0.8.2",
  "reth-zstd-compressors 0.8.2",
- "revm 43.0.3",
+ "revm",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2676,7 +2676,7 @@ dependencies = [
  "base-execution-base-tx",
  "base-metrics",
  "base-precompile-storage",
- "revm 43.0.3",
+ "revm",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -2745,7 +2745,7 @@ dependencies = [
  "base-common-genesis",
  "base-precompile-macros",
  "base-precompile-storage",
- "revm 43.0.3",
+ "revm",
 ]
 
 [[package]]
@@ -2765,7 +2765,7 @@ dependencies = [
  "base-common-evm",
  "derive_more",
  "reth-primitives-traits 0.8.2",
- "revm 43.0.3",
+ "revm",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2818,7 +2818,7 @@ dependencies = [
  "base-execution-base-tx",
  "base-precompile-storage",
  "evm2",
- "revm 43.0.3",
+ "revm",
 ]
 
 [[package]]
@@ -2831,7 +2831,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-precompiles",
  "base-precompile-storage",
- "revm 43.0.3",
+ "revm",
  "thiserror 2.0.21",
 ]
 
@@ -2861,7 +2861,7 @@ dependencies = [
  "alloy-sol-types",
  "base-precompile-macros",
  "derive_more",
- "revm 43.0.3",
+ "revm",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3521,10 +3521,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-contracts 1.16.0",
- "tempo-hardfork 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy",
+ "tempo-contracts",
+ "tempo-hardfork",
+ "tempo-primitives",
  "tokio",
  "tower",
  "tracing",
@@ -6030,7 +6030,7 @@ dependencies = [
  "soldeer-core",
  "svm-rs",
  "tempfile",
- "tempo-alloy 1.16.0",
+ "tempo-alloy",
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",
@@ -6134,8 +6134,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6313,10 +6313,10 @@ dependencies = [
  "sha2 0.10.9",
  "solar-compiler",
  "tempfile",
- "tempo-contracts 1.16.0",
- "tempo-hardfork 1.16.0",
+ "tempo-contracts",
+ "tempo-hardfork",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "toml",
  "toml_edit",
@@ -6385,8 +6385,8 @@ dependencies = [
  "soldeer-commands",
  "strsim",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy",
+ "tempo-primitives",
  "tikv-jemallocator",
  "tokio",
  "toml",
@@ -6468,9 +6468,8 @@ dependencies = [
  "smolgen",
  "solar-compiler",
  "tempfile",
- "tempo-alloy 1.11.0",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -6506,7 +6505,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar-asserts",
- "tempo-alloy 1.16.0",
+ "tempo-alloy",
  "yansi",
 ]
 
@@ -6717,7 +6716,7 @@ dependencies = [
  "serde_json",
  "soldb-core",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6785,12 +6784,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "serde",
  "serde_json",
- "tempo-alloy 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-alloy",
+ "tempo-contracts",
  "tempo-evm",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6855,7 +6854,7 @@ dependencies = [
  "monad-evm2",
  "op-evm2",
  "serde",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork",
 ]
 
 [[package]]
@@ -6873,7 +6872,7 @@ dependencies = [
  "monad-evm2",
  "serde",
  "serde_json",
- "tempo-contracts 1.16.0",
+ "tempo-contracts",
 ]
 
 [[package]]
@@ -6948,7 +6947,7 @@ dependencies = [
  "solar-compiler",
  "soldb-core",
  "tempfile",
- "tempo-contracts 1.16.0",
+ "tempo-contracts",
  "tokio",
  "tracing",
  "yansi",
@@ -7020,8 +7019,8 @@ dependencies = [
  "op-alloy-rpc-types",
  "serde",
  "serde_json",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy",
+ "tempo-primitives",
 ]
 
 [[package]]
@@ -9038,8 +9037,8 @@ dependencies = [
 
 [[package]]
 name = "mpp"
-version = "0.19.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=fa567a699a70f58fd6852630db332f5443cef068#fa567a699a70f58fd6852630db332f5443cef068"
+version = "0.22.0"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=e84bc6d6049639354aecc5dd3a233269bb1cb82d#e84bc6d6049639354aecc5dd3a233269bb1cb82d"
 dependencies = [
  "alloy",
  "async-stream",
@@ -9048,6 +9047,7 @@ dependencies = [
  "fs2",
  "futures-core",
  "futures-util",
+ "getrandom 0.2.17",
  "hex",
  "hmac 0.13.0",
  "http",
@@ -9060,10 +9060,11 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2 0.11.1",
  "subtle",
- "tempo-alloy 1.11.0",
+ "tempo-alloy",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tracing",
  "uuid 1.28.0",
 ]
 
@@ -11463,9 +11464,9 @@ dependencies = [
  "bytes",
  "derive_more",
  "once_cell",
- "revm-bytecode 43.0.0",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
+ "revm-bytecode",
+ "revm-primitives",
+ "revm-state",
  "secp256k1 0.30.0",
  "serde",
  "thiserror 2.0.21",
@@ -11666,52 +11667,21 @@ dependencies = [
 
 [[package]]
 name = "revm"
-version = "42.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7c7fcd426beab3b91300a6d0d5eb8d583c0fad0fba451126e19fd51443eca62"
-dependencies = [
- "revm-bytecode 42.0.0",
- "revm-context 42.0.0",
- "revm-context-interface 42.0.0",
- "revm-database 42.0.0",
- "revm-database-interface 42.0.0",
- "revm-handler 42.0.1",
- "revm-inspector 42.0.1",
- "revm-interpreter 42.0.0",
- "revm-precompile 42.0.1",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
-]
-
-[[package]]
-name = "revm"
 version = "43.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62b2fbb3bdce72fef4f156e2164bdfde44dc3aeebc5b4f31a413fba0c09c524c"
 dependencies = [
- "revm-bytecode 43.0.0",
- "revm-context 43.0.3",
- "revm-context-interface 43.0.2",
- "revm-database 43.0.1",
- "revm-database-interface 43.0.1",
- "revm-handler 43.0.3",
- "revm-inspector 43.0.3",
- "revm-interpreter 43.0.2",
- "revm-precompile 43.0.3",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
-]
-
-[[package]]
-name = "revm-bytecode"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "537356bdec80dbc04e4e6bb688b3441ff7cf18eecdcf3cac23150633c46467f1"
-dependencies = [
- "bitvec",
- "phf 0.14.0",
- "revm-primitives 42.0.0",
- "serde",
+ "revm-bytecode",
+ "revm-context",
+ "revm-context-interface",
+ "revm-database",
+ "revm-database-interface",
+ "revm-handler",
+ "revm-inspector",
+ "revm-interpreter",
+ "revm-precompile",
+ "revm-primitives",
+ "revm-state",
 ]
 
 [[package]]
@@ -11722,24 +11692,7 @@ checksum = "c8d38e16b72ec1c836ec8490562bfb21003165ea8bc496086bf345680a6e6c41"
 dependencies = [
  "bitvec",
  "phf 0.14.0",
- "revm-primitives 43.0.0",
- "serde",
-]
-
-[[package]]
-name = "revm-context"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc6512f05f83378e29b2b016fa5bd7f5a533e3625548be4113732e1a536c2564"
-dependencies = [
- "bitvec",
- "cfg-if",
- "derive-where",
- "revm-bytecode 42.0.0",
- "revm-context-interface 42.0.0",
- "revm-database-interface 42.0.0",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
+ "revm-primitives",
  "serde",
 ]
 
@@ -11752,27 +11705,11 @@ dependencies = [
  "bitvec",
  "cfg-if",
  "derive-where",
- "revm-bytecode 43.0.0",
- "revm-context-interface 43.0.2",
- "revm-database-interface 43.0.1",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
- "serde",
-]
-
-[[package]]
-name = "revm-context-interface"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "103fff818b10311034c0c11ff8760294ee0e3c320daab3c5717990fe8ee2617b"
-dependencies = [
- "alloy-eip2930",
- "alloy-eip7702",
- "auto_impl",
- "either",
- "revm-database-interface 42.0.0",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
+ "revm-bytecode",
+ "revm-context-interface",
+ "revm-database-interface",
+ "revm-primitives",
+ "revm-state",
  "serde",
 ]
 
@@ -11786,25 +11723,9 @@ dependencies = [
  "alloy-eip7702",
  "auto_impl",
  "either",
- "revm-database-interface 43.0.1",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
- "serde",
-]
-
-[[package]]
-name = "revm-database"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df72760eab0852100e748c7cb03ce0221626d60ac14534118c84c5cc894fb4c9"
-dependencies = [
- "alloy-eips",
- "derive_more",
- "either",
- "revm-bytecode 42.0.0",
- "revm-database-interface 42.0.0",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
+ "revm-database-interface",
+ "revm-primitives",
+ "revm-state",
  "serde",
 ]
 
@@ -11817,25 +11738,11 @@ dependencies = [
  "alloy-eips",
  "derive_more",
  "either",
- "revm-bytecode 43.0.0",
- "revm-database-interface 43.0.1",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
+ "revm-bytecode",
+ "revm-database-interface",
+ "revm-primitives",
+ "revm-state",
  "serde",
-]
-
-[[package]]
-name = "revm-database-interface"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9286c059a11be1dee814cafdc3a3ade57521c8caa050785a52c19a9d894f400"
-dependencies = [
- "auto_impl",
- "either",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -11846,29 +11753,10 @@ checksum = "5581ecadb3d0d1c18a91f1797d6b7c4c17720bea596e9e9ec90b95803db2bc77"
 dependencies = [
  "auto_impl",
  "either",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
+ "revm-primitives",
+ "revm-state",
  "serde",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "revm-handler"
-version = "42.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09126175c3fa482e71e80cc28c6bb17e681911e472b94d4f7f73dd6780411798"
-dependencies = [
- "auto_impl",
- "derive-where",
- "revm-bytecode 42.0.0",
- "revm-context 42.0.0",
- "revm-context-interface 42.0.0",
- "revm-database-interface 42.0.0",
- "revm-interpreter 42.0.0",
- "revm-precompile 42.0.1",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
- "serde",
 ]
 
 [[package]]
@@ -11879,31 +11767,14 @@ checksum = "ba5102e9c02b9d27e7c98f449b495a2c2b2ec011209f4eeca16e054520ec5ac4"
 dependencies = [
  "auto_impl",
  "derive-where",
- "revm-bytecode 43.0.0",
- "revm-context 43.0.3",
- "revm-context-interface 43.0.2",
- "revm-database-interface 43.0.1",
- "revm-interpreter 43.0.2",
- "revm-precompile 43.0.3",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
- "serde",
-]
-
-[[package]]
-name = "revm-inspector"
-version = "42.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aa55b208b52f0c083ea68147c78866eeecadd7c0071a614f477de316b60648e"
-dependencies = [
- "auto_impl",
- "either",
- "revm-context 42.0.0",
- "revm-database-interface 42.0.0",
- "revm-handler 42.0.1",
- "revm-interpreter 42.0.0",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
+ "revm-bytecode",
+ "revm-context",
+ "revm-context-interface",
+ "revm-database-interface",
+ "revm-interpreter",
+ "revm-precompile",
+ "revm-primitives",
+ "revm-state",
  "serde",
 ]
 
@@ -11915,27 +11786,14 @@ checksum = "825cf946c1bf3178f6a93aae4e8064a0ebd505bc764a7fe3d49411e7242e4091"
 dependencies = [
  "auto_impl",
  "either",
- "revm-context 43.0.3",
- "revm-database-interface 43.0.1",
- "revm-handler 43.0.3",
- "revm-interpreter 43.0.2",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
+ "revm-context",
+ "revm-database-interface",
+ "revm-handler",
+ "revm-interpreter",
+ "revm-primitives",
+ "revm-state",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "revm-interpreter"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd310927437752ce4bac6997b385772823b84843f04c82e151993bec1265a5ed"
-dependencies = [
- "revm-bytecode 42.0.0",
- "revm-context-interface 42.0.0",
- "revm-primitives 42.0.0",
- "revm-state 42.0.0",
- "serde",
 ]
 
 [[package]]
@@ -11944,33 +11802,11 @@ version = "43.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa32f5099a266329d1869d6f9bf4bb7894345d2b58c57d05396f67385d65f299"
 dependencies = [
- "revm-bytecode 43.0.0",
- "revm-context-interface 43.0.2",
- "revm-primitives 43.0.0",
- "revm-state 43.0.1",
+ "revm-bytecode",
+ "revm-context-interface",
+ "revm-primitives",
+ "revm-state",
  "serde",
-]
-
-[[package]]
-name = "revm-precompile"
-version = "42.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2431091420999795df6a200b9f7933defe3d654710560a895e6bcabbd9954a5"
-dependencies = [
- "ark-bls12-381",
- "ark-bn254",
- "ark-ec",
- "ark-ff 0.6.0",
- "ark-serialize 0.6.0",
- "arrayref",
- "aurora-engine-modexp",
- "cfg-if",
- "k256 0.13.4",
- "p256 0.13.2",
- "revm-context-interface 42.0.0",
- "revm-primitives 42.0.0",
- "ripemd",
- "sha2 0.11.1",
 ]
 
 [[package]]
@@ -11990,22 +11826,11 @@ dependencies = [
  "cfg-if",
  "k256 0.13.4",
  "p256 0.13.2",
- "revm-context-interface 43.0.2",
- "revm-primitives 43.0.0",
+ "revm-context-interface",
+ "revm-primitives",
  "ripemd",
  "secp256k1 0.31.1",
  "sha2 0.11.1",
-]
-
-[[package]]
-name = "revm-primitives"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef5564c1bce219fd08beca43d4f39fdcbc19193fa4f604c0c6b58950a13194a"
-dependencies = [
- "alloy-primitives",
- "once_cell",
- "serde",
 ]
 
 [[package]]
@@ -12021,20 +11846,6 @@ dependencies = [
 
 [[package]]
 name = "revm-state"
-version = "42.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c4ae66db3abfcb565854dbfc95513bfa440b3dc390ddf8e50b0363d12a6fa79"
-dependencies = [
- "alloy-eip7928",
- "bitflags 2.13.2",
- "nonmax",
- "revm-bytecode 42.0.0",
- "revm-primitives 42.0.0",
- "serde",
-]
-
-[[package]]
-name = "revm-state"
 version = "43.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b2d2ec0be925c4c87ff4afae33af4b9f693d9b011f74d6b4d52267a62df0c49"
@@ -12042,8 +11853,8 @@ dependencies = [
  "alloy-eip7928",
  "bitflags 2.13.2",
  "nonmax",
- "revm-bytecode 43.0.0",
- "revm-primitives 43.0.0",
+ "revm-bytecode",
+ "revm-primitives",
  "serde",
  "triomphe",
 ]
@@ -14009,47 +13820,6 @@ dependencies = [
 
 [[package]]
 name = "tempo-alloy"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb621c7446ece6cd71d3efddc5caa7967104c9d531c1d06bb78126cb07623930"
-dependencies = [
- "alloy-consensus",
- "alloy-contract",
- "alloy-eips",
- "alloy-json-rpc",
- "alloy-network",
- "alloy-primitives",
- "alloy-provider",
- "alloy-rlp",
- "alloy-rpc-client",
- "alloy-rpc-types-eth",
- "alloy-serde",
- "alloy-signer",
- "alloy-signer-local",
- "alloy-sol-types",
- "alloy-transport",
- "async-trait",
- "base64 0.22.1",
- "dashmap",
- "derive_more",
- "dirs-next",
- "futures",
- "http",
- "p256 0.13.2",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempo-chainspec 1.11.0",
- "tempo-contracts 1.11.0",
- "tempo-primitives 1.11.0",
- "thiserror 2.0.21",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "tempo-alloy"
 version = "1.16.0"
 source = "git+https://github.com/tempoxyz/tempo?rev=217668d65298f1c140dc9ac7ef874f594261a0ee#217668d65298f1c140dc9ac7ef874f594261a0ee"
 dependencies = [
@@ -14080,29 +13850,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempo-chainspec 1.16.0",
- "tempo-contracts 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-chainspec",
+ "tempo-contracts",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tower",
  "tracing",
-]
-
-[[package]]
-name = "tempo-chainspec"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d93395433bdf5f7a3b77e0d94fc073f8a9212ca98253764995a47d701ddfe4ae"
-dependencies = [
- "alloy-eips",
- "alloy-genesis",
- "alloy-primitives",
- "once_cell",
- "paste",
- "serde",
- "serde_json",
- "tempo-hardfork 1.11.0",
- "tempo-primitives 1.11.0",
 ]
 
 [[package]]
@@ -14124,22 +13877,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tempo-dkg-onchain-artifacts",
- "tempo-hardfork 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-hardfork",
+ "tempo-primitives",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tempo-contracts"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "707973df430ad7a79d4b1e7d9ac5df7dd2bd3b87944182b207d780290f0d5977"
-dependencies = [
- "alloy-contract",
- "alloy-primitives",
- "alloy-sol-types",
- "serde",
- "tempo-hardfork 1.11.0",
 ]
 
 [[package]]
@@ -14156,7 +13896,7 @@ dependencies = [
  "alloy-transport",
  "k256 0.13.4",
  "serde",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork",
 ]
 
 [[package]]
@@ -14198,25 +13938,13 @@ dependencies = [
  "reth-primitives-traits 0.9.0",
  "reth-storage-api",
  "serde",
- "tempo-chainspec 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-chainspec",
+ "tempo-contracts",
  "tempo-dkg-onchain-artifacts",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tracing",
-]
-
-[[package]]
-name = "tempo-hardfork"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cf3b208113c1e63b4bf6a2980a25066b47e696514ce333c5e18b6a41cba7049"
-dependencies = [
- "alloy-eips",
- "alloy-hardforks",
- "paste",
- "serde",
 ]
 
 [[package]]
@@ -14263,11 +13991,11 @@ dependencies = [
  "paste",
  "scoped-tls",
  "serde",
- "tempo-chainspec 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-chainspec",
+ "tempo-contracts",
  "tempo-nitro-attestation",
  "tempo-precompiles-macros",
- "tempo-primitives 1.16.0",
+ "tempo-primitives",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -14281,29 +14009,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "tempo-primitives"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b60f1395d853c21e646893b0e8150b8e77456756bde58aebd80240c270856adc"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-primitives",
- "alloy-rlp",
- "alloy-serde",
- "base64 0.22.1",
- "commonware-cryptography",
- "derive_more",
- "once_cell",
- "p256 0.13.2",
- "revm 42.0.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempo-contracts 1.11.0",
 ]
 
 [[package]]
@@ -14331,7 +14036,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempo-contracts 1.16.0",
+ "tempo-contracts",
 ]
 
 [[package]]

@@ -435,8 +435,8 @@ fn approved_key_authorization(
         eyre::bail!("Tempo ID authorized account {bound} but the authorizing account is {account}");
     }
     // Tempo Accounts, and so MPP, pays only with a key whose unbound authorization the account
-    // signed.
-    if authorization.account.is_none() && signed.recover_signer().ok() != Some(account) {
+    // signed, directly or through a configurable account's owners.
+    if authorization.account.is_none() && signed.authorizing_account().ok() != Some(account) {
         eyre::bail!("Tempo ID returned a key authorization that account {account} did not sign");
     }
     check_bounds(authorization, request)?;
@@ -644,7 +644,11 @@ mod tests {
     };
     use tempo_primitives::{
         crypto::derive_p256_address,
-        transaction::{PrimitiveSignature, tt_signature::WebAuthnSignature},
+        transaction::{
+            AccountSignature, ConfigurableAccountConfig, ConfigurableAccountOwner,
+            ConfigurableAccountSignature, PrimitiveSignature, configurable_account_digest,
+            tt_signature::WebAuthnSignature,
+        },
     };
 
     /// A change to the key authorization that the mock approves.
@@ -674,6 +678,18 @@ mod tests {
     const SIGN_AS_ACCOUNT: &str = "0x1";
     const SIGN_WITH_PASSKEY: &str = "0x3";
     const SIGN_AS_STRANGER: &str = "0x2";
+    const SIGN_AS_CONFIGURABLE: &str = "0x4";
+
+    /// The configurable account whose owner is `account_key`, as Tempo ID's accounts are.
+    fn configurable_account() -> (Address, ConfigurableAccountConfig) {
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(7),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner: account_key().address(), weight: 1 }],
+        };
+        (config.derive_account().unwrap(), config)
+    }
 
     /// A WebAuthn assertion by `passkey` over `hash`, as a passkey signs a key authorization.
     fn passkey_signature(hash: B256) -> PrimitiveSignature {
@@ -708,7 +724,22 @@ mod tests {
         else {
             return account_key().address();
         };
-        let unsigned = signed.authorization().clone();
+        let mut unsigned = signed.authorization().clone();
+        if placeholder == SIGN_AS_CONFIGURABLE {
+            // Tempo ID binds the key to the configurable account, and its owner signs.
+            let (account, config) = configurable_account();
+            unsigned.account = Some(account);
+            let digest = configurable_account_digest(unsigned.signature_hash(), account, 0);
+            let approval =
+                PrimitiveSignature::Secp256k1(account_key().sign_hash_sync(&digest).unwrap());
+            let signature =
+                ConfigurableAccountSignature::try_new(account, config, vec![approval]).unwrap();
+            *authorization = serde_json::to_value(
+                unsigned.into_signed(AccountSignature::ConfigurableAccount(signature)),
+            )
+            .unwrap();
+            return account;
+        }
         let hash = unsigned.signature_hash();
         let (account, signature) = match placeholder.as_str() {
             SIGN_WITH_PASSKEY => (passkey_account(), passkey_signature(hash)),
@@ -1100,6 +1131,27 @@ mod tests {
         result.unwrap();
         let entry = &read_tempo_accounts_store().expect("store written").keys[0];
         assert_eq!(entry.wallet_address, passkey_account());
+        // SAFETY: serialized by the guard.
+        unsafe { env::remove_var(TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_accepts_configurable_account_authorization() {
+        let _guard = test_env_mutex().lock().await;
+        // Tempo ID's accounts are configurable accounts: the authorization names the account, and
+        // its owner signs with a `configurableAccount` signature.
+        let (result, _, _home) = login(
+            &[Step::Approve(|auth| auth["signature"]["r"] = json!(SIGN_AS_CONFIGURABLE))],
+            600,
+            &[PATH_USD_ADDRESS],
+        )
+        .await;
+        let outcome = result.unwrap();
+        let (account, _) = configurable_account();
+        assert_eq!(outcome.wallet_address, account);
+        // The key that payments load is the stored one.
+        let wallet = crate::tempo::try_tempo_accounts_wallet().unwrap().unwrap();
+        wallet.access_key(account, 4217, outcome.key_address).unwrap();
         // SAFETY: serialized by the guard.
         unsafe { env::remove_var(TEMPO_HOME_ENV) };
     }

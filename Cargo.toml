@@ -544,19 +544,16 @@ flate2 = "1.1"
 ethereum_ssz = "0.10"
 
 # Tempo
-alloy-transport-mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852630db332f5443cef068", default-features = false, features = [
+alloy-transport-mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "e84bc6d6049639354aecc5dd3a233269bb1cb82d", default-features = false, features = [
     "aws-lc-rs",
 ] }
-mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852630db332f5443cef068", default-features = false, features = [
+mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "e84bc6d6049639354aecc5dd3a233269bb1cb82d", default-features = false, features = [
     "tempo",
     "client",
     "sqlite",
     "reqwest-rustls-tls",
     "ws",
 ] }
-# The `tempo-alloy` that `mpp` links, whose wallet Foundry pins to the key that pays. Keep it the
-# version that `mpp` resolves.
-tempo-alloy-mpp = { package = "tempo-alloy", version = "=1.11.0", default-features = false }
 tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false, features = [
     "serde",
 ] }
@@ -596,6 +593,11 @@ snapbox = { version = "1.2", features = ["json", "regex", "term-svg"] }
 idna_adapter = "=1.1.0"
 
 [patch.crates-io]
+# mpp links `tempo-alloy` from crates.io, whose 1.11 cannot read the `configurableAccount`
+# signatures of Tempo ID's key authorizations. Build it on the Tempo revision above, so it reads the
+# keys that `cast tempo login` stores and shares Foundry's types.
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee" }
+
 # Always point solar at a release tag, never a branch revision.
 solar-compiler = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-cli = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }

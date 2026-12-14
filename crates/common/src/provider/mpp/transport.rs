@@ -31,10 +31,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempo_alloy::{
-    accounts::TempoAccountsStore,
+    accounts::{TempoAccountsStore, TempoAccountsWallet},
     contracts::precompiles::{ITIP20, ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS},
 };
-use tempo_alloy_mpp::accounts::TempoAccountsWallet as MppAccountsWallet;
 use tower::Service;
 use url::Url;
 
@@ -210,9 +209,9 @@ impl LazyAccountsProvider {
         let (account, chain_id, key_address) = key;
         // A wallet pinned to the key signs sessions and proofs with it, which Tempo Accounts would
         // not select for them, and pays from its account.
-        let wallet = MppAccountsWallet::from_store(accounts_store.path())
+        let wallet = TempoAccountsWallet::from_store(accounts_store.path())
             .and_then(|wallet| wallet.access_key(account, chain_id, key_address))
-            .map(MppAccountsWallet::from_access_key)
+            .map(TempoAccountsWallet::from_access_key)
             .map_err(|error| {
                 MppError::InvalidConfig(format!(
                     "failed to load Tempo access key {key_address}: {error}"
@@ -427,8 +426,20 @@ impl PaymentProvider for LazyAccountsProvider {
         self.invalidate();
         // Another login would end the same way, so a key that cannot pay ends the request here.
         if Self::needs_access_key(challenge)? {
+            let reason = crate::tempo::try_open_tempo_accounts_store()
+                .ok()
+                .flatten()
+                .and_then(|store| TempoAccountsWallet::from_store(store.path()).ok())
+                .and_then(|wallet| {
+                    wallet.access_key(outcome.wallet_address, chain_id, outcome.key_address).err()
+                })
+                .map_or_else(
+                    || "its scopes, spending limits or expiry do not cover the payment".to_owned(),
+                    |error| format!("the key does not load: {error}"),
+                );
             return Err(MppError::InvalidConfig(format!(
-                "Tempo ID authorized access key {} for {}, but it cannot pay this {} challenge",
+                "Tempo ID authorized access key {} for {}, but it cannot pay this {} challenge: \
+                 {reason}",
                 outcome.key_address, outcome.wallet_address, challenge.intent,
             )));
         }
@@ -453,7 +464,9 @@ impl PaymentProvider for LazyAccountsProvider {
     }
 
     fn abandon_payment(&self, challenge: &PaymentChallenge, credential: &PaymentCredential) {
-        if let Ok(provider) = self.take_paid_provider(challenge) {
+        // A commit or rollback may still follow, so the paying provider stays.
+        let paid = lock_map(&self.paid_by_challenge).get(&challenge.id).cloned();
+        if let Ok(provider) = paid.map_or_else(|| self.resolve(challenge), Ok) {
             provider.abandon_payment(challenge, credential);
         }
     }
@@ -514,9 +527,9 @@ fn payment_key(
         ))
     };
     let keys = store.access_keys().map_err(failed)?;
-    // The `tempo-alloy` of mpp loads the key that pays, so a key that it refuses, such as one
-    // whose authorization its account did not sign, is skipped.
-    let wallet = MppAccountsWallet::from_store(store.path()).map_err(|error| {
+    // The wallet that pays loads the key, so a key that it refuses, such as one whose
+    // authorization its account did not sign, is skipped.
+    let wallet = TempoAccountsWallet::from_store(store.path()).map_err(|error| {
         MppError::InvalidConfig(format!("failed to open Tempo Accounts store: {error}"))
     })?;
     Ok(keys
@@ -712,27 +725,26 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use mpp::protocol::core::{Base64UrlJson, IntentName, MethodName};
-    use tempo_primitives::transaction::{KeyAuthorization, PrimitiveSignature};
+    use tempo_primitives::transaction::{
+        AccountSignature, ConfigurableAccountConfig, ConfigurableAccountOwner,
+        ConfigurableAccountSignature, KeyAuthorization, PrimitiveSignature,
+        configurable_account_digest,
+    };
 
     fn challenge(method: &str, intent: &str) -> PaymentChallenge {
-        PaymentChallenge {
-            id: "test".to_owned(),
-            realm: "rpc.example".to_owned(),
-            method: MethodName::new(method),
-            intent: IntentName::new(intent),
-            request: Base64UrlJson::from_value(&serde_json::json!({
+        PaymentChallenge::new(
+            "test",
+            "rpc.example",
+            MethodName::new(method),
+            IntentName::new(intent),
+            Base64UrlJson::from_value(&serde_json::json!({
                 "amount": "1",
                 "currency": "0x20c0000000000000000000000000000000000000",
                 "recipient": "0x0000000000000000000000000000000000000001",
                 "methodDetails": {"chainId": 42431}
             }))
             .unwrap(),
-            expires: None,
-            description: None,
-            digest: None,
-            opaque: None,
-            header: None,
-        }
+        )
     }
 
     #[test]
@@ -955,6 +967,56 @@ mod tests {
         let pinned = provider.resolve(&charge).unwrap().wallet().active_access_key().unwrap();
         assert_eq!((pinned.account(), pinned.address()), (other.address(), newer));
         assert_eq!(provider.funding_context(&charge).wallet_address, Some(other.address()));
+
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configurable_account_key_pays() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+
+        // Tempo ID binds the key to the user's configurable account, whose owner signs it.
+        let owner = PrivateKeySigner::random();
+        let config = ConfigurableAccountConfig {
+            salt: B256::repeat_byte(7),
+            version: 0,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner: owner.address(), weight: 1 }],
+        };
+        let account = config.derive_account().unwrap();
+        let signer = PrivateKeySigner::random();
+        let cfg = EnsureAccessKeyConfig::from_env(42431).with_token(ALPHA_USD);
+        let mut authorization = requested_key_authorization(&cfg, signer.address());
+        authorization.account = Some(account);
+        let digest = configurable_account_digest(authorization.signature_hash(), account, 0);
+        let approval = PrimitiveSignature::Secp256k1(owner.sign_hash_sync(&digest).unwrap());
+        let signature =
+            ConfigurableAccountSignature::try_new(account, config, vec![approval]).unwrap();
+        crate::tempo::tempo_accounts_store()
+            .unwrap()
+            .upsert_secp256k1_access_key(
+                account,
+                &signer,
+                &authorization.into_signed(AccountSignature::ConfigurableAccount(signature)),
+            )
+            .unwrap();
+
+        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+        for challenge in [
+            &paid("session", "1000", ALPHA_USD),
+            &paid("charge", "1000", ALPHA_USD),
+            &paid("charge", "0", PATH_USD_ADDRESS),
+        ] {
+            assert_eq!(selected(challenge), Some(signer.address()));
+            let pinned = provider.resolve(challenge).unwrap().wallet().active_access_key().unwrap();
+            assert_eq!((pinned.account(), pinned.address()), (account, signer.address()));
+        }
+        // mpp's session provider loads the key and its authorization.
+        provider.resolve(&paid("session", "1000", ALPHA_USD)).unwrap().session().unwrap();
 
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
