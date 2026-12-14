@@ -2380,10 +2380,6 @@ impl FunctionMock {
         self.callee == *callee && self.data.same_bytes(cx, data)
     }
 
-    pub(crate) const fn set_target(&mut self, target: Address) {
-        self.target = target;
-    }
-
     pub(crate) fn calldata_len(&self) -> usize {
         self.data.len()
     }

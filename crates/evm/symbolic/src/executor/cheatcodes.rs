@@ -1218,16 +1218,16 @@ impl SymbolicExecutor {
             // A symbolic callee may be codeless, and that check would prune a path Forge runs.
             None => self.defer_incomplete("symbolic vm.mockCall callee"),
         }
-        // Replace identical definitions in place to preserve mock precedence.
-        if let Some(existing) = state.call_mocks.iter_mut().find(|mock| {
+        // Keep mocks in registration order, so the latest of equally specific mocks answers, as
+        // in Forge, where it replaces an earlier one with the same calldata and value.
+        if let Some(position) = state.call_mocks.iter().position(|mock| {
             mock.callee == callee
                 && mock.value() == value
                 && mock.data.same_bytes(&mut self.cx, &data)
         }) {
-            *existing = CallMock::new(callee, value, data, returns, reverts);
-        } else {
-            state.call_mocks.push(CallMock::new(callee, value, data, returns, reverts));
+            state.call_mocks.remove(position);
         }
+        state.call_mocks.push(CallMock::new(callee, value, data, returns, reverts));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 
@@ -1238,15 +1238,15 @@ impl SymbolicExecutor {
         target: Address,
         data: SymBytes,
     ) -> CheatcodeOutcome {
-        if let Some(mock) = state
+        // Like `vm.mockCall`, a definition registered again becomes the latest.
+        if let Some(position) = state
             .function_mocks
-            .iter_mut()
-            .find(|mock| mock.matches_definition(&mut self.cx, &callee, &data))
+            .iter()
+            .position(|mock| mock.matches_definition(&mut self.cx, &callee, &data))
         {
-            mock.set_target(target);
-        } else {
-            state.function_mocks.push(FunctionMock::new(callee, target, data));
+            state.function_mocks.remove(position);
         }
+        state.function_mocks.push(FunctionMock::new(callee, target, data));
         CheatcodeOutcome::Continue(Vec::new())
     }
 

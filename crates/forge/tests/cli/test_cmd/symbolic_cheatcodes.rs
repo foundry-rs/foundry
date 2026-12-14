@@ -6969,14 +6969,81 @@ contract SymbolicMockCall is Test {
         );
         assertEq(IMockedTarget(target).value(1), 20);
     }
+
+    // Like Forge, the latest of two mocks with the same calldata answers, even when the
+    // calldata is only equal for some inputs.
+    function checkAliasedMockLatestWins(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 2 : 1);
+    }
+
+    function checkAliasedMockEarlierFails(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(id), 1);
+    }
+
+    // Registering a mock again makes it the latest.
+    function checkAliasedMockRegisteredAgain(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(7)));
+        assertEq(IMockedTarget(target).value(5), id == 5 ? 7 : 2);
+    }
+
+    function checkAliasedSelectorMock(bytes4 selector) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodePacked(selector), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodePacked(IMockedTarget.value.selector), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(3), 2);
+    }
+
+    // A later mock replaces the queue of an earlier `vm.mockCalls` with the same calldata.
+    function checkAliasedMockCallsQueue(uint256 id) public {
+        address target = address(0x1234);
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encode(uint256(1));
+        data[1] = abi.encode(uint256(2));
+        vm.mockCalls(target, abi.encodeCall(IMockedTarget.value, (id)), data);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(3)));
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 3 : 1);
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 3 : 2);
+    }
 }
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkMockCall"]))
-            .success()
-            .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkAliased"]))
+        .failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
+[PASS] checkAliasedMockCallsQueue(uint256) ([METRICS])
+[FAIL: assertion failed: 2 != 1; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAliasedMockEarlierFails(uint256) ([METRICS])
+[PASS] checkAliasedMockLatestWins(uint256) ([METRICS])
+[PASS] checkAliasedMockRegisteredAgain(uint256) ([METRICS])
+[PASS] checkAliasedSelectorMock(bytes4) ([METRICS])
+Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 4 tests passed, 1 failed, 0 skipped (5 total tests)
+...
+"#]]);
+
+    let stdout = assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMockCall",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
 ...
 Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 [PASS] checkMockCall(uint256) ([METRICS])
@@ -6987,8 +7054,8 @@ Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-            .get_output()
-            .stdout_lossy();
+    .get_output()
+    .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.mockCall"), "{stdout}");
@@ -7448,6 +7515,19 @@ contract SymbolicCallDataCheatcodes is Test {
 
         assertEq(ISymbolicDataTarget(actual).value(input), input + 10);
     }
+
+    // Registering a function mock again makes it the latest, as in Forge.
+    function checkMockFunctionRegisteredAgain(uint256 input) public {
+        address mocked = address(0xF00D);
+        bytes memory data = abi.encodeWithSelector(ISymbolicDataTarget.value.selector, input);
+        bytes memory five = abi.encodeWithSelector(ISymbolicDataTarget.value.selector, uint256(5));
+
+        vm.mockFunction(mocked, address(target), data);
+        vm.mockFunction(mocked, address(functionTarget), five);
+        vm.mockFunction(mocked, address(target), data);
+
+        assertEq(ISymbolicDataTarget(mocked).value(5), input == 5 ? 5 : 15);
+    }
 }
 "#,
     );
@@ -7461,7 +7541,7 @@ contract SymbolicCallDataCheatcodes is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 7 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
+Ran 8 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
 [PASS] checkExpectCallAcceptsSymbolicData(uint256) ([METRICS])
 [PASS] checkMockCallAcceptsSymbolicBytes4Selector(bytes4) ([METRICS])
 [PASS] checkMockCallAcceptsSymbolicDataAndReturn(uint256) ([METRICS])
@@ -7469,7 +7549,8 @@ Ran 7 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
 [PASS] checkMockCallsEmptyQueueRunsRealCode(uint256) ([METRICS])
 [PASS] checkMockFunctionAcceptsSymbolicCallee(address,uint256) ([METRICS])
 [PASS] checkMockFunctionAcceptsSymbolicData(uint256) ([METRICS])
-Suite result: FAILED. 6 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkMockFunctionRegisteredAgain(uint256) ([METRICS])
+Suite result: FAILED. 7 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
     .get_output()
