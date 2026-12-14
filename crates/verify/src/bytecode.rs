@@ -28,7 +28,7 @@ use foundry_cli::{
     utils::{self, LoadConfig, read_constructor_args_file},
 };
 use foundry_common::{
-    FoundryTransactionBuilder, SYSTEM_TRANSACTION_TYPE, is_known_system_sender,
+    FoundryTransactionBuilder, SYSTEM_TRANSACTION_TYPE, is_known_system_transaction,
     provider::RetryProvider, shell,
 };
 use foundry_compilers::info::ContractInfo;
@@ -990,7 +990,7 @@ fn replay_block_transactions<FEN: FoundryEvmNetwork>(
         if tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE) {
             continue;
         }
-        let replayed = if is_known_system_sender(tx.from()) {
+        let replayed = if is_known_system_transaction(tx) {
             // Only canonical protocol transactions replay; other system envelopes have no native
             // representation.
             match TypesFor::<FEN>::tx_from_any_rpc(tx) {

@@ -12,6 +12,7 @@ mod create;
 mod equivalence;
 mod invariant;
 mod loop_merge;
+mod merge;
 mod opcodes;
 mod run;
 

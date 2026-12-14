@@ -1675,6 +1675,29 @@ fn snapshot_debug_preserves_baseline(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn snapshot_no_matching_tests(prj: _, cmd: _) {
+    prj.add_test("Bench.t.sol", "contract Bench { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Bench:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    let args = ["snapshot", "--match-test", "missing"];
+    cmd.args(args).assert_success();
+    assert_eq!(fs::read(path).unwrap(), baseline);
+
+    cmd.forge_fuse().args(args).args(["--snap", "new.snap"]).assert_success();
+    assert!(!prj.root().join("new.snap").exists());
+
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(args).arg(flag).assert_code(1).stderr_eq(str![[r#"
+...
+Error: cannot compare gas snapshots: no tests were executed
+
+"#]]);
+    }
+}
+
+#[forgetest]
 fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
     prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
     prj.add_test(
@@ -1833,9 +1856,27 @@ contract OptimizeTest {
         str![[r#"OptimizeTest:invariant_score() (best: -2, runs: 1, calls: 2)
 OptimizeTest:test_unit() (gas: [..])"#]]
     );
-    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
-    cmd.forge_fuse().args(["snapshot", "--diff"]).assert_success();
     cmd.forge_fuse().args(["snapshot", "--check", "--match-test", "test_unit"]).assert_success();
+
+    // The best value is not gas, so check and diff skip the row instead of comparing zeros.
+    let path = prj.root().join(".gas-snapshot");
+    fs::write(&path, read_string(&path).replace("best: -2", "best: 5")).unwrap();
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse()
+        .args(["snapshot", "--diff"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
+━ OptimizeTest::test_unit() ([GAS] → [..] | 0 0.000%)
+
+"#]])
+        .stderr_eq(str![[r#"
+...
+Total tests: 1, ↑ 0, ↓ 0, ━ 1
+Overall gas change: 0 (0.000%)
+
+"#]]);
 }
 
 // Failed corpus replays depend on the local corpus, so they must not reach the snapshot file.

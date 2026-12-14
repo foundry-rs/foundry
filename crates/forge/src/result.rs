@@ -2097,6 +2097,11 @@ impl TestKindReport {
             Self::Invariant { .. } | Self::Symbolic { .. } | Self::Replay { .. } => 0,
         }
     }
+
+    /// Returns whether this report measures gas.
+    pub const fn has_gas(&self) -> bool {
+        matches!(self, Self::Unit { .. } | Self::Fuzz { .. } | Self::Table { .. })
+    }
 }
 
 /// Various types of tests
