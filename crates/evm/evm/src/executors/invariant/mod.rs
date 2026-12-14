@@ -1304,6 +1304,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                     current_tx,
                                     &function,
                                     &call_cmp_values,
+                                    true,
                                 );
                             }
                             if call_new_coverage {

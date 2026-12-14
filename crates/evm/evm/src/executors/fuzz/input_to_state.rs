@@ -5,7 +5,10 @@
 //! word are solved. Scaled, shifted or hashed operands, and words inside dynamic data, are not.
 
 use super::frontier::comparison_result;
-use crate::{executors::Executor, inspectors::CmpOperands};
+use crate::{
+    executors::{Executor, invariant::execute_tx},
+    inspectors::CmpOperands,
+};
 use alloy_dyn_abi::DynSolType;
 use alloy_json_abi::Function;
 use alloy_primitives::{Address, I256, U256, map::HashSet};
@@ -23,14 +26,17 @@ const MAX_SHIFTED_WORDS: usize = 16;
 /// Returns patches for the comparisons in `base` whose operand moves with one `uint`, `int` or
 /// `address` argument word of `tx` at slope 1 or -1.
 ///
-/// `base` is the comparison log of `tx` run on the executor's current state. Each shifted run is a
-/// call that is not committed. Since that only drops EVM writes, a shifted run skips cheatcodes
-/// with effects outside the EVM and yields no patches if it reached one.
+/// `base` is the comparison log of `tx` run on the executor's current state, as an invariant call
+/// when `invariant`, else as a raw stateless call. Each shifted run executes the same way, so it
+/// sees the same fuzzed gas price and gas starvation, and is not committed. Since that only drops
+/// EVM writes, a shifted run skips cheatcodes with effects outside the EVM and yields no patches if
+/// it reached one, or if it was cancelled.
 pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     tx: &BasicTxDetails,
     function: &Function,
     base: &[CmpOperands],
+    invariant: bool,
 ) -> Vec<WordPatch> {
     if base.is_empty() {
         return Vec::new();
@@ -51,19 +57,29 @@ pub(in crate::executors) fn input_to_state_patches<FEN: FoundryEvmNetwork>(
         let mut shifted_calldata = calldata.to_vec();
         shifted_calldata[offset..offset + 32]
             .copy_from_slice(&word.wrapping_add(delta).to_be_bytes::<32>());
-        let result = executor.call_raw(
-            tx.sender,
-            tx.call_details.target,
-            shifted_calldata.into(),
-            tx.call_details.value.unwrap_or_default(),
-        );
+        let result = if invariant {
+            // The base run already applied the call's block delay.
+            let mut shifted = BasicTxDetails { warp: None, roll: None, ..tx.clone() };
+            shifted.call_details.calldata = shifted_calldata.into();
+            execute_tx(&mut executor, &shifted)
+        } else {
+            executor.call_raw(
+                tx.sender,
+                tx.call_details.target,
+                shifted_calldata.into(),
+                tx.call_details.value.unwrap_or_default(),
+            )
+        };
         // Take the flag even on error, so it does not drop the next probe.
         if executor.inspector().take_skipped_host_effects() {
             continue;
         }
-        let Ok(result) = result else { continue };
-        let shifted = result.evm_cmp_values.unwrap_or_default();
-        patches.extend(solve(base, &shifted, offset, word, delta));
+        if let Ok(result) = result
+            && !result.execution_cancelled
+        {
+            let shifted = result.evm_cmp_values.unwrap_or_default();
+            patches.extend(solve(base, &shifted, offset, word, delta));
+        }
     }
     let mut seen = HashSet::<WordPatch>::default();
     patches.retain(|patch| seen.insert(*patch));
@@ -230,6 +246,14 @@ fn flip_target(cmp: &CmpOperands, is_op1: bool) -> Option<U256> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executors::{ExecutorBuilder, test_executor};
+    use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
+    use alloy_primitives::Bytes;
+    use evm2::bytecode::Bytecode;
+    use foundry_cheatcodes::{Cheatcodes, CheatsConfig};
+    use foundry_evm_core::evm::EthEvmNetwork;
+    use foundry_evm_fuzz::CallDetails;
+    use std::sync::Arc;
 
     fn cmp(opcode: u8, op1: U256, op2: U256) -> CmpOperands {
         CmpOperands { op1, op2, pc: 7, address: Address::ZERO, opcode }
@@ -424,5 +448,50 @@ mod tests {
         let function = Function::parse("f((uint8,bytes),uint16)").unwrap();
         // The tuple is dynamic, so only its offset word occupies the head.
         assert_eq!(value_words(&function), [ValueWord { offset: 36, max: U256::from(u16::MAX) }]);
+    }
+
+    #[test]
+    fn invariant_probes_run_with_the_fuzzed_gas_price() {
+        let target = Address::repeat_byte(0x11);
+        let mut executor = test_executor(
+            ExecutorBuilder::<EthEvmNetwork>::default().gas_limit(1 << 24),
+            Default::default(),
+        );
+        executor.inspector_mut().cheatcodes =
+            Some(Box::new(Cheatcodes::new(Arc::new(CheatsConfig::default()))));
+        executor.inspector_mut().collect_evm_cmp_log(true);
+        // CALLDATALOAD(4) + GASPRICE == 100; PUSH1 12; JUMPI; STOP; JUMPDEST; STOP.
+        executor
+            .set_code(
+                target,
+                Bytecode::new_raw(Bytes::from_static(&[
+                    0x60, 0x64, 0x3a, 0x60, 0x04, 0x35, 0x01, 0x14, 0x60, 0x0c, 0x57, 0x00, 0x5b,
+                    0x00,
+                ])),
+            )
+            .unwrap();
+        let function = Function::parse("test(uint256)").unwrap();
+        let tx = BasicTxDetails {
+            warp: None,
+            roll: None,
+            sender: Address::ZERO,
+            call_details: CallDetails {
+                target,
+                calldata: function
+                    .abi_encode_input(&[DynSolValue::Uint(U256::ONE, 256)])
+                    .unwrap()
+                    .into(),
+                value: None,
+                gas_price: Some(7),
+                gas_starvation: None,
+            },
+        };
+        let base = execute_tx(&mut executor.clone(), &tx).unwrap().evm_cmp_values.unwrap();
+
+        // The probe must read the fuzzed gas price too, so the sum moves by one.
+        assert_eq!(
+            input_to_state_patches(&executor, &tx, &function, &base, true),
+            [WordPatch { offset: 4, word: U256::from(93) }]
+        );
     }
 }
