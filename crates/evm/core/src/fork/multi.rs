@@ -9,7 +9,6 @@ use alloy_eips::{BlockNumHash, eip7928::BlockAccessList};
 use alloy_network::AnyNetwork;
 use alloy_primitives::map::HashMap;
 use foundry_common::sh_warn;
-use foundry_config::Config;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::{
     BackendHandler, BlockchainDb, ForkBlock, SharedBackend, cache::BlockchainDbMeta,
@@ -577,8 +576,11 @@ impl Future for MultiForkHandler {
                                     && (evm_opts.fork_block_number.is_none()
                                         || evm_opts.fork_block_number_is_inferred)
                                 {
-                                    this.prefetches
-                                        .extend(super::prefetch::spawn(&resolved, &backend));
+                                    this.prefetches.extend(super::prefetch::spawn(
+                                        &resolved,
+                                        &backend,
+                                        opts.chain_cache_dir(resolved.context().source_chain_id),
+                                    ));
                                 }
                                 this.handlers.push((fork_id.clone(), handler));
                                 (fork_id, CreatedFork::new(opts, resolved, backend))
@@ -857,7 +859,7 @@ fn create_backend(
     // Determine the cache path if caching is enabled.
     // Number-addressed state can follow a replacement block, so keep it in memory only.
     let cache_path = if fork.enable_caching && !resolved.state_by_number {
-        Config::foundry_block_cache_dir(fork_context.source_chain_id, number)
+        fork.chain_cache_dir(fork_context.source_chain_id).map(|dir| dir.join(number.to_string()))
     } else {
         None
     };
@@ -917,6 +919,7 @@ mod tests {
     use alloy_rpc_types::{Block, TransactionRequest};
     use alloy_serde::WithOtherFields;
     use foundry_common::provider::get_http_provider;
+    use foundry_config::{Config, cache::StorageCachingConfig};
     use foundry_fork_db::AccountFetchPolicy;
     use foundry_test_utils::rpc::{
         spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_recording_method,
@@ -1028,6 +1031,7 @@ mod tests {
         let mut handler = MultiForkHandler::new(receiver);
         let mut fork = CreateFork {
             enable_caching: false,
+            cache_dir: None,
             url: url.to_string(),
             evm_opts: Default::default(),
         };
@@ -1097,6 +1101,7 @@ mod tests {
             .unwrap();
             let opts = CreateFork {
                 enable_caching: false,
+                cache_dir: None,
                 url: url.to_string(),
                 evm_opts: Default::default(),
             };
@@ -1192,6 +1197,7 @@ mod tests {
             let fork = CreateFork {
                 url: handle.http_endpoint(),
                 enable_caching: true,
+                cache_dir: None,
                 evm_opts: EvmOpts { fork_state_by_number: state_by_number, ..opts.clone() },
             };
             let (_, fork, fork_state, block_env, _) =
@@ -1215,6 +1221,46 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fork_cache_dir_replaces_default_cache_location() {
+        let chain_id = u64::from_be_bytes(B256::random()[..8].try_into().unwrap());
+        let (_api, handle) = anvil::spawn(
+            anvil::NodeConfig::test().with_chain_id(Some(chain_id)).with_no_mining(true),
+        )
+        .await;
+        let cache_dir = std::env::temp_dir().join(format!("foundry-rpc-cache-{chain_id}"));
+        let config = Config {
+            rpc_storage_caching: StorageCachingConfig {
+                path: Some(cache_dir.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle.http_endpoint()),
+            fork_block_number: Some(0),
+            ..Default::default()
+        };
+        let fork = evm_opts.get_fork(&config, chain_id, None).unwrap();
+        let (_, fork, fork_state, block_env, _) =
+            create_fork(fork, None, false, None).await.unwrap();
+        let (backend, handler) = create_backend(&fork, &fork_state, &block_env).unwrap();
+        backend
+            .data()
+            .storage
+            .write()
+            .entry(Address::with_last_byte(0x42))
+            .or_default()
+            .insert(U256::ZERO, U256::from(42));
+        backend.flush_cache();
+        drop(backend);
+        drop(handler);
+
+        assert!(cache_dir.join(chain_id.to_string()).join("0").exists());
+        assert!(!Config::foundry_block_cache_dir(chain_id, 0).unwrap().exists());
+        std::fs::remove_dir_all(cache_dir).unwrap();
     }
 
     async fn complete_fork(
@@ -1295,7 +1341,12 @@ mod tests {
             let resolved = evm_opts.prepare_fork().await.unwrap().unwrap();
             assert_eq!(resolved.block(), block);
             let fingerprint = resolved.fingerprint();
-            let fork = CreateFork { enable_caching: false, url: endpoint.clone(), evm_opts };
+            let fork = CreateFork {
+                enable_caching: false,
+                cache_dir: None,
+                url: endpoint.clone(),
+                evm_opts,
+            };
             let before = probes.lock().unwrap().len();
             let (sender, receiver) = oneshot_channel();
             manager.create_fork_with_identity(
@@ -1382,6 +1433,7 @@ mod tests {
             let mut requests = [false, true].map(|no_fork_bal| {
                 let fork = CreateFork {
                     enable_caching: false,
+                    cache_dir: None,
                     url: endpoint.clone(),
                     evm_opts: EvmOpts {
                         fork_url: Some(endpoint.clone()),
