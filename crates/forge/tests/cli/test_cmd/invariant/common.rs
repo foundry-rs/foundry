@@ -4482,9 +4482,8 @@ contract InvariantMinimizeTest is Test {
         .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/InvariantMinimize.t.sol:InvariantMinimizeTest
-[FAIL: assertion failed: 5001 != 0]
-	[Sequence] (original: 10, shrunk: 2)
-		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setB(uint256) args=[5001]
+[FAIL: assertion failed: 1001 != 7]
+	[Sequence] (original: 5, shrunk: 1)
 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setA(uint256) args=[1001]
 ...
 "#]]);

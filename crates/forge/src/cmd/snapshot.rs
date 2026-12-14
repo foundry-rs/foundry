@@ -139,6 +139,13 @@ impl GasSnapshotArgs {
         } else {
             GasSnapshot::default()
         };
+        // Check for an empty run before --min and --max can filter out measured tests.
+        if outcome.tests().next().is_none() {
+            if self.diff.is_some() || self.check.is_some() {
+                eyre::bail!("cannot compare gas snapshots: no tests were executed");
+            }
+            return Ok(());
+        }
         let tests = self.config.apply(outcome, &baseline);
 
         if self.diff.is_some() {

@@ -489,6 +489,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
         rpc_storage_caching: StorageCachingConfig {
             chains: CachedChains::None,
             endpoints: CachedEndpoints::Remote,
+            path: None,
         },
         no_storage_caching: true,
         no_fork_bal: true,

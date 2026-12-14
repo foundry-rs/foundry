@@ -145,6 +145,8 @@ use alloy_eips::eip7702::constants::EIP7702_DELEGATION_DESIGNATOR;
 #[cfg(feature = "base")]
 use anvil_core::eth::validity::SendRawTransactionValidityOptions;
 #[cfg(feature = "base")]
+use anvil_core::types::{BaseTransactionStatus, BaseTransactionStatusResponse};
+#[cfg(feature = "base")]
 use base_common_base_tx::{IntrinsicGas, NonceManagerSlots as NonceManagerStorage};
 #[cfg(feature = "base")]
 use base_common_consensus::{
@@ -2377,6 +2379,10 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthGetTransactionByHash(hash) => {
                 self.transaction_by_hash(hash).await.to_rpc_result()
             }
+            #[cfg(feature = "base")]
+            EthRequest::BaseTransactionStatus(hash) => {
+                self.base_transaction_status(hash).await.to_rpc_result()
+            }
             EthRequest::EthPendingTransactions(_) => {
                 self.pending_transactions().await.to_rpc_result()
             }
@@ -3788,16 +3794,16 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<Vec<Vec<EthCallResponse>>> {
         rpc_info!("eth_callMany");
         let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
-        if transaction_index.is_some_and(|index| index.index().is_some()) {
-            return Err(BlockchainError::RpcError(RpcError::invalid_params(
-                "transactionIndex is not supported for eth_callMany yet".to_string(),
-            )));
-        }
+        let tx_index = transaction_index.and_then(|index| index.index());
 
         let block_request = self.block_request(block_number).await?;
         if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
+            // The transactions of the fork block itself are only known to the fork.
+            && (fork.predates_fork(number)
+                || (tx_index.is_some()
+                    && fork.predates_fork_inclusive(number)
+                    && self.backend.get_block(number).is_none()))
         {
             return Ok(fork
                 .call_many(
@@ -3809,7 +3815,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         self.on_blocking_task(|this| async move {
-            this.backend.call_many(bundles, Some(block_request), state_override).await
+            this.backend.call_many(bundles, Some(block_request), tx_index, state_override).await
         })
         .await
     }
@@ -4141,6 +4147,29 @@ impl EthApi<FoundryNetwork> {
         }
 
         Ok(tx)
+    }
+
+    /// Returns whether the transaction is in the pool or mined.
+    ///
+    /// Handler for RPC call: `base_transactionStatus`
+    #[cfg(feature = "base")]
+    pub async fn base_transaction_status(
+        &self,
+        hash: B256,
+    ) -> Result<BaseTransactionStatusResponse> {
+        rpc_info!("base_transactionStatus");
+        if !self.backend.is_base() {
+            return Err(RpcError::invalid_params(
+                "base_transactionStatus is only supported on Base networks",
+            )
+            .into());
+        }
+        // Receipts include fork-block transactions but not ones the remote mined after the fork.
+        let known =
+            self.pool.contains(&hash) || self.backend.transaction_receipt(hash).await?.is_some();
+        let status =
+            if known { BaseTransactionStatus::Known } else { BaseTransactionStatus::Unknown };
+        Ok(BaseTransactionStatusResponse { status })
     }
 
     fn build_pool_transaction(

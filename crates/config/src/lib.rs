@@ -1374,22 +1374,24 @@ pub struct Config {
     /// Which chains and RPC endpoints have their fork state cached on disk.
     ///
     /// Fork data (accounts, storage and block data) is cached per chain and block under
-    /// `~/.foundry/cache/rpc/<chain>/<block>/`, so later runs of the same fork block reuse it
+    /// `~/.foundry/cache/rpc/<chain>/<block>`, so later runs of the same fork block reuse it
     /// instead of fetching it again. A fork is cached only if both `chains` and `endpoints` match
     /// it. Local development chains (chain IDs 99, 1337 and 31337) are never cached.
-    /// `no_storage_caching` disables caching regardless of this table, and `forge cache clean`
-    /// removes the cache.
+    /// `no_storage_caching` disables caching regardless of this table. `path` stores the cache in
+    /// another directory, such as one inside the project; `forge cache clean` only removes the
+    /// cache in the default directory.
     ///
     /// ```toml
     /// [profile.default.rpc_storage_caching]
     /// chains = ["mainnet", "optimism"]
     /// endpoints = "remote"
+    /// path = "fork-cache"
     /// ```
     pub rpc_storage_caching: StorageCachingConfig,
     /// Whether to disable on-disk caching of fork state entirely.
     ///
     /// When enabled, every account and storage slot is fetched from the endpoint and nothing is
-    /// read from or written to `~/.foundry/cache/rpc`, overriding `rpc_storage_caching`. This also
+    /// read from or written to the fork cache, overriding `rpc_storage_caching`. This also
     /// applies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork
     /// block from an older cache. The `--no-storage-caching` flag enables it for a single run.
     pub no_storage_caching: bool,
@@ -2563,6 +2565,9 @@ impl Config {
 
         if let Some(build_info_path) = self.build_info_path {
             self.build_info_path = Some(p(&root, &build_info_path));
+        }
+        if let Some(path) = self.rpc_storage_caching.path {
+            self.rpc_storage_caching.path = Some(p(&root, &path));
         }
 
         self.libs = self.libs.into_iter().map(|lib| p(&root, &lib)).collect();
@@ -6516,6 +6521,7 @@ mod tests {
                             Chain::from_id(999999)
                         ]),
                         endpoints: CachedEndpoints::All,
+                        path: None,
                     },
                     use_literal_content: false,
                     bytecode_hash: BytecodeHash::Ipfs,
@@ -12163,6 +12169,27 @@ mod tests {
                 }
             }
             assert!(failures.is_empty(), "empty env overrode config:\n{}", failures.join("\n"));
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rpc_storage_caching_path_is_resolved_against_root() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                rpc_storage_caching = { chains = "all", endpoints = "all", path = "cache/rpc" }
+            "#,
+            )?;
+            let loaded = Config::load().unwrap().sanitized();
+
+            let dir = foundry_compilers::utils::canonicalize(jail.directory())
+                .expect("Could not canonicalize jail path");
+            assert_eq!(loaded.rpc_storage_caching.path, Some(dir.join("cache/rpc")));
+            assert_eq!(loaded.warnings, vec![]);
 
             Ok(())
         });

@@ -24,7 +24,7 @@ use alloy_consensus::{BlobTransactionSidecarVariant, transaction::Recovered};
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_network::{Ethereum, Network, TransactionBuilder};
 use alloy_primitives::{
-    Address, B256, Bytes, Log, TxKind, U256, hex,
+    Address, B256, Bytes, Log, TxKind, U256, hex, keccak256,
     map::{AddressHashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;
@@ -708,6 +708,14 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The creation currently represented by each address on each fork.
     created_account_bindings: HashMap<(Option<LocalForkId>, Address), usize>,
 
+    /// The deployer, salt, and init code hash that each CREATE2 address hashes, so symbolic
+    /// execution can compare its own CREATE2 addresses with accounts `setUp` created.
+    pub create2_preimages: AddressHashMap<(Address, B256, B256)>,
+
+    /// Whether CREATE2s add to `create2_preimages`, which Forge enables only while it deploys
+    /// and sets up a symbolic test contract or runs `beforeTestSetup` for a symbolic test.
+    pub record_create2_preimages: bool,
+
     /// Revertible changes to creation bindings made by EVM create frames.
     created_account_changes: Vec<CreatedAccountChange>,
 
@@ -925,6 +933,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             recorded_account_diffs_prefix: Default::default(),
             created_accounts: Default::default(),
             created_account_bindings: Default::default(),
+            create2_preimages: Default::default(),
+            record_create2_preimages: false,
             created_account_changes: Default::default(),
             created_accounts_frames: Default::default(),
             created_accounts_snapshots: Default::default(),
@@ -2994,6 +3004,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.allow_cheatcodes_on_create(backend, curr_depth, input.caller, address, creator);
 
         self.record_created_account(backend.backend().active_fork_id(), address);
+        if self.record_create2_preimages && input.kind == MessageKind::Create2 {
+            let init_code_hash = keccak256(input.input.as_bytes(interp.memory()));
+            let preimage = (input.caller, input.salt, init_code_hash);
+            self.create2_preimages
+                .insert(input.caller.create2(input.salt, init_code_hash), preimage);
+        }
 
         // If `recordAccountAccesses` has been called, record the create
         if let Some(recorded_account_diffs_stack) = &mut self.recorded_account_diffs_stack {

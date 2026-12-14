@@ -391,7 +391,9 @@ async fn base_standalone_mines_ordinary_transaction() {
     assert_eq!(receipt.from(), from);
     assert_eq!(receipt.to(), Some(to));
     assert_eq!(provider.get_balance(to).await.unwrap(), before + value);
-    assert!(provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap() > U256::ZERO);
+    let l1_fee_vault = provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap();
+    assert!(l1_fee_vault > U256::ZERO);
+    assert_eq!(receipt.other.get_deserialized::<U256>("l1Fee").unwrap().unwrap(), l1_fee_vault);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2253,4 +2255,66 @@ async fn base_validity_transaction_automines_once_predicates_hold() {
     .await
     .expect("parked validity transaction was never retried");
     assert!(receipt.status());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_transaction_status_reports_pool_and_mined_transactions() {
+    let (api, handle) = spawn(NodeConfig::test_base().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let status = |hash: B256| {
+        provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+    // Forked before the transaction exists, so only its remote ever sees it.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    let fork_provider = fork_handle.http_provider();
+    let fork_status = |hash: B256| {
+        fork_provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+
+    let pending = provider
+        .send_transaction(
+            TransactionRequest::default()
+                .with_from(accounts[0].address())
+                .with_to(accounts[1].address())
+                .with_value(U256::ONE)
+                .into(),
+        )
+        .await
+        .unwrap();
+    let hash = *pending.tx_hash();
+    let known = serde_json::json!({ "status": "Known" });
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    api.mine_one().await.unwrap();
+    assert!(pending.get_receipt().await.unwrap().status());
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    let unknown = serde_json::json!({ "status": "Unknown" });
+    assert_eq!(status(B256::repeat_byte(0x42)).await.unwrap(), unknown);
+    assert_eq!(fork_status(hash).await.unwrap(), unknown);
+
+    // Forked after the transaction was mined, so it is part of this chain's history.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    assert_eq!(
+        fork_handle
+            .http_provider()
+            .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+            .await
+            .unwrap(),
+        known
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let error = handle
+        .http_provider()
+        .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "server returned an error response: error code -32602: base_transactionStatus is only supported on Base networks"
+    );
 }

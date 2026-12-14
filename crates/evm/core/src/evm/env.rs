@@ -304,6 +304,13 @@ pub trait FoundryTxResultExt: Clone + Debug + Default + 'static {
     fn eip8130_committed_phases(&self) -> Option<u64> {
         None
     }
+
+    /// Returns the L1 data fee the transaction paid, which is zero for deposits.
+    ///
+    /// Networks without an L1 data fee return `None`.
+    fn l1_fee(&self) -> Option<U256> {
+        None
+    }
 }
 
 impl FoundryTxResultExt for () {}

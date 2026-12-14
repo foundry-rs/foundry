@@ -403,6 +403,16 @@ impl SymbolicConfig {
     pub fn path_width(&self) -> u32 {
         self.width.unwrap_or(self.max_paths)
     }
+
+    /// Returns whether any mode that runs symbolic execution for fuzz or invariant tests is on.
+    pub const fn runs_symbolically(&self) -> bool {
+        self.enabled
+            || self.seed_corpus
+            || self.use_fuzz_corpus
+            || self.use_fuzz_frontiers
+            || self.check_invariant_frontiers
+            || self.live
+    }
 }
 
 #[cfg(test)]

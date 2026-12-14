@@ -321,6 +321,9 @@ pub(crate) struct PathState {
     pub(crate) first_reverted_callee: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
+    /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
+    pub(crate) state_snapshot_failure: bool,
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
@@ -409,6 +412,7 @@ impl PathState {
             first_failed_callee: None,
             first_reverted_callee: None,
             assertion_failed: false,
+            state_snapshot_failure: false,
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
             expected_emit: None,
@@ -573,10 +577,30 @@ impl PathState {
             });
         }
         if let Some(wallets) = &cheats.wallets {
-            let wallets = wallets
-                .signers()
-                .map_err(|_| SymbolicError::Unsupported("symbolic wallets inherited from setUp"))?;
-            self.wallets.extend(wallets);
+            const REASON: &str = "symbolic wallets inherited from setUp";
+            let addresses = wallets.signers().map_err(|_| SymbolicError::Unsupported(REASON))?;
+            self.wallets.extend(addresses);
+            // `vm.rememberKeys` signers hash their public keys to their addresses.
+            for signer in wallets.local_signers().map_err(|_| SymbolicError::Unsupported(REASON))? {
+                signer_address(cx, &signer);
+            }
+        }
+        // `vm.addr` and `vm.rememberKey` in setUp cache their signers, whose public keys hash to
+        // the addresses, so these addresses compare with other hashed addresses.
+        for signer in cheats.private_key_signers.values() {
+            signer_address(cx, signer);
+        }
+        // CREATE2 deployments in setUp hash these preimages, so their addresses compare with the
+        // run's CREATE2 addresses.
+        for (_, (deployer, salt, init_code_hash)) in &executor.create2_preimages {
+            let bytes = [0xff]
+                .iter()
+                .chain(deployer.as_slice())
+                .chain(salt.as_slice())
+                .chain(init_code_hash.as_slice())
+                .map(|&byte| SymExpr::constant(cx, U256::from(byte)))
+                .collect::<Vec<_>>();
+            keccak_word(cx, bytes);
         }
         self.labels.extend(cheats.labels.iter().map(|(address, label)| (*address, label.clone())));
         Ok(())
@@ -869,6 +893,7 @@ impl PathState {
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
+        self.state_snapshot_failure |= child.state_snapshot_failure;
         self.expected_emit = child.expected_emit.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
@@ -914,6 +939,7 @@ impl PathState {
         self.first_failed_callee = reverted.first_failed_callee;
         self.first_reverted_callee = reverted.first_reverted_callee;
         self.assertion_failed = reverted.assertion_failed;
+        self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
         self.expected_emit = reverted.expected_emit;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
@@ -1499,6 +1525,25 @@ impl PathState {
                     *frame_address = account;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
+    /// name that account, as this path's constraints equate their addresses.
+    pub(crate) fn alias_collided_address(
+        &mut self,
+        word: &SymExpr,
+        account: Address,
+    ) -> Result<(), SymbolicError> {
+        if word.as_const().is_none() {
+            self.world.alias_symbolic_address(word.clone(), account);
+        } else if self.world.placeholder_word(account).is_some() {
+            // A concrete address names its own account, so the contract would have to move off
+            // its placeholder, and reads of the concrete address may already have seen it empty.
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 at a concrete address colliding with a contract at a symbolic address",
+            ));
         }
         Ok(())
     }
@@ -2265,10 +2310,15 @@ pub(crate) fn register_expected_call(
     cx: &mut SymCx,
     expected: ExpectedCall,
 ) -> Result<(), &'static str> {
-    if let Some(existing) = expected_calls
-        .iter_mut()
-        .find(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
-    {
+    if let Some(existing) = expected_calls.iter_mut().find(|call| {
+        let same_filters = call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas;
+        // An explicit count conflicts even when the filters differ.
+        call.callee == expected.callee
+            && (call.exact || expected.exact || same_filters)
+            && call.data.same_bytes(cx, &expected.data)
+    }) {
         if expected.exact {
             return Err("counted expected calls can only bet set once");
         }
@@ -2373,10 +2423,6 @@ impl FunctionMock {
         data: &SymBytes,
     ) -> bool {
         self.callee == *callee && self.data.same_bytes(cx, data)
-    }
-
-    pub(crate) const fn set_target(&mut self, target: Address) {
-        self.target = target;
     }
 
     pub(crate) fn calldata_len(&self) -> usize {
@@ -3283,6 +3329,100 @@ impl SymbolicWorld {
             .collect()
     }
 
+    /// Returns each other account the run created or gave code, a nonce, or a balance, other than
+    /// `address`, with the condition under which the address word `expr`, the low 160 bits of a
+    /// Keccak hash or a constant, names it: one at the low 160 bits of a hash, or one at a concrete
+    /// address whose hash preimage the run recorded.
+    pub(crate) fn hashed_address_collisions(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        expr: &SymExpr,
+        address: Address,
+    ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too, and
+        // so are those `setUp` created with CREATE2, whose preimages the run starts with.
+        let mut candidates = self
+            .created_accounts
+            .iter()
+            .chain(&self.written_code)
+            .chain(self.nonces.keys())
+            .chain(self.balances.keys())
+            .chain(executor.create2_preimages.iter().map(|(address, _)| address))
+            .copied()
+            .collect::<Vec<_>>();
+        candidates.sort();
+        candidates.dedup();
+        // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
+        // size, may name any address, so a collision with it can be neither ruled out nor built.
+        let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
+        const UNHASHED_COLLISION: SymbolicError = SymbolicError::Unsupported(
+            "CREATE2 address that may equal an account's address without a hashed preimage",
+        );
+        let mut conditions = Vec::new();
+        for account in candidates {
+            let funded = self
+                .balances
+                .get(&account)
+                .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
+            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
+                continue;
+            }
+            let word = self.symbolic_word_for_address(account);
+            // An account that was empty before the run and that the run did not create got its
+            // state at an address the test chose, which may be the very address a hash names
+            // without the run recording its preimage.
+            // Asked only when needed, since it may load the account from the backend.
+            let unaliased = word.is_none();
+            let chosen = || -> Result<bool, SymbolicError> {
+                Ok(unaliased
+                    && !self.created_accounts.contains(&account)
+                    && executor
+                        .backend
+                        .basic(account)
+                        .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                        .is_none_or(|info| info.is_empty()))
+            };
+            let other = if opaque(expr) {
+                Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
+            } else if word.as_ref().is_some_and(opaque) {
+                Some(expr.as_const())
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                // A constant without a recorded preimage, such as a CREATE address, stays apart
+                // from a hashed address, as below.
+                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                    && !chosen()?
+                {
+                    continue;
+                }
+                return Err(UNHASHED_COLLISION);
+            }
+            let word = match word {
+                Some(word) => word,
+                // Two constants are equal only as the same account, which is not a candidate.
+                None if expr.as_const().is_some() => continue,
+                None => SymExpr::constant(cx, address_word(account)),
+            };
+            let condition = SymBoolExpr::eq(cx, expr.clone(), word);
+            // A concrete address without a recorded preimage stays fresh, as before.
+            let unresolved = matches!(
+                condition.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
+                    if left.address_keccak().is_some() || right.address_keccak().is_some()
+            );
+            if unresolved && chosen()? {
+                return Err(UNHASHED_COLLISION);
+            }
+            if !unresolved && condition.as_const() != Some(false) {
+                conditions.push((condition, account));
+            }
+        }
+        Ok(conditions)
+    }
+
     /// Returns whether the guarded cheatcode writes through the aliased word `expr` wrote
     /// `address` from the first write on.
     pub(crate) fn is_guarded_against(&self, expr: &SymExpr, address: Address) -> bool {
@@ -3459,10 +3599,33 @@ impl SymbolicWorld {
         }
     }
 
-    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+    /// Returns the address word that `address` is the placeholder account of, as for a contract
+    /// created at a symbolic address.
+    pub(crate) fn placeholder_word(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address && word.representative_symbolic_address() == address)
+                .then(|| word.clone())
+        })
+    }
+
+    /// Returns every address word aliased to the account at `address`.
+    pub(crate) fn words_aliased_to(&self, address: Address) -> Vec<SymExpr> {
         self.symbolic_address_aliases
             .iter()
-            .find_map(|(word, slot)| (*slot == address).then(|| word.clone()))
+            .filter(|(_, slot)| **slot == address)
+            .map(|(word, _)| word.clone())
+            .collect()
+    }
+
+    /// Returns the address word the account at `address` stands for. The word of a CREATE2 that
+    /// collided with an account names it too, but the account stands for its own word.
+    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address
+                && (word.address_keccak().is_none()
+                    || word.representative_symbolic_address() == address))
+                .then(|| word.clone())
+        })
     }
 
     /// Returns the condition under which `expr` denotes the account at `address`. A

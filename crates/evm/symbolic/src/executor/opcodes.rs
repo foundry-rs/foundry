@@ -1716,8 +1716,9 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::AssumeRejected);
         }
         // Like Forge, a test that reverts after a failed assertion fails, even when the assertion
-        // was caught or only set the fail slot.
-        if state.root_calldata.is_some() && state.assertion_failed {
+        // was caught or only set the fail slot, or after `vm.revertToState` restored a failure.
+        if state.root_calldata.is_some() && (state.assertion_failed || state.state_snapshot_failure)
+        {
             return Ok(StepOutcome::Failure);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
