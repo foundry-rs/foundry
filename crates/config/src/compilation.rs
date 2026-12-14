@@ -1,4 +1,4 @@
-use crate::{filter::GlobMatcher, serde_helpers};
+use crate::{SolcReq, filter::GlobMatcher, serde_helpers};
 use foundry_compilers::{
     RestrictionsWithVersion,
     artifacts::{BytecodeHash, EvmVersion},
@@ -71,6 +71,7 @@ pub struct CompilationRestrictions {
     pub paths: GlobMatcher,
     #[serde(default, deserialize_with = "deserialize_version_req")]
     pub version: Option<VersionReq>,
+    pub compiler: Option<SolcReq>,
     pub via_ir: Option<bool>,
     pub bytecode_hash: Option<BytecodeHash>,
 
@@ -145,6 +146,7 @@ impl TryFrom<CompilationRestrictions> for RestrictionsWithVersion<MultiCompilerR
                 },
             },
             version: value.version,
+            compiler: None,
         })
     }
 }

@@ -128,12 +128,9 @@ impl SharedMutationState {
     }
 
     fn park_timed_out_worker(&self, handle: JoinHandle<()>) {
-        let mut pending = match self.pending_workers.lock() {
-            Ok(pending) => pending,
-            Err(_) => {
-                let _ = handle.join();
-                return;
-            }
+        let Ok(mut pending) = self.pending_workers.lock() else {
+            let _ = handle.join();
+            return;
         };
 
         let max_pending = self.max_pending_workers.load(Ordering::SeqCst).max(1);
@@ -510,10 +507,7 @@ fn run_compile_and_test_with_timeout<FEN: FoundryEvmNetwork>(
             drop(temp_dir);
         });
 
-    let handle = match spawn_result {
-        Ok(h) => h,
-        Err(_) => return MutationResult::Invalid,
-    };
+    let Ok(handle) = spawn_result else { return MutationResult::Invalid };
 
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         // The worker stops its tests at the deadline, so a result that arrives

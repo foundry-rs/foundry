@@ -1,0 +1,53 @@
+[package]
+name = "foundry-block-explorers"
+description = "Bindings for Etherscan.io and other block explorer APIs"
+keywords = ["crypto", "ethers", "ethereum", "web3", "etherscan"]
+
+version = "0.26.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[package.metadata.playground]
+all-features = true
+
+[dependencies]
+alloy-chains = "0.2.34"
+alloy-json-abi = { version = "1.3.1", features = ["serde_json", "std"] }
+alloy-primitives = { version = "1.6.0", features = ["getrandom", "rand", "map-fxhash", "map-foldhash", "std", "serde"] }
+
+reqwest = { version = "0.13.3", default-features = false, features = ["rustls", "json", "query", "form"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
+thiserror = "2.0.18"
+tracing = "0.1.44"
+semver = { version = "1.0.28", features = ["serde"] }
+tempfile = "3.20.0"
+
+foundry-compilers = { version = "0.21.0", path = "../compilers/crates/compilers", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1.0.6"
+
+[dev-dependencies]
+tokio = { version = "1.47.1", features = ["rt-multi-thread", "macros", "time"] }
+serial_test = "4.0.1"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
+
+[features]
+default = ["rustls"]
+rustls = ["reqwest/rustls"]
+openssl = ["reqwest/native-tls"]
+
+foundry-compilers = ["dep:foundry-compilers"]
+compilers-full = ["foundry-compilers?/full"]

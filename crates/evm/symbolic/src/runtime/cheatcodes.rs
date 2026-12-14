@@ -868,12 +868,14 @@ pub(crate) fn parse_env_array(
     delimiter: &str,
     ty: &DynSolType,
 ) -> Result<DynSolValue, SymbolicError> {
-    // Like Forge, elements are trimmed and an empty first element gives an empty array.
-    let mut values = value.split(delimiter).map(str::trim).peekable();
-    if values.peek().is_some_and(|first| first.is_empty()) {
+    // Like Forge, elements are trimmed and only an empty (or whitespace-only) variable gives an
+    // empty array.
+    if value.trim().is_empty() {
         return Ok(DynSolValue::Array(Vec::new()));
     }
-    values
+    value
+        .split(delimiter)
+        .map(str::trim)
         .map(|value| parse_env_value(value, ty))
         .collect::<Result<Vec<_>, _>>()
         .map(DynSolValue::Array)

@@ -1,0 +1,36 @@
+name: docs deploy
+
+permissions: {}
+
+on:
+  push:
+    branches: [master]
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    uses: ./.github/workflows/docs.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      deploy: true
+
+  # Not in docs.yml, so CI's call to it needs no `pages: write`.
+  deploy:
+    needs: [docs]
+    runs-on: depot-ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

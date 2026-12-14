@@ -817,14 +817,12 @@ fn collect_libraries(sources: &BTreeSet<PathBuf>) -> HashMap<PathBuf, HashSet<St
     let _ = sess.enter(|| -> solar::interface::Result<()> {
         for path in sources {
             let arena = Arena::new();
-            let mut parser = match Parser::from_lazy_source_code(
-                &sess,
-                &arena,
-                FileName::from(path.clone()),
-                || std::fs::read_to_string(path),
-            ) {
-                Ok(parser) => parser,
-                Err(_) => continue,
+            let Ok(mut parser) =
+                Parser::from_lazy_source_code(&sess, &arena, FileName::from(path.clone()), || {
+                    std::fs::read_to_string(path)
+                })
+            else {
+                continue;
             };
             let Ok(ast) = parser.parse_file() else { continue };
             let libs = ast
@@ -999,7 +997,7 @@ pub fn etherscan_project(metadata: &Metadata, target_path: &Path) -> Result<Proj
     let v = metadata.compiler_version()?;
     let solc = Solc::find_or_install(&v)?;
 
-    let compiler = MultiCompiler { solc: Some(SolcCompiler::Specific(solc)), vyper: None };
+    let compiler = MultiCompiler::new(Some(SolcCompiler::Specific(solc)), None)?;
 
     // The debugger decodes internal calls with the function tables, and reads the stack layout
     // from the metadata.

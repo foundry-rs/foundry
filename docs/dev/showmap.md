@@ -29,14 +29,7 @@ every selected fuzz/invariant test:
 
 ## Flags
 
-| Flag | Description |
-|------|-------------|
-| `--showmap-out <DIR>` | Output root. Required to enable showmap mode. |
-| `--showmap-approach <NAME>` | Approach prefix; test identity is appended to form the dir name (default: `replay`). |
-| `--showmap-trial <NAME>` | Trial id used as the filename (default: `trial-<unix_nanos>`, unique per invocation so reruns don't overwrite). |
-| `--showmap-domain <evm\|sancov\|both>` | Bitmap(s) to dump (default: `evm`). |
-| `--showmap-per-input` | Emit one file per corpus entry instead of one aggregated per test. |
-| `--showmap-corpus-dir <PATH>` | Override the corpus dir to replay. |
+See `forge test --help`.
 
 ## Output format
 

@@ -92,14 +92,10 @@ async fn can_apply_genesis() {
 #[tokio::test(flavor = "multi_thread")]
 async fn applies_genesis_header() {
     let genesis: Genesis = serde_json::from_str(GENESIS_HEADER).unwrap();
-    let (_api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis))).await;
+    let (api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis))).await;
+    let provider = handle.http_provider();
 
-    let block = handle
-        .http_provider()
-        .get_block_by_number(BlockNumberOrTag::Earliest)
-        .await
-        .unwrap()
-        .unwrap();
+    let block = provider.get_block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
 
     assert_eq!(
         block.header.hash,
@@ -109,6 +105,11 @@ async fn applies_genesis_header() {
         block.header.state_root,
         b256!("0x5b0bc9e85c26ad3ecafbea8de25cf99fca0f65c73572b24aacb5a781fb61815a")
     );
+
+    // Later blocks keep the genesis gas limit.
+    api.mine_one().await.unwrap();
+    let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert_eq!(block.header.gas_limit, 10_000_000);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/10059>

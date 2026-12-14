@@ -27,9 +27,8 @@ use alloy_rlp::{decode_exact, encode};
 use alloy_rpc_types::BlockId;
 use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
-use clap_complete::generate;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use foundry_block_explorers::Client;
+use foundry_block_explorers::{Client, source_tree::ExportError};
 use foundry_cli::{
     json::{
         JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
@@ -56,10 +55,13 @@ use foundry_common::{
         pretty_calldata,
     },
     shell, stdin,
-    tempo::{NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, classify_payment_lane},
+    tempo::{
+        NATIVE_BALANCE_PLACEHOLDER, OUSD_ADDRESS, PATH_USD_ADDRESS, active_tempo_hardfork,
+        classify_payment_lane,
+    },
 };
 use foundry_config::Chain;
-use foundry_evm::backend::rpc_failure_in;
+use foundry_evm::{backend::rpc_failure_in, hardforks::latest_active_tempo_hardfork};
 use foundry_evm_networks::NetworkVariant;
 use foundry_primitives::{FoundryNetwork, FoundryTxEnvelope};
 use rayon::prelude::*;
@@ -69,7 +71,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-use tempo_alloy::TempoNetwork;
+use tempo_alloy::{TempoNetwork, chainspec::hardfork::TempoHardfork};
 use tempo_contracts::precompiles::{ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS};
 
 #[cfg(feature = "base")]
@@ -174,12 +176,12 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(String::from_utf8(bytes).unwrap())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToUtf8 { hexdata }) => {
-            let bytes = hex::decode(stdin::unwrap(hexdata, false)?)?;
+            let bytes = hex::decode(stdin::unwrap(hexdata, false)?.trim())?;
             print_scalar(String::from_utf8_lossy(&bytes).into_owned())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
-            print_scalar(ParseUnits::parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
+            print_scalar(parse_units(&value, parse_unit(&decimals)?)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToFixedPoint { value, decimals }) => {
             let (value, decimals) = stdin::unwrap2(value, decimals)?;
@@ -222,7 +224,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let output = match value {
                 s if s.starts_with('@') => hex::encode(std::env::var(&s[1..])?),
                 s if s.starts_with('/') => hex::encode(fs::read(s)?),
-                s => s.split(':').map(|s| s.trim_start_matches("0x").to_lowercase()).collect(),
+                s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
             print_scalar(format!("0x{output}"))?;
@@ -258,7 +260,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let value = stdin::unwrap_line(value)?;
             let unit = Unit::new(unit).ok_or_else(|| eyre::eyre!("invalid unit"))?;
 
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FormatUnits { value, unit }) => {
             print_scalar(format_units(&stdin::unwrap_line(value)?, unit)?)?;
@@ -270,7 +272,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Conversion(ConversionSubcommand::ToWei { value, unit }) => {
             let value = stdin::unwrap_line(value)?;
             let unit = parse_unit(&unit).wrap_err("could not parse units")?;
-            print_scalar(ParseUnits::parse_units(&value, unit)?.to_string())?;
+            print_scalar(parse_units(&value, unit)?.to_string())?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromRlp { value, as_int }) => {
             let bytes = hex::decode(stdin::unwrap_line(value)?).wrap_err("Could not decode hex")?;
@@ -310,6 +312,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let s = strip_0x(&s);
             if s.len() > 64 {
                 eyre::bail!("string >32 bytes");
+            }
+            if !s.len().is_multiple_of(2) {
+                eyre::bail!("odd number of digits");
             }
 
             let padded = format!("{s:0<64}");
@@ -462,7 +467,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 Some(file_path) => fs::read_to_string(&file_path)?.trim().to_string(),
                 None => calldata.unwrap(),
             };
-            print_tokens(&abi_decode_calldata(&sig, &raw_hex, true, true)?)?;
+            print_tokens(&decode_calldata_args(&sig, &raw_hex)?)?;
         }
         CastSubcommand::Abi(AbiSubcommand::CalldataEncode { sig, args, file }) => {
             let func = get_func(&sig)?;
@@ -1141,9 +1146,13 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Transaction(TransactionSubcommand::SendTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::BatchMakeTx(cmd)) => cmd.run().await?,
         CastSubcommand::Transaction(TransactionSubcommand::BatchSend(cmd)) => cmd.run().await?,
-        CastSubcommand::Transaction(TransactionSubcommand::Classify { raw_tx }) => {
+        CastSubcommand::Transaction(TransactionSubcommand::Classify { raw_tx, hardfork }) => {
             let raw_tx = hex::decode(stdin::unwrap_line(raw_tx)?)?;
-            let out = format_lane_classification(&raw_tx, "failed to decode raw transaction")?;
+            let out = format_lane_classification(
+                &raw_tx,
+                hardfork.unwrap_or_else(latest_active_tempo_hardfork),
+                "failed to decode raw transaction",
+            )?;
             print_json_value_or_scalar(out)?
         }
         CastSubcommand::Transaction(TransactionSubcommand::Tx {
@@ -1187,8 +1196,14 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                     }
                 );
                 if lane {
+                    // Any error reading the node's Tempo hardfork, such as from a non-Tempo node,
+                    // falls back to the rules of the latest hardfork active on Tempo mainnet.
+                    let hardfork = active_tempo_hardfork(&utils::get_provider(&config)?)
+                        .await
+                        .unwrap_or_else(|_| latest_active_tempo_hardfork());
                     format_lane_classification(
                         &encoded,
+                        hardfork,
                         "failed to decode transaction for lane classification",
                     )?
                 } else {
@@ -1268,7 +1283,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
             };
 
-            print_tokens(&abi_decode_calldata(sig, &calldata, true, true)?)?;
+            print_tokens(&decode_calldata_args(sig, &calldata)?)?;
         }
 
         CastSubcommand::Abi(AbiSubcommand::FourByteEvent { topic }) => {
@@ -1371,6 +1386,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Source {
             address,
             directory,
+            overwrite,
             explorer_api_url,
             explorer_url,
             etherscan,
@@ -1383,7 +1399,18 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let metadata = client.contract_source_code(address.parse()?).await?;
             match (directory, flatten) {
                 (Some(dir), false) => {
-                    metadata.source_tree()?.write_to(&dir)?;
+                    let sources = metadata.source_tree()?;
+                    if overwrite {
+                        sources.export_in_place(&dir)?;
+                    } else {
+                        sources.export_missing(&dir).map_err(|err| match err {
+                            ExportError::AlreadyExists(path) => eyre::eyre!(
+                                "{} differs from the verified source; pass --overwrite to replace it",
+                                path.display()
+                            ),
+                            err => err.into(),
+                        })?;
+                    }
                 }
                 (None, false) => sh_println!("{}", metadata.source_code())?,
                 (dir, true) => {
@@ -1411,7 +1438,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::Wallet { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Safe { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Completions { shell }) => {
-            generate(shell, &mut CastArgs::command(), "cast", &mut std::io::stdout())
+            foundry_cli::clap::print_completions(shell, &mut CastArgs::command(), "cast")?
         }
         CastSubcommand::Misc(MiscSubcommand::Logs(cmd)) => cmd.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Events(cmd)) => cmd.run().await?,
@@ -1478,11 +1505,15 @@ async fn resolve_or(
     })
 }
 
-/// Validates that `encoded` is a supported EIP-2718 transaction and renders its Tempo T5 payment
-/// lane classification.
-fn format_lane_classification(encoded: &[u8], decode_context: &'static str) -> Result<String> {
-    FoundryTxEnvelope::decode_2718(&mut &encoded[..]).wrap_err(decode_context)?;
-    let classification = classify_payment_lane(encoded);
+/// Validates that `encoded` is a supported EIP-2718 transaction and renders its Tempo payment-lane
+/// classification under the rules of `hardfork`.
+fn format_lane_classification(
+    encoded: &[u8],
+    hardfork: TempoHardfork,
+    decode_context: &'static str,
+) -> Result<String> {
+    FoundryTxEnvelope::decode_2718_exact(encoded).wrap_err(decode_context)?;
+    let classification = classify_payment_lane(encoded, hardfork);
     if shell::is_json() {
         Ok(serde_json::to_string_pretty(&classification)?)
     } else {
@@ -1607,6 +1638,22 @@ fn parse_unit(unit: &str) -> Result<Unit> {
     Ok(unit.parse()?)
 }
 
+/// Parses a decimal amount in `unit`.
+///
+/// [`ParseUnits::parse_units`] reads input without digits, such as `""`, `.` or `-`, as zero, and
+/// drops fraction digits beyond `unit` before validating them, so `1.x` with 0 decimals reads as 1
+/// and `1.é` with 1 decimal panics. It also counts `_` as a fraction digit, so `1.5_` with 2
+/// decimals reads as 15 instead of 150. Underscores are therefore removed first.
+fn parse_units(value: &str, unit: Unit) -> Result<ParseUnits> {
+    let value = value.replace('_', "");
+    let digits = value.strip_prefix('-').unwrap_or(&value).replacen('.', "", 1);
+    if let Some(c) = digits.chars().find(|c| !c.is_ascii_digit()) {
+        eyre::bail!("invalid digit: {c}");
+    }
+    eyre::ensure!(!digits.is_empty(), "cannot parse integer from empty string");
+    Ok(ParseUnits::parse_units(&value, unit)?)
+}
+
 fn trim_empty_fraction(mut formatted: String) -> String {
     if let Some(dot) = formatted.find('.')
         && formatted[dot + 1..].bytes().all(|digit| digit == b'0')
@@ -1678,7 +1725,7 @@ fn decode_raw_transaction<N: Network<TxEnvelope: SignerRecoverable + Serialize>>
     tx: &str,
 ) -> Result<serde_json::Value> {
     let tx_hex = hex::decode(tx)?;
-    let tx: N::TxEnvelope = Decodable2718::decode_2718(&mut tx_hex.as_slice())?;
+    let tx: N::TxEnvelope = Decodable2718::decode_2718_exact(&tx_hex)?;
     let mut decoded = if let Ok(signer) = tx.recover_signer() {
         serde_json::to_value(Recovered::new_unchecked(tx, signer))?
     } else {
@@ -1813,6 +1860,25 @@ fn with_local_first(local: Option<String>, remote: Result<Vec<String>>) -> Resul
         (Some(sig), Err(_)) => Ok(vec![sig]),
         (None, remote) => remote,
     }
+}
+
+/// ABI-decodes function calldata and warns when bytes remain after the encoded arguments.
+///
+/// Only canonical encodings are checked, since the trailing bytes of others can't be counted.
+fn decode_calldata_args(sig: &str, calldata: &str) -> Result<Vec<DynSolValue>> {
+    let values = abi_decode_calldata(sig, calldata, true, true)?;
+    let encoded = DynSolValue::Tuple(values.clone()).abi_encode_params();
+    if let Some(args) = hex::decode(calldata)?.get(4..)
+        && args.len() > encoded.len()
+        && args.starts_with(&encoded)
+    {
+        // The warning is best-effort, so the decoded arguments are printed even if it fails.
+        let _ = sh_warn!(
+            "ignoring {} trailing bytes after the ABI-encoded arguments",
+            args.len() - encoded.len()
+        );
+    }
+    Ok(values)
 }
 
 /// Returns the `--json` errors for `err`: its message coded `cast.revert` when a node reported a
@@ -2051,6 +2117,29 @@ mod tests {
         assert_eq!(hint(1, &[]), "encode length mismatch");
     }
 
+    #[test]
+    fn parse_units_rejects_empty_digits() {
+        for s in ["", ".", "_", "-", "-_", ".x"] {
+            assert!(parse_units(s, Unit::new(0).unwrap()).is_err(), "{s:?}");
+        }
+        for (s, decimals, c) in
+            [("1.x", 0, 'x'), ("1.0000001x", 6, 'x'), ("1.2.3", 0, '.'), ("1.é", 1, 'é')]
+        {
+            assert_eq!(
+                parse_units(s, Unit::new(decimals).unwrap()).unwrap_err().to_string(),
+                format!("invalid digit: {c}"),
+                "{s:?}"
+            );
+        }
+        assert_eq!(parse_units("-1.5", Unit::new(1).unwrap()).unwrap().to_string(), "-15");
+        assert_eq!(parse_units("1.99", Unit::new(1).unwrap()).unwrap().to_string(), "19");
+        assert_eq!(parse_units("abc", Unit::ETHER).unwrap_err().to_string(), "invalid digit: a");
+        assert_eq!(parse_units(".5", Unit::new(1).unwrap()).unwrap().to_string(), "5");
+        assert_eq!(parse_units("1_000", Unit::new(0).unwrap()).unwrap().to_string(), "1000");
+        assert_eq!(parse_units("1.5_", Unit::new(2).unwrap()).unwrap().to_string(), "150");
+        assert_eq!(parse_units("1._5", Unit::new(1).unwrap()).unwrap().to_string(), "15");
+    }
+
     #[ephyra::test(tests = 256)]
     fn ephyra_format_units_round_trip(
         limbs: [u64; 4],
@@ -2062,5 +2151,28 @@ mod tests {
         let formatted = format_units(&amount, decimals).unwrap();
         let parsed = ParseUnits::parse_units(&formatted, Unit::new(decimals).unwrap()).unwrap();
         assert_eq!(parsed.to_string(), amount, "{formatted} at {decimals} decimals");
+    }
+
+    #[test]
+    fn raw_transaction_decoders_reject_trailing_bytes() {
+        let ethereum_tx = "0x02f8b1018223e48374667184147d0df48301388094dac17f958d2ee523a2206206994597c13d831ec780b844a9059cbb000000000000000000000000594bd0e0c83d619e375459f0f9b85a17cb8391b400000000000000000000000000000000000000000000000000000000295d9980c080a0704a930876b48fc99cbee17597dc6660c82cd4de5d6f4ace58fe0fcf3bbcb942a07c94560ed0850c9b8e9ab5f3c50902113decea95db3a6bac7c76edd11b7138aa";
+        let tempo_tx = "0x76f8cf82a5bf1485059682f018830494e5f85ef85c9420c0000000000000000000007d9cc57068833ea780b84440c10f190000000000000000000000008a871f4189067637cfc4cc1500abd6244bf1df740000000000000000000000000000000000000000000000000000000005f5e100c08082057e80809420c000000000000000000000000000000000000080c0b841eb100c4cbd96903bf9e97968c0982670bb90fc191ee4544c7ff32d44e901dbea3f6fbdd58255051135c2fe1aa81583a270d96009cbe375f4605ef15971273a4f1b";
+
+        assert!(decode_raw_transaction::<FoundryNetwork>(ethereum_tx).is_ok());
+        assert!(decode_raw_transaction::<Ethereum>(ethereum_tx).is_ok());
+        assert!(decode_raw_transaction::<TempoNetwork>(tempo_tx).is_ok());
+
+        let ethereum_trailing = format!("{ethereum_tx}ff");
+        let tempo_trailing = format!("{tempo_tx}ff");
+        assert!(decode_raw_transaction::<FoundryNetwork>(&ethereum_trailing).is_err());
+        assert!(decode_raw_transaction::<Ethereum>(&ethereum_trailing).is_err());
+        assert!(decode_raw_transaction::<FoundryNetwork>(&tempo_trailing).is_err());
+        assert!(decode_raw_transaction::<TempoNetwork>(&tempo_trailing).is_err());
+
+        let mut encoded = hex::decode(ethereum_tx).unwrap();
+        let context = "failed to decode raw transaction";
+        assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_ok());
+        encoded.push(0xff);
+        assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_err());
     }
 }

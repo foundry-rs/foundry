@@ -8,7 +8,6 @@ use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U64, U256, hex};
 use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{AccessList, Authorization, TransactionInputKind};
 use alloy_signer::Signer;
-use alloy_sol_types::SolCall;
 use alloy_transport::TransportError;
 use clap::Args;
 use eyre::{Result, WrapErr};
@@ -29,8 +28,9 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active,
-        mark_sponsored_gas_estimation, resolve_and_set_fee_token,
+        ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+        explain_fee_allowance_error, inferred_fee_token, is_tempo_hardfork_active, lane_nonce,
+        resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
@@ -39,7 +39,6 @@ use foundry_wallets::{BrowserWalletOpts, WalletOpts, WalletSigner};
 use itertools::Itertools;
 use std::{fmt::Write, marker::PhantomData, str::FromStr, sync::Mutex, time::Duration};
 use tempo_alloy::{accounts::TempoAccountsWallet, chainspec::hardfork::TempoHardfork};
-use tempo_contracts::precompiles::{INonce, NONCE_PRECOMPILE_ADDRESS};
 use tempo_primitives::transaction::TEMPO_EXPIRING_NONCE_KEY;
 
 #[derive(Debug, Clone, Args)]
@@ -179,23 +178,32 @@ impl SenderKind<'_> {
     /// needs a signer. Otherwise returns the configured signer (or Tempo wallet account), falling
     /// back to the zero address.
     pub async fn from_wallet_opts(
-        mut opts: WalletOpts,
+        opts: WalletOpts,
         authorizations: &[CliAuthorizationList],
     ) -> Result<Self> {
+        Ok(Self::from_wallet_opts_with_access_key(opts, authorizations).await?.0)
+    }
+
+    /// [`Self::from_wallet_opts`], also returning the Tempo access key that signs for the sender
+    /// when the wallet options select one.
+    pub async fn from_wallet_opts_with_access_key(
+        mut opts: WalletOpts,
+        authorizations: &[CliAuthorizationList],
+    ) -> Result<(Self, Option<TempoAccountsWallet>)> {
         let from = opts.from.take();
         if let Some(from) = from
             && opts.tempo_access_key.is_none()
             && !authorizations.iter().any(|auth| matches!(auth, CliAuthorizationList::Address(_)))
         {
-            return Ok(from.into());
+            return Ok((from.into(), None));
         }
         let (signer, tempo_wallet) = foundry_common::tempo::maybe_signer(&opts, None).await?;
         Ok(if let Some(signer) = signer {
-            signer.into()
+            (signer.into(), None)
         } else if let Some(tempo_wallet) = tempo_wallet {
-            tempo_wallet.account().into()
+            (tempo_wallet.account().into(), Some(tempo_wallet))
         } else {
-            from.unwrap_or_default().into()
+            (from.unwrap_or_default().into(), None)
         })
     }
 
@@ -228,21 +236,27 @@ impl From<WalletSigner> for SenderKind<'_> {
 }
 
 /// Resolves the sender of a read-only request: the browser wallet address when `--browser` is
-/// set, otherwise the wallet options. Also returns whether the browser wallet was used.
+/// set, otherwise the wallet options. Also returns whether the browser wallet was used, and the
+/// Tempo access key of a session or the wallet options that signs for the sender.
 pub(crate) async fn read_only_sender<N: Network>(
     browser: &BrowserWalletOpts,
     wallet: WalletOpts,
     tx: &TransactionOpts,
     chain_id: u64,
-) -> Result<(SenderKind<'static>, bool)> {
+) -> Result<(SenderKind<'static>, bool, Option<TempoAccountsWallet>)> {
     crate::tempo::ensure_session_not_browser(&tx.tempo, browser.browser)?;
     if let Some(session) = tx.tempo.session_signer_for_wallet(&wallet, chain_id)? {
-        return Ok((session.access_key.account().into(), false));
+        crate::tempo::ensure_no_configurable_account(&tx.tempo, "a Tempo session")?;
+        return Ok((session.access_key.account().into(), false, Some(session.access_key)));
     }
 
     Ok(match browser.run::<N>().await? {
-        Some(browser) => (browser.address().into(), true),
-        None => (SenderKind::from_wallet_opts(wallet, &tx.auth).await?, false),
+        Some(browser) => (browser.address().into(), true, None),
+        None => {
+            let (sender, access_key) =
+                SenderKind::from_wallet_opts_with_access_key(wallet, &tx.auth).await?;
+            (sender, false, access_key.map(|access_key| access_key.with_chain_id(chain_id)))
+        }
     })
 }
 
@@ -507,6 +521,9 @@ struct TxBuilderInner<N: Network, P> {
     gas_estimate_multiplier: Option<u64>,
     /// Whether a Tempo fee payer will sponsor the transaction.
     sponsored: bool,
+    /// The Tempo fee payer sponsoring the transaction, whose fee token the gas estimate runs with.
+    /// `None` when it is not known, or the RPC must not be queried for it.
+    sponsor: Option<Address>,
     /// Whether to resolve the sender's Tempo fee token while filling, see
     /// [`CastTxBuilder::with_fee_token_resolution`].
     resolve_fee_token: bool,
@@ -626,6 +643,7 @@ where
                 eip1559_fee_estimate: config.eip1559_fee_estimate,
                 gas_estimate_multiplier: None,
                 sponsored: tx_opts.tempo.is_sponsored(),
+                sponsor: tx_opts.tempo.sponsor.filter(|_| !config.eth_rpc_curl),
                 resolve_fee_token: false,
                 chain,
                 etherscan_api_key,
@@ -800,16 +818,21 @@ where
                     || self.tx.nonce_key().is_none_or(|key| key.is_zero())))
             .then(|| self.gas_estimation_request());
             // The fee token only depends on fields that are final before filling, since this path
-            // requires no EIP-7702 authorizations and no Tempo wallet key authorization.
-            let fee_token_request = resolve_fee_token.then(|| self.tx.clone());
-            let (blob, legacy, browser, eip1559_fee_estimate, gas_estimate_multiplier, sponsored) = (
+            // requires no EIP-7702 authorizations and no Tempo wallet key authorization, except
+            // that a token inferred from the calls must cover the gas limit and fees; without
+            // those it is resolved once they are filled.
+            let fee_token_request = (resolve_fee_token
+                && ((fees_are_complete && self.tx.gas_limit().is_some())
+                    || inferred_fee_token::<N>(&self.tx).is_none()))
+            .then(|| self.tx.clone());
+            let (blob, legacy, browser, eip1559_fee_estimate, gas_estimate_multiplier) = (
                 self.blob,
                 self.legacy,
                 self.browser,
                 self.eip1559_fee_estimate,
                 self.gas_estimate_multiplier,
-                self.sponsored,
             );
+            let (sponsored, sponsor) = (self.sponsored, self.sponsor);
             let Self { provider, tx, .. } = &mut self;
             let provider = &*provider;
             let (tx_nonce, (), gas_limit, fee_token) = tokio::try_join!(
@@ -822,6 +845,7 @@ where
                             request,
                             gas_estimate_multiplier,
                             sponsored,
+                            sponsor,
                         )
                         .await
                         .map(Some),
@@ -831,7 +855,7 @@ where
                 async {
                     let Some(mut request) = fee_token_request else { return Ok(None) };
                     let provider = provider as &dyn Provider<N>;
-                    resolve_and_set_fee_token(Some(provider), &mut request, None).await
+                    resolve_and_set_fee_token(Some(provider), &mut request, None).await.map(Some)
                 },
             )?;
             if let Some(gas_limit) = gas_limit {
@@ -881,15 +905,16 @@ where
                 self.gas_estimation_request(),
                 self.gas_estimate_multiplier,
                 self.sponsored,
+                self.sponsor,
             )
             .await?;
             self.tx.set_gas_limit(estimated);
         }
         // A resolved fee token can make the request a Tempo AA transaction, so it is only set once
         // the gas was estimated, as when sending resolves it.
-        if let Some(fee_token) = fee_token {
+        if let Some(Some(fee_token)) = fee_token {
             self.tx.set_fee_token(fee_token);
-        } else if resolve_fee_token && !resolve_in_parallel {
+        } else if resolve_fee_token && fee_token.is_none() {
             let provider = &self.provider as &dyn Provider<N>;
             resolve_and_set_fee_token(Some(provider), &mut self.tx, None).await?;
         }
@@ -920,14 +945,7 @@ where
             {
                 Ok(0)
             }
-            Some(nonce_key) if !nonce_key.is_zero() => {
-                let call = INonce::getNonceCall { account: from, nonceKey: nonce_key };
-                let request = N::TransactionRequest::default()
-                    .with_to(NONCE_PRECOMPILE_ADDRESS)
-                    .with_input(call.abi_encode());
-                let output = provider.call(request).await?;
-                Ok(INonce::getNonceCall::abi_decode_returns(&output)?)
-            }
+            Some(nonce_key) if !nonce_key.is_zero() => lane_nonce(provider, from, nonce_key).await,
             _ => Ok(provider.get_transaction_count(from).await?),
         }
     }
@@ -989,28 +1007,46 @@ where
     }
 
     /// Estimate tx gas from provider call. Tries to decode custom error if execution reverted.
+    ///
+    /// A transaction a fee payer sponsors is estimated with the fee token `sponsor` pays with, when
+    /// known, see [`estimate_sponsored_gas`].
     async fn estimate_gas(
         provider: &P,
-        mut request: N::TransactionRequest,
+        request: N::TransactionRequest,
         multiplier: Option<u64>,
         sponsored: bool,
+        sponsor: Option<Address>,
     ) -> Result<u64> {
-        let resolved = if sponsored {
-            mark_sponsored_gas_estimation(provider, &mut request).await
-        } else {
-            None
-        };
         let chain_id = request.chain_id();
-        let estimate = async { provider.estimate_gas(request).await };
-        let cap_hardfork =
-            async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, resolved).await) };
-        // The hardfork only caps a successful estimate, so a failed one returns without it.
-        let err = match tokio::try_join!(estimate, cap_hardfork) {
+        let estimated = if sponsored {
+            // The sponsored estimate reads the hardfork, which the cap reuses.
+            match estimate_sponsored_gas(provider, request.clone(), sponsor, None).await {
+                Ok((estimated, resolved)) => Ok((
+                    estimated,
+                    gas_cap_hardfork(provider, chain_id, multiplier, resolved).await,
+                )),
+                Err(err) => Err(err),
+            }
+        } else {
+            let estimate = async { provider.estimate_gas(request.clone()).await };
+            let cap_hardfork =
+                async { Ok(gas_cap_hardfork(provider, chain_id, multiplier, None).await) };
+            // The hardfork only caps a successful estimate, so a failed one returns without it.
+            tokio::try_join!(estimate, cap_hardfork)
+        };
+        let err = match estimated {
             Ok((estimated, hardfork)) => {
                 return apply_gas_estimate_multiplier(estimated, multiplier, chain_id, hardfork);
             }
             Err(err) => err,
         };
+        if !sponsored
+            && let Some(explanation) = explain_fee_allowance_error(provider, &request, &err).await
+        {
+            return Err(
+                eyre::Report::new(err).wrap_err(format!("Failed to estimate gas: {explanation}"))
+            );
+        }
         // If execution reverted with code 3 during provider gas estimation then try to decode
         // custom errors and append it to the error message.
         if let TransportError::ErrorResp(payload) = &err
@@ -1032,6 +1068,20 @@ where
     }
 }
 
+/// Estimates the gas limit of `request` the way [`CastTxBuilder`] fills it, for a transaction a
+/// Tempo fee payer signs afterwards when `sponsored`.
+pub(crate) async fn estimate_gas_limit<N: Network, P: Provider<N>>(
+    provider: &P,
+    request: N::TransactionRequest,
+    multiplier: Option<u64>,
+    sponsored: bool,
+) -> Result<u64>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    TxBuilderInner::<N, P>::estimate_gas(provider, request, multiplier, sponsored, None).await
+}
+
 /// Fills gas price or EIP-1559 fee fields from the provider and validates the final pair.
 pub(crate) async fn fill_transaction_gas_fees<N: Network, P: Provider<N>>(
     provider: &P,
@@ -1051,27 +1101,35 @@ where
     }
 
     if tx.max_fee_per_gas().is_none() || tx.max_priority_fee_per_gas().is_none() {
-        let estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
+        let mut estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
+        // Only a Tempo network's request type pays fees in a fee token.
+        let tempo = tx.supports_fee_token();
+        if tempo {
+            estimate = estimate.for_tempo(eip1559_fee_estimate);
+        }
 
         // Only honor the browser-suggested tip when the user has not pinned a
-        // priority fee; `resolve_broadcast_eip1559_fees` ignores a lower tip.
-        let browser_suggested_tip = if browser && tx.max_priority_fee_per_gas().is_none() {
+        // priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees` ignores a
+        // lower tip.
+        let browser_suggested_tip = if browser
+            && tx.max_priority_fee_per_gas().is_none()
+            && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+        {
             provider.get_max_priority_fee_per_gas().await.ok()
         } else {
             None
         };
 
-        // User `--gas-price`/`--priority-gas-price` overrides are already applied
-        // to `tx`; pass `None` so they are not double-applied here.
-        let estimate = resolve_broadcast_eip1559_fees(estimate, None, None, browser_suggested_tip)?;
-
-        if tx.max_fee_per_gas().is_none() {
-            tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-        }
-
-        if tx.max_priority_fee_per_gas().is_none() {
-            tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-        }
+        // The user's `--gas-price`/`--priority-gas-price` are already set on `tx`; passing them
+        // builds `maxFeePerGas` from the tip that is sent.
+        let estimate = resolve_broadcast_eip1559_fees(
+            estimate,
+            tx.max_fee_per_gas(),
+            tx.max_priority_fee_per_gas(),
+            browser_suggested_tip,
+        )?;
+        tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
+        tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
     }
 
     if let (Some(max_fee), Some(priority)) = (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {
@@ -1564,10 +1622,15 @@ mod tests {
         let mut request = <TempoNetwork as Network>::TransactionRequest::default();
         request.set_chain_id(31337);
 
-        let gas =
-            TxBuilderInner::<TempoNetwork, _>::estimate_gas(&provider, request, Some(130), true)
-                .await
-                .unwrap();
+        let gas = TxBuilderInner::<TempoNetwork, _>::estimate_gas(
+            &provider,
+            request,
+            Some(130),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(gas, 30_000_000);
         assert!(asserter.read_q().is_empty());
@@ -1609,7 +1672,13 @@ mod tests {
 
         let err = timeout(
             Duration::from_secs(1),
-            TxBuilderInner::<TempoNetwork, _>::estimate_gas(&provider, request, Some(130), false),
+            TxBuilderInner::<TempoNetwork, _>::estimate_gas(
+                &provider,
+                request,
+                Some(130),
+                false,
+                None,
+            ),
         )
         .await
         .expect("the estimation error waited for the hardfork lookup")

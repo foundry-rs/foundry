@@ -9,6 +9,7 @@ use super::{
 use crate::{
     debug::{ensure_remote_trace_context_unchanged, handle_traces, resolve_remote_trace_hardfork},
     rpc_trace::{call_frame_to_arena, call_tracer_config},
+    tempo,
     traces::TraceKind,
     tx::{CastTxBuilder, SenderKind, read_only_sender},
 };
@@ -445,9 +446,19 @@ impl CallArgs {
                     Some(chain) => chain.id(),
                     None => provider.get_chain_id().await?,
                 };
-                read_only_sender::<FEN::Network>(&browser, wallet, &tx, chain_id).await?.0
+                read_only_sender::<FEN::Network>(&browser, wallet.clone(), &tx, chain_id).await?.0
             }
         };
+        let sender = tempo::read_only_configurable_account_sender::<FEN::Network>(
+            &tx.tempo,
+            &config,
+            &wallet,
+            sender,
+            browser.browser,
+            // Without `--block`, a trace forks at the configured `fork_block_number`.
+            block.or_else(|| trace.then_some(config.fork_block_number?.into())).unwrap_or_default(),
+        )
+        .await?;
         let from = sender.address();
 
         // A `delegatecall` runs the destination's code against the caller's storage, which
@@ -857,6 +868,10 @@ impl CallArgs {
         if has_tempo_session {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --curl");
         }
+        tempo::ensure_no_configurable_account(
+            &self.tx.tempo,
+            "--browser, --curl or a Tempo access key",
+        )?;
         let url = config.get_rpc_url_or_localhost_http()?;
         let jwt = config.get_rpc_jwt_secret()?;
 

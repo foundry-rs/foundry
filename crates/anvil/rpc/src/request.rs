@@ -63,15 +63,17 @@ pub enum Request {
 }
 
 /// Request parameters
+// Untagged variants are tried in order, and each failed try builds an error. The variants accept
+// disjoint JSON types, so the most common one comes first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum RequestParams {
-    /// no parameters provided
-    None,
     /// An array of JSON values
     Array(Vec<serde_json::Value>),
     /// a map of JSON values
     Object(serde_json::Map<String, serde_json::Value>),
+    /// no parameters provided
+    None,
 }
 
 impl From<RequestParams> for serde_json::Value {
@@ -95,11 +97,13 @@ pub enum Version {
     V2,
 }
 
+// Untagged variants are tried in order, and each failed try builds an error. The variants accept
+// disjoint JSON types, so the most common one comes first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Id {
-    String(String),
     Number(i64),
+    String(String),
     Null,
 }
 

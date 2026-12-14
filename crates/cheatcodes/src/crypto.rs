@@ -13,7 +13,7 @@ use alloy_signer_local::{
 };
 use alloy_sol_types::SolValue;
 use foundry_common::{
-    tempo::configurable_account::{self, p256_public_key, quorum, sign_p256_low_s},
+    tempo::configurable_account::{self, p256_public_key, select_owners, sign_p256_low_s},
     wallet::{derive_private_key, derive_private_key_with_language},
 };
 use foundry_wallets::WalletSigner;
@@ -535,26 +535,21 @@ fn sign_configurable_account(
         by_owner.entry(owner).or_insert(key);
     }
 
-    let owners = config
-        .owners
-        .iter()
-        .filter(|owner| by_owner.contains_key(&owner.owner))
-        .cloned()
-        .collect::<Vec<_>>();
-    let selected = quorum(&owners, config.threshold, false);
-    if selected.is_empty() {
-        let threshold = u16::from(config.threshold);
-        let weight = owners.iter().map(|owner| u16::from(owner.weight)).sum::<u16>();
-        ensure!(
-            weight < threshold,
-            "no {MAX_CONFIGURABLE_ACCOUNT_SIGNATURES} of the owner keys reach the threshold \
-             {threshold} of configurable account {account}"
-        );
-        bail!(
-            "owner keys reach weight {weight}, but configurable account {account} requires \
-             {threshold}"
-        );
-    }
+    let threshold = config.threshold;
+    let selected = select_owners(&config, |owner| by_owner.contains_key(owner)).map_err(|short| {
+        if short.weight < u16::from(threshold) {
+            fmt_err!(
+                "owner keys reach weight {}, but configurable account {account} requires \
+                 {threshold}",
+                short.weight
+            )
+        } else {
+            fmt_err!(
+                "no {MAX_CONFIGURABLE_ACCOUNT_SIGNATURES} of the owner keys reach the threshold \
+                 {threshold} of configurable account {account}"
+            )
+        }
+    })?;
 
     let digest = configurable_account_digest(inner, account, config.version);
     let approvals = selected

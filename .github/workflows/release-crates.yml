@@ -1,0 +1,125 @@
+# Publishes the independently released crates (crates/block-explorers, crates/compilers,
+# crates/fork-db, crates/wallets) to crates.io.
+#
+# It runs when a stable Foundry tag is pushed, and can be run by hand from master to release crates
+# without a Foundry release. Either way it publishes every crate whose version at that commit is not
+# on crates.io yet, once a crates-release environment reviewer approves; when there is none, it
+# stops without asking for approval. Versions are bumped
+# beforehand with `make bump-crates`. Rerun it to retry: crates already on crates.io are skipped.
+name: Release crates
+
+permissions: {}
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+# Every queued run is kept, so a run waiting for approval never drops another tag's release.
+concurrency:
+  group: release-crates
+  cancel-in-progress: false
+  queue: max
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGES: >-
+    foundry-compilers-core
+    foundry-compilers-artifacts-solc
+    foundry-compilers-artifacts-vyper
+    foundry-compilers-artifacts
+    foundry-compilers
+    foundry-block-explorers
+    foundry-fork-db
+    foundry-wallets
+
+jobs:
+  # Builds every crate as crates.io will, without credentials, so no dependency build script runs in
+  # the job crates.io trusts. Only stable vX.Y.Z tags and manual runs from master release crates.
+  check:
+    if: >-
+      github.repository == 'foundry-rs/foundry' &&
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' ||
+       github.event_name == 'push' && !contains(github.ref_name, '-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # secure-runner only: crates.io trusts only the crates-release environment.
+    outputs:
+      unpublished: ${{ steps.unpublished.outputs.packages }}
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      - name: Check the tag is a stable release
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG is not a stable vX.Y.Z tag."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          toolchain: 1.100.0
+      - name: Find crate versions not on crates.io yet
+        id: unpublished
+        run: |
+          set -euo pipefail
+          metadata="$(cargo metadata --format-version 1 --no-deps --locked)"
+          unpublished=()
+          for package in $PACKAGES; do
+            version="$(jq -r --arg name "$package" '.packages[] | select(.name == $name) | .version' <<<"$metadata")"
+            # The sparse index is static files, so it has no API rate limit. Every package name here
+            # is longer than three characters, which places it under <first two>/<next two>/<name>.
+            index="$(mktemp)"
+            status="$(curl -sS -o "$index" -w '%{http_code}' \
+              -A "foundry-rs/foundry release-crates (https://github.com/foundry-rs/foundry)" \
+              "https://index.crates.io/${package:0:2}/${package:2:2}/$package")"
+            case "$status" in
+              200) published="$(jq -r --arg v "$version" 'select(.vers == $v) | .vers' "$index")" ;;
+              404) published="" ;;
+              *) echo "::error::the crates.io index returned HTTP $status for $package."; exit 1 ;;
+            esac
+            if [[ -z "$published" ]]; then
+              unpublished+=("$package")
+              echo "- \`$package\` $version" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [[ ${#unpublished[@]} == 0 ]]; then
+            echo "Every crate version is already on crates.io; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "packages=${unpublished[*]}" >> "$GITHUB_OUTPUT"
+      - if: steps.unpublished.outputs.packages != ''
+        uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          packages: ${{ env.PACKAGES }}
+          dry-run: true
+
+  publish:
+    needs: check
+    if: needs.check.outputs.unpublished != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: crates-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          toolchain: 1.100.0
+      - uses: tempoxyz/gh-actions/actions/cargo-publish@763efe11a9d8333bcbf0bb2f5ab80f21961c48fd
+        with:
+          packages: ${{ env.PACKAGES }}
+          verify: false

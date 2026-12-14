@@ -79,6 +79,7 @@ tempo-precompiles.workspace = true
 monad-evm2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+rayon.workspace = true
 tempfile.workspace = true
 
 [features]

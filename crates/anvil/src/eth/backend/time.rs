@@ -79,6 +79,24 @@ impl TimeManager {
         self.reset_timestamp(start_timestamp, true, None, None, 0, false);
     }
 
+    /// Resets to the given timestamp like [`Self::reset`], but lets later blocks follow the wall
+    /// clock when the timestamp is behind it.
+    pub(crate) fn reset_to_wall_clock(&self, start_timestamp: u64) {
+        let now = duration_since_unix_epoch().as_secs() as i128;
+        let offset = (start_timestamp as i128 - now).max(0);
+        self.reset_timestamp(start_timestamp, true, Some(offset), None, 0, false);
+    }
+
+    /// Lets later blocks follow the wall clock when the current time is behind it, keeping the
+    /// last timestamp.
+    pub(crate) fn catch_up_to_wall_clock(&self) {
+        let mut state = self.state.write();
+        if state.offset < 0 {
+            state.offset = 0;
+            state.offset_reset_generation = state.offset_reset_generation.wrapping_add(1);
+        }
+    }
+
     /// Sets the current timestamp without changing when the current head was installed.
     ///
     /// The next block may use `timestamp` itself; later blocks strictly increase again.
@@ -243,7 +261,7 @@ impl TimeManager {
         let (mut next_timestamp, update_offset) = if let Some(next) = exact_timestamp {
             (next.timestamp, true)
         } else if let Some(interval) = state.interval {
-            (last_timestamp.saturating_add(interval), false)
+            (last_timestamp.saturating_add(interval).saturating_add(state.time_increase), false)
         } else {
             // A burst of blocks within one wall-clock second leaves `last_timestamp` ahead of
             // `wall + offset`; keep a pending explicit increase on top of the logical clock so the
@@ -564,6 +582,21 @@ mod tests {
         let state = TimeState { last_timestamp: 1_000, interval: Some(12), ..Default::default() };
 
         assert_eq!(TimeManager::compute_next_timestamp(&state, 1_000, true).0, 1_012);
+    }
+
+    #[test]
+    fn interval_honours_time_increase() {
+        let time = TimeManager::new(1_000);
+        time.set_block_timestamp_interval(10);
+        let last = time.next_timestamp();
+
+        time.increase_time(3_600);
+        assert_eq!(time.next_timestamp(), last + 3_610);
+        assert_eq!(time.next_timestamp(), last + 3_620);
+
+        // The increase was already applied, so removing the interval does not apply it again.
+        time.remove_block_timestamp_interval();
+        assert_eq!(time.next_timestamp(), last + 3_621);
     }
 
     #[test]

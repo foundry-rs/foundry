@@ -42,6 +42,7 @@ fn fork_config(asserter: Asserter, block_hash: B256) -> ClientForkConfig {
         block_number: 1,
         evm_block_number: 1,
         block_hash,
+        state_by_number: false,
         transaction_hash: None,
         provider: Arc::new(
             ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter),
@@ -65,6 +66,7 @@ fn fork_config(asserter: Asserter, block_hash: B256) -> ClientForkConfig {
         state_is_mutable: false,
         tempo_epoch_length: None,
         timestamp: 1_800_000_000,
+        timestamp_millis_part: 0,
         base_fee: None,
         blob_gas_used: None,
         blob_excess_gas_and_price: None,

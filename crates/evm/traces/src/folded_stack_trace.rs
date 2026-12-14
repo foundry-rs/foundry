@@ -221,7 +221,7 @@ pub fn build(arena: &CallTraceArena) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CallTrace, DecodedInternalCall};
+    use crate::{CallTrace, DecodedInternalCall, OpNaming};
     use alloy_primitives::U256;
     use evm2::interpreter::{InstrStop, opcode::OpCode};
 
@@ -229,6 +229,7 @@ mod tests {
         CallTraceStep {
             pc: 0,
             op: OpCode::STOP,
+            op_naming: OpNaming::Table,
             stack: Some(Vec::<U256>::new().into_boxed_slice()),
             push_stack: None,
             memory: None,

@@ -32,6 +32,7 @@ use p256::ecdsa::signature::hazmat::PrehashSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
@@ -314,7 +315,7 @@ pub async fn config_from_logs<N: Network, P: Provider<N>>(
 }
 
 /// Rebuilds the configuration that a configuration event announces.
-fn config_from_log(log: &Log) -> Result<Option<ConfigurableAccountConfig>> {
+pub fn config_from_log(log: &Log) -> Result<Option<ConfigurableAccountConfig>> {
     let owners = |owners: Vec<AbiOwner>| {
         owners
             .into_iter()
@@ -412,11 +413,17 @@ pub fn updates_config(to: Option<Address>, input: Option<&Bytes>) -> bool {
 }
 
 /// Returns the largest owner quorum among `owners`, or the smallest one unless `largest` is set,
-/// that the node accepts: at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`] owners that, in address
-/// order, reach `threshold` only on the last one. `owners` are sorted by address. Returns an empty
-/// list when no quorum exists.
-pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool) -> Vec<Address> {
+/// that the node accepts: at most [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`] owners that reach
+/// `threshold` and fall below it without the lightest one. `owners` are sorted by address. Returns
+/// an empty list when no quorum exists.
+fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool) -> Vec<Address> {
     let threshold = usize::from(threshold);
+    // The largest quorum takes owners heaviest first, so the owner that completes it is its
+    // lightest.
+    let mut owners = owners.to_vec();
+    if largest {
+        owners.sort_by_key(|owner| Reverse(owner.weight));
+    }
     // `reach[i][k][w]`: `k` of the first `i` owners weigh `w`, below the threshold.
     let mut reach = vec![[[false; 256]; MAX_CONFIGURABLE_ACCOUNT_SIGNATURES]; owners.len() + 1];
     reach[0][0][0] = true;
@@ -432,7 +439,7 @@ pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool)
         }
     }
 
-    // The last owner in address order completes the quorum from below the threshold.
+    // The last owner in this order completes the quorum from below the threshold.
     let mut best = None;
     for (last, owner) in owners.iter().enumerate() {
         for (k, weights) in reach[last].iter().enumerate() {
@@ -458,20 +465,34 @@ pub fn quorum(owners: &[ConfigurableAccountOwner], threshold: u8, largest: bool)
             w -= usize::from(owners[i].weight);
         }
     }
-    quorum.reverse();
+    quorum.sort();
     quorum
 }
 
-/// Tells whether owners among `keys` can approve for an account with `config`, as
-/// [`ConfigurableAccountSigner::new`] selects them.
-pub fn reaches_threshold(config: &ConfigurableAccountConfig, keys: &[Address]) -> bool {
-    let local = config
-        .owners
-        .iter()
-        .filter(|owner| keys.contains(&owner.owner))
-        .cloned()
-        .collect::<Vec<_>>();
-    !quorum(&local, config.threshold, false).is_empty()
+/// The owners of a configurable account that can approve, when they do not form a quorum.
+#[derive(Debug)]
+pub struct OwnerShortfall {
+    /// The owners that can approve, sorted by address.
+    pub owners: Vec<Address>,
+    /// Their total weight. At or above the threshold, they reach it only with more than
+    /// [`MAX_CONFIGURABLE_ACCOUNT_SIGNATURES`] approvals.
+    pub weight: u16,
+}
+
+/// Selects the fewest owners of `config` that can approve, as `available` tells, that the node
+/// accepts, sorted by address.
+pub fn select_owners(
+    config: &ConfigurableAccountConfig,
+    available: impl Fn(&Address) -> bool,
+) -> Result<Vec<Address>, OwnerShortfall> {
+    let owners =
+        config.owners.iter().filter(|owner| available(&owner.owner)).cloned().collect::<Vec<_>>();
+    let selected = quorum(&owners, config.threshold, false);
+    if !selected.is_empty() {
+        return Ok(selected);
+    }
+    let weight = owners.iter().map(|owner| u16::from(owner.weight)).sum();
+    Err(OwnerShortfall { owners: owners.into_iter().map(|owner| owner.owner).collect(), weight })
 }
 
 /// Combines owner approvals of `inner` into a `0x05` signature for `account`.
@@ -503,26 +524,21 @@ pub fn combine_approvals(
         by_owner.insert(owner, approval);
     }
 
-    let approvers = config
-        .owners
-        .iter()
-        .filter(|owner| by_owner.contains_key(&owner.owner))
-        .cloned()
-        .collect::<Vec<_>>();
-    let selected = quorum(&approvers, config.threshold, false);
-    if selected.is_empty() {
-        let weight = approvers.iter().map(|owner| u16::from(owner.weight)).sum::<u16>();
-        eyre::ensure!(
-            weight < u16::from(config.threshold),
-            "no {MAX_CONFIGURABLE_ACCOUNT_SIGNATURES} of the approvals reach the threshold {} of \
-             {account}",
-            config.threshold
-        );
-        eyre::bail!(
-            "the approvals reach weight {weight}, but {account} requires {}",
-            config.threshold
-        );
-    }
+    let selected = select_owners(config, |owner| by_owner.contains_key(owner)).map_err(|short| {
+        if short.weight < u16::from(config.threshold) {
+            eyre::eyre!(
+                "the approvals reach weight {}, but {account} requires {}",
+                short.weight,
+                config.threshold
+            )
+        } else {
+            eyre::eyre!(
+                "no {MAX_CONFIGURABLE_ACCOUNT_SIGNATURES} of the approvals reach the threshold {} \
+                 of {account}",
+                config.threshold
+            )
+        }
+    })?;
     let mut signatures = Vec::new();
     for (owner, approval) in by_owner {
         if selected.contains(&owner) {
@@ -536,6 +552,18 @@ pub fn combine_approvals(
         .map_err(ca_error)?;
     signature.verify_approvals(inner).map_err(ca_error)?;
     Ok(signature)
+}
+
+/// Returns the owners whose approvals of `inner` are valid for `account` at configuration version
+/// 0, which is that of a fresh 1-of-1, salt-0 account. Without a configuration, these keys are
+/// tried to derive the account.
+pub fn initial_approvers(
+    account: Address,
+    inner: B256,
+    approvals: &[PrimitiveSignature],
+) -> Vec<Address> {
+    let digest = configurable_account_digest(inner, account, 0);
+    approvals.iter().filter_map(|approval| approval.recover_signer(&digest).ok()).collect()
 }
 
 /// Parses an owner approval: a hex Tempo primitive signature (65-byte secp256k1, `0x01` P-256 or
@@ -726,6 +754,15 @@ impl ConfigurableAccountOwnerKey {
         }
     }
 
+    /// Whether the key can sign a raw hash, which hardware wallets refuse.
+    fn signs_hash(&self) -> bool {
+        !matches!(
+            self,
+            Self::Wallet(signer)
+                if matches!(**signer, WalletSigner::Ledger(_) | WalletSigner::Trezor(_))
+        )
+    }
+
     /// Approves `digest`.
     pub async fn sign(&self, digest: &B256) -> Result<PrimitiveSignature> {
         Ok(match self {
@@ -784,52 +821,79 @@ impl ConfigurableAccountSigner {
     /// Selects the owners among `keys` that approve for `account`.
     ///
     /// Owners are taken in ascending address order, as the node requires, until their weight
-    /// reaches the threshold; keys that are not owners are ignored. When the local owners do not
-    /// reach the threshold, the error names the owners and ends with `hint`, which says how to
-    /// provide the others.
+    /// reaches the threshold; keys that are not owners are ignored, and so are keys that cannot
+    /// sign a raw hash, such as a Ledger. When the local owners do not reach the threshold, the
+    /// error names the owners and the skipped hardware wallets, and ends with `hint`, which says
+    /// how to provide the others.
     pub fn new(
         account: Address,
         config: ConfigurableAccountConfig,
         keys: impl IntoIterator<Item = ConfigurableAccountOwnerKey>,
         hint: &str,
     ) -> Result<Self> {
-        let mut keys = keys.into_iter().map(|key| (key.address(), key)).collect::<BTreeMap<_, _>>();
-        let local = config
-            .owners
+        let (keys, skipped) =
+            keys.into_iter().partition::<Vec<_>, _>(ConfigurableAccountOwnerKey::signs_hash);
+        let skipped = skipped
             .iter()
-            .filter(|owner| keys.contains_key(&owner.owner))
-            .cloned()
+            .map(ConfigurableAccountOwnerKey::address)
+            .filter(|owner| config.owner_weight(*owner).is_some())
             .collect::<Vec<_>>();
-        // The fewest local owners that the node accepts, as `combine_approvals` selects them.
-        let selected = quorum(&local, config.threshold, false);
-        if selected.is_empty() {
-            let weight = local.iter().map(|owner| u16::from(owner.weight)).sum::<u16>();
-            let local = if local.is_empty() {
-                "no local key is an owner".to_string()
-            } else {
-                let keys = local.iter().map(|owner| owner.owner.to_string()).collect::<Vec<_>>();
-                let keys = keys.join(", ");
-                if weight < u16::from(config.threshold) {
-                    format!("the local owner keys {keys} reach weight {weight}")
+        Self::from_hash_signers(account, config, keys, &skipped, hint)
+    }
+
+    /// [`Self::new`] with the keys that can sign a raw hash, and the `skipped` ones that cannot.
+    fn from_hash_signers(
+        account: Address,
+        config: ConfigurableAccountConfig,
+        keys: Vec<ConfigurableAccountOwnerKey>,
+        skipped: &[Address],
+        hint: &str,
+    ) -> Result<Self> {
+        let mut keys = keys.into_iter().map(|key| (key.address(), key)).collect::<BTreeMap<_, _>>();
+        let selected = select_owners(&config, |owner| keys.contains_key(owner)).map_err(
+            |OwnerShortfall { owners, weight }| {
+                let skipped = if skipped.is_empty() {
+                    String::new()
                 } else {
+                    let owners = skipped.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    let short = match u16::from(config.threshold).saturating_sub(weight) {
+                        0 => String::new(),
+                        short => format!(", so the others are weight {short} short"),
+                    };
                     format!(
-                        "no {MAX_CONFIGURABLE_ACCOUNT_SIGNATURES} of the local owner keys {keys} \
-                         reach it"
+                        " The hardware wallet owners {} cannot sign a raw hash{short}.",
+                        owners.join(", ")
                     )
-                }
-            };
-            let all = config
-                .owners
-                .iter()
-                .map(|owner| format!("{} (weight {})", owner.owner, owner.weight))
-                .collect::<Vec<_>>();
-            eyre::bail!(
-                "{account} is a Tempo configurable account that needs owner weight {}, but \
-                 {local}. Its owners are {}. {hint}",
-                config.threshold,
-                all.join(", "),
-            );
-        }
+                };
+                let local = if owners.is_empty() && skipped.is_empty() {
+                    "no local key is an owner".to_string()
+                } else if owners.is_empty() {
+                    "no local key that can sign a raw hash is an owner".to_string()
+                } else {
+                    let keys = owners.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    let keys = keys.join(", ");
+                    if weight < u16::from(config.threshold) {
+                        format!("the local owner keys {keys} reach weight {weight}")
+                    } else {
+                        format!(
+                            "no {MAX_CONFIGURABLE_ACCOUNT_SIGNATURES} of the local owner keys \
+                             {keys} reach it"
+                        )
+                    }
+                };
+                let all = config
+                    .owners
+                    .iter()
+                    .map(|owner| format!("{} (weight {})", owner.owner, owner.weight))
+                    .collect::<Vec<_>>();
+                eyre::eyre!(
+                    "{account} is a Tempo configurable account that needs owner weight {}, but \
+                     {local}.{skipped} Its owners are {}. {hint}",
+                    config.threshold,
+                    all.join(", "),
+                )
+            },
+        )?;
         let owners = selected.iter().filter_map(|owner| keys.remove(owner)).collect();
         Ok(Self { account, config, owners, parent: None })
     }
@@ -950,7 +1014,7 @@ struct LinkedAccountFile {
 }
 
 /// Returns the path of the linked account sidecar of `keystore`.
-pub fn linked_account_path(keystore: &Path) -> PathBuf {
+fn linked_account_path(keystore: &Path) -> PathBuf {
     let mut path = OsString::from(keystore.as_os_str());
     path.push(LINKED_ACCOUNT_SUFFIX);
     path.into()
@@ -1193,10 +1257,27 @@ mod tests {
         let mut owners = vec![(0x01, 10)];
         owners.extend((0x10..0x19).map(|byte| (byte, 1)));
         assert_eq!(quorum(10, &owners), [0x01]);
-        // The lightest owners would need ten approvals; eight is the most the node accepts.
-        let mut owners = (0x10..0x1a).map(|byte| (byte, 1)).collect::<Vec<_>>();
-        owners.push((0xff, 10));
-        assert_eq!(quorum(10, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
+        // 0x22 reaches the threshold alone, so the node rejects 0x11 next to it.
+        assert_eq!(quorum(3, &[(0x11, 1), (0x22, 3)]), [0x22]);
+        // The nine lightest owners would need nine approvals; eight is the most the node accepts.
+        let mut owners = (0x10..0x19).map(|byte| (byte, 1)).collect::<Vec<_>>();
+        owners.push((0xff, 2));
+        assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
+    }
+
+    /// Among equally small quorums, local signing keeps address order instead of preferring
+    /// heavier owners, which are often hardware keys such as a Ledger that cannot sign a hash.
+    #[test]
+    fn select_owners_prefers_lower_owners() {
+        let owners = [(0x11, 1), (0x22, 2)]
+            .map(|(byte, weight)| ConfigurableAccountOwner {
+                owner: Address::repeat_byte(byte),
+                weight,
+            })
+            .to_vec();
+        let config =
+            ConfigurableAccountConfig { salt: B256::ZERO, version: 1, threshold: 1, owners };
+        assert_eq!(select_owners(&config, |_| true).unwrap(), [Address::repeat_byte(0x11)]);
     }
 
     /// Assembly keeps the fewest supplied approvals that the node accepts, even when all of them
@@ -1342,17 +1423,27 @@ mod tests {
         assert_eq!(signature.signatures().len(), 1);
         signature.verify_approvals(signed.tx().signature_hash()).unwrap();
 
-        // The highest owner alone does not reach the threshold.
-        let err = ConfigurableAccountSigner::new(account, config, [wallet(&high)], "Pass more.")
-            .unwrap_err()
-            .to_string();
+        // With the middle owner on a hardware wallet that cannot sign a raw hash, the highest
+        // owner alone does not reach the threshold.
+        let skipped = [mid.address()];
+        let err = ConfigurableAccountSigner::from_hash_signers(
+            account,
+            config,
+            vec![wallet(&high)],
+            &skipped,
+            "Pass more.",
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             format!(
                 "{account} is a Tempo configurable account that needs owner weight 2, but the \
-                 local owner keys {} reach weight 1. Its owners are {} (weight 1), {} (weight 2), \
-                 {} (weight 1). Pass more.",
+                 local owner keys {} reach weight 1. The hardware wallet owners {} cannot sign a \
+                 raw hash, so the others are weight 1 short. Its owners are {} (weight 1), {} \
+                 (weight 2), {} (weight 1). Pass more.",
                 high.address(),
+                mid.address(),
                 low.address(),
                 mid.address(),
                 high.address()
@@ -1382,8 +1473,6 @@ mod tests {
             ConfigurableAccountOwnerKey::from(WalletSigner::Local(key.clone()))
         };
 
-        let addresses = keys.iter().map(|key| key.address()).collect::<Vec<_>>();
-        assert!(reaches_threshold(&config, &addresses));
         let signer =
             ConfigurableAccountSigner::new(account, config.clone(), keys.iter().map(wallet), "")
                 .unwrap();
@@ -1396,7 +1485,6 @@ mod tests {
         // script` saves their transactions for offline owners.
         let mut config = config;
         config.owners.last_mut().unwrap().weight = 1;
-        assert!(!reaches_threshold(&config, &addresses));
         let owners = config.owners.iter().map(|owner| owner.owner.to_string()).collect::<Vec<_>>();
         let err = ConfigurableAccountSigner::new(
             account,

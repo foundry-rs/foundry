@@ -1474,7 +1474,7 @@ contract SymbolicEnvCryptoConsole is Test {
         assertTrue(ok);
     }
 
-    // Like Forge, array elements are trimmed, an empty first element gives an empty array, and
+    // Like Forge, array elements are trimmed, only an empty variable gives an empty array, and
     // values go through its lenient parser.
     function checkEnvParsing() public view {
         string[] memory spaced = vm.envString("FOUNDRY_SYMBOLIC_ENV_SPACED_STRINGS", ",");
@@ -1482,8 +1482,10 @@ contract SymbolicEnvCryptoConsole is Test {
         assertEq(spaced[1], "beta");
         assertEq(vm.envUint("FOUNDRY_SYMBOLIC_ENV_SPACED_UINTS", ",")[1], 2);
         assertEq(vm.envString("FOUNDRY_SYMBOLIC_ENV_EMPTY", ",").length, 0);
-        assertEq(vm.envString("FOUNDRY_SYMBOLIC_ENV_LEADING_EMPTY", ",").length, 0);
-        assertEq(vm.envUint("FOUNDRY_SYMBOLIC_ENV_UINTS", "").length, 0);
+        string[] memory leading = vm.envString("FOUNDRY_SYMBOLIC_ENV_LEADING_EMPTY", ",");
+        assertEq(leading.length, 2);
+        assertEq(leading[0], "");
+        assertEq(leading[1], "alpha");
         assertEq(vm.envOr("FOUNDRY_SYMBOLIC_ENV_EMPTY", ",", new uint256[](2)).length, 0);
         assertTrue(vm.envBool("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL"));
         assertTrue(vm.envOr("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL", false));
@@ -3879,6 +3881,268 @@ Ran 11 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSaltedCreate(uint8) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStoreBeforeAccountKnown(address) ([METRICS])
 Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A read of an account's empty code does not keep state written through a free address from
+// settling onto it, while a read of state that the written state would change still does.
+#[forgetest_init]
+fn symbolic_fixed_address_settles_after_code_read(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_fixed_address_settles_after_code_read");
+
+    prj.add_test(
+        "SymbolicSettleAfterRead.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {
+    constructor() payable {}
+}
+
+contract SymbolicSettleAfterRead is Test {
+    // Fails for `who == 0xB0B`: the code read saw no code, which the balance does not change.
+    function checkCachedRead(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        require(recipient.code.length == 0);
+        if (who == recipient) assert(who.balance != 5);
+    }
+
+    // The balance read saw 0 where `who == 0xB0B` holds 5, so the call that settles `who`
+    // would hide the failure.
+    function checkBalanceRead(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        require(recipient.code.length == 0);
+        uint256 seen = recipient.balance;
+        if (who == recipient) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // A reverted read still saw 0 where `who == 0xB0B` holds 5.
+    function checkBalanceReadReverted(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        uint256 snapshot = vm.snapshotState();
+        uint256 seen = recipient.balance;
+        vm.revertToState(snapshot);
+        if (who == recipient) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    function readBalanceThenFail() external view {
+        uint256 seen = address(0xB0B).balance;
+        assembly {
+            mstore(0, seen)
+            revert(0, 32)
+        }
+    }
+
+    // A read in a failed frame still saw 0 where `who == 0xB0B` holds 5.
+    function checkBalanceReadInFailedCall(address who) public {
+        vm.deal(who, 5);
+        uint256 seen;
+        try this.readBalanceThenFail() {}
+        catch (bytes memory err) {
+            seen = abi.decode(err, (uint256));
+        }
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The create saw no nonce where `who` names its address, which `vm.setNonce` gave a nonce,
+    // so the real create collides without running the reverting initcode and returns no data.
+    function checkNonceThenCreate(address who) public {
+        vm.setNonce(who, 5);
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        uint256 returned;
+        assembly {
+            // Initcode `revert(0, 32)`.
+            mstore(0, shl(216, 0x60206000fd))
+            pop(create(0, 0, 5))
+            returned := returndatasize()
+        }
+        if (who == predicted) {
+            address(4).staticcall("");
+            assert(returned == 32);
+        }
+    }
+
+    function attempt() external returns (bool ok) {
+        vm.prank(address(0xB0B));
+        (ok,) = address(0xabc).call{value: 1}("");
+    }
+
+    function attemptCreate() external returns (bool ok) {
+        vm.prank(address(0xB0B));
+        try new Child{value: 1}() {
+            ok = true;
+        } catch {}
+    }
+
+    // The nested create saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    function checkNestedCreatePay(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        bool ok = this.attemptCreate();
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!ok);
+        }
+    }
+
+    // The nested call saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    function checkNestedPay(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        bool ok = this.attempt();
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!ok);
+        }
+    }
+
+    // The storage read saw 0 where `who == 0xB0B` holds 42.
+    function checkStorageRead(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.store(who, 0, bytes32(uint256(42)));
+        uint256 seen = uint256(vm.load(address(0xB0B), 0));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 42);
+        }
+    }
+
+    // The nonce read saw 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceRead(address who) public {
+        vm.setNonce(who, 5);
+        uint256 seen = vm.getNonce(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The code hash read saw no account where `who == 0xB0B` exists with 5 wei.
+    function checkCodehashRead(address who) public {
+        vm.deal(who, 5);
+        bytes32 seen = address(0xB0B).codehash;
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != keccak256(""));
+        }
+    }
+
+    // A code read made while an etch was in place survives the restore that undid it.
+    function checkTemporaryCode(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        uint256 snap = vm.snapshotState();
+        vm.etch(who, hex"00");
+        uint256 observed = address(0xB0B).code.length;
+        vm.revertToState(snap);
+        vm.setNonce(who, 5);
+        require(address(0xB0B).code.length == 0);
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(observed == 0);
+        }
+    }
+
+    // The failed `vm.setNonce` saw nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceGuard(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        (bool ok,) = address(vm).call(abi.encodeCall(vm.setNonce, (b, 1)));
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(ok);
+        }
+    }
+
+    // The create derived its address from nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkCreateNonce(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.prank(b);
+        address created = address(new Child());
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(created != vm.computeCreateAddress(b, 5));
+        }
+    }
+
+    // `vm.isPersistent` saw 0xB0B not persistent where `who == 0xB0B` is.
+    function checkPersistentRead(address who) public {
+        vm.makePersistent(who);
+        require(address(0xB0B).code.length == 0);
+        bool seen = vm.isPersistent(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!seen);
+        }
+    }
+
+    // Temporary code at 0xB0B returned its `SELFBALANCE` of 0 where `who == 0xB0B` holds 5.
+    function checkSelfBalanceRead(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.etch(address(0xB0B), hex"475f5260205ff3");
+        (bool ok, bytes memory data) = address(0xB0B).staticcall("");
+        require(ok && vm.revertToState(snap));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(abi.decode(data, (uint256)) != 5);
+        }
+    }
+
+    // The code read saw no code where `who == 0xB0B` holds the etched code.
+    function checkCodeReadAfterEtch(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.etch(who, hex"00");
+        uint256 seen = address(0xB0B).code.length;
+        vm.assume(who == address(0xB0B));
+        assert(seen == who.code.length);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicSettleAfterRead"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 16 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodehashRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCreateNonce(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedCreatePay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedPay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkPersistentRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkSelfBalanceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
+Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -10340,4 +10604,290 @@ Ran 2 tests for test/SymbolicExpectCallComplement.t.sol:SymbolicExpectCallComple
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
+// a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
+// matched, and fails otherwise.
+#[forgetest_init]
+fn symbolic_expect_revert_settles_on_test_frame_revert(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_expect_revert_settles_on_test_frame_revert");
+
+    prj.add_test(
+        "TestFrameExpectRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library MulDiv {
+    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y) / d;
+    }
+}
+
+contract TestFrameBoomer {
+    function boom() external pure {
+        revert("boom");
+    }
+}
+
+interface TestFrameVm {
+    function assumeNoRevert() external pure;
+}
+
+contract TestFrameExpectRevert is Test {
+    TestFrameBoomer boomer;
+
+    function setUp() public {
+        boomer = new TestFrameBoomer();
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevert(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkInternalRevertWithoutFlag(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertWrongReverter(uint256 x, uint256 y) public {
+        vm.expectRevert(address(0xBEEF));
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkCountedRevertEndsInTestFrame(uint256 x) public {
+        vm.expectRevert(uint64(2));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssumeRejection(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    function checkAssumeRejectionWithoutFlag(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssertion(uint256) public {
+        vm.expectRevert();
+        vm.assertTrue(false);
+    }
+
+    function checkAssumeNoRevertThenTestFrameRevert(uint256) public {
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        boomer.boom();
+    }
+
+    function checkAssumeNoRevertOnMockedRevert(uint256) public {
+        vm.mockCallRevert(address(0xdead), bytes(""), bytes("mocked"));
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        (bool ok,) = address(0xdead).call("");
+        require(ok);
+    }
+
+    function checkLeftoverCountEndsWithTest(uint256 x) public {
+        vm.expectRevert(uint64(3));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkUnmetExpectCallEndsWithTest(uint256 x, uint256 y) public {
+        vm.expectCall(address(boomer), abi.encodeCall(TestFrameBoomer.boom, ()));
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "TestFrameExpectRevert",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
+[PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[PASS] checkInternalAssertion(uint256) ([METRICS])
+[PASS] checkInternalAssumeRejection(uint256) ([METRICS])
+[PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
+[FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
+[PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
+[PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
+Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
+// fails with a reason that says so, while a `setUp` that fails without calling one keeps its
+// reason.
+#[forgetest_init]
+fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
+    skip_unless_z3!("symbolic_svm_helper_in_setup_explains_failure");
+
+    prj.add_test(
+        "SvmSetUp.t.sol",
+        r#"
+interface SVM {
+    function createUint256(string memory name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+    function snapshotState() external returns (uint256);
+}
+
+interface Vm {
+    function etch(address target, bytes calldata code) external;
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
+}
+
+contract SvmSetUpCreate {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 supply;
+
+    function setUp() public {
+        supply = svm.createUint256("supply");
+    }
+
+    function checkSupply(uint256 x) public view {
+        assert(supply + x >= x);
+    }
+}
+
+contract SvmSetUpStorage {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        svm.enableSymbolicStorage(address(this));
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpUserMock {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        vm.mockCall(address(svm), "", abi.encode(uint256(5)));
+    }
+
+    function testUserMockSurvivesSetUp() public {
+        require(svm.createUint256("x") == 5, "mock removed");
+    }
+}
+
+contract SvmSetUpEtch {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 value;
+
+    function setUp() public {
+        // Returns 5 for every call.
+        vm.etch(address(svm), hex"600560005260206000f3");
+        value = svm.createUint256("x");
+    }
+
+    function testEtchedHelperAnswersSetUp() public view {
+        require(value == 5, "shim not called");
+    }
+}
+
+contract SvmSetUpPlainCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) = address(svm).call("");
+        require(ok, "plain call failed");
+    }
+
+    function testPlainCallInSetUp() public pure {}
+}
+
+contract SvmSetUpSnapshot {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 snapshot;
+
+    function setUp() public {
+        snapshot = svm.snapshotState();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpDelegateCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) =
+            address(svm).delegatecall(abi.encodeWithSelector(SVM.createUint256.selector, "x"));
+        require(ok, "delegatecall failed");
+    }
+
+    function testDelegateCallInSetUp() public pure {}
+}
+
+contract SvmSetUpRevert {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        if (address(svm).code.length > 0) svm.createUint256("unused");
+        revert();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+"#,
+    );
+
+    let svm_reason = "svm.* symbolic helpers do not work in setUp, which runs concretely; call them \
+                      in a check* or prove* test instead";
+    // Solidity checks for code before calling a helper without a return value, so the call never
+    // reaches the helper address.
+    for (contract, reason) in [
+        ("SvmSetUpCreate", svm_reason),
+        ("SvmSetUpSnapshot", svm_reason),
+        ("SvmSetUpStorage", "EvmError: Revert"),
+        ("SvmSetUpRevert", "EvmError: Revert"),
+    ] {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for test/SvmSetUp.t.sol:{contract}\n[FAIL: {reason}] setUp() ([GAS])\n..."
+            ));
+    }
+
+    // A user's mock of the helper, or code etched at it, answers the calls made in `setUp`, and
+    // calls that cannot reach a helper, without its selector or by delegatecall, behave as before.
+    for contract in
+        ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall", "SvmSetUpDelegateCall"]
+    {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_success();
+    }
 }

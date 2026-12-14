@@ -235,7 +235,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "vscode-languageclient": "^11.0.1"
+    "vscode-languageclient": "^12.0.0"
   },
   "overrides": {
     "brace-expansion": "^5.0.12"

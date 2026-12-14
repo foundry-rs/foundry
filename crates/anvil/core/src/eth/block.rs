@@ -61,7 +61,9 @@ where
     Tx: EncodableBlockTransaction,
     T: Into<MaybeImpersonatedTransaction<Tx>>,
 {
-    let transactions: Vec<_> = transactions.into_iter().map(Into::into).collect();
+    let mut transactions: Vec<_> = transactions.into_iter().map(Into::into).collect();
+    // Nodes keep their blocks for their whole life, so drop the spare capacity of a reused vector.
+    transactions.shrink_to_fit();
     let transactions_root = ordered_trie_root_with_encoder(&transactions, |tx, out| {
         tx.as_ref().encode_2718_for_block(out)
     });

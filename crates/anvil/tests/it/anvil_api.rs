@@ -175,10 +175,7 @@ async fn can_set_storage() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
     let s = r#"{"jsonrpc": "2.0", "method": "hardhat_setStorageAt", "id": 1, "params": ["0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", "0xa6eef7e35abe7026729641147f7915573c7e97b47efa546f5f6e3230263bcb49", "0x0000000000000000000000000000000000000000000000000000000000003039"]}"#;
     let req = serde_json::from_str::<EthRequest>(s).unwrap();
-    let (addr, slot, val) = match req.clone() {
-        EthRequest::SetStorageAt(addr, slot, val) => (addr, slot, val),
-        _ => unreachable!(),
-    };
+    let EthRequest::SetStorageAt(addr, slot, val) = req.clone() else { unreachable!() };
 
     api.execute(req).await;
 
@@ -959,6 +956,39 @@ async fn test_set_next_block_prevrandao_cleared_on_reset() {
 
     let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
     assert_ne!(block.header.mix_hash, Some(prevrandao));
+}
+
+// Tests that `anvil_reset` without an explicit genesis timestamp resumes at the wall clock instead
+// of lagging behind it by the uptime before the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reset_with_implicit_genesis_follows_wall_clock() {
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    let genesis = api.block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    api.anvil_reset(None).await.unwrap();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    api.mine_one().await.unwrap();
+
+    let reset_genesis = api.block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
+    assert_eq!(reset_genesis.header.hash, genesis.header.hash);
+    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert!(
+        block.header.timestamp >= now,
+        "block {} behind wall clock {now}",
+        block.header.timestamp
+    );
+
+    // An explicit genesis timestamp keeps restarting there.
+    let (api, _handle) = spawn(NodeConfig::test().with_genesis_timestamp(Some(now - 3600))).await;
+    api.anvil_reset(None).await.unwrap();
+    api.mine_one().await.unwrap();
+    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert!(
+        block.header.timestamp < now - 3000,
+        "block {} jumped to wall clock",
+        block.header.timestamp
+    );
 }
 
 // Tests that a `prevrandao` override set via `anvil_setNextBlockPrevRandao` but not yet mined is

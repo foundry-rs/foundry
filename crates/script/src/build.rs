@@ -31,7 +31,7 @@ use foundry_common::{
     namespaced_storage,
     provider::{ProviderBuilder, set_chain_poll_interval},
     tempo::configurable_account::{
-        detect_configurable_account, parse_config, reaches_threshold, stored_owner_keys,
+        detect_configurable_account, parse_config, select_owners, stored_owner_keys,
     },
 };
 use foundry_compilers::{
@@ -747,15 +747,16 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
     available: bool,
 ) -> Result<bool> {
     let tempo = &script_config.tempo;
-    if !script_config.evm_opts.networks.is_tempo() || tempo.eoa || remaining.is_empty() {
+    if !script_config.evm_opts.networks.is_tempo() || tempo.configurable.eoa || remaining.is_empty()
+    {
         return Ok(available);
     }
     let signers = script_wallets
         .signers()
         .map_err(|e| eyre::eyre!("Failed to get available signers: {}", e))?;
-    let config = tempo.configurable_account_config.as_deref().map(parse_config).transpose()?;
+    let config = tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     // Broadcast also signs with the `--tempo.owner` keys.
-    let Ok(owners) = tempo.owner_signers().await else { return Ok(false) };
+    let Ok(owners) = tempo.configurable.owner_signers().await else { return Ok(false) };
     let keys =
         signers.iter().copied().chain(owners.iter().map(Signer::address)).collect::<Vec<_>>();
     let mut scopes = remaining.to_vec();
@@ -765,8 +766,8 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
     for scope in scopes {
         let own_key = signers.contains(&scope.sender);
         // As in broadcast, the configurable account options describe the account they name.
-        let explicit = !own_key || tempo.configurable_account == Some(scope.sender);
-        if !own_key && tempo.configurable_account.is_some_and(|account| account != scope.sender) {
+        let explicit = !own_key || tempo.configurable.account == Some(scope.sender);
+        if !own_key && tempo.configurable.account.is_some_and(|account| account != scope.sender) {
             return Ok(false);
         }
         // The endpoint broadcast uses, which honours `--rpc-url` on a single-chain resume.
@@ -790,12 +791,12 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
         .await;
         match detected {
             Ok(Some(config)) => {
-                let keys = keys
-                    .iter()
-                    .copied()
-                    .chain(stored_owner_keys(scope.chain, &config).iter().map(|key| key.address()))
-                    .collect::<Vec<_>>();
-                if !reaches_threshold(&config, &keys) {
+                let stored = stored_owner_keys(scope.chain, &config);
+                if select_owners(&config, |owner| {
+                    keys.contains(owner) || stored.iter().any(|key| key.address() == *owner)
+                })
+                .is_err()
+                {
                     return Ok(false);
                 }
             }

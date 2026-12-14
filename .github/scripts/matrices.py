@@ -42,6 +42,7 @@ class Case:
 # GHA matrix entry
 class Expanded:
     name: str
+    cache_name: str
     runner_label: str
     target: str
     svm_target_platform: str
@@ -52,6 +53,7 @@ class Expanded:
     def __init__(
         self,
         name: str,
+        cache_name: str,
         runner_label: str,
         target: str,
         svm_target_platform: str,
@@ -60,6 +62,7 @@ class Expanded:
         partition: int,
     ):
         self.name = name
+        self.cache_name = cache_name
         self.runner_label = runner_label
         self.target = target
         self.svm_target_platform = svm_target_platform
@@ -106,10 +109,6 @@ def main():
                 continue
 
             for partition in range(1, case.n_partitions + 1):
-                os_str = ""
-                if len(targets) > 1:
-                    os_str = f" ({target.target})"
-
                 name = case.name
                 partition_arg = ""
                 if case.n_partitions > 1:
@@ -117,10 +116,11 @@ def main():
                     name += f" ({s})"
                     partition_arg = f"count:{s}"
 
-                name += os_str
-
+                # PRs reuse the corresponding master cache despite their shorter job names.
+                cache_name = f"{name} ({target.target})"
                 obj = Expanded(
-                    name=name,
+                    name=cache_name if len(targets) > 1 else name,
+                    cache_name=cache_name,
                     runner_label=target.runner_label,
                     target=target.target,
                     svm_target_platform=target.svm_target_platform,

@@ -91,6 +91,16 @@ impl SymBoolExpr {
             };
         }
 
+        if matches!(op, SymCmpOp::Ult | SymCmpOp::Ugt | SymCmpOp::Ule | SymCmpOp::Uge) {
+            // `(a ^ ite(c, a ^ b, 0)) <= a => ite(c, b, a) <= a`, deferred from XOR simplification.
+            if let Some(left) = left.branchless_select_with_arm(cx, &right) {
+                return Self::cmp(cx, op, left, right);
+            }
+            if let Some(right) = right.branchless_select_with_arm(cx, &left) {
+                return Self::cmp(cx, op, left, right);
+            }
+        }
+
         match op {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)
@@ -548,7 +558,36 @@ impl SymBoolExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| expr.contains_udiv())
+        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+    }
+
+    /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,
+    /// which the solver passes substitute on a path that assumes it. Each distinct node is
+    /// visited once, so shared subconditions do not make the walk exponential.
+    pub(crate) fn equates_var_with_nonzero_const(&self) -> bool {
+        let mut visited = HashSet::<&Self>::default();
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            if !visited.insert(expr) {
+                continue;
+            }
+            match expr.kind() {
+                SymBoolExprKind::Const(_) => {}
+                SymBoolExprKind::Not(value) => pending.push(value),
+                SymBoolExprKind::And(values) => pending.extend(values.iter()),
+                SymBoolExprKind::Cmp(op, left, right) => {
+                    if *op == SymCmpOp::Eq
+                        && [(left, right), (right, left)].into_iter().any(|(var, value)| {
+                            matches!(var.kind(), SymExprKind::Var(_))
+                                && value.as_const().is_some_and(|value| !value.is_zero())
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn implies_unsigned_less_or_equal(

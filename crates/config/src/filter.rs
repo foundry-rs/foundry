@@ -5,7 +5,7 @@ use foundry_compilers::FileFilter;
 use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
@@ -191,13 +191,24 @@ pub fn expand_globs(
     root: &Path,
     patterns: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> eyre::Result<Vec<PathBuf>> {
+    // Keep Windows path prefixes intact so glob can resolve the drive or share.
+    let prefix_len = match root.components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().len(),
+        _ => 0,
+    };
+    let root = root.to_string_lossy();
+    let (prefix, path) = root.split_at(prefix_len);
+    let escaped_root = format!("{prefix}{}", glob::Pattern::escape(path));
+    let root = Path::new(&escaped_root);
+
     let mut expanded = Vec::new();
     for pattern in patterns {
         let mut pattern = Path::new(pattern.as_ref());
         if pattern.ends_with("**") {
             pattern = pattern.parent().unwrap_or_else(|| Path::new(""));
         }
-        for path in glob::glob(&root.join(pattern).display().to_string())? {
+        // Path::join replaces the root when the pattern is absolute.
+        for path in glob::glob(&root.join(pattern).to_string_lossy())? {
             expanded.push(path?);
         }
     }
@@ -228,6 +239,31 @@ mod tests {
         fs::create_dir(&src).unwrap();
 
         assert_eq!(expand_globs(root.path(), ["src/**"]).unwrap(), vec![src]);
+    }
+
+    #[test]
+    fn test_expand_globs_with_brackets_in_root() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project[dev]");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let src = root.join("src");
+        let file = src.join("Generated.sol");
+        fs::write(&file, "").unwrap();
+
+        assert_eq!(expand_globs(&root, ["src/**"]).unwrap(), vec![src]);
+        assert_eq!(expand_globs(&root, ["src/*.sol"]).unwrap(), vec![file]);
+    }
+
+    #[test]
+    fn test_expand_absolute_glob() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project[dev]");
+        let file = temp.path().join("Match1.sol");
+        fs::write(&file, "").unwrap();
+        let pattern = temp.path().join("Match[12].sol");
+
+        assert_eq!(expand_globs(&root, [pattern.to_str().unwrap()]).unwrap(), vec![file]);
     }
 
     #[test]

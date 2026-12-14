@@ -500,6 +500,8 @@ mod tests {
                 target: Address::repeat_byte(sender.wrapping_add(1)),
                 calldata: Bytes::from(vec![0, 0, 0, sender]),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         }
     }

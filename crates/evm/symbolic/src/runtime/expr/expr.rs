@@ -645,6 +645,15 @@ impl SymExpr {
                 (_, SymExprKind::BinOp(SymBinOp::Sub, minuend, subtrahend)) if *minuend == left => {
                     subtrahend.clone()
                 }
+                // `a - (a / d) * d => a % d`, the inverse of the rule below. Both sides are `a`
+                // under SMT `bvudiv` and `bvurem` for a zero `d`, and a bare division only appears
+                // once `d != 0` is known, so concrete evaluation never sees a zero divisor.
+                (_, SymExprKind::BinOp(SymBinOp::Mul, x, y))
+                    if let Some((dividend, divisor)) = rounded_product_operands(x, y)
+                        && *dividend == left =>
+                {
+                    Self::binop(cx, SymBinOp::URem, left, divisor.clone())
+                }
                 // `a - a % d => (a / d) * d`.
                 (_, SymExprKind::BinOp(SymBinOp::URem, dividend, divisor)) if *dividend == left => {
                     let quotient = Self::binop(cx, SymBinOp::UDiv, left, divisor.clone());
@@ -708,6 +717,8 @@ impl SymExpr {
                     // `const / const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 / a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a / 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a / 1 => a`.
@@ -738,6 +749,8 @@ impl SymExpr {
                     // `const % const => const`.
                     Self::constant(cx, binop.eval(*left_value, *right_value))
                 }
+                // `0 % a => 0`.
+                (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a % 0 => 0`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => Self::zero(cx),
                 // `a % 1 => 0`.
@@ -871,6 +884,51 @@ impl SymExpr {
                 }
                 _ => Self::commutative_binop(cx, binop, left, right),
             },
+        }
+    }
+
+    /// Folds the constant operand of a word into the constant operand of its operand, so a word
+    /// that a loop steps by a constant stays one operation deep: `(a ± c1) ± c2` becomes
+    /// `a ± c`, and `(a u/ c1) u/ c2` becomes `a u/ (c1 * c2)`, or `0` when the product exceeds
+    /// every word. Divisions fold only by nonzero divisors and keep a product dividend, whose
+    /// mul-div shape other rewrites match. Only the outermost operation folds, so a word whose
+    /// operands were folded the same way is fully folded.
+    pub(crate) fn fold_constant_operands(self, cx: &mut SymCx) -> Self {
+        let SymExprKind::BinOp(outer, inner, outer_operand) = self.kind() else { return self };
+        let (outer, inner) = (*outer, inner.clone());
+        let Some(outer_operand) = outer_operand.as_const() else { return self };
+        let SymExprKind::BinOp(inner_op, value, inner_operand) = inner.kind() else { return self };
+        let Some(inner_operand) = inner_operand.as_const() else { return self };
+        match (*inner_op, outer) {
+            (SymBinOp::Add | SymBinOp::Sub, SymBinOp::Add | SymBinOp::Sub) => {
+                let offset = |op, operand: U256| {
+                    if op == SymBinOp::Add { operand } else { operand.wrapping_neg() }
+                };
+                let offset =
+                    offset(*inner_op, inner_operand).wrapping_add(offset(outer, outer_operand));
+                // Keep the smaller constant, `a - 1` rather than `a + (2**256 - 1)`.
+                let (op, operand) = if offset.wrapping_neg() < offset {
+                    (SymBinOp::Sub, offset.wrapping_neg())
+                } else {
+                    (SymBinOp::Add, offset)
+                };
+                let operand = Self::constant(cx, operand);
+                Self::binop(cx, op, value.clone(), operand)
+            }
+            (SymBinOp::UDiv, SymBinOp::UDiv)
+                if !inner_operand.is_zero()
+                    && !outer_operand.is_zero()
+                    && !matches!(value.kind(), SymExprKind::BinOp(SymBinOp::Mul, ..)) =>
+            {
+                match inner_operand.checked_mul(outer_operand) {
+                    Some(divisor) => {
+                        let divisor = Self::constant(cx, divisor);
+                        Self::binop(cx, SymBinOp::UDiv, value.clone(), divisor)
+                    }
+                    None => Self::zero(cx),
+                }
+            }
+            _ => self,
         }
     }
 
@@ -1115,6 +1173,35 @@ impl SymExpr {
         None
     }
 
+    /// Folds a branchless select `a ^ ite(c, a ^ b, 0)` to `ite(c, b, a)` when `arm` is `a` or `b`.
+    ///
+    /// [`Self::xor_with_zero_ite`] leaves the select in XOR form when its operands exceed the
+    /// rewrite budget, which keeps a mask shared with other XORs visible to XOR cancellation. An
+    /// order comparison with one of the arms is decided by the ITE form instead, so the fold is
+    /// deferred to that comparison. The ITE is smaller than its input and needs no budget.
+    pub(in crate::runtime::expr) fn branchless_select_with_arm(
+        &self,
+        cx: &mut SymCx,
+        arm: &Self,
+    ) -> Option<Self> {
+        let SymExprKind::BinOp(SymBinOp::Xor, left, right) = self.kind() else { return None };
+        [(left, right), (right, left)].into_iter().find_map(|(base, conditional)| {
+            let SymExprKind::Ite(condition, then_expr, else_expr) = conditional.kind() else {
+                return None;
+            };
+            let (then_expr, else_expr) =
+                if then_expr.as_const().is_some_and(|value| value.is_zero()) {
+                    (base.clone(), Self::xor_with_shared_operand(base, else_expr)?)
+                } else if else_expr.as_const().is_some_and(|value| value.is_zero()) {
+                    (Self::xor_with_shared_operand(base, then_expr)?, base.clone())
+                } else {
+                    return None;
+                };
+            (then_expr == *arm || else_expr == *arm)
+                .then(|| Self::ite(cx, condition.clone(), then_expr, else_expr))
+        })
+    }
+
     /// Checks the occurrence cost of a rewrite that places one operand in both ITE arms.
     ///
     /// Hash-consing keeps the stored DAG compact, but the rewrite still places a shared operand in
@@ -1137,13 +1224,19 @@ impl SymExpr {
             .is_some_and(|nodes| nodes <= MAX_BRANCHLESS_REWRITE_UNFOLDED_NODES)
     }
 
+    /// Returns whether this word, unfolded as a tree, stays within the size a branchless rewrite
+    /// may produce, so passes that walk it occurrence by occurrence stay bounded.
+    pub(crate) fn fits_unfolded_rewrite_size(&self) -> bool {
+        UnfoldedNodeCounter::new().expr_nodes(self).is_some()
+    }
+
     fn commutative_binop(cx: &mut SymCx, op: SymBinOp, left: Self, right: Self) -> Self {
         // `a + b => b + a`.
         let (left, right) = Self::ordered_commutative_operands(left, right);
         Self::from_kind(cx, SymExprKind::BinOp(op, left, right))
     }
 
-    pub(in crate::runtime::expr) fn ordered_commutative_operands(
+    pub(in crate::runtime) fn ordered_commutative_operands(
         left: Self,
         right: Self,
     ) -> (Self, Self) {
@@ -1207,9 +1300,16 @@ impl SymExpr {
                 Self::zero(cx)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                if right.as_const() == Some(mask) {
-                    // `(a & mask) & mask => a & mask`.
-                    Self::and_const(cx, left.clone(), mask)
+                let inner = right.as_const();
+                if inner.is_some_and(|inner| (inner & mask).is_zero()) {
+                    // `(a & c1) & c2 => 0` for disjoint masks, as when reading one half of a
+                    // packed slot after writing the other.
+                    Self::zero(cx)
+                } else if inner.is_some_and(|inner| inner & mask == inner) {
+                    // `(a & c1) & c2 => a & c1` when `c2` keeps every bit of `c1`. Any other `c2`
+                    // keeps the nested form: folding it to `a & (c1 & c2)` would hide the
+                    // `a & c1` operand that `low_masked_source_any` matches in `v >= v & low_mask`.
+                    expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
                     Self::and_const(cx, left.clone(), mask)
@@ -1723,6 +1823,22 @@ impl SymExpr {
         });
     }
 
+    /// Returns whether evaluating this expression depends on any symbolic variable.
+    pub(crate) fn has_eval_vars(&self) -> bool {
+        self.visit_bool(|expr| expr.kind().get_eval_var().is_some())
+    }
+
+    /// Returns the condition of the outermost `Ite` node in this expression, if any.
+    pub(crate) fn first_ite_condition(&self) -> Option<SymBoolExpr> {
+        match self.visit(&mut |expr| match expr.kind() {
+            SymExprKind::Ite(condition, _, _) => ControlFlow::Break(condition.clone()),
+            _ => ControlFlow::Continue(()),
+        }) {
+            ControlFlow::Break(condition) => Some(condition),
+            ControlFlow::Continue(()) => None,
+        }
+    }
+
     pub(crate) fn known_byte(&self, index: usize) -> Option<u8> {
         debug_assert!(index < 32);
         match self.kind() {
@@ -2141,6 +2257,27 @@ impl SymExpr {
 
     pub(crate) fn is_raw_gasleft(&self) -> bool {
         matches!(self.kind(), SymExprKind::GasLeft(_))
+    }
+
+    /// Returns whether this node multiplies two symbolic words, divides, or reduces, which the
+    /// bound passes and the solver handle best when no selection between words wraps it.
+    pub(crate) fn is_nonlinear_arith(&self) -> bool {
+        match self.kind() {
+            SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
+                left.as_const().is_none() && right.as_const().is_none()
+            }
+            SymExprKind::BinOp(
+                SymBinOp::UDiv
+                | SymBinOp::URem
+                | SymBinOp::SDiv
+                | SymBinOp::SRem
+                | SymBinOp::MulHigh,
+                _,
+                _,
+            )
+            | SymExprKind::TernOp(..) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn add_const(cx: &mut SymCx, expr: Self, value: U256) -> Self {

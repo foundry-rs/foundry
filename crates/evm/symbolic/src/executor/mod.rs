@@ -11,8 +11,12 @@ mod constraints;
 mod create;
 mod equivalence;
 mod invariant;
+mod loop_merge;
+mod merge;
 mod opcodes;
 mod run;
+
+pub(crate) use loop_merge::LoopMerge;
 
 #[derive(Debug)]
 struct CallOutcome {
@@ -80,7 +84,7 @@ impl CallPathBudget<'_> {
         path_limit: usize,
     ) -> Result<(), SymbolicError> {
         if self.used_paths(outcomes_len) >= path_limit {
-            return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+            return Err(SymbolicError::CallPathLimit);
         }
         if let Self::Sequence(completed_paths) = self {
             **completed_paths += 1;
@@ -181,6 +185,7 @@ impl SymbolicExecutor {
                     .timeout
                     .filter(|seconds| *seconds > 0)
                     .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+                self.solver.set_deadline(self.deadline);
             }
             self.check_timeout()?;
             trace!("escalating deferred hard arithmetic branch to SMT solver");
@@ -202,6 +207,7 @@ impl SymbolicExecutor {
         failed_callee: Option<Address>,
         assume_no_revert: Option<&AssumeNoRevert>,
     ) -> Result<JoinedCallOutcome, SymbolicError> {
+        reject_left_prank(executor, &outcome.state)?;
         let mut parent = state.clone();
         parent.first_failed_callee =
             parent.first_failed_callee.or(outcome.state.first_failed_callee);
@@ -375,6 +381,11 @@ impl SymbolicExecutor {
                 outcome.state.frame.return_data =
                     SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
             }
+            // The call still ran deeper, which passes Forge's depth check for a revert the
+            // pending expectation catches later.
+            if let Some(expected) = &mut parent.expected_revert {
+                expected.mark_deeper_frame_ran();
+            }
             return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
         }
         // Like Forge, the first failure inside the call precedes the call's own failure, which
@@ -494,7 +505,7 @@ impl SymbolicExecutor {
             }
             let mut state = next.state;
             if budget.used_paths(outcomes.len()) >= path_limit {
-                return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                return Err(SymbolicError::CallPathLimit);
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;
@@ -648,4 +659,18 @@ impl SymbolicExecutor {
             Ok(CallStatus::Failure)
         }
     }
+}
+
+/// Forge keeps a prank that a returning frame left active, which sends a later CREATE2 at that
+/// frame's depth to the CREATE2 factory, while the engine drops the prank with the frame.
+const fn reject_left_prank(
+    executor: &ExecutorView<'_>,
+    child: &PathState,
+) -> Result<(), SymbolicError> {
+    if executor.always_use_create_2_factory && child.prank.has_active() {
+        return Err(SymbolicError::Unsupported(
+            "prank left active by a returning frame with `always_use_create_2_factory`",
+        ));
+    }
+    Ok(())
 }

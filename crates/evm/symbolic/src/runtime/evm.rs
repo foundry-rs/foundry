@@ -55,6 +55,21 @@ pub(crate) fn signextend_word(cx: &mut SymCx, byte_index: U256, value: SymExpr) 
     SymExpr::ite(cx, condition, masked, extended)
 }
 
+/// Returns `(x, 2^b)` when `expr` is [`signextend_word`]'s sign extension of `x` from its bit `b`.
+pub(crate) fn sign_extension_operands(expr: &SymExpr) -> Option<(&SymExpr, U256)> {
+    let SymExprKind::Ite(condition, masked, extended) = expr.kind() else { return None };
+    let SymBoolExprKind::Cmp(SymCmpOp::Eq, sign, zero) = condition.kind() else { return None };
+    let SymExprKind::BinOp(SymBinOp::And, value, sign_bit) = sign.kind() else { return None };
+    let sign_bit = sign_bit.as_const().filter(|bit| bit.is_power_of_two() && !bit.bit(255))?;
+    let mask = sign_bit - U256::ONE;
+    (zero.as_const() == Some(U256::ZERO)
+        && matches!(masked.kind(), SymExprKind::BinOp(SymBinOp::And, v, m)
+            if v == value && m.as_const() == Some(mask))
+        && matches!(extended.kind(), SymExprKind::BinOp(SymBinOp::Or, v, m)
+            if v == value && m.as_const() == Some(!mask)))
+    .then_some((value, sign_bit))
+}
+
 pub(crate) fn signextend_word_dynamic(
     cx: &mut SymCx,
     byte_index: SymExpr,

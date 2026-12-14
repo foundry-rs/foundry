@@ -5,7 +5,7 @@ use alloy_sol_types::SolCall;
 use clap::{Args, Parser};
 use eyre::{Context, Result};
 use foundry_cli::{
-    opts::{TEMPO_SESSION_ID_ENV, TransactionOpts},
+    opts::{RpcOpts, TEMPO_SESSION_ID_ENV, TransactionOpts},
     utils::{LoadConfig, now, parse_fee_token_address, parse_uint},
 };
 use foundry_common::{
@@ -13,10 +13,11 @@ use foundry_common::{
     sh_println, shell,
     tempo::{
         GeneratedSessionKey, SessionAuthorizationRequest, SessionEntry, SessionSpendLimit,
-        read_session_entry, retire_session_entry, upsert_session_entry,
+        configurable_account::linked_account, read_session_entry, retire_session_entry,
+        upsert_session_entry,
     },
 };
-use foundry_wallets::{WalletOpts, WalletSigner};
+use foundry_wallets::{WalletOpts, WalletSigner, utils::maybe_get_keystore_path};
 use serde_json::json;
 use std::{
     num::NonZeroU64,
@@ -29,6 +30,7 @@ use tokio::signal;
 
 use crate::{
     cmd::{
+        configurable_key_auth::ConfigurableAccountArgs,
         keychain::{
             KeychainTxOutcome, resolve_keychain_root_signer, send_precompile_tx_with_root_signer,
         },
@@ -156,6 +158,9 @@ impl SessionArgs {
             scope,
             spend_limits,
             send_tx.eth.wallet.clone(),
+            // Revoking a configurable account's session is not supported yet, so this flow keeps
+            // requiring the root's own key.
+            None,
         )
         .await?;
         let session_id = entry.session_id;
@@ -195,6 +200,12 @@ pub enum SessionSubcommands {
     /// Create a temporary Tempo session and persist it locally.
     Create {
         /// Root account that will authorize the session.
+        ///
+        /// The wallet's key must be this account, or the owner of the Tempo configurable account
+        /// that `cast wallet new` linked to its keystore. The owner then approves for the
+        /// account, whose configuration is read from `--rpc-url`. `cast wallet session revoke`
+        /// cannot revoke such a session's key onchain yet: revoke it with `cast keychain revoke
+        /// <KEY>` from the keystore, then clear the session with `cast wallet session revoke`.
         #[arg(long = "root", value_name = "ADDRESS")]
         root_account: Address,
 
@@ -213,6 +224,11 @@ pub enum SessionSubcommands {
         /// Token spend limit, in `TOKEN:AMOUNT` or `TOKEN=AMOUNT` format.
         #[arg(long = "spend-limit", value_parser = parse_spend_limit)]
         spend_limits: Vec<SessionSpendLimit>,
+
+        // Reads the configuration that an owner approves for when `--root` is the configurable
+        // account linked to the keystore.
+        #[command(flatten)]
+        rpc: RpcOpts,
 
         #[command(flatten)]
         wallet: Box<WalletOpts>,
@@ -243,8 +259,8 @@ pub enum SessionSubcommands {
 impl SessionSubcommands {
     pub async fn run(self) -> Result<()> {
         match self {
-            Self::Create { root_account, chain_id, expires, scope, spend_limits, wallet } => {
-                create(root_account, chain_id, expires, scope, spend_limits, *wallet).await
+            Self::Create { root_account, chain_id, expires, scope, spend_limits, rpc, wallet } => {
+                create(root_account, chain_id, expires, scope, spend_limits, rpc, *wallet).await
             }
             Self::Revoke { session_id, local, force, tx, send_tx } => {
                 revoke(
@@ -481,10 +497,19 @@ async fn create(
     expires: u64,
     scope: Vec<CallScope>,
     spend_limits: Vec<SessionSpendLimit>,
+    rpc: RpcOpts,
     wallet: WalletOpts,
 ) -> Result<()> {
-    let entry =
-        build_session_entry(root_account, chain_id, expires, scope, spend_limits, wallet).await?;
+    let entry = build_session_entry(
+        root_account,
+        chain_id,
+        expires,
+        scope,
+        spend_limits,
+        wallet,
+        Some(&rpc),
+    )
+    .await?;
     let json = json!({
         "session_id": entry.session_id.to_string(),
         "root_account": entry.root_account.to_string(),
@@ -662,6 +687,9 @@ fn print_revoke_status(
 }
 
 /// Builds an active session entry from CLI policy inputs and a root signature.
+///
+/// With `rpc`, the root may be the configurable account linked to the wallet's keystore; its
+/// owner then approves the authorization in a `0x05` signature.
 async fn build_session_entry(
     root_account: Address,
     chain_id: u64,
@@ -669,6 +697,7 @@ async fn build_session_entry(
     scope: Vec<CallScope>,
     spend_limits: Vec<SessionSpendLimit>,
     wallet: WalletOpts,
+    rpc: Option<&RpcOpts>,
 ) -> Result<SessionEntry> {
     if expires == 0 {
         eyre::bail!("--expires must be greater than 0");
@@ -680,7 +709,7 @@ async fn build_session_entry(
         eyre::bail!("--from must match --root for cast wallet session create");
     }
 
-    let signer = resolve_root_signer(wallet, root_account, chain_id).await?;
+    let signer = resolve_root_signer(wallet, root_account, chain_id, rpc.is_some()).await?;
     let session_key = GeneratedSessionKey::random();
     let session_id = B256::random();
     let now_secs = now().as_secs();
@@ -700,16 +729,35 @@ async fn build_session_entry(
         spend_limits,
     };
     let prepared = request.prepare(now_secs)?;
-    let signature = signer.sign_hash(&prepared.authorization.signature_hash()).await?;
-    let signed_authorization =
-        prepared.authorization.clone().into_signed(PrimitiveSignature::Secp256k1(signature));
+    let signed_authorization = match rpc.filter(|_| signer.address() != root_account) {
+        Some(rpc) => {
+            let authorization = prepared.authorization.clone().with_account(root_account);
+            ConfigurableAccountArgs::default()
+                .sign(rpc, root_account, Some(&signer), authorization)
+                .await
+                .wrap_err_with(|| {
+                    format!(
+                        "the owner key linked to the keystore could not authorize a session for \
+                         the configurable account {root_account} on its own"
+                    )
+                })?
+        }
+        None => {
+            let signature = signer.sign_hash(&prepared.authorization.signature_hash()).await?;
+            prepared.authorization.clone().into_signed(PrimitiveSignature::Secp256k1(signature))
+        }
+    };
     prepared.into_active_entry(session_key, &signed_authorization)
 }
 
+/// Resolves the wallet signer that authorizes a session for `root_account`: the root's own key
+/// or, with `configurable`, the owner key of the configurable account `cast wallet new` linked to
+/// the wallet's keystore.
 async fn resolve_root_signer(
     wallet: WalletOpts,
     root_account: Address,
     chain_id: u64,
+    configurable: bool,
 ) -> Result<WalletSigner> {
     let (signer, tempo_access_key) =
         foundry_common::tempo::maybe_signer(&wallet, Some(chain_id)).await?;
@@ -722,7 +770,21 @@ async fn resolve_root_signer(
     let signer = signer.ok_or_else(|| eyre::eyre!("a root wallet signer is required"))?;
     let signer_address = signer.address();
     if signer_address != root_account {
-        eyre::bail!("resolved signer {} does not match --root {}", signer_address, root_account);
+        let linked = configurable
+            .then(|| {
+                maybe_get_keystore_path(
+                    wallet.keystore_path.as_deref(),
+                    wallet.keystore_account_name.as_deref(),
+                )
+            })
+            .and_then(|path| path.ok().flatten())
+            .and_then(|path| linked_account(&path).ok().flatten());
+        eyre::ensure!(
+            linked == Some((root_account, signer_address)),
+            "resolved signer {} does not match --root {}",
+            signer_address,
+            root_account
+        );
     }
 
     Ok(signer)
@@ -895,6 +957,8 @@ mod tests {
                     }],
                     vec![],
                     wallet,
+                    // The root's own key signs without reading the chain.
+                    Some(&RpcOpts::default()),
                 )
                 .await
                 .unwrap();

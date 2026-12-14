@@ -101,7 +101,7 @@ fn parse_lanes(contents: &str) -> Result<BTreeMap<String, U256>> {
                 }
                 U256::from(n as u64)
             }
-            toml::Value::String(s) => U256::from_str(s.trim())
+            toml::Value::String(s) => super::parse_uint::<U256>(s.trim())
                 .map_err(|e| eyre!("invalid nonce_key for lane '{name}': {e}"))?,
             other => {
                 return Err(eyre!(
@@ -186,6 +186,17 @@ big      = "11579208923731619542357098500868790785326998466564056403945758400791
         let toml = "broken = \"not-a-number\"";
         let err = parse_lanes(toml).unwrap_err();
         assert!(err.to_string().contains("invalid nonce_key for lane 'broken'"));
+    }
+
+    #[test]
+    fn parse_lanes_rejects_string_without_digits() {
+        for value in ["", "0x", "_", " "] {
+            let toml = format!("empty = \"{value}\"");
+            let err = parse_lanes(&toml).unwrap_err();
+            let err = err.to_string();
+            assert!(err.contains("invalid nonce_key for lane 'empty'"), "{value:?}: {err}");
+            assert!(err.contains("cannot parse integer from empty string"), "{value:?}: {err}");
+        }
     }
 
     #[test]

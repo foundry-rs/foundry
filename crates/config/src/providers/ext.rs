@@ -55,6 +55,7 @@ impl<P: Provider> ProviderExt for P {}
 /// A convenience provider to retrieve a toml file.
 /// This will return an error if the env var is set but the file does not exist
 pub(crate) struct TomlFileProvider {
+    profile: Profile,
     env_var: Option<&'static str>,
     env_val: OnceCell<Option<String>>,
     default: PathBuf,
@@ -62,8 +63,12 @@ pub(crate) struct TomlFileProvider {
 }
 
 impl TomlFileProvider {
-    pub(crate) const fn new(env_var: Option<&'static str>, default: PathBuf) -> Self {
-        Self { env_var, env_val: OnceCell::new(), default, cache: OnceCell::new() }
+    pub(crate) const fn new(
+        env_var: Option<&'static str>,
+        default: PathBuf,
+        profile: Profile,
+    ) -> Self {
+        Self { profile, env_var, env_val: OnceCell::new(), default, cache: OnceCell::new() }
     }
 
     fn env_val(&self) -> Option<&str> {
@@ -110,7 +115,7 @@ impl TomlFileProvider {
             .map_err(|e| Error::custom(e.to_string()).with_path(&local_path_str))?;
 
         // Check if the currently active profile has an 'extends' field
-        let selected_profile = Config::selected_profile();
+        let selected_profile = &self.profile;
         let extends_config = partial_config.profile.as_ref().and_then(|profiles| {
             let profile_str = selected_profile.to_string();
             profiles.get(&profile_str).and_then(|cfg| cfg.extends.as_ref())

@@ -366,7 +366,10 @@ impl Tracker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug::{AbiType, LibrarySignature, Param};
+    use crate::{
+        OpNaming,
+        debug::{AbiType, LibrarySignature, Param},
+    };
     use alloy_dyn_abi::DynSolType;
     use evm2::interpreter::InstrStop;
 
@@ -389,6 +392,7 @@ mod tests {
         CallTraceStep {
             pc,
             op,
+            op_naming: OpNaming::Table,
             stack: Some(stack.iter().copied().map(U256::from).collect()),
             push_stack: None,
             memory: None,

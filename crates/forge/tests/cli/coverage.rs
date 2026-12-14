@@ -3390,10 +3390,18 @@ contract AContract {
 }
 
 // Solar compiles any enabled optimizer with `-Ogas` or `-Osize`, which folds away the always-true
-// `x == x` condition. `--ir-minimum` has no effect with Solar, so coverage stays unoptimized.
+// `x == x` condition. `--ir-minimum` has no effect with Solar, so coverage stays unoptimized, while
+// sources restricted to solc still get the minimum-optimization IR pipeline.
 #[forgetest]
 fn ir_minimum_ignored_with_solar(prj: _, cmd: _) {
     prj.insert_ds_test();
+    prj.add_test("Old.sol", "pragma solidity =0.7.6; contract Old {}");
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "test/Old.sol", "compiler": "0.7.6" }
+        ]))
+        .unwrap();
+    });
     prj.add_source(
         "AContract.sol",
         r#"
@@ -3442,6 +3450,16 @@ contract AContractTest is DSTest {
 Warning: `--ir-minimum` has no effect with Solar, so coverage runs unoptimized.
 ...
 "#]]);
+
+    let metadata = |artifact: &str| {
+        let artifact = prj.root().join("cache/coverage/artifacts").join(artifact);
+        serde_json::from_str::<Value>(&fs::read_to_string(artifact).unwrap()).unwrap()["metadata"]
+            .take()
+    };
+    let old = metadata("Old.sol/Old.json");
+    assert_eq!(old["compiler"]["version"], "0.7.6+commit.7338295f");
+    assert_eq!(old["settings"]["viaIR"], true);
+    assert_eq!(metadata("AContract.sol/AContract.json")["settings"]["optimizer"]["enabled"], false);
 }
 
 // `--keep-optimizer` keeps the optimizer, which folds away the always-true `x == x` condition.
@@ -5070,6 +5088,7 @@ fn coverage_separates_compiler_builds(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/A.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5430,6 +5449,7 @@ fn coverage_cache_preserves_free_only_builds(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/Free.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5770,21 +5790,189 @@ contract CounterTest {
 "#,
     );
     cmd.args(["coverage", "--report=bytecode"]).assert_success();
+    // The deployed code's hits, over its own listing: the creation code is a separate report.
     let asm = fs::read_to_string(prj.root().join("bytecode-coverage/Counter.asm")).unwrap();
     assert_data_eq!(
         asm,
         str![[r#"
-[002] 00000000: PUSH1 0x80                     // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 00000002: PUSH1 0x40                     // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 00000004: MSTORE                         // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 00000005: CALLVALUE                      // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 00000006: DUP1                           // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 00000007: ISZERO                         // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 00000008: PUSH1 0x0e                     // src/Counter.sol: 3:1-3:81 (71-151)
-[002] 0000000a: JUMPI                          // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000000: PUSH1 0x80                     // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000002: PUSH1 0x40                     // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000004: MSTORE                         // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000005: CALLVALUE                      // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000006: DUP1                           // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000007: ISZERO                         // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000008: PUSH1 0x0e                     // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 0000000a: JUMPI                          // src/Counter.sol: 3:1-3:81 (71-151)
       0000000b: PUSH0                          // src/Counter.sol: 3:1-3:81 (71-151)
+      0000000c: PUSH0                          // src/Counter.sol: 3:1-3:81 (71-151)
+      0000000d: REVERT                         // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 0000000e: JUMPDEST                       // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 0000000f: POP                            // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000010: PUSH1 0x04                     // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000012: CALLDATASIZE                   // src/Counter.sol: 3:1-3:81 (71-151)
 ...
 "#]]
+    );
+    let creation =
+        fs::read_to_string(prj.root().join("bytecode-coverage/Counter.creation.asm")).unwrap();
+    assert_data_eq!(
+        creation,
+        str![[r#"
+...
+[001] 0000000e: JUMPDEST                       // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 0000000f: POP                            // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000010: PUSH1 0x[..]                   // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000012: DUP1                           // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000013: PUSH1 0x1a                     // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000015: PUSH0                          // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000016: CODECOPY                       // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000017: PUSH0                          // src/Counter.sol: 3:1-3:81 (71-151)
+[001] 00000018: RETURN                         // src/Counter.sol: 3:1-3:81 (71-151)
+...
+"#]]
+    );
+}
+
+// Contracts that share a name get one bytecode listing each, under their source path.
+#[forgetest]
+fn coverage_bytecode_report_same_name(prj: _, cmd: _) {
+    prj.add_source(
+        "A.sol",
+        "contract Helper { function get() public pure returns (uint256) { return 1; } }",
+    );
+    prj.add_source(
+        "B.sol",
+        "contract Helper { function get() public pure returns (uint256) { return 2; } }",
+    );
+    prj.add_test(
+        "Helper.t.sol",
+        r#"
+import {Helper as A} from "src/A.sol";
+import {Helper as B} from "src/B.sol";
+
+contract HelperTest {
+    function testGet() public {
+        require(new A().get() == 1);
+        require(new B().get() == 2);
+    }
+}
+"#,
+    );
+    cmd.args(["coverage", "--report=bytecode"]).assert_success();
+    assert!(!prj.root().join("bytecode-coverage/Helper.asm").exists());
+    // Creation code is listed next to the runtime listing of the same contract.
+    assert!(prj.root().join("bytecode-coverage/src/A.sol/Helper.creation.asm").exists());
+    assert!(prj.root().join("bytecode-coverage/src/B.sol/Helper.creation.asm").exists());
+    let a = fs::read_to_string(prj.root().join("bytecode-coverage/src/A.sol/Helper.asm")).unwrap();
+    assert_data_eq!(
+        a,
+        str![[r#"
+[001] 00000000: PUSH1 0x80                     // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000002: PUSH1 0x40                     // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000004: MSTORE                         // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000005: CALLVALUE                      // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000006: DUP1                           // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000007: ISZERO                         // src/A.sol: 3:1-3:79 (71-149)
+[001] 00000008: PUSH1 0x0e                     // src/A.sol: 3:1-3:79 (71-149)
+[001] 0000000a: JUMPI                          // src/A.sol: 3:1-3:79 (71-149)
+      0000000b: PUSH0                          // src/A.sol: 3:1-3:79 (71-149)
+...
+"#]]
+    );
+    let b = fs::read_to_string(prj.root().join("bytecode-coverage/src/B.sol/Helper.asm")).unwrap();
+    assert_data_eq!(
+        b,
+        str![[r#"
+[001] 00000000: PUSH1 0x80                     // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000002: PUSH1 0x40                     // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000004: MSTORE                         // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000005: CALLVALUE                      // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000006: DUP1                           // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000007: ISZERO                         // src/B.sol: 3:1-3:79 (71-149)
+[001] 00000008: PUSH1 0x0e                     // src/B.sol: 3:1-3:79 (71-149)
+[001] 0000000a: JUMPI                          // src/B.sol: 3:1-3:79 (71-149)
+      0000000b: PUSH0                          // src/B.sol: 3:1-3:79 (71-149)
+...
+"#]]
+    );
+}
+
+// A source compiled by two profiles gets one bytecode listing per artifact: the artifact name's
+// profile suffix is kept, not taken for the file's extension.
+#[forgetest]
+fn coverage_bytecode_report_profiles(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.additional_compiler_profiles = vec![SettingsOverrides {
+            name: "via-ir".to_owned(),
+            via_ir: Some(true),
+            evm_version: None,
+            optimizer: None,
+            optimizer_runs: None,
+            bytecode_hash: None,
+        }];
+        config.compilation_restrictions = vec![CompilationRestrictions {
+            paths: "src/ViaIr.sol".parse().unwrap(),
+            version: None,
+            compiler: None,
+            via_ir: Some(true),
+            bytecode_hash: None,
+            min_optimizer_runs: None,
+            optimizer_runs: None,
+            max_optimizer_runs: None,
+            min_evm_version: None,
+            evm_version: None,
+            max_evm_version: None,
+        }];
+    });
+    prj.add_source(
+        "Shared.sol",
+        "contract Shared { function get() public pure returns (uint256) { return 7; } }",
+    );
+    prj.add_source(
+        "ViaIr.sol",
+        r#"
+import {Shared} from "./Shared.sol";
+
+contract ViaIr {
+    function make() external returns (uint256) {
+        return new Shared().get();
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Shared.t.sol",
+        r#"
+import {Shared} from "src/Shared.sol";
+
+interface Vm {
+    function deployCode(string calldata) external returns (address);
+}
+
+interface IViaIr {
+    function make() external returns (uint256);
+}
+
+contract SharedTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function testGet() public {
+        require(new Shared().get() == 7);
+        require(IViaIr(vm.deployCode("src/ViaIr.sol:ViaIr")).make() == 7);
+    }
+}
+"#,
+    );
+    cmd.args(["coverage", "--report=bytecode"]).assert_success();
+    let mut listings = std::fs::read_dir(prj.root().join("bytecode-coverage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("Shared."))
+        .collect::<Vec<_>>();
+    listings.sort();
+    assert_eq!(
+        listings,
+        ["Shared.asm", "Shared.creation.asm", "Shared.via-ir.asm", "Shared.via-ir.creation.asm"]
     );
 }
 

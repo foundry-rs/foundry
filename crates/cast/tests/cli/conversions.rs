@@ -398,6 +398,17 @@ fn to_utf8(cmd: _) {
         .args(["to-utf8", "0x547572626f44617070546f6f6c73"])
         .assert_success()
         .stdout_eq("TurboDappTools\n");
+    cmd.cast_fuse().args(["to-utf8"]).stdin("0x68656c6c6f\n").assert_success().stdout_eq("hello\n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin(" \t0x2068656c6c6f20\r\n")
+        .assert_success()
+        .stdout_eq(" hello \n");
+    cmd.cast_fuse()
+        .args(["to-utf8"])
+        .stdin("0xzz\n")
+        .assert_failure()
+        .stderr_eq("Error: invalid character 'z' at position 0\n");
 }
 
 #[casttest]
@@ -426,6 +437,14 @@ fn to_hexdata(cmd: _) {
     cmd.cast_fuse().args(["to-hexdata", "0xAB:cd:1"]).assert_success().stdout_eq("0xabcd1\n");
     cmd.cast_fuse().args(["to-hexdata", "0x01:zz"]).assert_failure().stderr_eq(str![[r#"
 Error: invalid hex data: 01zz
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x0x12"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 0x12
+
+"#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x12:0x0x34"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid hex data: 120x34
 
 "#]]);
 }
@@ -633,6 +652,16 @@ fn to_bytes32(cmd: _) {
 }
 
 #[casttest]
+fn to_bytes32_rejects_odd_length_hex(cmd: _) {
+    for value in ["0x123", "123"] {
+        cmd.cast_fuse()
+            .args(["to-bytes32", value])
+            .assert_failure()
+            .stderr_eq("Error: odd number of digits\n");
+    }
+}
+
+#[casttest]
 fn to_bytes32_too_long(cmd: _) {
     cmd.args(["to-bytes32", "000000000000000000000000000000000000000000000000000000000000000000"])
         .assert_failure()
@@ -792,4 +821,19 @@ Error: cannot parse integer from empty string
 
 "#]]);
     }
+}
+
+// tests that unit conversions reject input without digits instead of converting it to zero.
+#[casttest]
+fn rejects_empty_amount(cmd: _) {
+    for args in [&["to-wei", ""][..], &["parse-units", ".", "6"], &["from-fixed-point", "2", "-"]] {
+        cmd.cast_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+Error: cannot parse integer from empty string
+
+"#]]);
+    }
+    cmd.cast_fuse().args(["parse-units", "1.x", "0"]).assert_failure().stderr_eq(str![[r#"
+Error: invalid digit: x
+
+"#]]);
 }

@@ -5,7 +5,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_network::{ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, U256, bytes, hex};
 use alloy_provider::Provider;
-use alloy_rpc_types::{BlockId, TransactionRequest};
+use alloy_rpc_types::{BlockId, BlockOverrides, TransactionRequest};
 use alloy_sol_types::SolCall;
 use anvil::{NodeConfig, spawn};
 use foundry_evm_core::precompiles::P256_VERIFY;
@@ -418,6 +418,35 @@ async fn test_number_opcode_reflects_genesis_block_number() {
     let out = provider.call(tx.into()).await.unwrap();
     let returned = U256::from_be_slice(out.as_ref());
     assert_eq!(returned, U256::from(genesis_number + 1));
+}
+
+// BLOCKHASH of a block that does not exist is zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_blockhash_of_missing_block_is_zero() {
+    let (api, handle) = spawn(NodeConfig::test().with_genesis_block_number(Some(1000u64))).await;
+    let provider = handle.http_provider();
+    // Returns the BLOCKHASH of the block number in calldata.
+    let target = Address::random();
+    api.anvil_set_code(target, bytes!("5f35405f5260205ff3")).await.unwrap();
+    let blockhash = |number: u64| {
+        TransactionRequest::default()
+            .with_to(target)
+            .with_input(U256::from(number).to_be_bytes_vec())
+    };
+
+    let genesis =
+        provider.get_block_by_number(BlockNumberOrTag::Number(1000)).await.unwrap().unwrap();
+    let out = provider.call(blockhash(1000).into()).await.unwrap();
+    assert_eq!(B256::from_slice(&out), genesis.header.hash);
+
+    // Block 999 precedes the genesis block.
+    let out = provider.call(blockhash(999).into()).await.unwrap();
+    assert_eq!(B256::from_slice(&out), B256::ZERO);
+
+    // Block 1005 is past the head of a call that overrides the block number to 1010.
+    let overrides = BlockOverrides { number: Some(U256::from(1010)), ..Default::default() };
+    let out = provider.call(blockhash(1005).into()).with_block_overrides(overrides).await.unwrap();
+    assert_eq!(B256::from_slice(&out), B256::ZERO);
 }
 
 #[tokio::test(flavor = "multi_thread")]

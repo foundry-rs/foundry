@@ -4,8 +4,13 @@ pub mod auth;
 pub mod configurable_account;
 
 use crate::FoundryTransactionBuilder;
-use alloy_network::{Network, TransactionBuilder};
-use alloy_primitives::{Address, B256, Signature, TxKind, U256, address, uint};
+use alloy_chains::NamedChain;
+use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumberOrTag;
+use alloy_network::{BlockResponse, Network, TransactionBuilder};
+use alloy_primitives::{
+    Address, B256, Signature, TxKind, U256, address, uint, utils::format_units,
+};
 use alloy_provider::Provider;
 use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
@@ -19,12 +24,16 @@ use tempo_alloy::{
     TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
-        IFeeManager, IStablecoinDEX, ITIP20, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
+        DEFAULT_FEE_TOKEN, IFeeManager, INonce, IStablecoinDEX, ITIP20, ITIPFeeAMM,
+        NONCE_PRECOMPILE_ADDRESS, STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS,
     },
 };
 use tempo_primitives::{
     TempoAddressExt,
-    transaction::{KeyAuthorization, SignedKeyAuthorization},
+    transaction::{
+        KeyAuthorization, SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY,
+        calc_gas_balance_spending,
+    },
 };
 
 mod hardfork;
@@ -39,8 +48,8 @@ mod tip20;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{
-    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, is_tempo_hardfork_active,
-    mark_sponsored_gas_estimation,
+    active_tempo_hardfork, ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
+    held_fallback_fee_tokens, is_tempo_hardfork_active,
 };
 pub use keystore::*;
 pub use lane::{PaymentLane, PaymentLaneClassification, PaymentLaneReason, classify_payment_lane};
@@ -73,6 +82,10 @@ pub const OUSD_ADDRESS: Address = address!("0x20c0000000000000000000006a37DA5C99
 /// The balance a Tempo node answers `eth_getBalance` with, since Tempo has no native token.
 pub const NATIVE_BALANCE_PLACEHOLDER: U256 =
     uint!(4242424242424242424242424242424242424242424242424242424242424242424242424242_U256);
+
+/// Fee tokens the protocol falls back to from T13, in its order, when a transaction sets, stores
+/// and infers none.
+const FALLBACK_FEE_TOKENS: [Address; 2] = [PATH_USD_ADDRESS, OUSD_ADDRESS];
 
 /// Gas sponsor configuration for Tempo fee-payer signatures.
 #[derive(Clone, Debug)]
@@ -156,8 +169,9 @@ impl TempoSponsor {
             eyre::bail!(
                 "Tempo sponsor signature recovered {recovered}, expected {}; the signature must \
                  cover this exact transaction's sponsor digest — when signing a digest produced \
-                 with `--tempo.print-sponsor-hash`, pin --nonce, --gas-limit, --gas-price and \
-                 --priority-gas-price on both commands so the digest does not change in between",
+                 with `--tempo.print-sponsor-hash`, pass the same --tempo.sponsor and pin --nonce, \
+                 --gas-limit, --gas-price and --priority-gas-price on both commands so the \
+                 digest does not change in between",
                 self.sponsor
             );
         }
@@ -199,8 +213,19 @@ impl TempoSponsorPreview {
     }
 }
 
-/// Resolves a `--tempo.sponsor-signer` URI into a Foundry wallet signer.
-pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
+/// The flag of a signer URI, whose errors name its role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempoSignerRole {
+    /// `--tempo.sponsor-signer`.
+    Sponsor,
+    /// `--tempo.owner`.
+    Owner,
+}
+
+/// Resolves a `--tempo.sponsor-signer` or `--tempo.owner` URI into a Foundry wallet signer.
+pub async fn resolve_tempo_signer(spec: &str, role: TempoSignerRole) -> Result<WalletSigner> {
+    let sponsor = role == TempoSignerRole::Sponsor;
+    let role = if sponsor { "sponsor signer" } else { "owner key" };
     let spec = spec.trim();
     let (scheme, value) = spec
         .split_once("://")
@@ -210,7 +235,7 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
     match scheme.as_str() {
         "env" => {
             if value.is_empty() {
-                eyre::bail!("env:// sponsor signer requires an environment variable name");
+                eyre::bail!("env:// {role} requires an environment variable name");
             }
             let private_key = std::env::var(value).map_err(|err| match err {
                 std::env::VarError::NotPresent => {
@@ -224,13 +249,13 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
         }
         "private-key" => {
             if value.is_empty() {
-                eyre::bail!("private-key:// sponsor signer requires a private key");
+                eyre::bail!("private-key:// {role} requires a private key");
             }
             foundry_wallets::utils::create_private_key_signer(value)
         }
         "keystore" => {
             if value.is_empty() {
-                eyre::bail!("keystore:// sponsor signer requires a keystore path");
+                eyre::bail!("keystore:// {role} requires a keystore path");
             }
             WalletOpts { keystore_path: Some(value.to_string()), ..Default::default() }
                 .signer()
@@ -238,7 +263,7 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
         }
         "account" => {
             if value.is_empty() {
-                eyre::bail!("account:// sponsor signer requires an account name");
+                eyre::bail!("account:// {role} requires an account name");
             }
             WalletOpts { keystore_account_name: Some(value.to_string()), ..Default::default() }
                 .signer()
@@ -262,8 +287,10 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
         "gcp" => WalletOpts { gcp: true, ..Default::default() }.signer().await,
         "turnkey" => WalletOpts { turnkey: true, ..Default::default() }.signer().await,
         "browser" => {
+            let alternative = if sponsor { "--tempo.sponsor-sig or " } else { "" };
             eyre::bail!(
-                "browser:// sponsor signing is not supported by the current browser wallet API; use --tempo.sponsor-sig or another sponsor signer"
+                "browser:// {role} is not supported by the current browser wallet API; use \
+                 {alternative}another {role}"
             );
         }
         _ => {
@@ -274,7 +301,7 @@ pub async fn resolve_tempo_sponsor_signer(spec: &str) -> Result<WalletSigner> {
                 "value without a scheme".to_string()
             };
             eyre::bail!(
-                "unsupported Tempo sponsor signer {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
+                "unsupported Tempo {role} {scheme}; expected env://VAR, keystore://PATH, account://NAME, ledger://, trezor://, aws://, gcp://, turnkey://, or private-key://KEY"
             );
         }
     }
@@ -311,14 +338,7 @@ where
     let is_aa = tx.is_tempo_aa();
     let tx_from = tx.from();
 
-    // A resolved fee token would classify the request as Tempo AA. AA transactions require a
-    // non-empty call list, which a contract creation lacks, and carry authorizations in their own
-    // list, so an EIP-7702 request would silently lose its Ethereum authorization list. Leave both
-    // as Ethereum transactions; the protocol selects the same fee token for them when charging
-    // fees.
-    if (!has_call_list && calls.iter().any(|(to, _)| to.is_create()))
-        || (!is_aa && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
-    {
+    if keeps_fee_token_unset::<N>(tx) {
         return Ok(None);
     }
 
@@ -331,18 +351,48 @@ where
     } else {
         None
     };
-    let inferred_fee_token =
-        if immediate_user_token.is_none() && stored_fee_token.is_none() && !calls.is_empty() {
-            infer_fee_token_from_tip20_calls(&calls, tx_from, fee_payer)
-                .or_else(|| infer_fee_token_from_stablecoin_dex_calls(&calls, has_call_list))
-        } else {
-            None
-        };
+    let inferred_fee_token = if immediate_user_token.is_none()
+        && stored_fee_token.is_none()
+        && !calls.is_empty()
+    {
+        let inferred = infer_fee_token_from_tip20_calls(&calls, tx_from, fee_payer).or_else(|| {
+            infer_fee_token_from_stablecoin_dex_calls(&calls, has_call_list, tx_from, fee_payer)
+        });
+        match (inferred, provider, fee_payer) {
+            (Some((token, spent)), Some(provider), Some(fee_payer)) => {
+                let max_fee = match (tx.gas_limit(), tx.max_fee_per_gas()) {
+                    (Some(gas_limit), Some(max_fee_per_gas)) => {
+                        calc_gas_balance_spending(gas_limit, max_fee_per_gas)
+                    }
+                    _ => U256::ZERO,
+                };
+                payable_inferred_fee_token(provider, fee_payer, token, spent, max_fee).await
+            }
+            (inferred, ..) => inferred.map(|(token, _)| token),
+        }
+    } else {
+        None
+    };
     let fee_token = immediate_user_token.or(stored_fee_token).or(inferred_fee_token);
 
     let Some(fee_token) = fee_token else { return Ok(None) };
     tx.set_fee_token(fee_token);
     Ok(Some(fee_token))
+}
+
+/// Whether no fee token is resolved for `tx`.
+///
+/// A resolved fee token would classify the request as Tempo AA. AA transactions require a
+/// non-empty call list, which a contract creation lacks, and carry authorizations in their own
+/// list, so an EIP-7702 request would silently lose its Ethereum authorization list. Both are left
+/// as Ethereum transactions; the protocol selects the same fee token for them when charging fees.
+fn keeps_fee_token_unset<N>(tx: &N::TransactionRequest) -> bool
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    (!tx.has_tempo_call_list() && tx.tempo_calls().iter().any(|(to, _)| to.is_create()))
+        || (!tx.is_tempo_aa() && tx.authorization_list().is_some_and(|auths| !auths.is_empty()))
 }
 
 async fn stored_user_fee_token<N>(
@@ -365,20 +415,87 @@ where
     Ok((!fee_token.is_zero()).then_some(fee_token))
 }
 
+/// Picks the fee token for a transaction from whose calls the protocol infers `inferred`, which
+/// the calls spend `spent` of.
+///
+/// The protocol pays with an inferred USD TIP-20 even when the fee cannot be swapped to the
+/// validator's token or the calls spend the balance the fee needs; the node then rejects the
+/// transaction or it reverts. Keeps `inferred` when `fee_payer` can pay `max_fee` with it after the
+/// calls, otherwise picks the first fallback token it can pay with. Returns `None`, leaving the
+/// choice to the protocol, when no candidate can pay.
+async fn payable_inferred_fee_token<N: Network>(
+    provider: &dyn Provider<N>,
+    fee_payer: Address,
+    inferred: Address,
+    spent: U256,
+    max_fee: U256,
+) -> Option<Address> {
+    if can_pay_fee(provider, fee_payer, inferred, spent.saturating_add(max_fee), max_fee).await {
+        return Some(inferred);
+    }
+    for token in FALLBACK_FEE_TOKENS {
+        if token != inferred && can_pay_fee(provider, fee_payer, token, max_fee, max_fee).await {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Returns whether `fee_payer` holds a non-zero balance of at least `needed` in `token`, and the
+/// FeeAMM can swap `max_fee` of `token` to [`DEFAULT_FEE_TOKEN`].
+///
+/// Validators take PathUSD, the default validator token, or OUSD, which PathUSD pools to where
+/// validators take it. A token pooled only with OUSD does not count, because a network where every
+/// validator takes PathUSD rejects it. The FeeAMM only pools USD TIP-20s, so a pool also shows that
+/// `token` is a valid fee token, and a token that does not exist yet has none. A failed read counts
+/// as unable to pay.
+async fn can_pay_fee<N: Network>(
+    provider: &dyn Provider<N>,
+    fee_payer: Address,
+    token: Address,
+    needed: U256,
+    max_fee: U256,
+) -> bool {
+    let balance = async {
+        let call = ITIP20::balanceOfCall { account: fee_payer };
+        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
+        let output = provider.call(tx).await.ok()?;
+        ITIP20::balanceOfCall::abi_decode_returns(&output).ok()
+    };
+    let swappable = async {
+        if token == DEFAULT_FEE_TOKEN {
+            return true;
+        }
+        let call = ITIPFeeAMM::getPoolCall { userToken: token, validatorToken: DEFAULT_FEE_TOKEN };
+        let tx = N::TransactionRequest::default()
+            .with_to(TIP_FEE_MANAGER_ADDRESS)
+            .with_input(call.abi_encode());
+        let Ok(output) = provider.call(tx).await else { return false };
+        ITIPFeeAMM::getPoolCall::abi_decode_returns(&output).is_ok_and(|pool| {
+            let reserve = U256::from(pool.reserveValidatorToken);
+            !reserve.is_zero() && reserve >= max_fee
+        })
+    };
+    let (balance, swappable) = tokio::join!(balance, swappable);
+    swappable && balance.is_some_and(|balance| !balance.is_zero() && balance >= needed)
+}
+
+/// Returns the TIP-20 the protocol infers as fee token from `calls` and the amount they transfer.
 fn infer_fee_token_from_tip20_calls(
     calls: &[(TxKind, &[u8])],
     tx_from: Option<Address>,
     fee_payer: Option<Address>,
-) -> Option<Address> {
-    if calls.is_empty() || !calls.iter().all(|(_, input)| is_tip20_fee_token_call(input)) {
-        return None;
+) -> Option<(Address, U256)> {
+    let mut spent = U256::ZERO;
+    for (_, input) in calls {
+        spent = spent.saturating_add(tip20_fee_token_call_amount(input)?);
     }
 
     let target = common_call_target(calls)?;
     if fee_payer != tx_from {
         return None;
     }
-    target.is_tip20().then_some(target)
+    target.is_tip20().then_some((target, spent))
 }
 
 /// Returns whether `calls` set their sender's fee token preference in the FeeManager, which the
@@ -388,6 +505,23 @@ pub fn sets_user_fee_token(calls: &[(TxKind, &[u8])]) -> bool {
         *to == TxKind::Call(TIP_FEE_MANAGER_ADDRESS)
             && input.starts_with(&IFeeManager::setUserTokenCall::SELECTOR)
     })
+}
+
+/// Returns the TIP-20 the protocol infers as fee token from the calls of `tx`, sent and paid by
+/// the same account, when it stores none. Foundry pins it only if it covers `tx`'s gas limit and
+/// fees, so those must be set before resolving the fee token of such a request.
+pub fn inferred_fee_token<N>(tx: &N::TransactionRequest) -> Option<Address>
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    let calls = tx.tempo_calls();
+    let from = tx.from();
+    infer_fee_token_from_tip20_calls(&calls, from, from)
+        .or_else(|| {
+            infer_fee_token_from_stablecoin_dex_calls(&calls, tx.has_tempo_call_list(), from, from)
+        })
+        .map(|(token, _)| token)
 }
 
 fn infer_fee_token_from_set_user_token_call(
@@ -409,10 +543,14 @@ fn infer_fee_token_from_set_user_token_call(
     call.token.is_tip20().then_some(call.token)
 }
 
+/// Returns the swap input token the protocol infers as fee token from `calls` and the amount of it
+/// the fee payer spends on the swap.
 fn infer_fee_token_from_stablecoin_dex_calls(
     calls: &[(TxKind, &[u8])],
     has_call_list: bool,
-) -> Option<Address> {
+    tx_from: Option<Address>,
+    fee_payer: Option<Address>,
+) -> Option<(Address, U256)> {
     if has_call_list && calls.len() != 1 {
         return None;
     }
@@ -420,7 +558,8 @@ fn infer_fee_token_from_stablecoin_dex_calls(
     if *to != TxKind::Call(STABLECOIN_DEX_ADDRESS) {
         return None;
     }
-    decode_stablecoin_dex_fee_token(input)
+    let (token, amount_in) = decode_stablecoin_dex_fee_token(input)?;
+    Some((token, if fee_payer == tx_from { U256::from(amount_in) } else { U256::ZERO }))
 }
 
 fn common_call_target(calls: &[(TxKind, &[u8])]) -> Option<Address> {
@@ -432,23 +571,36 @@ fn common_call_target(calls: &[(TxKind, &[u8])]) -> Option<Address> {
     targets.all(|next| next == Some(target)).then_some(target)
 }
 
-fn is_tip20_fee_token_call(input: &[u8]) -> bool {
-    input.get(..4).is_some_and(|selector| {
-        selector == ITIP20::transferCall::SELECTOR
-            || selector == ITIP20::transferWithMemoCall::SELECTOR
-    })
+/// Returns the amount a TIP-20 call that triggers fee token inference transfers, `None` for any
+/// other call.
+///
+/// The protocol infers from the selector alone; calldata that does not decode cannot execute.
+fn tip20_fee_token_call_amount(input: &[u8]) -> Option<U256> {
+    let selector = input.get(..4)?;
+    if selector == ITIP20::transferCall::SELECTOR {
+        Some(ITIP20::transferCall::abi_decode(input).map_or(U256::ZERO, |call| call.amount))
+    } else if selector == ITIP20::transferWithMemoCall::SELECTOR {
+        Some(ITIP20::transferWithMemoCall::abi_decode(input).map_or(U256::ZERO, |call| call.amount))
+    } else {
+        None
+    }
 }
 
-fn decode_stablecoin_dex_fee_token(input: &[u8]) -> Option<Address> {
+/// Returns the input token of a Stablecoin DEX swap and the most it spends of it.
+fn decode_stablecoin_dex_fee_token(input: &[u8]) -> Option<(Address, u128)> {
     let selector = input.get(..4)?;
-    let token = if selector == IStablecoinDEX::swapExactAmountInCall::SELECTOR {
-        IStablecoinDEX::swapExactAmountInCall::abi_decode(input).ok().map(|call| call.tokenIn)
+    let (token, amount_in) = if selector == IStablecoinDEX::swapExactAmountInCall::SELECTOR {
+        IStablecoinDEX::swapExactAmountInCall::abi_decode(input)
+            .ok()
+            .map(|call| (call.tokenIn, call.amountIn))
     } else if selector == IStablecoinDEX::swapExactAmountOutCall::SELECTOR {
-        IStablecoinDEX::swapExactAmountOutCall::abi_decode(input).ok().map(|call| call.tokenIn)
+        IStablecoinDEX::swapExactAmountOutCall::abi_decode(input)
+            .ok()
+            .map(|call| (call.tokenIn, call.maxAmountIn))
     } else {
         None
     }?;
-    token.is_tip20().then_some(token)
+    token.is_tip20().then_some((token, amount_in))
 }
 
 /// Returns the known symbol for a Tempo fee token without making an RPC call.
@@ -506,6 +658,98 @@ where
         }
     }
     Ok(())
+}
+
+/// Explains a node's "gas required exceeds allowance" gas estimation error for a Tempo request.
+///
+/// A Tempo node caps gas by the fee payer's fee-token balance, so the error does not say which
+/// token is missing. Returns the fee tokens the payer could pay with, their balances and how to
+/// choose or fund one, or `None` when `error` is another error, `request` does not pay fees in a
+/// fee token, or the balance of the token the node charges covers the fee at the gas limit it
+/// estimates up to, as when the transaction runs out of gas. The payer is `request`'s sender, so
+/// callers skip sponsored requests.
+pub async fn explain_fee_allowance_error<N, P>(
+    provider: &P,
+    request: &N::TransactionRequest,
+    error: &impl std::fmt::Display,
+) -> Option<String>
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+    P: Provider<N>,
+{
+    if !request.supports_fee_token()
+        || !error.to_string().contains("gas required exceeds allowance")
+    {
+        return None;
+    }
+    let payer = request.from()?;
+    // Whether the node charges the first token, rather than the first fallback token held.
+    let (tokens, charges_first) = match request.fee_token() {
+        Some(token) => (vec![token], true),
+        None => match stored_user_fee_token(provider, payer).await.ok().flatten() {
+            Some(token) => (vec![token], true),
+            None => {
+                // The node caps gas by the token the protocol infers from the calls first.
+                let inferred = inferred_fee_token::<N>(request);
+                let mut tokens = Vec::from_iter(inferred);
+                tokens.extend(FALLBACK_FEE_TOKENS.into_iter().filter(|t| Some(*t) != inferred));
+                (tokens, inferred.is_some())
+            }
+        },
+    };
+    // The node caps gas by the charged fee token's balance only at a non-zero fee, and at most at
+    // the request's or the block's gas limit; when that balance covers the fee at that limit, the
+    // transaction ran out of gas instead.
+    let fee_per_gas =
+        request.max_fee_per_gas().or_else(|| request.gas_price()).filter(|fee| *fee != 0)?;
+    let gas_cap = match request.gas_limit() {
+        Some(gas_limit) => gas_limit,
+        None => {
+            provider.get_block_by_number(BlockNumberOrTag::Latest).await.ok()??.header().gas_limit()
+        }
+    };
+    let max_fee = calc_gas_balance_spending(gas_cap, fee_per_gas);
+    let mut balances = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let call = ITIP20::balanceOfCall { account: payer };
+        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
+        let balance = provider
+            .call(tx)
+            .await
+            .ok()
+            .and_then(|output| ITIP20::balanceOfCall::abi_decode_returns(&output).ok())
+            .unwrap_or_default();
+        balances.push((token, balance));
+    }
+    let charged = if charges_first {
+        balances.first()
+    } else {
+        balances.iter().find(|(_, balance)| !balance.is_zero())
+    };
+    if charged.is_some_and(|(_, balance)| *balance >= max_fee) {
+        return None;
+    }
+    let mut listed = Vec::with_capacity(balances.len());
+    for (token, balance) in balances {
+        let balance = format_units(balance, 6).unwrap_or_else(|_| balance.to_string());
+        let balance = balance.trim_end_matches('0').trim_end_matches('.');
+        listed.push(match resolve_fee_token_symbol(provider, token).await {
+            Some(symbol) => format!("{balance} {symbol} ({token})"),
+            None => format!("{balance} of {token}"),
+        });
+    }
+    let mut message = format!(
+        "the Tempo fee payer {payer} holds {}, not enough for the transaction fee. Fund it, or \
+         pass --tempo.fee-token with a USD TIP-20 it holds",
+        listed.join(" and ")
+    );
+    if request.chain_id() != Some(NamedChain::Tempo as u64) {
+        message.push_str(&format!(
+            "; on a testnet, `cast rpc tempo_fundAddress {payer}` mints test fee tokens"
+        ));
+    }
+    Some(message)
 }
 
 /// Resolves the signer and Tempo Accounts wallet selected by `wallet`, pinning the Tempo wallet
@@ -580,4 +824,26 @@ fn verify_browser_key_authorization(
          account is {root_account}"
     );
     Ok(signed)
+}
+
+/// Returns the next nonce of `account` on the Tempo 2D nonce lane `nonce_key`, which the Nonce
+/// Manager precompile counts apart from the protocol nonce. `nonce_key` must be a lane, see
+/// [`is_lane_nonce_key`].
+pub async fn lane_nonce<N: Network, P: Provider<N>>(
+    provider: &P,
+    account: Address,
+    nonce_key: U256,
+) -> Result<u64> {
+    let call = INonce::getNonceCall { account, nonceKey: nonce_key };
+    let request = N::TransactionRequest::default()
+        .with_to(NONCE_PRECOMPILE_ADDRESS)
+        .with_input(call.abi_encode());
+    let output = provider.call(request).await?;
+    Ok(INonce::getNonceCall::abi_decode_returns(&output)?)
+}
+
+/// Returns whether `nonce_key` selects a 2D nonce lane with its own counter: any key but the
+/// protocol key `0` and the expiring nonce key.
+pub fn is_lane_nonce_key(nonce_key: U256) -> bool {
+    !nonce_key.is_zero() && nonce_key != TEMPO_EXPIRING_NONCE_KEY
 }

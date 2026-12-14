@@ -701,8 +701,9 @@ impl SymbolicExecutor {
     /// with the known accounts to fork it over.
     ///
     /// `vm.etch` and the nonce cheatcodes through a free address fork over every known account
-    /// and precompile, since they need concrete code and nonces, and `vm.store` over the
-    /// precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and
+    /// and precompile, since they need concrete code and nonces. `vm.store` also decides arbitrary
+    /// storage targets, where its explicit-slot mark survives a revert, and precompiles, where
+    /// it reverts. `vm.resetNonce`, `vm.makePersistent`, and
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call or `vm.deployCode` that a prank applies to forks a free
     /// sender and origin over the known accounts, and a call to a word another cheatcode aliased
@@ -804,12 +805,12 @@ impl SymbolicExecutor {
             }
             let store = selector == storeCall::SELECTOR;
             if store {
-                // `vm.store` writes the target under guards, except on the precompiles, where it
-                // reverts; the other arguments may still be guarded words.
+                // The explicit-slot mark on an arbitrary account survives a revert. Decide
+                // which of those accounts receives it before dispatching the write.
                 first_scanned = 1;
                 let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
                 if state.constrained_word(&mut self.cx, &word).is_none() {
-                    words.push((word, active_precompile_addresses(executor.spec_id)));
+                    words.push((word, state.world.arbitrary_store_candidates(executor)));
                 }
             }
             if [
@@ -1932,14 +1933,31 @@ impl SymbolicExecutor {
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
                 self.resolve_folded_slot(&state.world, None, &slot);
+                // Forge marks the slot explicit for good, so its reads return the journal value
+                // even after a revert drops this write.
+                let marked_slot = match state.constrained_word(&mut self.cx, &slot) {
+                    Some(slot) => SymExpr::constant(&mut self.cx, slot),
+                    None => slot.clone(),
+                };
                 // The call forked off the precompiles this write may name, where it reverts.
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
                 {
                     if !is_precompile_for_spec(address, executor.spec_id) {
-                        state.world.guarded_sstore(address, slot.clone(), value.clone(), condition);
+                        state.world.guarded_sstore(
+                            address,
+                            slot.clone(),
+                            value.clone(),
+                            condition.clone(),
+                        );
+                        state.world.mark_cheatcode_stored_slot(
+                            address,
+                            marked_slot.clone(),
+                            Some(condition),
+                        );
                     }
                 }
+                state.world.mark_cheatcode_stored_slot(target, marked_slot, None);
                 state.world.sstore(target, slot, value);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -1949,7 +1967,8 @@ impl SymbolicExecutor {
                 self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
-                    state.world.sload_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                    state.world.load_word(&mut self.cx, executor, target, slot, concrete_slot)?;
+                state.link_slot_symbols();
                 Ok(CheatcodeOutcome::Continue(vec![value]))
             }
             getNonce_0Call::SELECTOR => {
@@ -2165,6 +2184,7 @@ impl SymbolicExecutor {
                 let word = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?
                     .address_operand(&mut self.cx);
                 let exists = if let Some(account) = state.world.resolve_address(&word) {
+                    state.world.record_state_read(account);
                     let exists = state.persistent_accounts.contains(&account);
                     SymExpr::constant(&mut self.cx, U256::from(exists))
                 } else {
@@ -2173,6 +2193,9 @@ impl SymbolicExecutor {
                     let mut accounts =
                         state.persistent_accounts.iter().copied().collect::<Vec<_>>();
                     accounts.sort_unstable();
+                    for &account in &accounts {
+                        state.world.record_state_read(account);
+                    }
                     let conditions = accounts
                         .into_iter()
                         .map(|account| {
@@ -2493,11 +2516,40 @@ impl SymbolicExecutor {
             | startSnapshotGas_0Call::SELECTOR
             | startSnapshotGas_1Call::SELECTOR
             | sleepCall::SELECTOR
-            | coolCall::SELECTOR
-            | accessListCall::SELECTOR
-            | warmSlotCall::SELECTOR
-            | coolSlotCall::SELECTOR
             | noAccessListCall::SELECTOR => Ok(CheatcodeOutcome::Continue(Vec::new())),
+            warmSlotCall::SELECTOR => {
+                // Forge reads a warm slot from its journal rather than drawing for it, and the
+                // world does not track how long the slot stays warm.
+                if state.world.has_arbitrary_storage() {
+                    let target = read_abi_address_arg(
+                        &mut self.cx,
+                        &state.memory,
+                        args_offset,
+                        0,
+                        "symbolic vm.warmSlot target with arbitrary storage",
+                    )?;
+                    if state.world.may_have_arbitrary_storage(target) {
+                        let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
+                        let slot = match state.constrained_word(&mut self.cx, &slot) {
+                            Some(slot) => SymExpr::constant(&mut self.cx, slot),
+                            None => slot,
+                        };
+                        state.world.mark_untracked_slot(target, slot);
+                    }
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
+            coolCall::SELECTOR | coolSlotCall::SELECTOR | accessListCall::SELECTOR => {
+                // Warmth decides whether Forge draws an arbitrary value for a read, so cooling
+                // a slot, or warming the slots of later calls, can change what reads return.
+                if state.world.has_arbitrary_storage() {
+                    return Err(SymbolicError::Unsupported(
+                        "symbolic vm.cool, vm.coolSlot, or vm.accessList with arbitrary storage \
+                         not modeled",
+                    ));
+                }
+                Ok(CheatcodeOutcome::Continue(Vec::new()))
+            }
             setEvmVersionCall::SELECTOR => {
                 Err(SymbolicError::Unsupported("symbolic vm.setEvmVersion not modeled"))
             }
@@ -2508,7 +2560,9 @@ impl SymbolicExecutor {
                 abi_concrete_bytes_return(&mut self.cx, SEMVER_VERSION.as_bytes()),
             )),
             verbosityCall::SELECTOR => {
-                let level = SymExpr::constant(&mut self.cx, U256::from(shell::verbosity()));
+                let verbosity = shell::verbosity()
+                    .max(executor.cheatcodes.map_or(0, |cheatcodes| cheatcodes.config.verbosity));
+                let level = SymExpr::constant(&mut self.cx, U256::from(verbosity));
                 Ok(CheatcodeOutcome::Continue(vec![level]))
             }
             projectRootCall::SELECTOR => {
@@ -3275,7 +3329,7 @@ impl SymbolicExecutor {
             SymbolicVmCheatcode::EnableSymbolicStorage => {
                 let target =
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
-                state.world.enable_arbitrary_storage(target, false);
+                state.world.set_arbitrary_storage(&self.cx, target);
                 Ok(SymReturnData::empty(&mut self.cx))
             }
             SymbolicVmCheatcode::SnapshotStorage => {

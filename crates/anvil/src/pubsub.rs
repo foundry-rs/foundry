@@ -80,7 +80,7 @@ where
                             let pruned = block.body.transactions.is_empty()
                                 && block.header.transactions_root()
                                     != alloy_consensus::constants::EMPTY_ROOT_HASH;
-                            (!pruned).then(|| filter_logs(block, receipts, &self.filter))
+                            (!pruned).then(|| filter_logs_ref(block, receipts, &self.filter))
                         });
                         match logs {
                             // Pruning keeps headers, so the block was unwound or dropped by a
@@ -288,8 +288,16 @@ where
     }
 }
 
-/// Returns all the logs that match the given filter
-pub fn filter_logs<R>(block: &Block, receipts: &[&R], filter: &FilteredParams) -> Vec<Log>
+/// Returns all the logs that match the given filter.
+pub fn filter_logs<R>(block: Block, receipts: Vec<R>, filter: &FilteredParams) -> Vec<Log>
+where
+    R: TxReceipt<Log = alloy_primitives::Log>,
+{
+    filter_logs_ref(&block, &receipts, filter)
+}
+
+/// Filters logs while borrowing the block and its receipts.
+pub(crate) fn filter_logs_ref<R>(block: &Block, receipts: &[R], filter: &FilteredParams) -> Vec<Log>
 where
     R: TxReceipt<Log = alloy_primitives::Log>,
 {

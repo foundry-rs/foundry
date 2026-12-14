@@ -103,6 +103,7 @@ impl FilterArgs {
             args_filter: self,
             paths: config.project_paths(),
             rerun_failures: None,
+            has_selection_override: config.has_test_selection_override(),
             external_compiler_roots: config
                 .external_compilers
                 .iter()
@@ -183,6 +184,8 @@ pub struct ProjectPathsAwareFilter {
     args_filter: FilterArgs,
     paths: ProjectPathsConfig,
     rerun_failures: Option<Vec<RerunFailure>>,
+    /// Captured at selection time because tests can change the process environment.
+    pub(super) has_selection_override: bool,
     external_compiler_roots: Vec<PathBuf>,
 }
 

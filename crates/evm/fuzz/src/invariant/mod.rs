@@ -739,7 +739,13 @@ mod tests {
             warp: None,
             roll: None,
             sender: Address::ZERO,
-            call_details: CallDetails { target, calldata: calldata.into(), value: None },
+            call_details: CallDetails {
+                target,
+                calldata: calldata.into(),
+                value: None,
+                gas_price: None,
+                gas_starvation: None,
+            },
         }
     }
 
@@ -764,6 +770,7 @@ mod tests {
                 object: BytecodeObject::Bytecode(code),
                 source_map: None,
                 link_references: Default::default(),
+                coverage_aliases: Vec::new(),
             }),
             immutable_references: Default::default(),
         };
