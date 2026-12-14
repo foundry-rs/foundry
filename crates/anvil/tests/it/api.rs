@@ -20,7 +20,7 @@ use alloy_provider::{PendingTransactionConfig, Provider};
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag, BlockOverrides, BlockTransactions,
     debug::ExecutionWitness,
-    erc4337::TransactionConditional,
+    erc4337::{AccountStorage, TransactionConditional},
     request::TransactionRequest,
     state::AccountOverride,
     trace::geth::{
@@ -1096,7 +1096,7 @@ async fn can_send_raw_transaction_conditional() {
             "eth_sendRawTransactionConditional".into(),
             (
                 alloy_primitives::Bytes::from(encoded),
-                TransactionConditional { block_number_min: Some(u64::MAX), ..Default::default() },
+                TransactionConditional { block_number_min: Some(0), ..Default::default() },
             ),
         )
         .await
@@ -1131,6 +1131,71 @@ async fn ignores_raw_transaction_conditional_prestate() {
 
     let err = result.unwrap_err().to_string();
     assert!(err.contains("Empty transaction data"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enforces_raw_transaction_conditional() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    let wallet = handle.dev_wallets().next().unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let sign = |nonce| {
+        let mut tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: fees.max_fee_per_gas,
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+            to: alloy_primitives::TxKind::Call(Address::ZERO),
+            ..Default::default()
+        };
+        let signature = wallet.sign_transaction_sync(&mut tx).unwrap();
+        let mut encoded = Vec::new();
+        tx.into_signed(signature).eip2718_encode(&mut encoded);
+        Bytes::from(encoded)
+    };
+    let account = Address::repeat_byte(0x42);
+    let slot_is = |value: u64| TransactionConditional {
+        known_accounts: AddressHashMap::from_iter([(
+            account,
+            AccountStorage::Slots(HashMap::from_iter([(
+                U256::ZERO,
+                B256::from(U256::from(value)),
+            )])),
+        )]),
+        ..Default::default()
+    };
+    let set_slot =
+        |value: u64| api.anvil_set_storage_at(account, U256::ZERO, B256::from(U256::from(value)));
+    let send = |tx, condition| {
+        provider.raw_request::<_, B256>("eth_sendRawTransactionConditional".into(), (tx, condition))
+    };
+
+    // A condition that doesn't hold against the latest block or state is rejected.
+    for condition in
+        [slot_is(1), TransactionConditional { block_number_min: Some(1), ..Default::default() }]
+    {
+        let err = send(sign(0), condition).await.unwrap_err();
+        assert_eq!(err.as_error_resp().unwrap().code, -32003, "{err}");
+    }
+
+    // A transaction waits in the pool while its condition doesn't hold.
+    let tx_hash = send(sign(0), slot_is(0)).await.unwrap();
+    set_slot(1).await.unwrap();
+    api.evm_mine(None).await.unwrap();
+    assert!(provider.get_transaction_receipt(tx_hash).await.unwrap().is_none());
+    set_slot(0).await.unwrap();
+    api.evm_mine(None).await.unwrap();
+    let receipt = provider.get_transaction_receipt(tx_hash).await.unwrap().unwrap();
+    assert_eq!(receipt.block_number, Some(2));
+
+    // A transaction whose `blockNumberMax` has passed is dropped.
+    let condition = TransactionConditional { block_number_max: Some(2), ..Default::default() };
+    let tx_hash = send(sign(1), condition).await.unwrap();
+    api.evm_mine(None).await.unwrap();
+    assert!(provider.get_transaction_by_hash(tx_hash).await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
