@@ -86,8 +86,8 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256, address, hex,
-    keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
+    address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};
@@ -204,7 +204,8 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, calc_gas_balance_spending,
+        MlDsa65Signature, PrimitiveSignature, SlhDsa128sSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        calc_gas_balance_spending,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -933,7 +934,10 @@ fn mock_tempo_signature(
     is_t1c: bool,
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
-        SignatureType::ConfigurableAccount => return None,
+        // Post-quantum keys (TIP-1190, TIP-1193) are not modeled as access keys here.
+        SignatureType::ConfigurableAccount | SignatureType::SlhDsa128s | SignatureType::MlDsa65 => {
+            return None;
+        }
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
@@ -980,6 +984,19 @@ fn mock_primitive_signature(
                 })
                 .unwrap_or(DEFAULT_SIZE);
             mock_webauthn_signature(size.min(max_webauthn_data_len))
+        }
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::SlhDsa128 => {
+            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
+        PrimitiveSignatureType::MlDsa65 => {
+            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
         }
     }
 }
