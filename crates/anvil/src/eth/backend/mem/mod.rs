@@ -5178,7 +5178,7 @@ impl<N: Network> Backend<N> {
             StagedForkDbUser { db: Some(Arc::clone(&db)), cache_lease: startup_cache_lease };
         #[cfg(feature = "base")]
         let base_activation_admin = node_config.read().await.base_activation_admin;
-        let time = TimeManager::new(start_timestamp);
+        let time = TimeManager::with_clock(start_timestamp, node_config.read().await.clock.clone());
         time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
         let backend = Self {

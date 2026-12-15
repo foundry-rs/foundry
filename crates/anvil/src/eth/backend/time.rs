@@ -8,10 +8,27 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Manages block time
+/// Wall clock used for genesis and block timestamps.
+pub trait ClockSource: std::fmt::Debug + Send + Sync {
+    /// Returns the elapsed time since the Unix epoch.
+    fn duration_since_unix_epoch(&self) -> Duration;
+}
+
+/// Reads the system wall clock.
+#[derive(Debug)]
+pub struct SystemClock;
+
+impl ClockSource for SystemClock {
+    fn duration_since_unix_epoch(&self) -> Duration {
+        duration_since_unix_epoch()
+    }
+}
+
+/// Manages block time.
 #[derive(Clone, Debug)]
 pub struct TimeManager {
     state: Arc<RwLock<TimeState>>,
+    clock: Arc<dyn ClockSource>,
 }
 
 /// Timestamp controls that must be read and committed atomically.
@@ -68,7 +85,11 @@ pub(crate) struct PendingTimeIncrease {
 
 impl TimeManager {
     pub fn new(start_timestamp: u64) -> Self {
-        let time_manager = Self { state: Default::default() };
+        Self::with_clock(start_timestamp, Arc::new(SystemClock))
+    }
+
+    pub(crate) fn with_clock(start_timestamp: u64, clock: Arc<dyn ClockSource>) -> Self {
+        let time_manager = Self { state: Default::default(), clock };
         time_manager.reset(start_timestamp);
         time_manager
     }
@@ -82,7 +103,7 @@ impl TimeManager {
     /// Resets to the given timestamp like [`Self::reset`], but lets later blocks follow the wall
     /// clock when the timestamp is behind it.
     pub(crate) fn reset_to_wall_clock(&self, start_timestamp: u64) {
-        let now = duration_since_unix_epoch().as_secs() as i128;
+        let now = self.clock.duration_since_unix_epoch().as_secs() as i128;
         let offset = (start_timestamp as i128 - now).max(0);
         self.reset_timestamp(start_timestamp, true, Some(offset), None, 0, false);
     }
@@ -125,7 +146,7 @@ impl TimeManager {
         time_increase: u64,
         allow_equal_once: bool,
     ) {
-        let current = duration_since_unix_epoch();
+        let current = self.clock.duration_since_unix_epoch();
         let mut state = self.state.write();
         state.last_timestamp = start_timestamp;
         state.time_increase = time_increase;
@@ -166,7 +187,7 @@ impl TimeManager {
     /// Records that a new latest block was created.
     pub(crate) fn mark_block_created(&self) {
         self.state.write().last_block_wall_time =
-            duration_since_unix_epoch().as_millis().try_into().unwrap_or(u64::MAX);
+            self.clock.duration_since_unix_epoch().as_millis().try_into().unwrap_or(u64::MAX);
     }
 
     /// Adds the given `offset` to the already tracked offset and returns the result
@@ -315,7 +336,7 @@ impl TimeManager {
         schedule: Option<(u64, u64)>,
         pin_timestamp: bool,
     ) -> PendingBlockTimestamp {
-        let current = duration_since_unix_epoch().as_secs() as i128;
+        let current = self.clock.duration_since_unix_epoch().as_secs() as i128;
         let state = self.state.read();
         let (timestamp, exact_generation, next_offset) =
             if let Some((increment, minimum)) = schedule {
@@ -379,7 +400,7 @@ impl TimeManager {
 
     /// Returns `now + offset` without the next-block monotonicity floor.
     pub(crate) fn current_wall_timestamp(&self) -> u64 {
-        let current = duration_since_unix_epoch().as_secs() as i128;
+        let current = self.clock.duration_since_unix_epoch().as_secs() as i128;
         current.saturating_add(self.state.read().offset) as u64
     }
 
@@ -407,6 +428,29 @@ pub fn duration_since_unix_epoch() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{NodeConfig, spawn};
+    use alloy_primitives::U256;
+
+    #[derive(Debug)]
+    struct ManualClock(Arc<RwLock<Duration>>);
+
+    impl ClockSource for ManualClock {
+        fn duration_since_unix_epoch(&self) -> Duration {
+            *self.0.read()
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_clock_drives_genesis_and_mining() {
+        let now = Arc::new(RwLock::new(Duration::from_secs(1_800_000_000)));
+        let config = NodeConfig::test().with_clock(ManualClock(now.clone()));
+        let start = config.get_genesis_timestamp();
+        assert_eq!(start, now.read().as_secs());
+        let (api, _handle) = spawn(config).await;
+        *now.write() += Duration::from_secs(30);
+        api.backend.mine_block(Vec::new()).await.unwrap();
+        assert_eq!(api.backend.evm_env().read().block_env.timestamp, U256::from(start + 30));
+    }
 
     #[test]
     fn out_of_range_block_time_saturates() {
