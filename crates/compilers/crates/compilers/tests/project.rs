@@ -2511,6 +2511,36 @@ fn can_compile_dapp_sample_with_cache() {
 }
 
 #[test]
+fn cached_compile_rejects_overwritten_artifact() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let source = project.add_basic_source("A", "^0.8.0").unwrap();
+    project.add_basic_source("B", "^0.8.0").unwrap();
+    let original = project.compile().unwrap();
+    original.assert_success();
+
+    // An uncached build can overwrite A without updating the original cache.
+    let mut uncached = project.project().clone();
+    uncached.cached = false;
+    uncached.settings.solc.optimizer.enabled = Some(true);
+    let optimized = uncached.compile_file(&source).unwrap();
+    optimized.assert_success();
+    assert_ne!(original.find_first("A"), optimized.find_first("A"));
+
+    let cache = CompilerCache::<MultiCompilerSettings>::read_joined(project.paths()).unwrap();
+    assert!(matches!(
+        cache.read_artifact::<serde_json::Value>(&source, "A"),
+        Err(SolcError::ArtifactNotFound(..))
+    ));
+
+    let rebuilt = project.compile().unwrap();
+    rebuilt.assert_success();
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
+    assert!(rebuilt.cached_artifacts().find_first("B").is_some());
+    assert!(project.compile().unwrap().is_unchanged());
+}
+
+#[test]
 fn partial_compile_ignores_out_of_scope_artifacts() {
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
     let a = project.add_basic_source("A", "^0.8.10").unwrap();
@@ -8451,8 +8481,11 @@ fn preprocessor_context_growth_invalidates_out_of_scope_consumers() {
     );
     assert!(compile().is_unchanged());
 
-    project.project_mut().cached = false;
-    let clean = ProjectCompiler::new(project.project())
+    // Keep the reference build from overwriting the incremental build's artifacts.
+    let mut reference = project.project().clone();
+    reference.cached = false;
+    reference.no_artifacts = true;
+    let clean = ProjectCompiler::new(&reference)
         .unwrap()
         .with_preprocessor(ContextSensitivePreprocessor)
         .compile()
@@ -8463,7 +8496,6 @@ fn preprocessor_context_growth_invalidates_out_of_scope_consumers() {
         clean.find_first("Consumer").unwrap().get_deployed_bytecode_bytes().unwrap()
     );
 
-    project.project_mut().cached = true;
     fs::remove_file(project.paths().sources.join("Added.sol")).unwrap();
     let removed = ProjectCompiler::new(project.project())
         .unwrap()

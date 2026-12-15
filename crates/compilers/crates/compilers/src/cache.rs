@@ -467,11 +467,12 @@ impl<S: CompilerSettings> CompilerCache<S> {
         contract_file: &Path,
         contract_name: &str,
     ) -> Result<Artifact> {
-        let artifact_path =
-            self.find_artifact_path(contract_file, contract_name).ok_or_else(|| {
+        self.entry(contract_file)
+            .and_then(|entry| entry.first_artifact(contract_name))
+            .map_or(Ok(None), CachedArtifact::read)?
+            .ok_or_else(|| {
                 SolcError::ArtifactNotFound(contract_file.to_path_buf(), contract_name.to_string())
-            })?;
-        utils::read_json_file(artifact_path)
+            })
     }
 
     /// Reads all cached artifacts from disk using the given ArtifactOutput handler
@@ -587,6 +588,21 @@ pub struct CachedArtifact {
     pub path: PathBuf,
     /// Build id which produced the given artifact.
     pub build_id: String,
+    /// Hash of the serialized artifact. Older entries without a hash miss once.
+    #[serde(default)]
+    pub content_hash: String,
+}
+
+impl CachedArtifact {
+    fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        utils::read_json_file_with(&self.path, |json| {
+            // Another build can share the output directory without updating this cache.
+            if utils::unique_hash(json) != self.content_hash {
+                return Ok(None);
+            }
+            serde_json::from_str(json).map(Some)
+        })
+    }
 }
 
 pub type CachedArtifacts = BTreeMap<String, BTreeMap<Version, BTreeMap<String, CachedArtifact>>>;
@@ -660,12 +676,11 @@ impl CacheEntry {
     /// # }
     /// ```
     pub fn find_artifact_path(&self, contract_name: &str) -> Option<&Path> {
-        self.artifacts
-            .get(contract_name)?
-            .iter()
-            .next()
-            .and_then(|(_, a)| a.iter().next())
-            .map(|(_, p)| p.path.as_path())
+        self.first_artifact(contract_name).map(|artifact| artifact.path.as_path())
+    }
+
+    fn first_artifact(&self, contract_name: &str) -> Option<&CachedArtifact> {
+        self.artifacts.get(contract_name)?.values().next()?.values().next()
     }
 
     /// Reads the last modification date from the file's metadata
@@ -692,14 +707,15 @@ impl CacheEntry {
             let mut files = Vec::with_capacity(versioned_files.len());
             for (version, cached_artifact) in versioned_files {
                 for (profile, cached_artifact) in cached_artifact {
-                    let artifact: Artifact = utils::read_json_file(&cached_artifact.path)?;
-                    files.push(ArtifactFile {
-                        artifact,
-                        file: cached_artifact.path.clone(),
-                        version: version.clone(),
-                        build_id: cached_artifact.build_id.clone(),
-                        profile: profile.clone(),
-                    });
+                    if let Some(artifact) = cached_artifact.read()? {
+                        files.push(ArtifactFile {
+                            artifact,
+                            file: cached_artifact.path.clone(),
+                            version: version.clone(),
+                            build_id: cached_artifact.build_id.clone(),
+                            profile: profile.clone(),
+                        });
+                    }
                 }
             }
             artifacts.insert(artifact_name.clone(), files);
@@ -708,13 +724,18 @@ impl CacheEntry {
     }
 
     #[instrument(skip_all)]
-    pub(crate) fn merge_artifacts<'a, A, I, T: 'a>(&mut self, artifacts: I)
+    pub(crate) fn merge_artifacts<'a, A, I, T: Serialize + 'a>(
+        &mut self,
+        artifacts: I,
+    ) -> Result<()>
     where
         I: IntoIterator<Item = (&'a String, A)>,
         A: IntoIterator<Item = &'a ArtifactFile<T>>,
     {
         for (name, artifacts) in artifacts {
             for artifact in artifacts {
+                // Hash our own output, since the file could already have been overwritten.
+                let content_hash = utils::unique_hash(serde_json::to_vec(&artifact.artifact)?);
                 self.artifacts
                     .entry(name.clone())
                     .or_default()
@@ -725,10 +746,12 @@ impl CacheEntry {
                         CachedArtifact {
                             build_id: artifact.build_id.clone(),
                             path: artifact.file.clone(),
+                            content_hash,
                         },
                     );
             }
         }
+        Ok(())
     }
 
     /// Returns `true` if the artifacts set contains the given version
@@ -1759,7 +1782,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Returns all the _cached_ artifacts.
     #[instrument(name = "ArtifactsCache::consume", skip_all)]
     #[allow(clippy::type_complexity)]
-    pub fn consume<A>(
+    pub fn consume<A: Serialize>(
         self,
         written_artifacts: &Artifacts<A>,
         written_output: &AggregatedCompilerOutput<C>,
@@ -1814,7 +1837,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                         .and_then(|entry| entry.artifacts.get(name))
                         .and_then(|versions| versions.get(version))
                         .and_then(|profiles| profiles.get(&artifact.profile))
-                        .is_some_and(|CachedArtifact { path, build_id }| {
+                        .is_some_and(|CachedArtifact { path, build_id, .. }| {
                             path == &artifact.file && build_id == &artifact.build_id
                         })
                 });
@@ -1830,7 +1853,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             // Only update data for existing entries, we should have entries for all in-scope files
             // by now.
             if let Some(entry) = cache.files.get_mut(file_path) {
-                entry.merge_artifacts(artifacts);
+                entry.merge_artifacts(artifacts)?;
             }
         }
 
