@@ -9,7 +9,6 @@ use alloy_primitives::{
     Address, B256, Bytes, Log, TxKind, U256, keccak256,
     map::{AddressHashMap, AddressMap, AddressSet, HashSet},
 };
-use alloy_sol_types::{Revert, SolError};
 use evm2::{
     EvmFeatures, ExecutedTx, ExecutionError, Inspector, InspectorConfig, OpcodeSet,
     TxResultWithState,
@@ -25,7 +24,7 @@ use foundry_cheatcodes::{
 use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
-    backend::{Backend, transaction_error},
+    backend::{Backend, DatabaseError, transaction_error},
     constants::{CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER_CODEHASH},
     evm::{
         BlockEnvFor, DestructedAccount, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
@@ -3142,14 +3141,13 @@ fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
             result.gas.spend_all();
             return Some(result);
         }
-        // The endpoint could not answer, which says nothing about the call.
+        // The endpoint could not answer, which says nothing about the call, so execution stops
+        // like on any other failed fork read instead of letting the caller handle a revert.
         Err(err) => {
-            let error = format!("failed to read HyperEVM precompile {address}: {err}");
-            return Some(message_result(
-                message,
-                InstrStop::Revert,
-                Revert::from(error).abi_encode().into(),
-            ));
+            let err = err.wrap_err(format!("failed to read HyperEVM precompile {address}"));
+            let err = DatabaseError::AnyRequest(Arc::new(err));
+            let _ = interp.fail(evm2::DatabaseError::new(err, true));
+            return Some(message_result(message, InstrStop::Revert, Bytes::new()));
         }
     };
 
