@@ -327,7 +327,8 @@ pub(crate) struct PathState {
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
-    pub(crate) expected_emit: Option<ExpectedEmit>,
+    /// Pending `vm.expectEmit` expectations, ordered as Forge's tracker orders them.
+    pub(crate) expected_emits: Vec<ExpectedEmit>,
     pub(crate) expected_calls: Vec<ExpectedCall>,
     pub(crate) expected_creates: Vec<ExpectedCreate>,
     pub(crate) call_mocks: Vec<CallMock>,
@@ -415,7 +416,7 @@ impl PathState {
             state_snapshot_failure: false,
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
-            expected_emit: None,
+            expected_emits: Vec::new(),
             expected_calls: Vec::new(),
             expected_creates: Vec::new(),
             call_mocks: Vec::new(),
@@ -639,7 +640,7 @@ impl PathState {
         child.outer_expected_revert = false;
         child.recorded_logs = None;
         child.access_record = None;
-        child.expected_emit = None;
+        child.expected_emits.clear();
         child.expected_calls.clear();
         child.expected_creates.clear();
         child.call_mocks.clear();
@@ -894,7 +895,7 @@ impl PathState {
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
         self.state_snapshot_failure |= child.state_snapshot_failure;
-        self.expected_emit = child.expected_emit.clone();
+        self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
         // Results of unknown calls stay observed even when the frame that made them reverts.
@@ -941,7 +942,7 @@ impl PathState {
         self.assertion_failed = reverted.assertion_failed;
         self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
-        self.expected_emit = reverted.expected_emit;
+        self.expected_emits = reverted.expected_emits;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
         // already parked in `reverted.root_pranks` under this frame's address.
         self.root_pranks = reverted.root_pranks;
@@ -1755,31 +1756,51 @@ impl PathState {
         }
     }
 
-    /// Checks a `vm.expectEmit` declared in this frame after a call from it returns without
-    /// reverting, and returns whether the call fails it.
+    /// Checks the `vm.expectEmit` expectations after a call returns without reverting from a
+    /// frame that declared one, and returns whether the call fails them.
     ///
-    /// Like Forge's `call_end`, the call fails a `count >= 1` expectation it did not meet, which
-    /// stays pending, and ends a `count = 0` one. Static calls keep it. Callers skip calls that
-    /// `vm.expectRevert` handles, which also keep it.
+    /// Like Forge's `check_call_emits`, the call fails when a `count >= 1` expectation is unmet,
+    /// and all stay pending; otherwise they all end. Static calls keep them. Callers skip calls
+    /// that `vm.expectRevert` handles, which also keep them.
     pub(crate) fn check_expected_emit_after_call(&mut self, kind: CallKind) -> bool {
-        if self.is_static || matches!(kind, CallKind::StaticCall) {
+        if self.is_static
+            || matches!(kind, CallKind::StaticCall)
+            || !self.expected_emits.iter().any(|expected| expected.depth == self.call_depth)
+        {
             return false;
         }
-        let Some(expected) = &mut self.expected_emit else { return false };
-        if expected.depth != self.call_depth {
-            return false;
+        if let Some(unmet) = self
+            .expected_emits
+            .iter_mut()
+            .find(|expected| !expected.found && !expected.is_forbidden())
+        {
+            unmet.failed = true;
+            return true;
         }
-        if expected.is_forbidden() {
-            self.expected_emit = None;
-            return false;
+        self.expected_emits.clear();
+        false
+    }
+
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
+    pub(crate) fn expected_emit_failed(&self) -> bool {
+        self.expected_emits.iter().any(|expected| expected.failed)
+    }
+
+    /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the
+    /// next log, or `None` when the log changes no expectation.
+    pub(crate) fn expected_emit_to_observe(&self) -> Option<usize> {
+        let emits = &self.expected_emits;
+        if emits.iter().any(|expected| expected.template.is_none()) {
+            // Fill the newest expectation that is not found yet.
+            let found = emits.iter().position(|expected| expected.found).unwrap_or(emits.len());
+            return Some(found.saturating_sub(1));
         }
-        expected.failed = true;
-        true
+        emits.iter().position(|expected| !expected.found && !expected.is_forbidden())
     }
 
     pub(crate) fn expectations_satisfied(&self) -> bool {
         self.expected_revert.is_none()
-            && self.expected_emit.as_ref().is_none_or(ExpectedEmit::is_forbidden)
+            && self.expected_emits.iter().all(|expected| expected.found || expected.is_forbidden())
             && self.expected_calls.iter().all(ExpectedCall::is_satisfied)
             && self.expected_creates.is_empty()
     }
@@ -2465,7 +2486,11 @@ impl FunctionMock {
 pub(crate) struct ExpectedEmit {
     checks: ExpectedEmitChecks,
     emitter: Option<SymExpr>,
-    remaining: u64,
+    count: u64,
+    /// Number of logs that matched the template so far.
+    matched: u64,
+    /// Whether `count` logs matched, after which the expectation moves to the back.
+    found: bool,
     template: Option<SymbolicLog>,
     /// Set by `vm.expectEmitAnonymous`, which lets a log without topics fill the template.
     anonymous: bool,
@@ -2479,24 +2504,31 @@ impl ExpectedEmit {
     pub(crate) const fn new(
         checks: ExpectedEmitChecks,
         emitter: Option<SymExpr>,
-        remaining: u64,
+        count: u64,
         anonymous: bool,
         depth: usize,
     ) -> Self {
-        Self { checks, emitter, remaining, template: None, anonymous, depth, failed: false }
+        Self {
+            checks,
+            emitter,
+            count,
+            matched: 0,
+            found: false,
+            template: None,
+            anonymous,
+            depth,
+            failed: false,
+        }
     }
 
-    /// Returns whether a call ended with this expectation unmet.
-    pub(crate) const fn failed(&self) -> bool {
-        self.failed
+    /// Returns whether `count` logs matched this expectation.
+    pub(crate) const fn found(&self) -> bool {
+        self.found
     }
 
     /// Returns whether this expectation forbids logs matching its template (`count = 0`).
-    ///
-    /// A `count >= 1` expectation is dropped once consumed, so a stored expectation with nothing
-    /// remaining is a `count = 0` expectation, which is met while no log matches it.
     pub(crate) const fn is_forbidden(&self) -> bool {
-        self.remaining == 0
+        self.count == 0
     }
 
     /// Returns whether this expectation was declared by `vm.expectEmitAnonymous`.
@@ -2512,10 +2544,13 @@ impl ExpectedEmit {
         self.template = Some(log);
     }
 
-    /// Consumes one matching log and returns whether the expectation is met.
+    /// Counts one matching log and returns whether the expectation is now found. A found
+    /// expectation is met, so a call that failed it earlier no longer marks it failed.
     pub(crate) const fn consume_one(&mut self) -> bool {
-        self.remaining = self.remaining.saturating_sub(1);
-        self.remaining == 0
+        self.matched += 1;
+        self.found = self.matched >= self.count;
+        self.failed &= !self.found;
+        self.found
     }
 
     pub(crate) fn match_condition(

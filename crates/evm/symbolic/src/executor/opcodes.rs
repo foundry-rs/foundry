@@ -1700,7 +1700,7 @@ impl SymbolicExecutor {
             }
             // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
             // ends here without checking a count left unmet or other pending expectations.
-            state.expected_emit = None;
+            state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
             return Ok(StepOutcome::Halt);
@@ -1751,9 +1751,7 @@ impl SymbolicExecutor {
         }
         // A call that failed a pending `vm.expectEmit` reverted with a bare string, so an
         // uncaught failure is classified from the expectation, not from the revert data.
-        if state.root_calldata.is_some()
-            && state.expected_emit.as_ref().is_some_and(ExpectedEmit::failed)
-        {
+        if state.root_calldata.is_some() && state.expected_emit_failed() {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)

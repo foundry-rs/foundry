@@ -351,10 +351,12 @@ impl SymbolicExecutor {
         // filling, or dropping it, which the symbolic expectation does not follow, so report them
         // as unsupported.
         if !matches!(outcome.status, CallStatus::Success)
-            && outcome.state.expected_emit != state.expected_emit
-            && [&outcome.state.expected_emit, &state.expected_emit]
-                .into_iter()
-                .flatten()
+            && outcome.state.expected_emits != state.expected_emits
+            && outcome
+                .state
+                .expected_emits
+                .iter()
+                .chain(&state.expected_emits)
                 .any(ExpectedEmit::is_forbidden)
         {
             return Err(SymbolicError::Unsupported(

@@ -257,7 +257,7 @@ impl SymbolicExecutor {
         let emitter = emitter_arg
             .map(|index| read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index))
             .transpose()?;
-        let remaining = count_arg
+        let count = count_arg
             .map(|index| {
                 read_abi_u64_arg(
                     &mut self.cx,
@@ -269,14 +269,15 @@ impl SymbolicExecutor {
             })
             .transpose()?
             .unwrap_or(1);
-        // Forge queues expectations; replacing a pending one would silently drop it.
-        if state.expected_emit.is_some() {
-            return Err(SymbolicError::Unsupported(
-                "symbolic vm.expectEmit with a pending expectation",
-            ));
-        }
-        state.expected_emit =
-            Some(ExpectedEmit::new(checks, emitter, remaining, anonymous, state.call_depth));
+        // Like Forge, a new expectation goes before the found ones, which keep their order.
+        let index = state
+            .expected_emits
+            .iter()
+            .position(ExpectedEmit::found)
+            .unwrap_or(state.expected_emits.len());
+        state
+            .expected_emits
+            .insert(index, ExpectedEmit::new(checks, emitter, count, anonymous, state.call_depth));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 

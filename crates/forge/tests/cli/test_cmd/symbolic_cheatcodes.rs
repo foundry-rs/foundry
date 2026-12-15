@@ -10136,9 +10136,9 @@ contract SymbolicRecordAndEmitCount {
         store.setA(value);
     }
 
-    // Forge queues expectations; a second pending one is reported as unsupported instead of
-    // replacing the first.
-    function checkQueuedExpectEmitFailsClosed(uint256 value) public {
+    // Like Forge, a second expectation queues behind the first, and the call that meets the
+    // queued one ends the count 0 one too.
+    function checkQueuedExpectEmitAfterExpectNoEmit(uint256 value) public {
         vm.expectEmit(address(store), 0);
         emit Set(value);
         vm.expectEmit();
@@ -10287,9 +10287,73 @@ Ran 22 tests for test/SymbolicRecordAndEmitCount.t.sol:SymbolicRecordAndEmitCoun
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectNoEmitKeptAcrossStaticCall(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit count 0 across a failed call] checkExpectNoEmitTemplateFromRevertedCall(uint256) ([METRICS])
 [PASS] checkExpectNoEmitUnderExpectRevert(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit with a pending expectation] checkQueuedExpectEmitFailsClosed(uint256) ([METRICS])
+[PASS] checkQueuedExpectEmitAfterExpectNoEmit(uint256) ([METRICS])
 [PASS] checkStopRecordKeepsAndPausesAccesses(uint256) ([METRICS])
-Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
+#[forgetest_init]
+fn symbolic_expect_emit_queues_expectations(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicExpectEmitQueue.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Emitter {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    function emitAB(uint256 x) external {
+        emit A(x);
+        emit B(x);
+    }
+
+    function emitBA(uint256 x) external {
+        emit B(x);
+        emit A(x);
+    }
+}
+
+contract SymbolicExpectEmitQueue is Test {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    Emitter emitter = new Emitter();
+
+    function checkQueuedInOrder(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        emitter.emitAB(x);
+    }
+
+    function checkQueuedOutOfOrder(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        if (x == 3) {
+            emitter.emitBA(x);
+        } else {
+            emitter.emitAB(x);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicExpectEmitQueue"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+[PASS] checkQueuedInOrder(uint256) ([METRICS])
+[FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkQueuedOutOfOrder(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
