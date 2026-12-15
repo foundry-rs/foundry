@@ -861,22 +861,17 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         )
     }
 
-    /// Returns whether `func` of `kind` may run symbolic execution, which compares its CREATE2
-    /// addresses with those setup created.
-    fn may_run_symbolically(&self, func: &Function, kind: TestFunctionKind) -> bool {
-        match kind {
-            TestFunctionKind::SymbolicTest => true,
-            // A function's inline config can turn on a symbolic mode for it alone.
-            TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest => {
-                if self.mcr.inline_config.contains_function(self.name, &func.name) {
-                    self.inline_config(Some(func))
-                        .is_ok_and(|config| config.symbolic.runs_symbolically())
-                } else {
-                    self.config.symbolic.runs_symbolically()
-                }
-            }
-            _ => false,
-        }
+    /// Returns whether a test of `kind` may run symbolic execution, which compares its CREATE2
+    /// addresses with those setup created. Any fuzz or invariant test counts, whichever symbolic
+    /// modes are on, so a new mode cannot skip recording.
+    const fn may_run_symbolically(&self, kind: TestFunctionKind) -> bool {
+        self.mcr.tcfg.symbolic_artifact_replay.is_some()
+            || matches!(
+                kind,
+                TestFunctionKind::SymbolicTest
+                    | TestFunctionKind::FuzzTest { .. }
+                    | TestFunctionKind::InvariantTest
+            )
     }
 
     /// Returns the test functions selected by `filter` that run in the current network pass.
@@ -1007,7 +1002,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         let record_create2_preimages = selected_functions.iter().any(|func| {
             let kind =
                 test_matcher.test_function_kind(self.name, func, generated_symbolic_regression);
-            self.may_run_symbolically(func, kind)
+            self.may_run_symbolically(kind)
         });
         set_create2_preimage_recording(&mut self.executor, record_create2_preimages);
 
@@ -5831,7 +5826,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             // symbolically records the preimages of its CREATE2 addresses.
             let generated = is_generated_symbolic_regression_contract(&self.cr.contract.abi);
             let kind = self.cr.test_matcher().test_function_kind(self.cr.name, func, generated);
-            let record_create2_preimages = self.cr.may_run_symbolically(func, kind);
+            let record_create2_preimages = self.cr.may_run_symbolically(kind);
             for calldata in self.executor.call_sol_default(
                 address,
                 &ITest::beforeTestSetupCall { testSelector: func.selector() },
