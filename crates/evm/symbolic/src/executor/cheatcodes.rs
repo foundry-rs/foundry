@@ -121,14 +121,27 @@ impl SymbolicExecutor {
         input_size: &SymExpr,
         maximum_input_size: usize,
     ) -> Result<CheatcodeOutcome, SymbolicError> {
-        const HEAD_SIZE: usize = 4 + 2 * 32;
-        if maximum_input_size < HEAD_SIZE {
+        let with_message = matches!(
+            selector,
+            assertEq_15Call::SELECTOR
+                | assertEq_17Call::SELECTOR
+                | assertEq_19Call::SELECTOR
+                | assertEq_21Call::SELECTOR
+                | assertEq_23Call::SELECTOR
+                | assertNotEq_15Call::SELECTOR
+                | assertNotEq_17Call::SELECTOR
+                | assertNotEq_19Call::SELECTOR
+                | assertNotEq_21Call::SELECTOR
+                | assertNotEq_23Call::SELECTOR
+        );
+        let head_size = 4 + if with_message { 3 } else { 2 } * 32;
+        if maximum_input_size < head_size {
             return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
         }
 
         let minimum_offset = state.lower_bound_usize(input_offset);
         let maximum_offset = state.upper_bound_usize(&mut self.cx, input_offset);
-        let mut required_size = HEAD_SIZE;
+        let mut required_size = head_size;
         let mut layouts = [(0usize, 0usize); 2];
 
         for (index, layout) in layouts.iter_mut().enumerate() {
@@ -178,6 +191,44 @@ impl SymbolicExecutor {
             *layout = (elements_offset, length);
         }
 
+        // Forge decodes the message even when the assertion passes, so it must fit the input.
+        if with_message {
+            let offset = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                4 + 2 * 32,
+                minimum_offset,
+                maximum_offset,
+            );
+            let length_offset = self
+                .constrained_word_with_solver(state, &offset)?
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| offset.checked_add(4))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            let length = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                length_offset,
+                minimum_offset,
+                maximum_offset,
+            );
+            let data_offset = length_offset
+                .checked_add(32)
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if data_offset > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            let end = self
+                .constrained_word_with_solver(state, &length)?
+                .and_then(|length| usize::try_from(length).ok())
+                .and_then(|length| length.checked_add(data_offset))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if end > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            required_size = required_size.max(end);
+        }
+
         if !self.proves_expr_at_least(state, input_size, required_size)? {
             return Err(SymbolicError::Unsupported("symbolic array assertion CALL input size"));
         }
@@ -207,18 +258,34 @@ impl SymbolicExecutor {
                     minimum_offset,
                     maximum_offset,
                 );
+                // Forge decodes a dirty `bool` as nonzero and a dirty `address` by its low bits.
+                let (left, right) = match selector {
+                    assertEq_14Call::SELECTOR
+                    | assertEq_15Call::SELECTOR
+                    | assertNotEq_14Call::SELECTOR
+                    | assertNotEq_15Call::SELECTOR => {
+                        let left = left.nonzero_bool(&mut self.cx);
+                        let right = right.nonzero_bool(&mut self.cx);
+                        (
+                            SymExpr::bool_word(&mut self.cx, left),
+                            SymExpr::bool_word(&mut self.cx, right),
+                        )
+                    }
+                    assertEq_20Call::SELECTOR
+                    | assertEq_21Call::SELECTOR
+                    | assertNotEq_20Call::SELECTOR
+                    | assertNotEq_21Call::SELECTOR => {
+                        (left.address_operand(&mut self.cx), right.address_operand(&mut self.cx))
+                    }
+                    _ => (left, right),
+                };
                 equal.push(SymBoolExpr::eq(&mut self.cx, left, right));
             }
             SymBoolExpr::and(&mut self.cx, equal)
         } else {
             SymBoolExpr::constant(&mut self.cx, false)
         };
-        if matches!(
-            selector,
-            assertNotEq_16Call::SELECTOR
-                | assertNotEq_18Call::SELECTOR
-                | assertNotEq_22Call::SELECTOR
-        ) {
+        if VmCalls::name_by_selector(selector) == Some("assertNotEq") {
             condition = condition.not(&mut self.cx);
         }
         self.handle_assertion(executor, state, condition, selector, None)
