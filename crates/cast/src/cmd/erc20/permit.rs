@@ -90,6 +90,7 @@ pub struct PermitArgs {
 impl PermitArgs {
     pub(super) async fn run(self) -> Result<()> {
         self.ensure_broadcast_options()?;
+        self.tx.tempo.ensure_browser_unsponsored(self.send_tx.browser.browser)?;
         ensure!(
             self.tx.tempo.session_id()?.is_none(),
             "Tempo sessions cannot sign ERC-2612 permits"

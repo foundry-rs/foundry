@@ -70,11 +70,8 @@ where
     P: Provider<N>,
 {
     if tx.gas_price().is_some() {
-        eyre::ensure!(
-            sponsor.is_none() && !tx.is_tempo_aa(),
-            "Tempo transaction options cannot be combined with a legacy transaction"
-        );
-        return Ok(());
+        eyre::ensure!(sponsor.is_none(), LEGACY_TEMPO_OPTIONS_ERROR);
+        return ensure_legacy_not_tempo::<N>(tx);
     }
 
     if sponsor.is_some() {
@@ -82,6 +79,19 @@ where
     } else {
         resolve_and_print_fee_token(provider, tx, Some(payer)).await
     }
+}
+
+const LEGACY_TEMPO_OPTIONS_ERROR: &str =
+    "Tempo transaction options cannot be combined with a legacy transaction";
+
+/// Rejects a legacy transaction that carries Tempo transaction options, which it cannot encode.
+pub(crate) fn ensure_legacy_not_tempo<N>(tx: &N::TransactionRequest) -> Result<()>
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    eyre::ensure!(tx.gas_price().is_none() || !tx.is_tempo_aa(), LEGACY_TEMPO_OPTIONS_ERROR);
+    Ok(())
 }
 
 /// Resolves the sponsored fee token and attaches the sponsor signature preview for `payer` when a

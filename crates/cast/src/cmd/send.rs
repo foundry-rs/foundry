@@ -507,6 +507,7 @@ impl SendTxArgs {
             else {
                 return Ok(());
             };
+            tempo::ensure_legacy_not_tempo::<N>(&tx_request)?;
             if chain.id() != browser.chain_id() {
                 sh_warn!("Switching browser wallet to chain {}", chain)?;
                 browser.switch_chain(chain.id()).await?;
