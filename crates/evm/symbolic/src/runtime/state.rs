@@ -2863,6 +2863,8 @@ pub(crate) struct SymbolicWorldState {
     /// Address words whose accounts have non-zero nonces during execution (such as `caller` and
     /// `tx.origin` from Spurious Dragon onward).
     non_empty_nonce_words: Vec<SymExpr>,
+    /// Symbolic `tx.origin` address word, constrained by EIP-3607 / EIP-7702 code rules.
+    origin_word: Option<SymExpr>,
     symbolic_address_aliases: HashMap<SymExpr, Address>,
     /// Aliased words that a guarded cheatcode write went through, with the concrete accounts
     /// each may still denote and whether it received every write through the word. Such a word
@@ -3169,6 +3171,12 @@ impl SymbolicWorld {
     /// Records address words whose accounts have non-zero nonces during transaction execution.
     pub(crate) fn set_non_empty_nonce_words(&mut self, words: Vec<SymExpr>) {
         Arc::make_mut(&mut self.state).non_empty_nonce_words = words;
+    }
+
+    /// Records the symbolic `tx.origin` address word so external code-size queries respect
+    /// EIP-3607 (and EIP-7702 delegation designators from Prague onward).
+    pub(crate) fn set_origin_word(&mut self, word: SymExpr) {
+        Arc::make_mut(&mut self.state).origin_word = Some(word);
     }
 
     /// Aliases a symbolic address word to the account that stands for it.
@@ -4879,12 +4887,33 @@ impl SymbolicWorld {
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
+        word: &SymExpr,
         account: Address,
-    ) -> SymExpr {
+    ) -> Result<SymExpr, SymbolicError> {
         let size = SymExpr::var(cx, &format!("codesize_{account:?}"));
         let max = U256::from(executor.max_symbolic_code_size());
         self.account_constraints.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &size, max));
-        size
+        if let Some(origin) = self.origin_word.clone() {
+            let origin = origin.address_operand(cx);
+            let is_origin = SymBoolExpr::eq(cx, word.clone(), origin);
+            if is_origin.as_const() != Some(false) {
+                let not_origin = is_origin.not(cx);
+                let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+                let valid_origin_size = if executor.spec_id >= SpecId::PRAGUE {
+                    let eip7702_len = SymBoolExpr::eq_word_const(
+                        cx,
+                        &size,
+                        U256::from(Bytecode::new_eip7702(Address::ZERO).len()),
+                    );
+                    SymBoolExpr::or(cx, vec![no_code, eip7702_len])
+                } else {
+                    no_code
+                };
+                self.account_constraints
+                    .push(SymBoolExpr::or(cx, vec![not_origin, valid_origin_size]));
+            }
+        }
+        Ok(size)
     }
 
     fn unknown_codehash_raw(
@@ -4895,7 +4924,7 @@ impl SymbolicWorld {
         account: Address,
     ) -> Result<SymExpr, SymbolicError> {
         Arc::make_mut(&mut self.state).symbolic_codehash_accounts.insert(account);
-        let size = self.unknown_codesize_raw(cx, executor, account);
+        let size = self.unknown_codesize_raw(cx, executor, word, account)?;
         let empty_hash = keccak_word(cx, Vec::new());
         let non_empty_hash = SymExpr::var(cx, &format!("codehash_{account:?}"));
         let non_zero = SymBoolExpr::eq_word_const(cx, &non_empty_hash, U256::ZERO).not(cx);
@@ -5147,7 +5176,7 @@ impl SymbolicWorld {
                 executor,
                 word,
                 address,
-                |world, cx, exec, _, acc| Ok(world.unknown_codesize_raw(cx, exec, acc)),
+                Self::unknown_codesize_raw,
             );
         }
         let len = self.extcode(cx, executor, address)?.len();
@@ -5174,7 +5203,7 @@ impl SymbolicWorld {
             executor,
             address_expr,
             Self::extcode_size_for_address,
-            |world, cx, exec, _, account| Ok(world.unknown_codesize_raw(cx, exec, account)),
+            Self::unknown_codesize_raw,
         )
     }
 

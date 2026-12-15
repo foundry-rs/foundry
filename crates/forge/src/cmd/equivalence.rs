@@ -460,6 +460,16 @@ fn prepare_replay(
         executor.set_account_nonce(*account, *nonce)?;
     }
     for (account, code) in &env.code {
+        if *account == env.origin && !code.is_empty() {
+            let valid_eip7702 = executor.evm_env().version.feature(EvmFeatures::EIP7702)
+                && Bytecode::new_eip7702_raw(code.clone()).is_ok();
+            if !valid_eip7702 {
+                bail!(
+                    "equivalence check incomplete (Error): counterexample assigns invalid \
+                     deployed code to tx.origin for the selected hardfork"
+                );
+            }
+        }
         executor.set_code(*account, Bytecode::new_raw(code.clone()))?;
     }
     for assignment in storage {
@@ -505,6 +515,9 @@ fn replay(
         env.value,
     );
     evm_env.block.basefee = env.basefee;
+    // Enforce EIP-3607 when the transaction originates at `env.caller`, while still allowing a
+    // contract `msg.sender` to be replayed directly when `msg.sender != tx.origin`.
+    evm_env.set_feature(EvmFeatures::EIP3607, env.caller == env.origin);
     tx_env.set_gas_price(env.gas_price.saturating_to());
     let result = executor.call_with_env(evm_env, tx_env)?;
     let storage = result
