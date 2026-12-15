@@ -1960,10 +1960,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let opcode = interp.opcode();
         if self.inner.hooked_steps.contains(opcode) {
             // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
-            // what `step_hooks_slow` does for such an opcode.
+            // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
+            // cheatcodes step every opcode, so none of them comes here.
             let inner = &mut *self.inner;
             if !inner.line_coverage_slow_steps.contains(opcode)
-                && !self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active)
                 && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
             {
                 inner.stepped = 0;
@@ -2805,8 +2805,8 @@ impl InspectorStackInner {
 
     /// Returns the union of the opcodes of every inspector the step hooks call besides the
     /// cheatcodes, the part of it that the inspectors the `step_end` hook calls step, and whether
-    /// line coverage is the only inspector without a `step_end` hook. An inspector that does not
-    /// declare its opcodes steps all of them.
+    /// line coverage is the only step inspector without a `step_end` hook. An inspector that does
+    /// not declare its opcodes steps all of them.
     fn static_steps<FEN: FoundryEvmNetwork>(&self) -> (OpcodeSet, OpcodeSet, bool) {
         if !self.has_static_step_inspectors && !self.has_static_step_end_inspectors {
             return (OpcodeSet::EMPTY, OpcodeSet::EMPTY, false);
@@ -2833,8 +2833,8 @@ impl InspectorStackInner {
             steps
         };
         let end_steps = union(OpcodeSet::EMPTY, &step_end_inspectors);
-        // Matches the whole array, so that adding an inspector to it fails to compile until the
-        // fast path in `step_hooks` handles it.
+        // Matches the whole array, so that adding an inspector to it fails to compile until this
+        // accounts for it.
         let line_coverage_only = matches!(step_inspectors, [None, Some(_), None]);
         (union(end_steps, &step_inspectors), end_steps, line_coverage_only)
     }
