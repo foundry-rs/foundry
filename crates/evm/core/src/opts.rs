@@ -1838,9 +1838,9 @@ mod tests {
                     ExecutionSpecContext::fork(5_042, None),
                     None,
                 ),
-                Some(FoundryHardfork::Arc(hardfork))
+                Some(FoundryHardfork::arc(hardfork))
             );
-            assert_eq!(env.spec, spec_of::<ArcEvmNetwork>(FoundryHardfork::Arc(hardfork)));
+            assert_eq!(env.spec, spec_of::<ArcEvmNetwork>(FoundryHardfork::arc(hardfork)));
         }
     }
 

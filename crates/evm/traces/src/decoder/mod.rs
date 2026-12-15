@@ -904,7 +904,7 @@ impl CallTraceDecoder {
             &arc::ISystemAccounting::abi::contract(),
         );
         self.register_address_abi(arc_evm2::PQ_ADDRESS, &arc::IPQ::abi::contract());
-        if arc_hardfork >= ArcHardfork::Zero7 {
+        if arc_hardfork.is_active(ArcHardfork::Zero7) {
             self.register_address_abi(
                 arc_evm2::CALL_FROM_ADDRESS,
                 &arc::ICallFrom::abi::contract(),

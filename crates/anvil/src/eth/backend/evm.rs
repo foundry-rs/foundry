@@ -857,6 +857,24 @@ impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
         addresses
     }
 
+    fn warm_addresses(&self, warm: &mut evm2::evm::PrewarmSet) {
+        // Network precompiles can start cold. Preserve accounts warmed by the transaction.
+        if self.removed.is_empty() {
+            self.inner.warm_addresses(warm);
+        } else {
+            let mut protocol = evm2::evm::PrewarmSet::default();
+            self.inner.warm_addresses(&mut protocol);
+            for address in self.inner.addresses() {
+                if !self.removed.contains(&address) && protocol.is_warm(&address) {
+                    warm.warm(&address);
+                }
+            }
+        }
+        for address in self.extra.keys() {
+            warm.warm(address);
+        }
+    }
+
     fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
         let mut ids = self
             .inner
@@ -1017,5 +1035,16 @@ mod tests {
         let converted = EthEvmNetwork::transaction_envelope(&envelope).unwrap();
         assert_eq!(converted, decode_envelope::<EthEvmNetwork>(&envelope).unwrap());
         assert!(std::ptr::eq(converted.input().as_ptr(), envelope.input().as_ptr()));
+    }
+
+    #[cfg(feature = "arc")]
+    #[test]
+    fn arc_precompile_wrapper_preserves_network_warmth() {
+        let inner = arc_evm2::arc_precompiles(Default::default());
+        let provider = AnvilPrecompiles::new(Box::new(inner), &EvmOptions::default());
+        let mut warm = evm2::evm::PrewarmSet::default();
+        provider.warm_addresses(&mut warm);
+        assert!(warm.is_cold(&arc_evm2::NATIVE_COIN_AUTHORITY_ADDRESS));
+        assert!(warm.is_warm(&Address::with_last_byte(1)));
     }
 }

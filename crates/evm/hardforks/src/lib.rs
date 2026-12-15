@@ -45,7 +45,7 @@ pub enum FoundryHardfork {
     #[cfg(feature = "monad")]
     Monad(MonadHardfork),
     #[cfg(feature = "arc")]
-    Arc(ArcHardfork),
+    Arc(ArcSpecId),
 }
 
 impl From<FoundryHardfork> for String {
@@ -123,7 +123,7 @@ impl FromStr for FoundryHardfork {
             "m" | "monad" => Err(format!("hardfork namespace '{ns}' requires the `monad` feature")),
 
             #[cfg(feature = "arc")]
-            "arc" => ArcHardfork::from_str(&fork)
+            "arc" => ArcSpecId::from_str(&fork)
                 .map(Self::Arc)
                 .map_err(|_| format!("unknown arc hardfork '{fork_raw}'")),
             #[cfg(not(feature = "arc"))]
@@ -160,7 +160,7 @@ impl FoundryHardfork {
 
     #[cfg(feature = "arc")]
     pub const fn arc(h: ArcHardfork) -> Self {
-        Self::Arc(h)
+        Self::Arc(ArcSpecId::new(Some(h), h.eth_spec()))
     }
 
     /// Returns the hardfork name without a network namespace prefix.
@@ -222,7 +222,7 @@ impl FoundryHardfork {
         }
         #[cfg(feature = "arc")]
         if let Some(spec) = arc_evm2::arc_spec_at_timestamp(chain_id, timestamp) {
-            return Some(Self::Arc(arc_hardfork(spec)));
+            return Some(spec.into());
         }
         None
     }
@@ -322,7 +322,15 @@ impl From<FoundryHardfork> for MonadHardfork {
 #[cfg(feature = "arc")]
 impl From<ArcHardfork> for FoundryHardfork {
     fn from(value: ArcHardfork) -> Self {
-        Self::Arc(value)
+        Self::arc(value)
+    }
+}
+
+#[cfg(feature = "arc")]
+impl From<ArcSpecId> for FoundryHardfork {
+    fn from(spec: ArcSpecId) -> Self {
+        // Before Zero3, testnet runs Zero3's rules.
+        if spec.hardfork().is_none() { Self::arc(ArcHardfork::Zero3) } else { Self::Arc(spec) }
     }
 }
 
@@ -330,7 +338,7 @@ impl From<ArcHardfork> for FoundryHardfork {
 impl From<FoundryHardfork> for ArcHardfork {
     fn from(fork: FoundryHardfork) -> Self {
         match fork {
-            FoundryHardfork::Arc(hardfork) => hardfork,
+            FoundryHardfork::Arc(spec) => spec.hardfork().unwrap_or(ArcHardfork::Zero3),
             _ => Self::default(),
         }
     }
@@ -339,14 +347,11 @@ impl From<FoundryHardfork> for ArcHardfork {
 #[cfg(feature = "arc")]
 impl From<FoundryHardfork> for ArcSpecId {
     fn from(fork: FoundryHardfork) -> Self {
-        ArcHardfork::from(fork).into()
+        match fork {
+            FoundryHardfork::Arc(spec) => spec,
+            _ => Self::default(),
+        }
     }
-}
-
-/// Returns the Arc hardfork of `spec`; Arc testnet's blocks before Zero3 run Zero3's rules.
-#[cfg(feature = "arc")]
-pub fn arc_hardfork(spec: ArcSpecId) -> ArcHardfork {
-    spec.hardfork().unwrap_or(ArcHardfork::Zero3)
 }
 
 impl From<FoundryHardfork> for SpecId {
@@ -731,7 +736,7 @@ impl FromEvmVersion for ArcSpecId {
 impl ExecutionSpec for ArcSpecId {
     // Returns the user-facing name for the active execution spec.
     fn evm_version_name(&self) -> String {
-        arc_hardfork(*self).to_string()
+        FoundryHardfork::from(*self).name()
     }
 
     // Parses an unnamespaced Arc hardfork name.
@@ -742,13 +747,13 @@ impl ExecutionSpec for ArcSpecId {
     // Converts only Arc namespaced hardforks to an Arc spec.
     fn from_foundry_hardfork(hardfork: FoundryHardfork) -> Option<Self> {
         match hardfork {
-            FoundryHardfork::Arc(hardfork) => Some(hardfork.into()),
+            FoundryHardfork::Arc(spec) => Some(spec),
             _ => None,
         }
     }
 
     fn reported_hardfork(self) -> Option<FoundryHardfork> {
-        Some(FoundryHardfork::Arc(arc_hardfork(self)))
+        Some(self.into())
     }
 }
 
@@ -1017,9 +1022,9 @@ mod tests {
             #[cfg(not(feature = "monad"))]
             ("monad:prague", Err("hardfork namespace 'monad' requires the `monad` feature")),
             #[cfg(feature = "arc")]
-            ("arc:Zero8", Ok(FoundryHardfork::Arc(ArcHardfork::Zero8))),
+            ("arc:Zero8", Ok(FoundryHardfork::arc(ArcHardfork::Zero8))),
             #[cfg(feature = "arc")]
-            ("ARC:zero6", Ok(FoundryHardfork::Arc(ArcHardfork::Zero6))),
+            ("ARC:zero6", Ok(FoundryHardfork::arc(ArcHardfork::Zero6))),
             #[cfg(not(feature = "arc"))]
             ("arc:zero8", Err("hardfork namespace 'arc' requires the `arc` feature")),
             ("foo:prague", Err("unknown hardfork namespace 'foo'")),
@@ -1061,11 +1066,11 @@ mod tests {
     #[test]
     #[cfg(feature = "arc")]
     fn test_arc_hardfork_serialization_and_spec() {
-        let zero7 = FoundryHardfork::Arc(ArcHardfork::Zero7);
+        let zero7 = FoundryHardfork::arc(ArcHardfork::Zero7);
         assert_eq!(String::from(zero7), "arc:Zero7");
         assert_eq!(zero7.namespace(), Some("arc"));
         assert_eq!(zero7.name(), "Zero7");
-        assert_eq!(SpecId::from(FoundryHardfork::Arc(ArcHardfork::Zero4)), SpecId::PRAGUE);
+        assert_eq!(SpecId::from(FoundryHardfork::arc(ArcHardfork::Zero4)), SpecId::PRAGUE);
         assert_eq!(SpecId::from(zero7), SpecId::OSAKA);
         assert_eq!(ArcSpecId::from_foundry_hardfork(zero7), Some(ArcHardfork::Zero7.into()));
         assert_eq!(ArcSpecId::from_foundry_hardfork(EthereumHardfork::Prague.into()), None);
@@ -1078,11 +1083,19 @@ mod tests {
     #[cfg(feature = "arc")]
     fn test_arc_hardfork_from_chain_and_timestamp() {
         let at = FoundryHardfork::from_chain_and_timestamp;
-        assert_eq!(at(5_042, 0), Some(FoundryHardfork::Arc(ArcHardfork::Zero6)));
-        assert_eq!(at(5_042, 1_789_052_400), Some(FoundryHardfork::Arc(ArcHardfork::Zero8)));
-        assert_eq!(at(5_042_002, 1_781_791_200), Some(FoundryHardfork::Arc(ArcHardfork::Zero7)));
+        assert_eq!(at(5_042, 0), Some(FoundryHardfork::arc(ArcHardfork::Zero6)));
+        assert_eq!(at(5_042, 1_789_052_400), Some(FoundryHardfork::arc(ArcHardfork::Zero8)));
+        assert_eq!(at(5_042_002, 1_781_791_200), Some(FoundryHardfork::arc(ArcHardfork::Zero7)));
+        assert_eq!(SpecId::from(at(5_042_002, 1_779_890_399).unwrap()), SpecId::PRAGUE);
+        for timestamp in [1_779_890_400, 1_779_894_516] {
+            let fork = at(5_042_002, timestamp).unwrap();
+            assert_eq!(ArcHardfork::from(fork), ArcHardfork::Zero4);
+            assert_eq!(SpecId::from(fork), SpecId::OSAKA);
+            assert_eq!(String::from(fork).parse(), Ok(fork));
+            assert_eq!(ArcSpecId::from(fork).reported_hardfork(), Some(fork));
+        }
         // Testnet blocks before Zero3 run Zero3's rules.
-        assert_eq!(at(5_042_002, 0), Some(FoundryHardfork::Arc(ArcHardfork::Zero3)));
+        assert_eq!(at(5_042_002, 0), Some(FoundryHardfork::arc(ArcHardfork::Zero3)));
         assert_eq!(ArcSpecId::historical_hardfork(1, 0), None);
     }
 

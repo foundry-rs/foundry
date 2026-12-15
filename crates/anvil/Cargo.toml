@@ -42,6 +42,7 @@ evm2-inspectors.workspace = true
 op-evm2 = { workspace = true, optional = true }
 base-evm2 = { workspace = true, optional = true }
 monad-evm2 = { workspace = true, optional = true }
+arc-evm2 = { workspace = true, optional = true }
 tempo-evm.workspace = true
 tempo-hardfork.workspace = true
 tempo-precompiles = { workspace = true, features = ["serde"] }
@@ -157,6 +158,7 @@ monad = [
     "foundry-cli?/monad",
 ]
 arc = [
+    "dep:arc-evm2",
     "foundry-config/arc",
     "foundry-evm-core/arc",
     "foundry-evm-hardforks/arc",

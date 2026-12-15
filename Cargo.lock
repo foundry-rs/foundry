@@ -1323,6 +1323,7 @@ dependencies = [
  "anvil-core",
  "anvil-rpc",
  "anvil-server",
+ "arc-evm2",
  "async-trait",
  "auto_impl",
  "axum",
@@ -1511,7 +1512,7 @@ dependencies = [
 [[package]]
 name = "arc-evm2"
 version = "0.1.0"
-source = "git+https://github.com/foundry-rs/evm2-networks?rev=704a847c9b74a7831feb0be356e645785ba92be4#704a847c9b74a7831feb0be356e645785ba92be4"
+source = "git+https://github.com/foundry-rs/evm2-networks?rev=941d1c0bf4725e44dc3a21b50620f23326272ee0#941d1c0bf4725e44dc3a21b50620f23326272ee0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
