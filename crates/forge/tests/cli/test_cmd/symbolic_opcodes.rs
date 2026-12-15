@@ -1,6 +1,8 @@
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
-use super::symbolic_helpers::{assert_symbolic_witness, symbolic_contract, symbolic_test};
+use super::symbolic_helpers::{
+    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+};
 
 #[forgetest_init]
 fn symbolic_opcode_byte_and_signextend_accept_symbolic_index(prj: _, cmd: _) {
@@ -1084,36 +1086,29 @@ contract SymbolicPackedWordFields {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkPackedFieldFoldsWithoutSolver|checkSymbolicPackedFieldPreserved",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicPackedWordFields.t.sol:SymbolicPackedWordFields
-[PASS] checkPackedFieldFoldsWithoutSolver(uint224) ([METRICS])
-[PASS] checkSymbolicPackedFieldPreserved(uint224,uint16,uint16) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkPackedFieldFoldsWithoutSolver|checkSymbolicPackedFieldPreserved",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
 
-    assert!(
-        stdout.lines().any(|line| line.contains("checkPackedFieldFoldsWithoutSolver")
-            && line.contains("paths: 1,")
-            && line.contains("smt: 0,")),
-        "expected constant packed middle field to fold without SMT calls:\n{stdout}"
-    );
-    assert!(
-        stdout.lines().any(|line| line.contains("checkSymbolicPackedFieldPreserved")
-            && line.contains("paths: 1,")
-            && line.contains("smt: 0,")),
-        "expected symbolic packed middle field to simplify without SMT calls:\n{stdout}"
-    );
+    for signature in [
+        "checkPackedFieldFoldsWithoutSolver(uint224)",
+        "checkSymbolicPackedFieldPreserved(uint224,uint16,uint16)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
+        let stats = &result["symbolic"]["solver"]["stats"];
+        assert_eq!(stats["paths"], 1, "{signature}: {result}");
+        assert_eq!(stats["smt_queries"], 0, "{signature}: {result}");
+    }
 
     assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
@@ -1182,34 +1177,28 @@ contract SymbolicBitwiseBoolFolding {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCombinedOrZeroImpliesTermZero|checkBoolReturnDecodeDoesNotFork|checkBitBoundedComparisonsFold",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/SymbolicBitwiseBoolFolding.t.sol:SymbolicBitwiseBoolFolding
-[PASS] checkBitBoundedComparisonsFold(uint8,uint16) ([METRICS])
-[PASS] checkBoolReturnDecodeDoesNotFork(uint256) ([METRICS])
-[PASS] checkCombinedOrZeroImpliesTermZero(uint256,uint256) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkCombinedOrZeroImpliesTermZero|checkBoolReturnDecodeDoesNotFork|checkBitBoundedComparisonsFold",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
 
-    for name in [
-        "checkCombinedOrZeroImpliesTermZero",
-        "checkBoolReturnDecodeDoesNotFork",
-        "checkBitBoundedComparisonsFold",
+    for signature in [
+        "checkCombinedOrZeroImpliesTermZero(uint256,uint256)",
+        "checkBoolReturnDecodeDoesNotFork(uint256)",
+        "checkBitBoundedComparisonsFold(uint8,uint16)",
     ] {
-        assert!(
-            stdout.lines().any(|line| line.contains(name) && line.contains("smt: 0,")),
-            "expected {name} to fold without SMT calls:\n{stdout}"
-        );
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
+        let stats = &result["symbolic"]["solver"]["stats"];
+        assert_eq!(stats["smt_queries"], 0, "{signature}: {result}");
     }
 
     assert_symbolic_witness(cmd.forge_fuse().args([
