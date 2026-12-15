@@ -10331,6 +10331,14 @@ contract SymbolicExpectEmitQueue is Test {
         emitter.emitAB(x);
     }
 
+    function checkMixedCountRevert(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter), 0);
+        emit B(x);
+        emitter.emitAB(x);
+    }
+
     function checkQueuedOutOfOrder(uint256 x) public {
         vm.expectEmit(address(emitter));
         emit A(x);
@@ -10350,10 +10358,11 @@ contract SymbolicExpectEmitQueue is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+Ran 3 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMixedCountRevert(uint256) ([METRICS])
 [PASS] checkQueuedInOrder(uint256) ([METRICS])
 [FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkQueuedOutOfOrder(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
