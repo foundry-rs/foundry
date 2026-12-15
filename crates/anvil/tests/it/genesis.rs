@@ -1,11 +1,16 @@
 //! genesis.json tests
 
 use crate::fork::fork_config;
+use alloy_eips::eip7840::BlobParams;
 use alloy_genesis::Genesis;
-use alloy_primitives::{Address, U256, address, b256};
+use alloy_network::TransactionBuilder;
+use alloy_primitives::{Address, U256, address, b256, bytes};
 use alloy_provider::Provider;
-use alloy_rpc_types::BlockNumberOrTag;
+use alloy_rpc_types::{BlockNumberOrTag, TransactionRequest};
+use alloy_serde::WithOtherFields;
 use anvil::{NodeConfig, spawn};
+use foundry_evm_hardforks::EthereumHardfork;
+use foundry_test_utils::rpc::spawn_rpc_proxy_rejecting_method_after;
 
 const GENESIS: &str = r#"{
   "config": {
@@ -156,4 +161,64 @@ async fn chain_id_precedence() {
     let provider = handle.http_provider();
     let chain_id = provider.get_chain_id().await.unwrap();
     assert_eq!(chain_id, 31337);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follows_genesis_fork_schedule() {
+    // PUSH0 as init code runs only once Shanghai is active.
+    let push0 = || WithOtherFields::new(TransactionRequest::default().with_input(bytes!("5f")));
+
+    // The schedule stops at Paris, so Shanghai features stay off in later blocks too.
+    let genesis: Genesis = serde_json::from_str(GENESIS_HEADER).unwrap();
+    let (api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis.clone()))).await;
+    let provider = handle.http_provider();
+    assert_eq!(api.anvil_node_info().await.unwrap().hard_fork, "Paris");
+    assert_eq!(
+        provider.call(push0()).await.unwrap_err().to_string(),
+        "server returned an error response: error code -32003: EVM error NotActivated"
+    );
+    api.mine_one().await.unwrap();
+    let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert!(block.header.base_fee_per_gas.is_some());
+    assert!(block.header.withdrawals_root.is_none());
+    assert!(block.header.requests_hash.is_none());
+
+    // `--hardfork` still wins over the schedule.
+    let (_api, handle) = spawn(
+        NodeConfig::test()
+            .with_genesis(Some(genesis.clone()))
+            .with_hardfork(Some(EthereumHardfork::Shanghai.into())),
+    )
+    .await;
+    handle.http_provider().call(push0()).await.unwrap();
+
+    // Cancun from genesis prices blobs with the genesis blob schedule.
+    let mut cancun = genesis;
+    cancun.config.shanghai_time = Some(0);
+    cancun.config.cancun_time = Some(0);
+    cancun.config.blob_schedule.insert(
+        "cancun".to_string(),
+        BlobParams { target_blob_count: 2, max_blob_count: 4, ..BlobParams::cancun() },
+    );
+    let (api, _handle) = spawn(NodeConfig::test().with_genesis(Some(cancun))).await;
+    let node_info = api.anvil_node_info().await.unwrap();
+    assert_eq!(node_info.hard_fork, "Cancun");
+    assert_eq!(node_info.other["blobParams"]["maxBlobCount"], 4);
+
+    // The schedule describes the local chain, so a fork of an unknown chain keeps the default.
+    let (_origin_api, origin) = spawn(NodeConfig::test().with_chain_id(Some(19763u64))).await;
+    let fork_url =
+        spawn_rpc_proxy_rejecting_method_after(origin.http_endpoint(), "anvil_nodeInfo", 0).await;
+    let (_api, handle) = spawn(
+        NodeConfig::test()
+            .with_genesis(Some(serde_json::from_str(GENESIS_HEADER).unwrap()))
+            .with_eth_rpc_url(Some(fork_url)),
+    )
+    .await;
+    handle.http_provider().call(push0()).await.unwrap();
+
+    // A partial schedule that stops before London keeps the default hardfork.
+    let genesis: Genesis = serde_json::from_str(GENESIS).unwrap();
+    let (_api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis))).await;
+    handle.http_provider().call(push0()).await.unwrap();
 }

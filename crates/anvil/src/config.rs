@@ -49,7 +49,7 @@ use foundry_evm_core::{
     backend::account_fetch_policy_for_source, constants::DEFAULT_CREATE2_DEPLOYER,
     utils::get_blob_params_by_hardfork,
 };
-use foundry_evm_hardforks::FoundryHardfork;
+use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
 use foundry_evm_traces::{CallTraceDecoderBuilder, identifier::SignaturesIdentifier};
 use foundry_fork_db::ForkBlock;
@@ -829,6 +829,21 @@ impl NodeConfig {
 
     /// Returns the [`BlobParams`] that should be used.
     pub fn get_blob_params(&self) -> BlobParams {
+        if let Some(hardfork) = self.genesis_config_hardfork()
+            && let Some(genesis) = &self.genesis
+            && !genesis.config.blob_schedule.is_empty()
+            && hardfork >= EthereumHardfork::Cancun
+        {
+            let params = genesis.config.blob_schedule_blob_params();
+            return match hardfork {
+                EthereumHardfork::Cancun => params.cancun,
+                EthereumHardfork::Prague => params.prague,
+                _ => params
+                    .active_scheduled_params_at_timestamp(genesis.timestamp)
+                    .copied()
+                    .unwrap_or(params.osaka),
+            };
+        }
         get_blob_params_by_hardfork(self.get_hardfork())
     }
 
@@ -837,9 +852,61 @@ impl NodeConfig {
         if let Some(hardfork) = self.hardfork {
             return hardfork;
         }
+        if let Some(hardfork) = self.genesis_config_hardfork() {
+            return hardfork.into();
+        }
         self.networks
             .execution_network()
             .hardfork_at(self.protocol_chain_id(), self.get_genesis_timestamp())
+    }
+
+    /// Returns the latest hardfork that the `genesis.json` fork schedule activates at genesis.
+    ///
+    /// Only applies to Ethereum chains without `--hardfork`, and only when the schedule activates
+    /// London or later, so partial configs that stop earlier keep the default hardfork. Forks
+    /// prefer the source chain's hardfork. Uses the genesis block number and timestamp, like the
+    /// genesis header.
+    fn genesis_config_hardfork(&self) -> Option<EthereumHardfork> {
+        let genesis = self.genesis.as_ref()?;
+        let config = &genesis.config;
+        let block = genesis.number.unwrap_or_default();
+        let timestamp = genesis.timestamp;
+        if self.hardfork.is_some()
+            || !self.networks.execution_network().is_ethereum()
+            || !config.is_london_active_at_block(block)
+        {
+            return None;
+        }
+        let time_forks = [
+            (config.amsterdam_time, EthereumHardfork::Amsterdam),
+            (config.bpo5_time, EthereumHardfork::Bpo5),
+            (config.bpo4_time, EthereumHardfork::Bpo4),
+            (config.bpo3_time, EthereumHardfork::Bpo3),
+            (config.bpo2_time, EthereumHardfork::Bpo2),
+            (config.bpo1_time, EthereumHardfork::Bpo1),
+            (config.osaka_time, EthereumHardfork::Osaka),
+            (config.prague_time, EthereumHardfork::Prague),
+            (config.cancun_time, EthereumHardfork::Cancun),
+            (config.shanghai_time, EthereumHardfork::Shanghai),
+        ];
+        let hardfork = if let Some((_, hardfork)) =
+            time_forks.into_iter().find(|(time, _)| time.is_some_and(|time| time <= timestamp))
+        {
+            hardfork
+        } else if config.terminal_total_difficulty.is_some_and(|ttd| {
+            ttd <= genesis.difficulty
+                || config.terminal_total_difficulty_passed
+                || config.merge_netsplit_block.is_some_and(|merge| merge <= block)
+        }) {
+            EthereumHardfork::Paris
+        } else if config.is_gray_glacier_active_at_block(block) {
+            EthereumHardfork::GrayGlacier
+        } else if config.is_arrow_glacier_active_at_block(block) {
+            EthereumHardfork::ArrowGlacier
+        } else {
+            EthereumHardfork::London
+        };
+        Some(hardfork)
     }
 
     /// Sets a custom code size limit
@@ -2329,7 +2396,12 @@ latest block number: {latest_block}"
         let source_may_omit_blob_fields = source_protocol_hardfork
             .map_or(self.hardfork.is_some(), |hardfork| SpecId::from(hardfork) < SpecId::CANCUN);
         let fork_hardfork = self.hardfork.or(inferred_hardfork);
-        let effective_hardfork = fork_hardfork.unwrap_or_else(|| self.get_hardfork());
+        // The genesis schedule describes the local chain, not the forked one.
+        let effective_hardfork = fork_hardfork.unwrap_or_else(|| {
+            self.networks
+                .execution_network()
+                .hardfork_at(self.protocol_chain_id(), self.get_genesis_timestamp())
+        });
         let effective_spec = SpecId::from(effective_hardfork);
         self.set_cfg_spec(&mut evm_env.cfg_env, effective_hardfork);
         fees.set_execution_rules(
@@ -2913,7 +2985,7 @@ async fn find_latest_fork_block<P: Provider<AnyNetwork>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foundry_evm_hardforks::{EthereumHardfork, latest_active_tempo_hardfork};
+    use foundry_evm_hardforks::latest_active_tempo_hardfork;
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
