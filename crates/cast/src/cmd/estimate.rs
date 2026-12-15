@@ -235,7 +235,6 @@ impl EstimateArgs {
             tx
         };
 
-        let tx = if is_browser { tx.browser_wallet_gas_estimation_request() } else { tx };
         let block = block.unwrap_or_default();
         // Estimated as `cast send` estimates a sponsored transaction.
         let gas = if sponsored {
