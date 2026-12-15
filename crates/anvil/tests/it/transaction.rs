@@ -321,6 +321,61 @@ async fn keeps_transactions_with_fee_cap_below_base_fee() {
     }
 }
 
+// A waiting transaction that `anvil_setNonce` made stale no longer holds back its successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_nonce_releases_successor_of_waiting_transaction() {
+    let gwei = 1_000_000_000u128;
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_mining_paused(true).await.unwrap();
+
+    let from = handle.dev_wallets().next().unwrap().address();
+    let send = async |nonce: u64, max_fee: u128| {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(Address::random())
+            .nonce(nonce)
+            .max_fee_per_gas(max_fee)
+            .max_priority_fee_per_gas(gwei);
+        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
+    };
+    send(0, 2 * gwei).await;
+    let successor = send(1, 100 * gwei).await;
+
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+    api.anvil_set_nonce(from, U256::from(1)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+
+    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
+    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+}
+
+// An empty block that lowers the base fee mines the transactions it made affordable.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_block_lowering_base_fee_mines_waiting_transaction() {
+    let gwei = 1_000_000_000u128;
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_mining_paused(true).await.unwrap();
+
+    let tx = TransactionRequest::default()
+        .from(handle.dev_wallets().next().unwrap().address())
+        .to(Address::random())
+        .max_fee_per_gas(36 * gwei)
+        .max_priority_fee_per_gas(gwei);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(provider.get_transaction_receipt(hash).await.unwrap().is_none());
+
+    // The empty block lowers the next base fee to 35 gwei.
+    api.mine_one().await.unwrap();
+
+    let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt();
+    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn can_respect_nonces() {
     let (api, handle) = spawn(NodeConfig::test()).await;

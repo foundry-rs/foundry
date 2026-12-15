@@ -507,10 +507,12 @@ impl<N: Network> EthApi<N> {
         // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
-        // Drop the queued transactions that the new nonce made stale, before the ready ones are
+        // Drop the transactions that the new nonce made stale, before the ready ones are
         // relinked.
         self.pool.prune_account_nonces(&[(address, nonce.saturating_to())].into_iter().collect());
         self.pool.set_sender_nonce(address, nonce.saturating_to());
+        // Pruning a stale transaction may unblock its dependents without announcing them.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -5896,6 +5898,9 @@ impl EthApi<FoundryNetwork> {
             ))
         };
         let incoming_cost = max_fee_charge(incoming)?;
+        // An expired transaction can wait in the pool while its fee cap is too low, but it can
+        // never be included, so it reserves nothing.
+        let now = self.backend.eip8130_pool_timestamp_ms();
         let mut reserved = U256::ZERO;
         for pooled in self.pool.all_transactions() {
             if pooled.provides == replacing_markers {
@@ -5906,7 +5911,9 @@ impl EthApi<FoundryNetwork> {
             else {
                 continue;
             };
-            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer {
+            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer
+                || signed.tx().is_expired_at(now)
+            {
                 continue;
             }
             reserved = reserved.saturating_add(max_fee_charge(signed)?);
