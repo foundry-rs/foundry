@@ -26,8 +26,9 @@ if [ -z "${TEMPO_HOME:-}" ]; then
   TEMPO_WALLET_TEST_HOME="$(mktemp -d)"
   export TEMPO_HOME="$TEMPO_WALLET_TEST_HOME"
 fi
-if [ -e "$TEMPO_HOME/wallet/store.json" ]; then
-  echo "ERROR: refusing to replace the Tempo Accounts store at $TEMPO_HOME/wallet/store.json"
+STORE_PATH="$TEMPO_HOME/foundry/store.json"
+if [ -e "$STORE_PATH" ]; then
+  echo "ERROR: refusing to replace the Tempo Accounts store at $STORE_PATH"
   exit 1
 fi
 if ! command -v jq &>/dev/null; then
@@ -93,7 +94,7 @@ cast tempo import-access-key \
   --access-key "$ACCESS_PRIVATE_KEY" \
   --authorization "$AUTHORIZATION"
 unset ROOT_WALLET_JSON ACCESS_WALLET_JSON ACCESS_PRIVATE_KEY AUTHORIZATION
-echo "Written to $TEMPO_HOME/wallet/store.json"
+echo "Written to $STORE_PATH"
 
 echo "=== Wallet: $WALLET_ADDR ==="
 echo "=== RPC:    $ETH_RPC_URL ==="

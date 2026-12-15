@@ -184,9 +184,9 @@ jobs:
             echo "TEMPO_ACCOUNTS_STORE_JSON_B64 is not configured"
             exit 1
           fi
-          mkdir -p "$TEMPO_HOME/wallet"
-          printf '%s' "$TEMPO_ACCOUNTS_STORE_JSON_B64" | base64 --decode > "$TEMPO_HOME/wallet/store.json"
-          chmod 600 "$TEMPO_HOME/wallet/store.json"
+          mkdir -p -m 700 "$TEMPO_HOME/foundry"
+          printf '%s' "$TEMPO_ACCOUNTS_STORE_JSON_B64" | base64 --decode > "$TEMPO_HOME/foundry/store.json"
+          chmod 600 "$TEMPO_HOME/foundry/store.json"
 
       - name: Run Moderato MPP e2e test
         if: |

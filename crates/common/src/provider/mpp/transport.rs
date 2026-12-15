@@ -42,6 +42,19 @@ use tempo_alloy::{
 use tower::Service;
 use url::Url;
 
+alloy_sol_types::sol! {
+    /// The escrow that mpp opens a legacy (pre-TIP-1034) session channel on.
+    interface ILegacyEscrow {
+        function open(
+            address payee,
+            address token,
+            uint128 deposit,
+            bytes32 salt,
+            address authorizedSigner
+        ) external;
+    }
+}
+
 /// Keep high-fanout fork database reads from overwhelming paid RPC endpoints.
 const MAX_CONCURRENT_MPP_HTTP_REQUESTS: usize = 4;
 
@@ -517,28 +530,49 @@ fn payment_key(
     let (chain_id, currency) = extract_challenge_chain_and_currency(challenge);
     let chain_id = chain_id.unwrap_or_else(|| channel_ops::resolve_chain_id(challenge));
     let currency = currency.and_then(|currency| currency.parse::<Address>().ok());
-    // The calls that pay, each with the recipient its scope must allow, and the token they spend.
-    // A charge of zero proves the account with a signature and spends nothing.
+    // The calls that pay, each with the recipient its scope must allow, and the token they spend
+    // with the least amount they spend of it. A charge of zero proves the account with a
+    // signature and spends nothing.
     let charge = (challenge.intent.as_str() == "charge")
         .then(|| challenge.request.decode::<ChargeRequest>().ok())
         .flatten();
     let (calls, spends) = match (challenge.intent.as_str(), &charge) {
-        ("session", _) => (
-            vec![
-                (TIP20_CHANNEL_RESERVE_ADDRESS, ITIP20ChannelReserve::openCall::SELECTOR, None),
-                (TIP20_CHANNEL_RESERVE_ADDRESS, ITIP20ChannelReserve::topUpCall::SELECTOR, None),
-            ],
-            currency,
-        ),
+        ("session", _) => {
+            let amount = challenge
+                .request
+                .decode::<SessionRequest>()
+                .ok()
+                .and_then(|request| request.amount.parse::<U256>().ok())
+                .unwrap_or_default();
+            // mpp opens a channel on the escrow it resolves: TIP-1034's reserve, or a legacy
+            // escrow that the deposit is approved to first. An escrow it refuses pays nothing.
+            let calls = match (channel_ops::resolve_escrow(challenge, chain_id, None), currency) {
+                (Ok(TIP20_CHANNEL_RESERVE_ADDRESS), _) => vec![
+                    (TIP20_CHANNEL_RESERVE_ADDRESS, ITIP20ChannelReserve::openCall::SELECTOR, None),
+                    (
+                        TIP20_CHANNEL_RESERVE_ADDRESS,
+                        ITIP20ChannelReserve::topUpCall::SELECTOR,
+                        None,
+                    ),
+                ],
+                (Ok(escrow), Some(currency)) => vec![
+                    (currency, ITIP20::approveCall::SELECTOR, Some(escrow)),
+                    (escrow, ILegacyEscrow::openCall::SELECTOR, None),
+                ],
+                _ => return Ok(None),
+            };
+            (calls, currency.map(|currency| (currency, amount)))
+        }
         // mpp attributes each charge with a memo, so it pays with `transferWithMemo`.
         (_, Some(request))
-            if request.amount.parse::<U256>().is_ok_and(|amount| !amount.is_zero()) =>
+            if let Ok(amount) = request.amount.parse::<U256>()
+                && !amount.is_zero() =>
         {
             let recipient = request.recipient.as_deref().and_then(|to| to.parse::<Address>().ok());
             let calls = currency.map_or_else(Vec::new, |currency| {
                 vec![(currency, ITIP20::transferWithMemoCall::SELECTOR, recipient)]
             });
-            (calls, currency)
+            (calls, currency.map(|currency| (currency, amount)))
         }
         _ => (Vec::new(), None),
     };
@@ -549,7 +583,7 @@ fn payment_key(
                 (MACH, ITIP20::approveCall::SELECTOR, Some(route.swapper)),
                 (route.swapper, IMachineTokenSwapper::swapToCall::SELECTOR, None),
             ],
-            Some(MACH),
+            Some((MACH, route.amount)),
         )
     });
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -591,9 +625,14 @@ fn payment_key(
                         })
                     })
                 })
-                // A key without limits spends any token; a limited key spends only its tokens.
-                && spends.is_none_or(|token| {
-                    key.limits().is_empty() || key.limits().iter().any(|limit| limit.token == token)
+                // A key without limits spends any token; a limited key spends only its tokens,
+                // each up to its limit.
+                && spends.is_none_or(|(token, amount)| {
+                    key.limits().is_empty()
+                        || key
+                            .limits()
+                            .iter()
+                            .any(|limit| limit.token == token && limit.limit >= amount)
                 })
                 && wallet.access_key(key.account(), chain_id, key.address()).is_ok()
         })
@@ -958,13 +997,18 @@ mod tests {
     const ALPHA_USD: Address = address!("0x20c0000000000000000000000000000000000001");
 
     /// A Tempo challenge on Moderato to pay `amount` of `currency`.
+    /// A challenge to pay `amount` of `currency`, whose sessions open on TIP-1034's reserve.
     fn paid(intent: &str, amount: &str, currency: Address) -> PaymentChallenge {
+        let mut details = serde_json::json!({"chainId": 42431});
+        if intent == "session" {
+            details["escrowContract"] = serde_json::json!(TIP20_CHANNEL_RESERVE_ADDRESS);
+        }
         PaymentChallenge {
             request: Base64UrlJson::from_value(&serde_json::json!({
                 "amount": amount,
                 "currency": currency,
                 "recipient": "0x0000000000000000000000000000000000000001",
-                "methodDetails": {"chainId": 42431}
+                "methodDetails": details
             }))
             .unwrap(),
             ..challenge("tempo", intent)
@@ -1400,6 +1444,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(selected(&charge), Some(to_recipient));
+
+        // A limit must cover the amount: no login key, limited to 10 tokens, pays 20.
+        assert_eq!(selected(&paid("charge", "20000000", ALPHA_USD)), None);
+        assert_eq!(selected(&paid("session", "20000000", ALPHA_USD)), None);
+
+        // A session that names no TIP-1034 reserve opens on the legacy escrow, approving the
+        // deposit to it first, which a login key may not do.
+        assert_eq!(selected(&session), Some(to_recipient));
+        let legacy_session = PaymentChallenge {
+            intent: IntentName::new("session"),
+            ..paid("charge", "1000", ALPHA_USD)
+        };
+        assert_eq!(selected(&legacy_session), None);
 
         // An unscoped, unlimited key, such as one imported from Tempo Wallet, pays everything.
         let unscoped = store_login_key(&payer(), 42431, &[], |mut auth| {

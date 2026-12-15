@@ -81,9 +81,14 @@ file_sha256() {
 }
 
 CHAIN_ID=$("$CAST" chain-id --rpc-url "$RPC")
-WALLET_DIR="${TEMPO_HOME:-$HOME/.tempo}/wallet"
-STORE_PATH="$WALLET_DIR/store.json"
-CHANNELS_DB="$WALLET_DIR/channels.db"
+# Foundry's Tempo Accounts store, and the channels it opens beside it.
+if [ -n "${TEMPO_HOME:-}" ]; then
+  STORE_DIR="$TEMPO_HOME/foundry"
+else
+  STORE_DIR="$HOME/.foundry/tempo"
+fi
+STORE_PATH="$STORE_DIR/store.json"
+CHANNELS_DB="$STORE_DIR/channels.db"
 STORE_HASH_BEFORE=""
 
 TEMPO_ROTATE_WALLET="${TEMPO_ROTATE_WALLET:-0}"
@@ -92,8 +97,8 @@ if [ "$TEMPO_ROTATE_WALLET" = "1" ]; then
     echo "ERROR: TEMPO_ROTATE_WALLET=1 requires an explicit isolated TEMPO_HOME"
     exit 1
   fi
-  if [ -e "$TEMPO_HOME/wallet/store.json" ]; then
-    echo "ERROR: refusing to rotate into a non-empty Tempo Accounts store at $TEMPO_HOME/wallet/store.json"
+  if [ -e "$STORE_PATH" ]; then
+    echo "ERROR: refusing to rotate into a non-empty Tempo Accounts store at $STORE_PATH"
     exit 1
   fi
 
