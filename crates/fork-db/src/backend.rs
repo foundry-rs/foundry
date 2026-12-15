@@ -10,7 +10,7 @@ use crate::{
 };
 use alloy_chains::Chain;
 use alloy_consensus::BlockHeader;
-use alloy_json_rpc::{Id, RequestPacket, ResponsePacket, ResponsePayload};
+use alloy_json_rpc::{ErrorPayload, Id, RequestPacket, ResponsePacket, ResponsePayload};
 use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY as KECCAK_EMPTY, Selector, U64, U256, keccak256,
     map::{AddressHashMap, HashMap, HashSet, U256Map, hash_map::Entry},
@@ -184,11 +184,22 @@ type AccessListFuture<Err> = Pin<
 /// and the block the batch read at.
 type StorageBatchFuture<Err> =
     Pin<Box<dyn Future<Output = (Vec<(Address, U256, Result<U256, Err>)>, u64, BlockId)> + Send>>;
+type RemoteCallFuture = Pin<
+    Box<
+        dyn Future<Output = (RemoteCallSender, DatabaseResult<RemoteCallResult>, (Address, Bytes))>
+            + Send,
+    >,
+>;
+
+/// The output of a [`SharedBackend::remote_call`], or the JSON-RPC error the endpoint answered
+/// the call with.
+pub type RemoteCallResult = Result<Bytes, ErrorPayload>;
 
 type AccountInfoSender = OneshotSender<DatabaseResult<AccountInfo>>;
 type StorageSender = OneshotSender<DatabaseResult<U256>>;
 type BlockHashSender = OneshotSender<DatabaseResult<B256>>;
 type FullBlockSender<N = AnyNetwork> = OneshotSender<DatabaseResult<<N as Network>::BlockResponse>>;
+type RemoteCallSender = OneshotSender<DatabaseResult<RemoteCallResult>>;
 type TransactionSender<N = AnyNetwork> =
     OneshotSender<DatabaseResult<<N as Network>::TransactionResponse>>;
 
@@ -371,6 +382,7 @@ enum ProviderRequest<Err, N: Network = AnyNetwork> {
     AccessList(AccessListFuture<Err>),
     StorageBatch(StorageBatchFuture<Err>),
     AnyRequest(Box<dyn WrappedAnyRequest>),
+    RemoteCall(RemoteCallFuture),
 }
 
 /// The Request type the Backend listens for
@@ -402,6 +414,8 @@ enum BackendRequest<N: Network = AnyNetwork> {
     UpdateBlockHash(BlockHashData),
     /// Any other request
     AnyRequest(Box<dyn WrappedAnyRequest>),
+    /// Execute a call on the endpoint
+    RemoteCall(Address, Bytes, RemoteCallSender),
 }
 
 /// Handles an internal provider and listens for requests.
@@ -460,6 +474,8 @@ pub struct BackendHandler<N: Network = AnyNetwork, B = serde_json::Value> {
     prefetch_queue: VecDeque<(u64, Address, U256)>,
     /// Batch requests from the queue in flight.
     prefetch_batches: usize,
+    /// Outputs of the calls the endpoint executed, see [`SharedBackend::remote_call`].
+    remote_calls: HashMap<(Address, Bytes), Bytes>,
 }
 
 impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
@@ -506,6 +522,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             account_queue: Default::default(),
             prefetch_queue: Default::default(),
             prefetch_batches: 0,
+            remote_calls: Default::default(),
         }
     }
 
@@ -628,7 +645,36 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             BackendRequest::AnyRequest(fut) => {
                 self.pending_requests.push(ProviderRequest::AnyRequest(fut));
             }
+            BackendRequest::RemoteCall(to, input, sender) => {
+                let key = (to, input);
+                if let Some(output) = self.remote_calls.get(&key) {
+                    let _ = sender.send(Ok(Ok(output.clone())));
+                } else {
+                    self.request_remote_call(key, sender);
+                }
+            }
         }
+    }
+
+    /// Executes `eth_call` on the endpoint's latest block.
+    fn request_remote_call(&mut self, key: (Address, Bytes), sender: RemoteCallSender) {
+        let provider = self.provider.clone();
+        let fut = Box::pin(async move {
+            let (to, input) = key.clone();
+            let tx = TransactionRequest::default().to(to).input(input.into());
+            let result = provider
+                .raw_request::<_, Bytes>("eth_call".into(), (tx, BlockId::latest()))
+                .await
+                .map(Ok)
+                .or_else(|err| match err.as_error_resp() {
+                    Some(payload) => Ok(Err(payload.clone())),
+                    None => Err(DatabaseError::AnyRequest(Arc::new(
+                        eyre::Report::from(err).wrap_err(format!("could not call {to}")),
+                    ))),
+                });
+            (sender, result, key)
+        });
+        self.pending_requests.push(ProviderRequest::RemoteCall(fut));
     }
 
     /// Simulates a call with `eth_createAccessList` at the pinned block and prefetches the
@@ -1518,6 +1564,15 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                             continue;
                         }
                     }
+                    ProviderRequest::RemoteCall(fut) => {
+                        if let Poll::Ready((sender, result, key)) = fut.poll_unpin(cx) {
+                            if let Ok(Ok(output)) = &result {
+                                pin.remote_calls.insert(key, output.clone());
+                            }
+                            let _ = sender.send(result);
+                            continue;
+                        }
+                    }
                 }
                 // not ready, insert and poll again
                 pin.pending_requests.push(request);
@@ -1982,6 +2037,22 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             }));
             self.backend.unbounded_send(req)?;
             rx.recv()?.map_err(|err| DatabaseError::AnyRequest(Arc::new(err)))
+        })
+    }
+
+    /// Executes `eth_call` to `to` with `input` on the endpoint's latest block and returns the
+    /// output, or the JSON-RPC error the endpoint answers with.
+    ///
+    /// This is for calls the fork cannot execute itself, such as precompiles that read state the
+    /// endpoint keeps outside the EVM and serves only for its head. Outputs are kept in memory
+    /// for as long as the backend runs, so equal calls return equal outputs, and are not written
+    /// to the cache file. Errors are not kept.
+    pub fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.blocking_mode.run(|| {
+            let (sender, rx) = oneshot_channel();
+            let req = BackendRequest::RemoteCall(to, input, sender);
+            self.backend.unbounded_send(req)?;
+            rx.recv()?
         })
     }
 
@@ -2963,6 +3034,29 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, Bytes::from_static(&[0xff, 0xee]));
         assert_eq!(rpc.calls(), [json!(["foo_callCustomMethod", ["0001"]])]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_call_keeps_outputs_but_not_errors() {
+        let (to, rejected) = (Address::with_last_byte(1), Address::with_last_byte(2));
+        let rpc = MockRpc::new(move |method, params| match method {
+            "eth_call" if params[0]["to"] == json!(to) => Ok(json!("0xffee")),
+            "eth_call" => Err(json!({"code": -32003, "message": "rejected"})),
+            _ => Err(unsupported(method)),
+        });
+        let backend = rpc.backend(rpc.meta(), Some(BlockId::number(7))).await;
+        let input = Bytes::from_static(&[1]);
+
+        for _ in 0..2 {
+            let output = backend.remote_call(to, input.clone()).unwrap().unwrap();
+            assert_eq!(output, Bytes::from_static(&[0xff, 0xee]));
+            let error = backend.remote_call(rejected, input.clone()).unwrap().unwrap_err();
+            assert_eq!((error.code, &*error.message), (-32003, "rejected"));
+        }
+
+        // The pinned block does not apply, and only the answered call is read once.
+        let call = |to| json!(["eth_call", [{"to": to, "input": input}, "latest"]]);
+        assert_eq!(rpc.calls(), [call(to), call(rejected), call(rejected)]);
     }
 
     /// Answers account and storage reads with 42 and `eth_createAccessList` with `access_list`.

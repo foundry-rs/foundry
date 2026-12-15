@@ -61,7 +61,7 @@ use evm2::{
 };
 use eyre::WrapErr;
 use foundry_common::{SYSTEM_TRANSACTION_TYPE, is_known_system_transaction};
-use foundry_evm_networks::NetworkConfigs;
+use foundry_evm_networks::{NetworkConfigs, hyperevm};
 pub use foundry_fork_db::{
     AccountFetchPolicy, BlockchainDb, ForkBlock, ForkBlockEnv, SharedBackend,
     cache::BlockchainDbMeta,
@@ -653,6 +653,26 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Returns the RPC URL of the active fork.
     pub fn active_fork_url(&self) -> Option<String> {
         Some(self.active_fork_info()?.url.clone())
+    }
+
+    /// Reads a HyperEVM read precompile from the endpoint of the active fork, which answers from
+    /// its latest HyperCore state whatever block the fork is at.
+    ///
+    /// Returns `None` if the active fork has no endpoint, and `Ok(None)` if the precompile
+    /// rejects `input`. Outputs are kept for as long as the fork runs, see
+    /// [`SharedBackend::remote_call`].
+    pub fn hyperevm_read_precompile(
+        &self,
+        address: Address,
+        input: Bytes,
+    ) -> Option<eyre::Result<Option<Bytes>>> {
+        let backend = self.shared_backend(self.active_fork_id()?).ok()?;
+        Some(match backend.remote_call(address, input) {
+            Ok(Ok(output)) => Ok(Some(output)),
+            Ok(Err(err)) if hyperevm::is_rejected_read(err.code, &err.message) => Ok(None),
+            Ok(Err(err)) => Err(eyre::eyre!("{err}")),
+            Err(err) => Err(err.into()),
+        })
     }
 
     /// Returns the configuration the active fork was created with.
