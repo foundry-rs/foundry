@@ -403,17 +403,24 @@ impl EvmOpts {
         self.fork_retry_backoff = config.retry_backoff.or(self.fork_retry_backoff);
         self.compute_units_per_second =
             self.compute_units_per_second.or(config.compute_units_per_second);
-        if let Ok(Some(headers)) =
-            endpoint.headers_with_auth(self.fork_source_headers().unwrap_or_default())
-        {
-            let fork_headers = Some(headers);
-            // The cached identity was discovered with other credentials, which may reach another
-            // backend behind the same URL.
-            if self.fork_headers != fork_headers {
-                self.fork_endpoint = None;
-            }
-            self.fork_headers = fork_headers;
+        self.apply_rpc_endpoint_auth(endpoint);
+    }
+
+    /// Sets the fork headers to `rpc_headers` with the `rpc_endpoints` entry's `auth`.
+    ///
+    /// The headers are rebuilt from `rpc_headers`, so another entry's `auth` applied earlier does
+    /// not reach this one.
+    pub fn apply_rpc_endpoint_auth(&mut self, endpoint: &ResolvedRpcEndpoint) {
+        let fork_headers = endpoint
+            .headers_with_auth(self.rpc_headers.as_deref().unwrap_or_default())
+            .ok()
+            .flatten();
+        // The cached identity was discovered with other credentials, which may reach another
+        // backend behind the same URL.
+        if self.fork_headers != fork_headers {
+            self.fork_endpoint = None;
         }
+        self.fork_headers = fork_headers;
     }
 
     /// Invalidates endpoint-derived state when the effective RPC source changed since `fork` was
@@ -2866,6 +2873,32 @@ mod tests {
                 .to_string()
                 .contains("changed after its block and execution context were resolved"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn rpc_endpoint_auth_does_not_reach_other_endpoints() {
+        let endpoints: foundry_config::RpcEndpoints = serde_json::from_value(serde_json::json!({
+            "private": { "endpoint": "http://private.invalid", "auth": "Bearer private" },
+            "public": "http://public.invalid",
+        }))
+        .unwrap();
+        let mut evm_opts = EvmOpts {
+            rpc_headers: Some(vec!["Authorization: Bearer global".into(), "x-global: kept".into()]),
+            ..Default::default()
+        };
+
+        evm_opts.apply_rpc_endpoint(&endpoints.resolve_by_url("http://private.invalid").unwrap());
+        assert_eq!(
+            evm_opts.fork_headers,
+            Some(vec!["x-global: kept".into(), "Authorization: Bearer private".into()])
+        );
+
+        evm_opts.apply_rpc_endpoint(&endpoints.resolve_by_url("http://public.invalid").unwrap());
+        assert_eq!(evm_opts.fork_headers, None);
+        assert_eq!(
+            evm_opts.fork_source_headers(),
+            Some(&["Authorization: Bearer global".to_string(), "x-global: kept".to_string()][..])
         );
     }
 }

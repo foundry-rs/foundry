@@ -44,7 +44,7 @@ use foundry_common::{
 };
 use foundry_compilers::{ArtifactId, artifacts::output_selection::ContractOutputSelection};
 use foundry_config::{
-    Config, Eip1559FeeEstimatePreset, FoundryHardfork, figment,
+    Config, Eip1559FeeEstimatePreset, FoundryHardfork, RpcEndpoint, RpcEndpointUrl, figment,
     figment::{
         Metadata, Profile, Provider,
         value::{Dict, Map},
@@ -395,6 +395,13 @@ impl ScriptArgs {
             }
             // If Tempo tx options or a session are set, select the Tempo network.
             evm_opts.networks = NetworkConfigs::with_tempo();
+        }
+        // The `--rpc-url` fork sends its `rpc_endpoints` entry's `auth`, as a broadcast to it does.
+        // Its other settings stay off the options that cheatcode and multichain forks start from.
+        if let Some(fork_url) = &evm_opts.fork_url
+            && let Some(endpoint) = config.rpc_endpoints.resolve_by_url(fork_url)
+        {
+            evm_opts.apply_rpc_endpoint_auth(&endpoint);
         }
         // Discover endpoint source identity and exact hardfork even when execution network is
         // explicit. Without an explicit selection this also infers the execution network.
@@ -1334,11 +1341,13 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
     /// does.
     ///
     /// Callers select an RPC on a clone of the script's configuration, so one entry's settings do
-    /// not carry over to another RPC.
+    /// not carry over to another RPC. A URL without an entry drops the `--rpc-url` entry's `auth`.
     fn set_fork_url(&mut self, fork_url: String) {
-        if let Some(endpoint) = self.config.rpc_endpoints.resolve_by_url(&fork_url) {
-            self.evm_opts.apply_rpc_endpoint(&endpoint);
-        }
+        let endpoint =
+            self.config.rpc_endpoints.resolve_by_url(&fork_url).unwrap_or_else(|| {
+                RpcEndpoint::new(RpcEndpointUrl::Url(fork_url.clone())).resolve()
+            });
+        self.evm_opts.apply_rpc_endpoint(&endpoint);
         self.evm_opts.set_fork_url(fork_url);
     }
 
@@ -2058,7 +2067,10 @@ mod tests {
                     if headers.get(AUTHORIZATION).is_none_or(|auth| auth != "Bearer token") {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
-                    let response = reqwest::Client::new()
+                    let response = reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap()
                         .post(upstream)
                         .header(CONTENT_TYPE, "application/json")
                         .body(body)
@@ -2078,6 +2090,28 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
+        // `--rpc-url` reaches the entry's endpoint before the script runs.
+        let (main_config, main_opts) = ScriptArgs::default()
+            .resolved_evm_opts(
+                config.clone(),
+                EvmOpts { fork_url: Some(url.clone()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let main = ScriptConfig::<EthEvmNetwork>::new(
+            main_config,
+            main_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        // Another RPC without an entry does not receive the entry's `auth`.
+        let mut other = main.clone();
+        other.select_rpc(handle.http_endpoint()).await.unwrap();
+        assert_eq!(other.evm_opts.fork_headers, None);
         let config = ScriptConfig::<EthEvmNetwork>::new(
             config,
             EvmOpts::default(),

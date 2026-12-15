@@ -371,7 +371,13 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
             None
         } else {
             let fork_url = self.script_config.evm_opts.fork_url.clone().ok_or_eyre("Missing --fork-url field, if you were trying to broadcast a multi-chain sequence, please use --multi flag")?;
-            let provider = Arc::new(ProviderBuilder::<AnyNetwork>::new(&fork_url).build()?);
+            let provider = Arc::new(
+                ProviderBuilder::<AnyNetwork>::from_config_with_url(
+                    &self.script_config.config,
+                    &fork_url,
+                )?
+                .build()?,
+            );
             let chain = provider.get_chain_id().await?;
             Some((fork_url, chain))
         };
