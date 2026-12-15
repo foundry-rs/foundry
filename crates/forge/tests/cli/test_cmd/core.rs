@@ -651,6 +651,34 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 "#]]);
 }
 
+#[forgetest]
+fn rerun_failure_in_imported_script(prj: _, cmd: _) {
+    // Keep the filtered build from falling back to compiling the whole project.
+    prj.add_source("App.sol", "contract App {}");
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"contract Deploy { function testDeploy() public pure { revert("broken"); } }"#,
+    );
+    prj.add_test(
+        "Smoke.t.sol",
+        r#"
+import "../script/Deploy.s.sol";
+contract Smoke { function testDeploy() public pure {} }
+"#,
+    );
+
+    cmd.arg("test").assert_failure();
+    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy
+[FAIL: broken] testDeploy() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn rerun_with_only_setup_failure_runs_failed_suite(prj: _, cmd: _) {
     prj.update_config(|config| config.test_pattern = Some(Regex::new(r"^test\w*").unwrap().into()));

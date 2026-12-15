@@ -1640,21 +1640,18 @@ impl TestArgs {
         // identifiers it constructs are project-relative. Match that here for the filter check
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
-        let files = output
+        let (mut files, scripts) = output
             .artifact_ids()
             .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, abi)))
-            // Imported dependencies must remain attached to their roots so compilation restrictions
-            // apply to the entire source graph instead of compiling dependencies with default
-            // settings.
-            .filter(|(id, _)| sources.contains(&id.source))
+            .filter(|(id, _)| sources.contains(&id.source) || paths.is_script(&id.source))
             .filter(|(id, abi)| {
                 if id.source.starts_with(&paths.sources) {
                     return true;
                 }
-                if paths.is_script(&id.source) && !paths.is_test(&id.source) {
-                    return false;
-                }
                 let stripped = id.clone().with_stripped_file_prefixes(&config.root);
+                if paths.is_script(&id.source) && !paths.is_test(&id.source) {
+                    return test_matcher.matches_contract(test_filter, &stripped, abi);
+                }
                 // ABI-only compilation can omit test functions with invalid bodies, so preserve the
                 // existing filter behavior for conventional test files instead of treating them as
                 // fixtures.
@@ -1669,7 +1666,21 @@ impl TestArgs {
                     || test_matcher.matches_contract(test_filter, &stripped, abi)
             })
             .map(|(id, _)| id.source)
-            .collect();
+            .partition::<BTreeSet<_>, _>(|path| sources.contains(path));
+
+        // Compile matching scripts through their original roots to preserve compilation
+        // restrictions.
+        let graph = output.graph();
+        let mut importers =
+            scripts.iter().flat_map(|path| graph.importers(path)).collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        while let Some(path) = importers.pop() {
+            if sources.contains(path) {
+                files.insert(path.to_path_buf());
+            } else if visited.insert(path) {
+                importers.extend(graph.importers(path));
+            }
+        }
         Ok((files, Some(inline_config)))
     }
 
