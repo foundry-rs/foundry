@@ -767,7 +767,10 @@ impl<T: Transaction> PoolInner<T> {
     ///
     /// A stale ready transaction is pruned like a mined one, so its dependents don't wait for it.
     /// Custom nonce lanes and deposits don't follow the account nonce.
-    fn prune_account_nonces(&mut self, nonces: &AddressMap<u64>) -> PruneResult<T> {
+    fn prune_account_nonces(&mut self, nonces: &AddressMap<u64>) -> PruneResult<T>
+    where
+        T: Clone,
+    {
         let mut stale = Vec::new();
         let mut markers = Vec::new();
         for tx in self.ready_transactions.get_transactions(0) {
@@ -782,6 +785,9 @@ impl<T: Transaction> PoolInner<T> {
                 && nonce < state_nonce
                 && tx.provides == [to_marker(nonce, sender)]
             {
+                // Unlink it first, so pruning doesn't also take its unmined predecessors, such as
+                // a deposit.
+                self.ready_transactions.relink(&tx.hash(), None);
                 markers.extend(tx.provides.iter().cloned());
             }
         }

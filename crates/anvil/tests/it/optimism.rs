@@ -1086,6 +1086,27 @@ async fn test_set_nonce_rewind_links_ready_tx_to_deposit_above_nonce_zero() {
     assert!(deposit.transaction_index < transfer.transaction_index);
 }
 
+// A transaction that a nonce update made stale is dropped without the deposit it waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_nonce_drops_stale_tx_but_keeps_its_deposit() {
+    let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
+    let accounts: Vec<_> = handle.dev_wallets().collect();
+    let (from, to) = (accounts[0].address(), accounts[1].address());
+    let provider = http_provider(&handle.http_endpoint());
+    api.anvil_set_nonce(from, U256::from(2)).await.unwrap();
+
+    let deposit = *provider.send_transaction(deposit_request(from, to)).await.unwrap().tx_hash();
+    let transfer = transfer_request(from, to, 2);
+    let transfer = *provider.send_transaction(transfer).await.unwrap().tx_hash();
+    api.anvil_set_nonce(from, U256::ONE).await.unwrap();
+    api.anvil_set_nonce(from, U256::from(3)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    let deposit = provider.get_transaction_receipt(deposit).await.unwrap().unwrap();
+    assert!(deposit.status());
+    assert!(provider.get_transaction_receipt(transfer).await.unwrap().is_none());
+}
+
 // Linking a ready transaction to a deposit keeps its arrival order.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_nonce_deposit_link_keeps_fifo_order() {

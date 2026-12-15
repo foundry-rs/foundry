@@ -58,7 +58,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
-    map::{AddressSet, B256Set, HashMap, HashSet},
+    map::{AddressMap, AddressSet, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{EMPTY_STRING_CODE, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
@@ -1859,9 +1859,23 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_load_state(&self, buf: Bytes) -> Result<bool> {
         rpc_info!("anvil_loadState");
         let loaded = self.backend.load_state_bytes(buf).await?;
-        #[cfg(feature = "base")]
         if loaded {
+            #[cfg(feature = "base")]
             self.invalidate_base_eip8130_pool();
+            // The loaded nonces can make pooled transactions stale, like `anvil_setNonce`.
+            let _mining = self.backend.lock_mining().await;
+            let senders = self
+                .pool
+                .ready_transactions()
+                .chain(self.pool.pending_transactions())
+                .map(|tx| *tx.pending_transaction.sender())
+                .collect::<AddressSet>();
+            let mut nonces = AddressMap::default();
+            for sender in senders {
+                nonces.insert(sender, self.backend.current_nonce(sender).await?);
+            }
+            self.pool.prune_account_nonces(&nonces);
+            self.miner.retry_ready_transactions(Duration::ZERO);
         }
         Ok(loaded)
     }
