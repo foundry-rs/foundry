@@ -278,6 +278,13 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
         }));
     }
 
+    /// Prefer a previously resolved version for an absolute input path if it still
+    /// satisfies the root's imports and compiler restrictions. This has no effect
+    /// when the file is only a dependency of another input.
+    pub fn prefer_input_version(&mut self, path: PathBuf, version: Version) {
+        self.input_versions.insert(path, version);
+    }
+
     /// Returns all sources found under the project's configured sources path
     #[instrument(skip_all, fields(name = "sources"))]
     pub fn sources(&self) -> Result<Sources> {

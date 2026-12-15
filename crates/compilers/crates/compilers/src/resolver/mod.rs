@@ -779,12 +779,10 @@ impl<P: SourceParser> Graph<P> {
             // Filtering out an unrelated root can make all remaining inputs compatible with
             // one version. Keep the original assignment if it still satisfies the entire tree.
             let path = self.node(idx).path();
-            if let Some(version) = project.input_versions.get(path) {
+            if let Some(version) = project.input_versions.get(path)
+                && candidates.iter().any(|v| v.as_ref() == version)
+            {
                 candidates.retain(|v| v.as_ref() == version);
-                if candidates.is_empty() {
-                    let file = utils::source_name(path, &self.root).display();
-                    return Err(format!("Cannot reuse compiler version {version} for {file}"));
-                }
             }
             return Ok(());
         };

@@ -795,6 +795,7 @@ fn rerun_preserves_imported_script_versions_and_profiles(prj: _, cmd: _) {
     let current = format!(".{SOLC_VERSION}.default");
     let pinned = format!(".{OTHER_SOLC_VERSION}.prod");
     rerun_deploy(&prj, &[&current, &pinned], &[]);
+    rerun_deploy(&prj, &[&current, &pinned], &["--mp", "script/Deploy.s.sol"]);
     assert!(!prj.artifacts().join("Anchor.t.sol").exists());
     assert!(!prj.artifacts().join("Other.t.sol").exists());
 
@@ -868,6 +869,136 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
     rerun_deploy(&prj, &[""], &[]);
     assert!(prj.artifacts().join("Prod.t.sol/Prod.json").is_file());
     assert!(!prj.artifacts().join("Default.t.sol").exists());
+}
+
+#[forgetest]
+fn rerun_coverage_script_jobs(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_source("App.sol", "contract App {}");
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
+
+    // Coverage builds Deploy directly and through Prod. Only Prod is a test input.
+    cmd.arg("coverage").assert_failure();
+    let failures = prj.root().join("cache/test-failures");
+    let record: Value = serde_json::from_slice(&std::fs::read(&failures).unwrap()).unwrap();
+    assert_eq!(record["scripts"]["script/Deploy.s.sol:Deploy"]["input"], "script/Deploy.s.sol");
+    assert_eq!(record["scripts"]["script/Deploy.s.sol:Deploy.prod"]["input"], "test/Prod.t.sol");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json"])
+        .assert_json_stdout_with_status(false, r#"{"script/Deploy.s.sol:Deploy":"{...}"}"#)
+        .stderr_eq("Warning: Skipping script failures that require a standalone coverage build.\n");
+    let record: Value = serde_json::from_slice(&std::fs::read(&failures).unwrap()).unwrap();
+    assert_eq!(record["scripts"]["script/Deploy.s.sol:Deploy"]["profile"], "prod");
+    rerun_deploy(&prj, &[""], &["--nmt", "^testDeploy$"]);
+
+    // The imported suite loses its suffix when it is the only build.
+    cmd.forge_fuse().arg("coverage").assert_failure();
+    rerun_deploy(&prj, &[""], &["--mc", r"^Deploy\.prod$"]);
+
+    // A standalone failure must not bind to the imported suite with the same display name.
+    cmd.forge_fuse().args(["coverage", "--mc", "^Deploy$"]).assert_failure();
+    let original = std::fs::read(&failures).unwrap();
+    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stderr_eq(
+        "Error: No matching failures can be rerun by forge test. Run `forge coverage --rerun` to retry standalone script failures.\n",
+    );
+    assert_eq!(std::fs::read(&failures).unwrap(), original);
+    cmd.forge_fuse().args(["coverage", "--rerun"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy
+[FAIL: broken] testDeploy() ([GAS])
+...
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+...
+"#]]);
+}
+
+#[forgetest]
+fn rerun_standalone_script_without_test_inputs(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    cmd.arg("coverage").assert_failure();
+    let failures = prj.root().join("cache/test-failures");
+    let original = std::fs::read(&failures).unwrap();
+    prj.add_test("Broken.t.sol", "contract Broken { invalid }");
+    cmd.forge_fuse().args(["test", "--rerun", "--mp", "script/*"]).assert_failure().stderr_eq(
+        "Error: No matching failures can be rerun by forge test. Run `forge coverage --rerun` to retry standalone script failures.\n",
+    );
+    assert_eq!(std::fs::read(failures).unwrap(), original);
+}
+
+#[forgetest]
+fn rerun_keeps_test_inputs_in_overlapping_script_dir(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", &format!("{SCRIPT_PROFILES}script = 'test'\n"));
+    prj.add_source("App.sol", "contract App {}");
+    prj.add_test("Prod.t.sol", FAILING_SCRIPT);
+    cmd.arg("test").assert_failure();
+    let failures = prj.root().join("cache/test-failures");
+    let original = std::fs::read(&failures).unwrap();
+    prj.update_config(|config| config.compilation_restrictions.clear());
+    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stderr_eq(format!(
+        "Error: Cannot rerun test/Prod.t.sol:Deploy with compiler {SOLC_VERSION} and profile prod\n"
+    ));
+    assert_eq!(std::fs::read(failures).unwrap(), original);
+}
+
+#[forgetest]
+fn rerun_script_path_ignores_unrelated_tests(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", "[profile.default]\n");
+    prj.add_source("App.sol", IMPORT_DEPLOY);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    cmd.arg("test").assert_failure();
+    prj.add_test("Broken.t.sol", "contract Broken { invalid }");
+    let args = ["--mp", "script/Deploy.s.sol"];
+    rerun_deploy(&prj, &[""], &args);
+
+    // The saved importer can change. Follow the new import through a helper.
+    prj.add_source("App.sol", "contract App {}");
+    prj.add_script("Helper.sol", IMPORT_DEPLOY);
+    prj.add_test("Smoke.t.sol", r#"import "../script/Helper.sol"; contract Smoke {}"#);
+    rerun_deploy(&prj, &[""], &["--mp", "script/Deploy.s.sol", "--mt", r"^testDeploy\(\)$"]);
+    assert!(prj.artifacts().join("Smoke.t.sol/Smoke.json").is_file());
+
+    // A former importer that no longer reaches Deploy must stay outside the build.
+    prj.add_test("Smoke.t.sol", "contract Broken { invalid }");
+    prj.add_test("Replacement.t.sol", IMPORT_DEPLOY);
+    rerun_deploy(&prj, &[""], &args);
+
+    // A changed pragma can also move the saved job to another input.
+    prj.add_test(
+        "Replacement.t.sol",
+        &format!("pragma solidity ={OTHER_SOLC_VERSION}; {IMPORT_DEPLOY}"),
+    );
+    prj.add_test("Current.t.sol", &format!("{IMPORT_DEPLOY} contract Current {{}}"));
+    prj.clear_artifacts();
+    rerun_deploy(&prj, &[""], &args);
+    assert!(prj.artifacts().join("Current.t.sol/Current.json").is_file());
+}
+
+#[forgetest]
+fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
+    prj.add_test(
+        "Selected.t.sol",
+        "contract Selected { function testOther() public pure { revert(); } }",
+    );
+    cmd.arg("test").assert_failure();
+    let failures = prj.root().join("cache/test-failures");
+    let original = std::fs::read(&failures).unwrap();
+    prj.update_config(|config| config.compilation_restrictions.clear());
+    for args in [
+        ["--mc", "^Selected$"],
+        ["--nmt", "testDeploy"],
+        ["--mt", "testOther"],
+        ["--nmt", r"^testDeploy\(\)$"],
+    ] {
+        std::fs::write(&failures, &original).unwrap();
+        cmd.forge_fuse()
+            .args(["test", "--rerun", "--json"])
+            .args(args)
+            .assert_json_stdout_with_status(false, r#"{"test/Selected.t.sol:Selected":"{...}"}"#);
+    }
 }
 
 #[forgetest_init]
