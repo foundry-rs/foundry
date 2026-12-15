@@ -3521,7 +3521,8 @@ impl<N: Network> Backend<N> {
             evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
         }
 
-        // Disable the nonce check.
+        // Calls can originate from contracts and need no matching nonce.
+        evm_env.cfg_env.disable_eip3607 = true;
         evm_env.cfg_env.disable_nonce_check = true;
 
         let gas_price = fee_details.call_gas_price(evm_env.block_env.basefee);
@@ -11610,9 +11611,19 @@ where
         tx: &PendingTransaction<FoundryTxEnvelope>,
     ) -> Result<(), BlockchainError> {
         let address = *tx.sender();
-        let account = self.get_account(address).await?;
         #[cfg_attr(not(feature = "base"), allow(unused_mut))]
-        let mut evm_env = self.next_evm_env(&**self.db.read().await)?;
+        let (account, mut evm_env) = {
+            let db = self.db.read().await;
+            let env = self.next_evm_env(&**db)?;
+            let mut account = db.basic_ref(address)?.unwrap_or_default();
+            if !env.cfg_env.disable_eip3607
+                && !account.is_empty_code_hash()
+                && account.code.is_none()
+            {
+                account.code = Some(db.code_by_hash_ref(account.code_hash)?);
+            }
+            (account, env)
+        };
         #[cfg(feature = "base")]
         if tx.transaction.as_ref().is_eip8130() {
             evm_env.block_env.timestamp = U256::from(self.eip8130_pool_timestamp());
@@ -11809,7 +11820,7 @@ where
                 .map_err(|error| InvalidTransactionError::Eip8130(error.to_string()))?;
         }
 
-        // Nonce validation — skip for deposits (L1→L2), EIP-8130, and Tempo.
+        // Deposits, EIP-8130 and Tempo AA have their own sender and nonce rules.
         #[cfg(any(feature = "base", feature = "optimism"))]
         let is_deposit_tx = pending.transaction.as_ref().is_deposit();
         #[cfg(not(any(feature = "base", feature = "optimism")))]
@@ -11819,8 +11830,18 @@ where
         #[cfg(not(feature = "base"))]
         let is_eip8130_tx = false;
         let is_tempo_tx = pending.transaction.as_ref().is_tempo();
+        let check_sender = !is_deposit_tx && !is_eip8130_tx && !is_tempo_tx;
+        if check_sender
+            && !evm_env.cfg_env.disable_eip3607
+            && let Some(code) = &account.code
+            && !code.is_empty()
+            && !(evm_env.cfg_env.spec >= SpecId::PRAGUE && code.is_eip7702())
+        {
+            return Err(InvalidTransactionError::SenderNoEOA);
+        }
+
         let nonce = tx.nonce();
-        if nonce < account.nonce && !is_deposit_tx && !is_eip8130_tx && !is_tempo_tx {
+        if check_sender && nonce < account.nonce {
             debug!(target: "backend", "[{:?}] nonce too low", tx.hash());
             return Err(InvalidTransactionError::NonceTooLow);
         }
@@ -12661,6 +12682,7 @@ mod tests {
     use alloy_provider::Provider;
     use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
     use alloy_serde::WithOtherFields;
+    use evm2::bytecode::Bytecode;
     use foundry_config::NamedChain;
     use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
     use foundry_evm_networks::arbitrum;
@@ -12827,6 +12849,29 @@ mod tests {
             api.anvil_reset(None).await.unwrap();
             assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
         }
+    }
+
+    #[tokio::test]
+    async fn eip3607_checks_sends_but_allows_contract_calls() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, handle) = spawn(config).await;
+        let sender = handle.dev_wallets().next().unwrap().address();
+        let tx =
+            WithOtherFields::new(TransactionRequest::default().from(sender).to(Address::random()));
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+
+        api.call(tx.clone(), None, Default::default()).await.unwrap();
+        api.estimate_gas(tx.clone(), None, Default::default()).await.unwrap();
+        api.create_access_list(tx.clone(), None, None).await.unwrap();
+        api.debug_trace_call(tx.clone(), None, Default::default()).await.unwrap();
+        let err = api.send_transaction(tx.clone()).await.unwrap_err();
+        assert_eq!(err.to_string(), "sender not an eoa");
+
+        let delegation = Bytecode::new_eip7702(Address::random()).original_bytes();
+        api.anvil_set_code(sender, delegation).await.unwrap();
+        let hash = api.send_transaction(tx).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
     }
 
     #[tokio::test]
