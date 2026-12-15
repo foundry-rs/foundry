@@ -710,6 +710,57 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
     assert!(!prj.artifacts().join("Deploy.s.sol").exists());
 }
 
+#[forgetest]
+fn filtered_tests_skip_importers_of_script_fixtures(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", "contract Deploy { function testDeploy() public pure {} }");
+    prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
+    prj.add_test(
+        "Other.t.sol",
+        r#"import "./Base.sol"; contract Other is Base { function testOther() public pure {} }"#,
+    );
+
+    cmd.args(["test", "--match-test", "testDeploy"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy
+[PASS] testDeploy() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
+
+"#]]);
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
+}
+
+#[forgetest]
+fn rerun_preserves_imported_script_profiles(prj: _, cmd: _) {
+    prj.create_file(
+        "foundry.toml",
+        r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true, optimizer = true }]
+compilation_restrictions = [{ paths = "test/Outer.t.sol", via_ir = true }]
+"#,
+    );
+    prj.add_script(
+        "Deploy.s.sol",
+        "contract Deploy { function testDeploy() public pure { revert(); } }",
+    );
+    prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
+    prj.add_test("Outer.t.sol", r#"import "./Base.sol"; contract Outer is Base {}"#);
+
+    cmd.arg("test").assert_failure();
+    // Rebuild both profiles instead of reusing the first run's artifacts.
+    prj.clear_artifacts();
+    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy.default
+...
+Ran 1 test for script/Deploy.s.sol:Deploy.prod
+...
+Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn rerun_with_only_setup_failure_runs_failed_suite(prj: _, cmd: _) {
     prj.update_config(|config| config.test_pattern = Some(Regex::new(r"^test\w*").unwrap().into()));

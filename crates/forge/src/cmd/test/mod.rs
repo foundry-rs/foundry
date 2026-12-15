@@ -81,6 +81,7 @@ use foundry_evm::{
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
+use itertools::Itertools;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
 use regex::Regex;
@@ -1669,19 +1670,32 @@ impl TestArgs {
             .map(|(id, _)| id.source)
             .partition::<BTreeSet<_>, _>(|path| sources.contains(path));
 
-        // A root can itself be imported by another root with different compiler settings.
         let graph = output.graph();
-        let mut importers =
-            scripts.iter().flat_map(|path| graph.importers(path)).collect::<Vec<_>>();
+        let mut importers = Vec::new();
         let mut visited = HashSet::new();
-        while let Some(path) = importers.pop() {
-            if !visited.insert(path) {
-                continue;
+        for script in scripts {
+            // Stop at the nearest non-skipped input. Exact reruns can need outer roots to
+            // reproduce artifact IDs qualified by compiler version or profile.
+            let stop_at_root = test_filter.rerun_failures().is_none()
+                || [output.cached_artifacts(), output.compiled_artifacts()]
+                    .into_iter()
+                    .filter_map(|artifacts| artifacts.get(&script))
+                    .flat_map(|contracts| contracts.values().flatten())
+                    .map(|artifact| (&artifact.version, &artifact.profile))
+                    .all_equal();
+            importers.extend(graph.importers(&script));
+            while let Some(path) = importers.pop() {
+                if !visited.insert((path, stop_at_root)) {
+                    continue;
+                }
+                if sources.contains(path) && graph.is_input_file(path) {
+                    files.insert(path.to_path_buf());
+                    if stop_at_root {
+                        continue;
+                    }
+                }
+                importers.extend(graph.importers(path));
             }
-            if sources.contains(path) {
-                files.insert(path.to_path_buf());
-            }
-            importers.extend(graph.importers(path));
         }
         Ok((files, Some(inline_config)))
     }
