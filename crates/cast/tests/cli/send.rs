@@ -971,6 +971,7 @@ fn browser_rejects_tempo_options_before_signing(cmd: _) {
         ([&["send", to, "0x"][..], &sponsor].concat(), sponsor_error),
         ([&permit[..], &sponsor].concat(), tempo_error),
         ([&permit[..], &["--tempo.fee-token", to]].concat(), tempo_error),
+        ([&permit[..], &["--tempo.nonce-key", "0"]].concat(), tempo_error),
     ] {
         cmd.cast_fuse()
             .args(args)
