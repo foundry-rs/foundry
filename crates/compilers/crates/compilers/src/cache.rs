@@ -588,16 +588,17 @@ pub struct CachedArtifact {
     pub path: PathBuf,
     /// Build id which produced the given artifact.
     pub build_id: String,
-    /// Hash of the serialized artifact. Older entries without a hash miss once.
-    #[serde(default)]
-    pub content_hash: String,
+    /// Hash of the serialized artifact, absent for legacy entries and partial outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 impl CachedArtifact {
     fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+        let Some(hash) = &self.content_hash else { return Ok(None) };
         utils::read_json_file_with(&self.path, |json| {
             // Another build can share the output directory without updating this cache.
-            if utils::unique_hash(json) != self.content_hash {
+            if utils::unique_hash(json) != *hash {
                 return Ok(None);
             }
             serde_json::from_str(json).map(Some)
@@ -727,6 +728,7 @@ impl CacheEntry {
     pub(crate) fn merge_artifacts<'a, A, I, T: Serialize + 'a>(
         &mut self,
         artifacts: I,
+        partial_profiles: &HashSet<&str>,
     ) -> Result<()>
     where
         I: IntoIterator<Item = (&'a String, A)>,
@@ -735,7 +737,11 @@ impl CacheEntry {
         for (name, artifacts) in artifacts {
             for artifact in artifacts {
                 // Hash our own output, since the file could already have been overwritten.
-                let content_hash = utils::unique_hash(serde_json::to_vec(&artifact.artifact)?);
+                let content_hash = if partial_profiles.contains(artifact.profile.as_str()) {
+                    None
+                } else {
+                    Some(utils::unique_hash(serde_json::to_vec(&artifact.artifact)?))
+                };
                 self.artifacts
                     .entry(name.clone())
                     .or_default()
@@ -1067,10 +1073,13 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing linked artifacts");
         }
 
-        if entry
-            .artifacts_for_version(version)
-            .any(|artifact| !self.cached_artifacts.has_artifact(&artifact.path))
-        {
+        if entry.artifacts.keys().any(|name| {
+            entry.find_artifact(name, version, profile).is_some()
+                && self
+                    .cached_artifacts
+                    .find_artifact_with_profile(file, name, version, profile)
+                    .is_none()
+        }) {
             return Err("missing artifact");
         }
 
@@ -1846,14 +1855,21 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             !artifacts.is_empty()
         });
 
-        // Update cache entries with newly written artifacts. We update data for any artifacts as
-        // `written_artifacts` always contain the most recent data.
+        // A narrower request can reuse a full profile, but its new artifacts cannot satisfy
+        // that profile. Keep their paths and build IDs without marking them reusable.
+        let partial_profiles = project
+            .settings_profiles()
+            .filter_map(|(name, settings)| {
+                let cached = cache.profiles.get(name)?;
+                (!cached.can_use_cached(settings)).then_some(name)
+            })
+            .collect();
         for (file, artifacts) in written_artifacts.as_ref() {
             let file_path = Path::new(file);
             // Only update data for existing entries, we should have entries for all in-scope files
             // by now.
             if let Some(entry) = cache.files.get_mut(file_path) {
-                entry.merge_artifacts(artifacts)?;
+                entry.merge_artifacts(artifacts, &partial_profiles)?;
             }
         }
 

@@ -2533,11 +2533,23 @@ fn cached_compile_rejects_overwritten_artifact() {
         Err(SolcError::ArtifactNotFound(..))
     ));
 
-    let rebuilt = project.compile().unwrap();
-    rebuilt.assert_success();
-    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
-    assert!(rebuilt.cached_artifacts().find_first("B").is_some());
-    assert!(project.compile().unwrap().is_unchanged());
+    let assert_rebuilt = || {
+        let rebuilt = project.compile().unwrap();
+        rebuilt.assert_success();
+        assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
+        assert!(rebuilt.cached_artifacts().find_first("B").is_some());
+        assert!(project.compile().unwrap().is_unchanged());
+    };
+    assert_rebuilt();
+
+    // An intervening ABI-only build must not make A reusable for a full build.
+    uncached.compile_file(&source).unwrap().assert_success();
+    let mut abi = project.project().clone();
+    abi.settings.solc.output_selection = OutputSelection::common_output_selection(["abi".into()]);
+    let partial = abi.compile().unwrap();
+    partial.assert_success();
+    assert!(partial.compiled_artifacts().find_first("A").unwrap().bytecode.is_none());
+    assert_rebuilt();
 }
 
 #[test]
@@ -7361,6 +7373,17 @@ contract Simple {
     // artifact for both profiles (matches by version only), causing the second write to
     // overwrite the first.
     assert_eq!(bin_files.len(), 2, "expected 2 .bin files (one per profile), got: {bin_files:?}");
+
+    // Overwriting only the optimized artifact must not invalidate the default profile.
+    let path = |profile: &str| {
+        &counter_artifacts.iter().find(|(id, _)| id.profile == profile).unwrap().0.path
+    };
+    fs::copy(path("default"), path("optimized")).unwrap();
+    project.project_mut().no_compile = true;
+    assert!(project.project().compile_file(&counter_path).unwrap().is_unchanged());
+    assert!(
+        matches!(project.compile(), Err(SolcError::StaleSources(files)) if files == [counter_path])
+    );
 }
 
 // https://github.com/foundry-rs/compilers/issues/112
