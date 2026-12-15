@@ -146,6 +146,7 @@ impl CreateArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
+        self.tx.tempo.ensure_browser_unsponsored(self.browser.browser)?;
         // Tempo rejects keychain transactions whose first call is a CREATE.
         eyre::ensure!(
             self.tx.tempo.configurable_access_key.is_none(),

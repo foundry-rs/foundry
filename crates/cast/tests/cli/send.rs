@@ -954,6 +954,28 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
     );
 }
 
+// A browser wallet cannot carry a sponsor's signature, so a sponsored send fails before the wallet
+// opens instead of charging the sender.
+#[casttest]
+fn send_browser_rejects_tempo_sponsor(cmd: _) {
+    let sponsor = ["--tempo.sponsor", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"];
+    let signer = "private-key://0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+    let sig = format!("0x{}1b", "11".repeat(64));
+    for sponsor_auth in [["--tempo.sponsor-sig", sig.as_str()], ["--tempo.sponsor-signer", signer]]
+    {
+        cmd.cast_fuse()
+            .args(["send", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "0x"])
+            .args(["--browser", "--browser-disable-open", "--rpc-url", "http://127.0.0.1:1"])
+            .args(sponsor)
+            .args(sponsor_auth)
+            .assert_failure()
+            .stderr_eq(str![[r#"
+Error: --tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM transactions, which a sponsor cannot pay for
+
+"#]]);
+    }
+}
+
 /// Runs `cast send <args> --browser` as the wallet page does with `from` connected, and returns the
 /// transaction request the page receives. The page rejects it, so nothing is sent.
 async fn browser_wallet_request(
