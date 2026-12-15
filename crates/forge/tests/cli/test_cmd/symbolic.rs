@@ -2083,8 +2083,10 @@ contract SymbolicEmptyDomain is Test {
         vm.skip(true);
     }
 
-    // Revert data that only looks like a skip fails the test, as in Forge.
-    function checkFakeSkip() public pure {
+    // Revert data that only looks like a skip is a revert, as in Forge, even when another path
+    // skips.
+    function checkFakeSkip(bool b) public {
+        vm.skip(b);
         bytes memory data = "FOUNDRY::SKIP";
         assembly {
             revert(add(data, 32), mload(data))
@@ -2175,7 +2177,7 @@ Ran 18 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkCaughtRepeatedAssumption(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkConstantAssumption() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkContradictoryAssumptions(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkFakeSkip() ([METRICS])
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkFakeSkip(bool) ([METRICS])
 [PASS] checkInfeasibleCaughtRejection(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkInfeasibleSkip(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkRejectedAndReverted(bool) ([METRICS])

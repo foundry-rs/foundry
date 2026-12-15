@@ -1707,19 +1707,19 @@ impl SymbolicExecutor {
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
         // or a `vm.skip` that reaches the top frame discards the run, and a test whose runs all
-        // skip is skipped. Invariant predicates still treat it as a revert.
+        // skip is skipped. Invariant predicates still treat it as a revert. In the test frame, only
+        // the exact revert data of a `vm.skip` skips, and other revert data that starts like it is
+        // an ordinary revert.
         if !state.invariant_predicate
             && let Ok(data) = data.as_deref()
             && (data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
         {
-            // Like Forge, only the exact revert data of a `vm.skip` skips the test.
-            let skipped = data.starts_with(MAGIC_SKIP)
-                && state.skip_payloads.iter().any(|payload| payload == data);
-            return Ok(if state.root_calldata.is_some() && skipped {
-                StepOutcome::Skipped
-            } else {
-                StepOutcome::AssumeRejected
-            });
+            if data == MAGIC_ASSUME || state.root_calldata.is_none() {
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            if state.skip_payloads.iter().any(|payload| payload == data) {
+                return Ok(StepOutcome::Skipped);
+            }
         }
         // Like Forge, a test that reverts after a failed assertion fails, even when the assertion
         // was caught or only set the fail slot, or after `vm.revertToState` restored a failure.
