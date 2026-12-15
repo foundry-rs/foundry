@@ -568,6 +568,9 @@ pub fn version<N: AnvilEvmNetwork>(
     if let Some(limit) = cfg.limit_contract_initcode_size {
         version.max_initcode_size = limit;
     }
+    if let Some(limit) = cfg.max_blobs_per_tx {
+        version.max_blobs_per_tx = limit;
+    }
     version
 }
 

@@ -328,16 +328,6 @@ async fn tempo_t14_keychain_authorizes_configurable_account_as_access_key(cmd: _
 }
 "#]]);
 
-    // The browser wallet cannot serialize this key type yet, so the browser flow never starts.
-    cmd.cast_fuse()
-        .args(["key-authorization", "sign", &account.to_string(), "--key-type", "configurable"])
-        .args(["--chain-id", &CHAIN_ID.to_string(), "--browser"])
-        .assert_failure()
-        .stderr_eq(str![[r#"
-Error: browser key authorization signing does not support the configurable key type yet
-
-"#]]);
-
     // The account then signs for the EOA as its access key. Only its local owners can sign the
     // keychain signature, and an access key cannot manage the keys of the account it signs for.
     let fee_token = PATH_USD_ADDRESS.to_string();

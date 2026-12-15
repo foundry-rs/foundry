@@ -37,7 +37,11 @@ impl<'gcx> LateLintPass<'gcx> for UninitializedLocal {
         for stmt in body.stmts {
             let _ = checker.visit_stmt(stmt);
         }
-        for span in checker.findings.into_values() {
+        // Emissions are sorted by position so the output does not depend on the map's iteration
+        // order.
+        let mut findings = checker.findings.into_values().collect::<Vec<_>>();
+        findings.sort_by_key(|span| span.lo());
+        for span in findings {
             ctx.emit(&UNINITIALIZED_LOCAL, span);
         }
     }

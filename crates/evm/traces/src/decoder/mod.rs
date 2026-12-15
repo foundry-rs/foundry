@@ -4756,6 +4756,7 @@ mod tests {
         let account = address!("0x0000000000000000000000000000000000000abc");
         let owner = address!("0x0000000000000000000000000000000000000def");
         let owners = vec![IConfigurableAccount::ConfigurableAccountOwner { owner, weight: 2 }];
+        let owners_arg = format!("[ConfigurableAccountOwner({{ owner: {owner}, weight: 2 }})]");
         let hash = B256::repeat_byte(0x22);
 
         let update = IConfigurableAccount::updateConfigCall {
@@ -4788,9 +4789,12 @@ mod tests {
         assert_eq!(
             call_data.args,
             [
-                format!("(0x{}, 3, 1, [({owner}, 2)])", "0".repeat(64)),
+                format!(
+                    "ConfigurableAccountConfig({{ salt: 0x{}, version: 3, threshold: 1, owners: {owners_arg} }})",
+                    "0".repeat(64)
+                ),
                 "2".to_string(),
-                format!("[({owner}, 2)]"),
+                owners_arg.clone(),
             ]
         );
         assert_eq!(decoded.return_data.as_deref(), Some("UnauthorizedConfigurableAccountCaller()"));
@@ -4871,7 +4875,7 @@ mod tests {
             assert_eq!(decoded.name.as_deref(), Some(name));
             let params = decoded.params.expect("event params should decode");
             assert_eq!(params[0], ("account".to_string(), account.to_string()));
-            assert_eq!(params.last().unwrap(), &("owners".to_string(), format!("[({owner}, 2)]")));
+            assert_eq!(params.last().unwrap(), &("owners".to_string(), owners_arg.clone()));
         }
     }
 

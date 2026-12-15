@@ -294,8 +294,9 @@ impl SymbolicExecutor {
         state.call_depth = 0;
         state.call_depth_base = 0;
         state.assertion_failed = false;
-        // Like Forge, expectations end with the root call; only a met count 0 one can remain.
-        state.expected_emit = None;
+        state.state_snapshot_failure = false;
+        // Like Forge, expectations end with the root call; only met ones can remain.
+        state.expected_emits.clear();
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
         state.origin = sender;

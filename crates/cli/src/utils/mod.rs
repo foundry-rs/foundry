@@ -268,6 +268,11 @@ pub fn common_setup() -> Vec<String> {
     install_crypto_provider();
     crate::handler::install();
     let warnings = load_dotenv();
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe {
+            std::env::set_var("RUST_MIN_STACK", "8388608");
+        }
+    }
     enable_paint();
     warnings
 }
@@ -314,19 +319,11 @@ pub fn enable_paint() {
     yansi::whenever(yansi::Condition::cached(enable));
 }
 
-/// This force installs the default crypto provider.
-///
-/// This is necessary in case there are more than one available backends enabled in rustls (ring,
-/// aws-lc-rs).
+/// Installs aws-lc-rs as the process-wide rustls crypto provider.
 ///
 /// This should be called high in the main fn.
-///
-/// See also:
-///   <https://github.com/snapview/tokio-tungstenite/issues/353#issuecomment-2455100010>
-///   <https://github.com/awslabs/aws-sdk-rust/discussions/1257>
 pub fn install_crypto_provider() {
-    // https://github.com/snapview/tokio-tungstenite/issues/353
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default rustls crypto provider");
 }

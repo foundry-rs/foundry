@@ -93,12 +93,16 @@ impl SymbolicExecutor {
         None
     }
 
-    /// Returns whether the path can end with the global fail slot set, keeping that case.
+    /// Returns whether the path can end with the global fail slot set, keeping that case. A
+    /// failure that `vm.revertToState` restored away still counts, as in Forge.
     pub(super) fn global_fail_slot_set(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<bool, SymbolicError> {
+        if state.state_snapshot_failure {
+            return Ok(true);
+        }
         let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
         let failed = failed.nonzero_bool(&mut self.cx);
         let (constraints, sat) = self.constraints_with_condition(state, failed)?;
@@ -117,14 +121,27 @@ impl SymbolicExecutor {
         input_size: &SymExpr,
         maximum_input_size: usize,
     ) -> Result<CheatcodeOutcome, SymbolicError> {
-        const HEAD_SIZE: usize = 4 + 2 * 32;
-        if maximum_input_size < HEAD_SIZE {
+        let with_message = matches!(
+            selector,
+            assertEq_15Call::SELECTOR
+                | assertEq_17Call::SELECTOR
+                | assertEq_19Call::SELECTOR
+                | assertEq_21Call::SELECTOR
+                | assertEq_23Call::SELECTOR
+                | assertNotEq_15Call::SELECTOR
+                | assertNotEq_17Call::SELECTOR
+                | assertNotEq_19Call::SELECTOR
+                | assertNotEq_21Call::SELECTOR
+                | assertNotEq_23Call::SELECTOR
+        );
+        let head_size = 4 + if with_message { 3 } else { 2 } * 32;
+        if maximum_input_size < head_size {
             return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
         }
 
         let minimum_offset = state.lower_bound_usize(input_offset);
         let maximum_offset = state.upper_bound_usize(&mut self.cx, input_offset);
-        let mut required_size = HEAD_SIZE;
+        let mut required_size = head_size;
         let mut layouts = [(0usize, 0usize); 2];
 
         for (index, layout) in layouts.iter_mut().enumerate() {
@@ -174,6 +191,44 @@ impl SymbolicExecutor {
             *layout = (elements_offset, length);
         }
 
+        // Forge decodes the message even when the assertion passes, so it must fit the input.
+        if with_message {
+            let offset = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                4 + 2 * 32,
+                minimum_offset,
+                maximum_offset,
+            );
+            let length_offset = self
+                .constrained_word_with_solver(state, &offset)?
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| offset.checked_add(4))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            let data_offset = length_offset
+                .checked_add(32)
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if data_offset > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            let length = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                length_offset,
+                minimum_offset,
+                maximum_offset,
+            );
+            let end = self
+                .constrained_word_with_solver(state, &length)?
+                .and_then(|length| usize::try_from(length).ok())
+                .and_then(|length| length.checked_add(data_offset))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if end > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            required_size = required_size.max(end);
+        }
+
         if !self.proves_expr_at_least(state, input_size, required_size)? {
             return Err(SymbolicError::Unsupported("symbolic array assertion CALL input size"));
         }
@@ -203,18 +258,34 @@ impl SymbolicExecutor {
                     minimum_offset,
                     maximum_offset,
                 );
+                // Forge decodes a dirty `bool` as nonzero and a dirty `address` by its low bits.
+                let (left, right) = match selector {
+                    assertEq_14Call::SELECTOR
+                    | assertEq_15Call::SELECTOR
+                    | assertNotEq_14Call::SELECTOR
+                    | assertNotEq_15Call::SELECTOR => {
+                        let left = left.nonzero_bool(&mut self.cx);
+                        let right = right.nonzero_bool(&mut self.cx);
+                        (
+                            SymExpr::bool_word(&mut self.cx, left),
+                            SymExpr::bool_word(&mut self.cx, right),
+                        )
+                    }
+                    assertEq_20Call::SELECTOR
+                    | assertEq_21Call::SELECTOR
+                    | assertNotEq_20Call::SELECTOR
+                    | assertNotEq_21Call::SELECTOR => {
+                        (left.address_operand(&mut self.cx), right.address_operand(&mut self.cx))
+                    }
+                    _ => (left, right),
+                };
                 equal.push(SymBoolExpr::eq(&mut self.cx, left, right));
             }
             SymBoolExpr::and(&mut self.cx, equal)
         } else {
             SymBoolExpr::constant(&mut self.cx, false)
         };
-        if matches!(
-            selector,
-            assertNotEq_16Call::SELECTOR
-                | assertNotEq_18Call::SELECTOR
-                | assertNotEq_22Call::SELECTOR
-        ) {
+        if VmCalls::name_by_selector(selector) == Some("assertNotEq") {
             condition = condition.not(&mut self.cx);
         }
         self.handle_assertion(executor, state, condition, selector, None)
@@ -253,7 +324,7 @@ impl SymbolicExecutor {
         let emitter = emitter_arg
             .map(|index| read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index))
             .transpose()?;
-        let remaining = count_arg
+        let count = count_arg
             .map(|index| {
                 read_abi_u64_arg(
                     &mut self.cx,
@@ -265,14 +336,15 @@ impl SymbolicExecutor {
             })
             .transpose()?
             .unwrap_or(1);
-        // Forge queues expectations; replacing a pending one would silently drop it.
-        if state.expected_emit.is_some() {
-            return Err(SymbolicError::Unsupported(
-                "symbolic vm.expectEmit with a pending expectation",
-            ));
-        }
-        state.expected_emit =
-            Some(ExpectedEmit::new(checks, emitter, remaining, anonymous, state.call_depth));
+        // Like Forge, a new expectation goes before the found ones, which keep their order.
+        let index = state
+            .expected_emits
+            .iter()
+            .position(ExpectedEmit::found)
+            .unwrap_or(state.expected_emits.len());
+        state
+            .expected_emits
+            .insert(index, ExpectedEmit::new(checks, emitter, count, anonymous, state.call_depth));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 
@@ -1218,16 +1290,16 @@ impl SymbolicExecutor {
             // A symbolic callee may be codeless, and that check would prune a path Forge runs.
             None => self.defer_incomplete("symbolic vm.mockCall callee"),
         }
-        // Replace identical definitions in place to preserve mock precedence.
-        if let Some(existing) = state.call_mocks.iter_mut().find(|mock| {
+        // Keep mocks in registration order, so the latest of equally specific mocks answers, as
+        // in Forge, where it replaces an earlier one with the same calldata and value.
+        if let Some(position) = state.call_mocks.iter().position(|mock| {
             mock.callee == callee
                 && mock.value() == value
                 && mock.data.same_bytes(&mut self.cx, &data)
         }) {
-            *existing = CallMock::new(callee, value, data, returns, reverts);
-        } else {
-            state.call_mocks.push(CallMock::new(callee, value, data, returns, reverts));
+            state.call_mocks.remove(position);
         }
+        state.call_mocks.push(CallMock::new(callee, value, data, returns, reverts));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 
@@ -1238,15 +1310,15 @@ impl SymbolicExecutor {
         target: Address,
         data: SymBytes,
     ) -> CheatcodeOutcome {
-        if let Some(mock) = state
+        // Like `vm.mockCall`, a definition registered again becomes the latest.
+        if let Some(position) = state
             .function_mocks
-            .iter_mut()
-            .find(|mock| mock.matches_definition(&mut self.cx, &callee, &data))
+            .iter()
+            .position(|mock| mock.matches_definition(&mut self.cx, &callee, &data))
         {
-            mock.set_target(target);
-        } else {
-            state.function_mocks.push(FunctionMock::new(callee, target, data));
+            state.function_mocks.remove(position);
         }
+        state.function_mocks.push(FunctionMock::new(callee, target, data));
         CheatcodeOutcome::Continue(Vec::new())
     }
 
@@ -1780,7 +1852,7 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.addr",
                 )?;
-                let address = private_key_address(private_key)?;
+                let address = private_key_address(&mut self.cx, private_key)?;
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
             }
@@ -1851,7 +1923,7 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.rememberKey",
                 )?;
-                let address = private_key_address(private_key)?;
+                let address = private_key_address(&mut self.cx, private_key)?;
                 state.wallets.insert(address);
                 let address = SymExpr::constant(&mut self.cx, address_word(address));
                 Ok(CheatcodeOutcome::Continue(vec![address]))
@@ -1902,7 +1974,7 @@ impl SymbolicExecutor {
                     } else {
                         derive_private_key::<English>(&mnemonic, &path, index)?
                     };
-                    let address = private_key_address(private_key)?;
+                    let address = private_key_address(&mut self.cx, private_key)?;
                     state.wallets.insert(address);
                     addresses.push(DynSolValue::Address(address));
                 }
@@ -2283,19 +2355,30 @@ impl SymbolicExecutor {
                     "symbolic vm.revertToState snapshot",
                 )?;
                 // Like Forge, persistence survives the restore, so the aliases that name
-                // persistent accounts do too.
+                // persistent accounts do too, including those of CREATE2s that collided with them.
                 let persistent_aliases = state
                     .persistent_accounts
                     .iter()
-                    .filter_map(|&account| {
-                        state.world.symbolic_word_for_address(account).map(|word| (word, account))
+                    .flat_map(|&account| {
+                        state
+                            .world
+                            .words_aliased_to(account)
+                            .into_iter()
+                            .map(move |word| (word, account))
                     })
                     .collect::<Vec<_>>();
+                let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
                 let restored = state.world.restore_snapshot(id);
                 let success = restored.is_some();
                 if let Some((block, gas_price)) = restored {
+                    // Like Forge, a test that failed before the restore stays failed.
+                    match failed.as_const() {
+                        Some(value) if !value.is_zero() => state.state_snapshot_failure = true,
+                        Some(_) => {}
+                        None => self.defer_incomplete("symbolic fail slot before vm.revertToState"),
+                    }
                     for (word, account) in persistent_aliases {
-                        if state.world.symbolic_word_for_address(account).is_none() {
+                        if !state.world.has_alias(&word) {
                             state.world.alias_symbolic_address(word, account);
                         }
                     }
@@ -2455,11 +2538,48 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![state.block.timestamp.clone()]))
             }
             labelCall::SELECTOR => {
-                let values =
-                    decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
-                let account = dyn_address(&values[0])?;
-                let label = dyn_string(&values[1])?;
-                state.labels.insert(account, label);
+                const REASON: &str = "symbolic vm.label";
+                if in_size < abi_static_input_size(2) {
+                    return Err(SymbolicError::Unsupported(REASON));
+                }
+                let account = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?
+                    .address_operand(&mut self.cx);
+                let account = state
+                    .constrained_word(&mut self.cx, &account)
+                    .map_or(account, |account| SymExpr::constant(&mut self.cx, account));
+                // Like Forge's decoder, never read the label past the input.
+                let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
+                let offset = state.expect_constrained_usize(&mut self.cx, offset, REASON)?;
+                let max_len = (in_size - 4 - 32)
+                    .checked_sub(offset)
+                    .ok_or(SymbolicError::Unsupported(REASON))?;
+                let label = read_abi_symbolic_dynamic_byte_exprs_arg(
+                    &mut self.cx,
+                    state,
+                    args_offset,
+                    1,
+                    max_len,
+                    REASON,
+                )?;
+                // `in_size` is only the largest input size, and Forge rejects an input that ends
+                // before the label, so every feasible size must hold it.
+                let required = (4 + offset + 32 + label.len()).max(abi_static_input_size(2));
+                if !self.proves_expr_at_least(state, input_size, required)? {
+                    return Err(SymbolicError::Unsupported("symbolic vm.label CALL input size"));
+                }
+                let label = label
+                    .iter()
+                    .map(|byte| byte.as_const().map(|byte| byte.to::<u8>()))
+                    .collect::<Option<Vec<_>>>();
+                // A symbolic label changes nothing but `vm.getLabel`, which fails closed on it.
+                if let (Some(word), Some(label)) = (account.as_const(), label) {
+                    state.symbolic_labels.retain(|labeled| *labeled != account);
+                    state
+                        .labels
+                        .insert(word_to_address(word), String::from_utf8_lossy(&label).into());
+                } else {
+                    state.symbolic_labels.push(account);
+                }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getLabelCall::SELECTOR => {
@@ -2470,6 +2590,14 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.getLabel",
                 )?;
+                for labeled in &state.symbolic_labels {
+                    let alias = labeled.address_match_condition(&mut self.cx, account);
+                    let mut constraints = state.constraints.clone();
+                    constraints.push(alias);
+                    if self.is_sat_with_state(state, &constraints)? {
+                        return Err(SymbolicError::Unsupported("symbolic vm.getLabel alias"));
+                    }
+                }
                 let label = state
                     .labels
                     .get(&account)

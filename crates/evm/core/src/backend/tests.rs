@@ -276,6 +276,7 @@ async fn fork_execution_scopes_release_their_registry() {
     let request = CreateFork {
         url: handle.http_endpoint(),
         enable_caching: false,
+        cache_dir: None,
         evm_opts: EvmOpts { fork_url: Some(handle.http_endpoint()), ..Default::default() },
     };
     let env = EvmOpts::default().local_evm_env::<EthEvmNetwork>();
@@ -297,6 +298,7 @@ async fn fork_execution_scopes_release_their_registry() {
         .create_fork(CreateFork {
             url: other.http_endpoint(),
             enable_caching: false,
+            cache_dir: None,
             evm_opts: EvmOpts { fork_url: Some(other.http_endpoint()), ..Default::default() },
         })
         .unwrap();
