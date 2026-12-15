@@ -292,6 +292,28 @@ async fn explicit_dotenv_selects_rpc(prj: _, cmd: _) {
 }
 
 #[casttest]
+fn missing_explicit_dotenv_is_fatal_even_when_quiet(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["--quiet", "to-hex", "1"]).assert_failure().stdout_eq("").stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
+
+#[casttest]
+fn malformed_explicit_dotenv_is_fatal_without_exposing_values(prj: _, cmd: _) {
+    fs::write(prj.root().join(".env.local"), "FIRST=one\nSECRET=\"sensitive-value\n").unwrap();
+    cmd.env("FOUNDRY_ENV_FILE", ".env.local");
+    cmd.args(["to-hex", "1"])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.local: invalid syntax; remaining variables were not loaded
+
+"#]]);
+}
+
+#[casttest]
 async fn chain_unknown(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     cmd.args(["chain", "--rpc-url", &handle.http_endpoint()])

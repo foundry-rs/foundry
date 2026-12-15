@@ -140,7 +140,7 @@ pub fn run() -> Result<()> {
 
 /// Setup the global logger and other utilities.
 pub fn setup() -> Result<Vec<String>> {
-    let warnings = utils::common_setup();
+    let warnings = utils::common_setup()?;
     utils::subscriber();
 
     Ok(warnings)
