@@ -1,7 +1,7 @@
 //! Support for compiling contracts.
 
 use crate::{
-    Artifact, ArtifactFile, ArtifactOutput, Artifacts, ArtifactsMap, Graph, OutputContext, Project,
+    ArtifactFile, ArtifactOutput, Artifacts, ArtifactsMap, Graph, OutputContext, Project,
     ProjectPaths, ProjectPathsConfig, SourceCompilationKind, SourceParser,
     compilers::{Compiler, CompilerSettings, Language},
     output::{AggregatedCompilerOutput, Builds},
@@ -13,6 +13,7 @@ use crate::{
 };
 use foundry_compilers_artifacts::{
     Remapping, Settings,
+    output_selection::OutputSelection,
     sources::{Source, Sources},
 };
 use foundry_compilers_core::{
@@ -1781,7 +1782,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Returns all the _cached_ artifacts.
     #[instrument(name = "ArtifactsCache::consume", skip_all)]
     #[allow(clippy::type_complexity)]
-    pub fn consume<A: Artifact + Serialize>(
+    pub fn consume<A: Serialize>(
         self,
         written_artifacts: &Artifacts<A>,
         written_output: &AggregatedCompilerOutput<C>,
@@ -1848,26 +1849,27 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 .settings_profiles()
                 .filter_map(|(name, settings)| {
                     let cached = cache.profiles.get(name)?;
-                    (!cached.can_use_cached(settings)).then_some(name)
+                    if cached.can_use_cached(settings) {
+                        return None;
+                    }
+                    // A normal build may omit extra outputs like storage layouts. Check what
+                    // was requested since even a complete Yul object can lack runtime code.
+                    let mut required = cached.clone();
+                    let basic = OutputSelection::default_output_selection();
+                    required.update_output_selection(|selection| {
+                        if basic.is_subset_of(selection) {
+                            *selection = basic.clone();
+                        }
+                    });
+                    (!required.can_use_cached(settings)).then_some(name)
                 })
                 .collect::<HashSet<_>>();
 
             // Hash our own output, since the file could already have been overwritten.
             let mut json = Vec::new();
             let mut content_hash = |artifact: &ArtifactFile<A>| {
-                if !write_to_disk {
+                if !write_to_disk || partial_profiles.contains(artifact.profile.as_str()) {
                     return Ok(None);
-                }
-                // Keep normal builds cacheable when they drop optional outputs like storage
-                // layouts, but never let an ABI-only refresh satisfy a full build.
-                if partial_profiles.contains(artifact.profile.as_str()) {
-                    let contract = artifact.artifact.get_contract_bytecode();
-                    if contract.abi.is_none()
-                        || contract.bytecode.is_none()
-                        || contract.deployed_bytecode.is_none()
-                    {
-                        return Ok(None);
-                    }
                 }
                 json.clear();
                 serde_json::to_writer(&mut json, &artifact.artifact)?;
