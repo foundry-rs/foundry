@@ -663,3 +663,10 @@ enum DeferredIncomplete {
 const fn is_zero(value: &usize) -> bool {
     *value == 0
 }
+
+/// Returns whether `code` may reside at `tx.origin` on `spec_id` under EIP-3607 and EIP-7702.
+pub fn is_valid_origin_code(spec_id: SpecId, code: &Bytecode) -> bool {
+    code.is_empty()
+        || (spec_id >= SpecId::PRAGUE
+            && (code.is_eip7702() || Bytecode::new_eip7702_raw(code.original_bytes()).is_ok()))
+}

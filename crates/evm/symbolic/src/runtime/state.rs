@@ -5347,6 +5347,14 @@ impl SymbolicWorld {
             return Ok(code);
         }
         let bytecode = account.as_ref().and_then(|account| account.code.as_ref());
+        if let Some(origin) = self.origin_word.clone()
+            && let Some(bytecode) = bytecode
+            && !is_valid_origin_code(executor.spec_id, bytecode)
+        {
+            let origin = origin.address_operand(cx);
+            let target = SymExpr::constant(cx, address_word(address));
+            self.account_constraints.push(SymBoolExpr::eq(cx, origin, target).not(cx));
+        }
         let code = bytecode
             .map(|bytecode| SymCode::from_bytecode(cx, bytecode))
             .unwrap_or_else(|| SymCode::empty(cx));
@@ -5478,11 +5486,8 @@ impl SymbolicWorld {
                 let not_origin = is_origin.not(cx);
                 let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
                 let valid_origin_size = if executor.spec_id >= SpecId::PRAGUE {
-                    let eip7702_len = SymBoolExpr::eq_word_const(
-                        cx,
-                        &size,
-                        U256::from(Bytecode::new_eip7702(Address::ZERO).len()),
-                    );
+                    let eip7702_len =
+                        SymBoolExpr::eq_word_const(cx, &size, U256::from(EIP7702_BYTECODE_LEN));
                     SymBoolExpr::or(cx, vec![no_code, eip7702_len])
                 } else {
                     no_code

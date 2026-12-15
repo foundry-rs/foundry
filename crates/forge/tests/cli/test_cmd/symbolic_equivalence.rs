@@ -1405,8 +1405,38 @@ contract OriginHasOneByteCode {
     }
 }
 
+contract DirectOriginHasLongCode {
+    function g(address) external view returns (bool) {
+        return msg.sender == tx.origin && tx.origin.code.length > 23;
+    }
+}
+
+contract OriginHasLongCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length > 23;
+    }
+}
+
+contract OriginIsHistoryStorage {
+    address constant HISTORY_STORAGE = 0x0000F90827F1C53a10cb7A02335B175320002935;
+
+    function check() external view returns (bool) {
+        return tx.origin == HISTORY_STORAGE;
+    }
+}
+
+contract SenderHasLongCode {
+    function check() external view returns (bool) {
+        return msg.sender.code.length > 23;
+    }
+}
+
 contract AlwaysFalse {
     function check() external pure returns (bool) {
+        return false;
+    }
+
+    function g(address) external pure returns (bool) {
         return false;
     }
 }
@@ -1414,6 +1444,10 @@ contract AlwaysFalse {
     );
     let any_code = deployed_bytecode(&mut cmd, "OriginHasAnyCode");
     let one_byte = deployed_bytecode(&mut cmd, "OriginHasOneByteCode");
+    let direct_long = deployed_bytecode(&mut cmd, "DirectOriginHasLongCode");
+    let origin_long = deployed_bytecode(&mut cmd, "OriginHasLongCode");
+    let origin_history = deployed_bytecode(&mut cmd, "OriginIsHistoryStorage");
+    let sender_long = deployed_bytecode(&mut cmd, "SenderHasLongCode");
     let always_false = deployed_bytecode(&mut cmd, "AlwaysFalse");
 
     // On Osaka (EIP-7702), `tx.origin` cannot have arbitrary 1-byte contract code...
@@ -1426,7 +1460,83 @@ Explored [..]
 
 "#]]);
 
-    // ...but an EOA with a 23-byte EIP-7702 delegation designator can originate a transaction and
+    // ...nor can `tx.origin` be placed on Prague+'s predeployed 68-byte EIP-2935 history storage
+    // contract (`0x0000F90827F1C53a10cb7A02335B175320002935`), whether `msg.sender == tx.origin`
+    // or not, or when tested by address directly.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &direct_long,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "g(address)",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &origin_long,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check()",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &origin_history,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check()",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    // A contract `msg.sender` (`msg.sender != tx.origin`) with >23 bytes of code still replays.
+    let sender_long_json = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sender_long,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check()",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let sender_long_json: serde_json::Value =
+        serde_json::from_str(sender_long_json.trim()).unwrap();
+    assert_eq!(sender_long_json["status"], "not_equivalent", "{sender_long_json}");
+    assert_ne!(
+        sender_long_json["env"]["caller"], sender_long_json["env"]["origin"],
+        "{sender_long_json}"
+    );
+
+    // ...and an EOA with a 23-byte EIP-7702 delegation designator can originate a transaction and
     // replays legally with EIP-3607 enabled.
     let osaka_json = cmd
         .forge_fuse()
