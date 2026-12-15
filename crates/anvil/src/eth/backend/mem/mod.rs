@@ -1428,10 +1428,7 @@ impl<N: Network> Backend<N> {
     ///
     /// Returns `true` if the account is already impersonated
     pub fn impersonate(&self, addr: Address) -> bool {
-        if self.cheats.impersonated_accounts().contains(&addr) {
-            return true;
-        }
-        // Ensure EIP-3607 is disabled
+        // A reset can restore the configured check while retaining the account.
         self.evm_env.write().cfg_env.disable_eip3607 = true;
         self.cheats.impersonate(addr)
     }
@@ -12811,7 +12808,13 @@ mod tests {
             let (api, _handle) = spawn(NodeConfig::test().with_eip3607(enabled)).await;
             let env = api.backend.evm_env();
             assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
-            api.backend.impersonate(Address::random());
+            let sender = Address::random();
+            assert!(!api.backend.impersonate(sender));
+            assert!(env.read().cfg_env.disable_eip3607);
+
+            api.anvil_reset(None).await.unwrap();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
+            assert!(api.backend.impersonate(sender));
             assert!(env.read().cfg_env.disable_eip3607);
         }
     }
