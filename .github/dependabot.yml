@@ -1,7 +1,7 @@
 version: 2
 multi-ecosystem-groups:
   code-weekly:
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     schedule:
       interval: weekly
       day: monday
@@ -45,25 +45,14 @@ updates:
       ci-weekly:
         patterns:
           - '*'
-  # Browser wallet app bundled into foundry-wallets. Its PRs are rebuilt by the
-  # update-dependabot-bundles workflow, which matches the npm-weekly branch name.
+  # Browser wallet app bundled into foundry-wallets.
   - package-ecosystem: npm
     directory: /crates/wallets/src/wallet_browser/app/src
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:00"
-      timezone: UTC
+    patterns: ["*"]
+    multi-ecosystem-group: code-weekly
     cooldown:
       default-days: 7
-    commit-message:
-      prefix: chore(deps)
     # accounts 1.x is the Tempo ID SDK, which has no `Provider` export.
     ignore:
       - dependency-name: accounts
         update-types: ["version-update:semver-major"]
-    open-pull-requests-limit: 1
-    groups:
-      npm-weekly:
-        patterns:
-          - '*'

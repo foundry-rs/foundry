@@ -53,6 +53,16 @@ impl SymbolicExecutor {
         self.solver.set_deadline(self.deadline);
     }
 
+    /// Records the preimages of the CREATE2 deployments setup made, so a later CREATE2 address
+    /// compares with theirs.
+    fn record_setup_create2_preimages(&mut self, executor: &ExecutorView<'_>) {
+        for (_, deployer, salt, initcode) in executor.setup_create2_deployments() {
+            let salt = SymExpr::constant(&mut self.cx, (*salt).into());
+            let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
+            concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
+        }
+    }
+
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
         if let Some(deadline) = self.deadline
             && Instant::now() >= deadline
@@ -254,6 +264,7 @@ impl SymbolicExecutor {
         self.reset_run_state(branch_candidates.is_some());
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -380,6 +391,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -410,6 +422,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(error) = self.solver.check_available() {
             return SymbolicInvariantCandidateSearchResult {
                 candidates: Vec::new(),
@@ -580,12 +593,14 @@ impl SymbolicExecutor {
                             && success_input.as_ref().is_none_or(|(depth, _)| state.depth > *depth)
                         {
                             let input = match candidate {
-                                Some(input) => input,
+                                Some(input) => Some(input),
                                 None => {
-                                    self.materialize_root_input(input.function, &state, false)?.0
+                                    self.root_input_unless_invalid_keccak(input.function, &state)?
                                 }
                             };
-                            success_input = Some((state.depth, input));
+                            if let Some(input) = input {
+                                success_input = Some((state.depth, input));
+                            }
                         }
                         *completed_paths += 1;
                         normal_paths += 1;
@@ -601,7 +616,18 @@ impl SymbolicExecutor {
                             "materializing counterexample from solver model"
                         );
                         let (SymbolicConcreteInput { args, calldata }, model) =
-                            self.materialize_root_input(input.function, &state, true)?;
+                            match self.materialize_root_input(input.function, &state, true) {
+                                Ok(materialized) => materialized,
+                                // Other paths may still fail with a model that validates.
+                                Err(SymbolicError::InvalidKeccakModel) => {
+                                    self.defer_incomplete(
+                                        "symbolic Keccak counterexample model did not validate",
+                                    );
+                                    *completed_paths += 1;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            };
                         let svm_returns = state
                             .svm_returns
                             .iter()
@@ -719,9 +745,23 @@ impl SymbolicExecutor {
             return Ok(None);
         }
 
-        let (input, _) = self.materialize_root_input(function, state, false)?;
-        candidates.push(input.clone());
-        Ok(Some(input))
+        let input = self.root_input_unless_invalid_keccak(function, state)?;
+        candidates.extend(input.clone());
+        Ok(input)
+    }
+
+    /// Returns a concrete input for `state`, or `None` when its only model contradicts the
+    /// symbolic Keccak heuristic.
+    fn root_input_unless_invalid_keccak(
+        &mut self,
+        function: &Function,
+        state: &PathState,
+    ) -> Result<Option<SymbolicConcreteInput>, SymbolicError> {
+        match self.materialize_root_input(function, state, false) {
+            Ok((input, _)) => Ok(Some(input)),
+            Err(SymbolicError::InvalidKeccakModel) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns a model for `state`, meeting its witness preferences when it can.

@@ -354,18 +354,20 @@ pub struct Config {
     pub libraries: Vec<String>,
     /// Whether to cache compiler output so that unchanged sources are not recompiled.
     ///
-    /// The cache is stored in `cache_path`. When disabled, every build compiles all sources. The
-    /// `--no-cache` flag disables the cache for one run, and `force` (or `--force`) clears it
-    /// before building. The cache is also bypassed while `deny` is `warnings` or `notes`, so that
-    /// warnings are reported on every build.
+    /// The cache is stored in `cache_path`. When disabled, every build compiles and lints all
+    /// sources. The `--no-cache` flag disables the cache for one run, and `force` (or `--force`)
+    /// clears it before building. The compiler cache is also bypassed while `deny` is `warnings`
+    /// or `notes`, so that warnings are reported on every build.
     pub cache: bool,
     /// Directory for the compiler cache and other project caches, relative to the project root.
     ///
-    /// It holds the compiler cache file (`solidity-files-cache.json`), the `forge coverage` and
-    /// external compiler caches, and the sensitive parts of `forge script` broadcast logs, such as
-    /// RPC URLs, which are kept out of `broadcast`. `test_failures_file` and `mutation_dir`
-    /// default to paths under `cache` but are set separately, so changing `cache_path` does not
-    /// move them. The `--cache-path` flag overrides this setting.
+    /// It holds the compiler cache file (`solidity-files-cache.json`), the last lint-on-build
+    /// result (`lint-cache.json`), which `forge build` replays while the lint inputs are
+    /// unchanged, the `forge coverage` and external compiler caches, and the sensitive parts of
+    /// `forge script` broadcast logs, such as RPC URLs, which are kept out of `broadcast`.
+    /// `test_failures_file` and `mutation_dir` default to paths under `cache` but are set
+    /// separately, so changing `cache_path` does not move them. The `--cache-path` flag overrides
+    /// this setting.
     pub cache_path: PathBuf,
     /// Whether to compile tests and scripts with dynamic test linking.
     ///
@@ -2963,8 +2965,36 @@ impl Config {
             ));
         }
 
+        // Remove the lint result cache first, so that the cleanup below can remove the then empty
+        // cache directory.
+        let lint_cache = self.lint_cache_path();
+        let removed_lint_cache = match fs::remove_file(&lint_cache) {
+            Ok(()) => true,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warnings.push(format!(
+                        "failed to remove lint cache {}: {err}",
+                        lint_cache.display()
+                    ));
+                }
+                false
+            }
+        };
+
         if let Err(err) = project.cleanup() {
             warnings.push(format!("failed to clean project artifacts: {err}"));
+        }
+
+        // The cleanup above removes the cache directory only when the compiler cache exists, so
+        // also remove it when the lint result was its only file.
+        if removed_lint_cache
+            && let Some(cache_dir) = lint_cache.parent()
+            && cache_dir != self.root
+            && cache_dir.read_dir().is_ok_and(|mut entries| entries.next().is_none())
+            && let Err(err) = fs::remove_dir(cache_dir)
+        {
+            warnings
+                .push(format!("failed to remove cache directory {}: {err}", cache_dir.display()));
         }
 
         // Remove last test run failures file.
@@ -3040,6 +3070,11 @@ impl Config {
             return None;
         }
         Some(cache)
+    }
+
+    /// Returns the file that stores the last lint-on-build result.
+    pub fn lint_cache_path(&self) -> PathBuf {
+        self.root.join(&self.cache_path).join("lint-cache.json")
     }
 
     /// Locks the coverage cache for loading, publishing, or cleanup without waiting.

@@ -1,18 +1,9 @@
-use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
-use super::symbolic_helpers::{assert_symbolic_witness, z3_available};
-use crate::skip_unless_z3;
+use super::symbolic_helpers::assert_symbolic_witness;
 
 #[forgetest_init]
 fn symbolic_opcode_byte_and_signextend_accept_symbolic_index(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_opcode_byte_and_signextend_accept_symbolic_index because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicByteSignextend.t.sol",
         r#"
@@ -66,13 +57,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_shift_opcodes_accept_symbolic_amount(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_shift_opcodes_accept_symbolic_amount because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicShift.t.sol",
         r#"
@@ -126,8 +110,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_clz_opcode(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_clz_opcode");
-
     prj.add_test(
         "SymbolicClz.t.sol",
         r#"
@@ -204,13 +186,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_exp_accepts_larger_bounded_symbolic_base(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_accepts_larger_bounded_symbolic_base because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExp.t.sol",
         r#"
@@ -272,13 +247,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_exp_accepts_bounded_symbolic_exponent(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_accepts_bounded_symbolic_exponent because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpExponent.t.sol",
         r#"
@@ -322,13 +290,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_exp_accepts_wider_symbolic_exponent_for_concrete_base(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_accepts_wider_symbolic_exponent_for_concrete_base because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpWideExponent.t.sol",
         r#"
@@ -368,13 +329,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // width even though the shifted operand has no bound of its own.
 #[forgetest_init]
 fn symbolic_exp_bounds_exponent_extracted_by_shifts(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_bounds_exponent_extracted_by_shifts because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpShiftedExponent.t.sol",
         r#"
@@ -421,8 +375,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // that can produce non-replaying counterexamples.
 #[forgetest_init]
 fn symbolic_gasleft_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gasleft_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasLeftBound.t.sol",
         r#"
@@ -452,8 +404,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_gas_can_be_used_as_call_operand(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_can_be_used_as_call_operand");
-
     prj.add_test(
         "SymbolicGasCallOperand.t.sol",
         r#"
@@ -513,8 +463,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_explicit_call_gas_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_explicit_call_gas_reports_unsupported");
-
     prj.add_test(
         "SymbolicExplicitCallGas.t.sol",
         r#"
@@ -593,8 +541,6 @@ Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_gas_derived_call_operand_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_derived_call_operand_reports_unsupported");
-
     prj.add_test(
         "SymbolicDerivedGasCallOperand.t.sol",
         r#"
@@ -647,8 +593,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // must stay supported.
 #[forgetest_init]
 fn symbolic_gas_excluded_call_calldata_bytes_supported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_excluded_call_calldata_bytes_supported");
-
     prj.add_test(
         "SymbolicGasExcludedCallData.t.sol",
         r#"
@@ -707,8 +651,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_gas_in_call_calldata_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_in_call_calldata_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasCallData.t.sol",
         r#"
@@ -750,8 +692,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_gas_as_call_target_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_as_call_target_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasCallTarget.t.sol",
         r#"
@@ -785,8 +725,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_gas_as_call_input_bounds_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_as_call_input_bounds_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasCallInputBounds.t.sol",
         r#"
@@ -845,8 +783,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // execution feature: GAS/gasleft() not modeled]` result.
 #[forgetest_init]
 fn symbolic_gasleft_branch_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gasleft_branch_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasLeftIncomplete.t.sol",
         r#"
@@ -889,8 +825,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // not model SHA3 collision resistance as a real cryptographic proof.
 #[forgetest_init]
 fn symbolic_keccak_dependent_safe_result_must_taint_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keccak_dependent_safe_result_must_taint_incomplete");
-
     prj.add_test(
         "SymbolicKeccakHeuristic.t.sol",
         r#"
@@ -916,7 +850,7 @@ contract SymbolicKeccakHeuristic {
     .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
-[FAIL: incomplete symbolic execution (Error): solver error: solver model does not satisfy path constraints involving symbolic Keccak heuristic] checkKeccakNeverZero(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkKeccakNeverZero(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
@@ -939,10 +873,45 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     );
 }
 
+// A failing path whose only model contradicts the symbolic Keccak heuristic leaves the run
+// incomplete without hiding counterexamples that other paths find.
+#[forgetest_init]
+fn symbolic_keccak_invalid_model_keeps_other_counterexamples(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicKeccakInvalidModel.t.sol",
+        r#"
+contract SymbolicKeccakInvalidModel {
+    // Breadth-first exploration reaches the hash-equality failure before the other one.
+    /// forge-config: default.symbolic.exploration_order = "bfs"
+    function checkOtherPathFails(string memory s, uint256 x) public pure {
+        if (keccak256(bytes(s)) != keccak256("admin")) {
+            assert(x != 6);
+        } else {
+            assert(x != 5);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicKeccakInvalidModel",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_amsterdam_opcodes_follow_active_spec(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_amsterdam_opcodes_follow_active_spec");
-
     prj.add_test(
         "SymbolicAmsterdamOpcodes.t.sol",
         r#"

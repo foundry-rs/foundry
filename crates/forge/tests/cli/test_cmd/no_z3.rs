@@ -1,0 +1,1608 @@
+//! Symbolic CLI tests that run without z3.
+//!
+//! CI excludes the `test_cmd::symbolic*` modules on targets without z3, so keep tests that need no
+//! solver here to keep running them there.
+
+use super::{symbolic_helpers::json_test_result, symbolic_live::TWO_STEP};
+use alloy_primitives::{hex, keccak256};
+use foundry_test_utils::{forgetest_init, util::OutputExt};
+
+#[cfg(unix)]
+use std::{
+    os::unix::fs::PermissionsExt,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+#[forgetest_init]
+fn symbolic_live_frontier_and_time_budgets(prj: _, cmd: _) {
+    prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
+    for (frontiers, queries, timeout) in [(0, 100, 10), (100, 100, 0), (100, 0, 10), (1, 1, 10)] {
+        prj.update_config(|config| {
+            config.invariant.runs = 100;
+            config.invariant.depth = 2;
+            config.invariant.dictionary.dictionary_weight = 0;
+            config.symbolic.frontier_limit = frontiers;
+            config.symbolic.max_solver_queries = queries;
+            config.symbolic.timeout = Some(timeout);
+        });
+        cmd.forge_fuse().env("FOUNDRY_SYMBOLIC_LIVE", "true");
+        let output = cmd
+            .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
+            .assert_success()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "invariant_a()");
+        let stats = &result["symbolic_live"];
+        assert!(stats["submitted"].as_u64().unwrap() <= frontiers as u64);
+        assert!(stats["solver_queries"].as_u64().unwrap() <= queries as u64);
+        if frontiers == 0 || queries == 0 || timeout == 0 {
+            assert_eq!(stats["completed"], 0);
+            assert_eq!(stats["scheduled"], 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_live_bounds_solver_version_probe(prj: _, cmd: _) {
+    let solver = prj.root().join("slow-version-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+echo $$ > "$0.pid"
+exec sleep 10
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
+    prj.update_config(|config| {
+        config.invariant.runs = u32::MAX;
+        config.invariant.timeout = Some(2);
+        config.invariant.depth = 2;
+        config.symbolic.live = true;
+        config.symbolic.timeout = Some(2);
+        config.symbolic.frontier_limit = 1;
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    // Keep compiler installation and compilation outside the shutdown measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(started.elapsed() < Duration::from_secs(5), "worker shutdown exceeded its budget");
+    let result = json_test_result(&output, "invariant_a()");
+    assert_eq!(result["symbolic_live"]["completed"], 1);
+    assert_eq!(result["symbolic_live"]["scheduled"], 0);
+    let pid = std::fs::read_to_string(solver.with_extension("pid")).unwrap();
+    assert!(
+        !Command::new("kill").args(["-0", pid.trim()]).output().unwrap().status.success(),
+        "solver version probe survived campaign shutdown"
+    );
+}
+
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_invariant_checks_easy_path_before_deferred_sibling(prj: _, cmd: _) {
+    let solver = prj.root().join("slow-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >"$0.query"
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&solver).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&solver, permissions).unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.solver_command = Some(solver.display().to_string());
+        config.symbolic.timeout = Some(30);
+    });
+    prj.add_test(
+        "SymbolicInvariantDeferredSibling.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicDeferredSiblingTarget {
+    uint256 public marker;
+
+    function handler(uint256 value) external {
+        if (value == 0) {
+            assert(false);
+            return;
+        }
+        if (value * value == 2) {
+            marker = 1;
+        }
+    }
+}
+
+contract SymbolicInvariantDeferredSibling is Test {
+    SymbolicDeferredSiblingTarget target;
+
+    function setUp() public {
+        target = new SymbolicDeferredSiblingTarget();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = target.handler.selector;
+        targetSelector(FuzzSelector({addr: address(target), selectors: selectors}));
+        targetContract(address(target));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.symbolic.exploration_order = "dfs"
+    function invariant_markerIsBounded() public pure {}
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-test", "invariant_markerIsBounded"])
+        .assert_failure()
+        .get_output()
+        .clone();
+    let result = json_test_result(&output.stdout, "invariant_markerIsBounded()");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed");
+    assert!(!solver.with_extension("query").exists());
+}
+
+#[forgetest_init]
+fn storage_hook_callbacks_do_not_leak_fuzz_guidance(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.fuzz.runs = 32;
+        config.fuzz.corpus.corpus_dir = Some("fuzz_corpus".into());
+    });
+    prj.add_test(
+        "StorageHookFuzzGuidance.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface StorageHookVm {
+    function registerSstoreHook(address target, bytes4 callback) external;
+}
+
+contract StorageHookFuzzTarget {
+    uint256 public value;
+
+    function store(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract StorageHookFuzzHelper {
+    function observe(uint256 value) external pure returns (uint256) {
+        if (value == 7) {
+            return 7;
+        }
+        return value;
+    }
+}
+
+contract StorageHookFuzzCallback {
+    StorageHookVm constant hookVm =
+        StorageHookVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address constant HELPER = address(0x3000);
+
+    uint256 public hits;
+
+    function register(address target) external {
+        hookVm.registerSstoreHook(target, this.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external {
+        require(msg.sender == address(hookVm), "only storage hook");
+        hits++;
+        assertEq(StorageHookFuzzHelper(HELPER).observe(uint256(newValue)), uint256(newValue));
+    }
+
+    function assertEq(uint256 left, uint256 right) internal pure {
+        require(left == right);
+    }
+}
+
+contract StorageHookFuzzGuidanceTest is Test {
+    address constant TARGET = address(0x1000);
+    address constant CALLBACK = address(0x2000);
+    address constant HELPER = address(0x3000);
+
+    function setUp() public {
+        StorageHookFuzzTarget target = new StorageHookFuzzTarget();
+        StorageHookFuzzCallback callback = new StorageHookFuzzCallback();
+        StorageHookFuzzHelper helper = new StorageHookFuzzHelper();
+        vm.etch(TARGET, address(target).code);
+        vm.etch(CALLBACK, address(callback).code);
+        vm.etch(HELPER, address(helper).code);
+        StorageHookFuzzCallback(CALLBACK).register(TARGET);
+    }
+
+    function testFuzz_hookGuidance(uint256 value) public {
+        StorageHookFuzzTarget(TARGET).store(value);
+        assertEq(uint256(vm.load(CALLBACK, bytes32(0))), 1);
+        if (value == 42) {
+            assertEq(StorageHookFuzzTarget(TARGET).value(), 42);
+        }
+    }
+}
+"#,
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--match-test",
+            "testFuzz_hookGuidance",
+            "--fuzz-seed",
+            "0x1234",
+            "--threads",
+            "1",
+            "--fuzz-frontier-dir",
+            "fuzz_frontiers",
+        ])
+        .assert_success();
+
+    let frontier_path = prj
+        .root()
+        .join("fuzz_frontiers")
+        .join("StorageHookFuzzGuidanceTest")
+        .join("testFuzz_hookGuidance")
+        .join("branch-frontiers.json");
+    let artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(frontier_path).unwrap()).unwrap();
+    let frontiers = artifact["frontiers"].as_array().unwrap();
+    assert!(!frontiers.is_empty(), "missing user-code frontiers in {artifact:#}");
+    let instrumentation_addresses = [
+        "0x0000000000000000000000000000000000002000",
+        "0x0000000000000000000000000000000000003000",
+    ];
+    assert!(
+        frontiers.iter().all(|frontier| {
+            let address = frontier["site"]["address"].as_str().unwrap();
+            !instrumentation_addresses
+                .iter()
+                .any(|candidate| address.eq_ignore_ascii_case(candidate))
+        }),
+        "{artifact:#}"
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--match-test",
+            "testFuzz_hookGuidance",
+            "--showmap-out",
+            "showmap",
+            "--showmap-corpus-dir",
+            "fuzz_corpus",
+            "--showmap-trial",
+            "hook",
+        ])
+        .assert_success();
+
+    let runtime_hash_prefix = |artifact: &str| {
+        let artifact: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(prj.root().join(artifact)).unwrap()).unwrap();
+        let bytecode = artifact["deployedBytecode"]["object"].as_str().unwrap();
+        let bytecode = alloy_primitives::hex::decode(bytecode.trim_start_matches("0x")).unwrap();
+        alloy_primitives::hex::encode(&alloy_primitives::keccak256(bytecode)[..8])
+    };
+    let callback_hash =
+        runtime_hash_prefix("out/StorageHookFuzzGuidance.t.sol/StorageHookFuzzCallback.json");
+    let helper_hash =
+        runtime_hash_prefix("out/StorageHookFuzzGuidance.t.sol/StorageHookFuzzHelper.json");
+    let target_hash =
+        runtime_hash_prefix("out/StorageHookFuzzGuidance.t.sol/StorageHookFuzzTarget.json");
+    let mut pending = vec![prj.root().join("showmap")];
+    let mut showmap_files = 0;
+    let mut saw_target_coverage = false;
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let body = std::fs::read_to_string(&path).unwrap();
+            assert!(!body.is_empty(), "empty showmap file: {}", path.display());
+            showmap_files += 1;
+            saw_target_coverage |= body.contains(&format!("evm_{target_hash}_"));
+            assert!(!body.contains(&format!("evm_{callback_hash}_")), "{body}");
+            assert!(!body.contains(&format!("evm_{helper_hash}_")), "{body}");
+        }
+    }
+    assert!(showmap_files > 0, "no showmap files were produced");
+    assert!(saw_target_coverage, "showmap did not contain target coverage");
+}
+
+#[forgetest_init]
+fn symbolic_tests_are_ignored_without_flag(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicIgnored.t.sol",
+        r#"
+contract SymbolicIgnored {
+    function checkWouldFail(uint256 x) public pure {
+        assert(x != 42);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--match-test", "checkWouldFail"]).assert_success().stderr_eq(str![[r#"
+...
+Warning: No tests found in project! Forge looks for functions that start with `test`
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_single_call_artifact_replay_honors_env_fields(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSingleCallArtifactEnv.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSingleCallArtifactEnv is Test {
+    address constant BOB = address(0xB0B);
+
+    function setUp() public {
+        vm.warp(1000);
+        vm.roll(2000);
+        vm.deal(BOB, 2 ether);
+    }
+
+    function checkEnv() public payable {
+        if (
+            msg.sender == BOB
+                && msg.value == 2 ether
+                && block.timestamp == 1007
+                && block.number == 2011
+        ) {
+            revert("artifact env replayed");
+        }
+    }
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("single-call-env-artifact.json");
+    let selector = keccak256(b"checkEnv()");
+    let artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "single_call",
+        "test": {
+            "contract": "test/SymbolicSingleCallArtifactEnv.t.sol:SymbolicSingleCallArtifactEnv",
+            "test": "checkEnv()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": null
+        },
+        "replay_semantics": {
+            "fail_on_revert": false
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 0,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [{
+            "warp": "0x7",
+            "roll": "0xb",
+            "sender": "0x0000000000000000000000000000000000000b0b",
+            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+            "calldata": hex::encode_prefixed(&selector[..4]),
+            "value": format!("{:#x}", 3_000_000_000_000_000_000u128),
+            "contract_name": "SymbolicSingleCallArtifactEnv",
+            "function_name": "checkEnv",
+            "signature": "checkEnv()",
+            "args": "",
+            "raw_args": ""
+        }]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+
+    assert!(stdout.contains("artifact env replayed"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_rejects_malformed_halmos_array_lengths(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMalformedHalmos.t.sol",
+        r#"
+contract SymbolicMalformedHalmos {
+    /// forge-config: default.symbolic.default_dynamic_length = 2
+    /// @custom:halmos --array-lengths nope
+    function checkBytes(bytes memory data) public pure {
+        data;
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic", "--match-test", "checkBytes"]).assert_failure().stderr_eq(
+        str![[r#"
+...
+Error: Inline config error at test/SymbolicMalformedHalmos.t.sol:5:5: invalid @custom:halmos annotation: invalid length `nope` in --array-lengths `nope`
+...
+"#]],
+    );
+}
+
+#[forgetest_init]
+fn symbolic_regression_suffix_user_contract_runs_tests(prj: _, cmd: _) {
+    prj.add_test(
+        "RealSymbolicRegression.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Real_SymbolicRegression is Test {
+    function test_fails() public pure {
+        assert(false);
+    }
+}
+"#,
+    );
+
+    let stdout = cmd
+        .args(["test", "--match-contract", "Real_SymbolicRegression"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(stdout.contains("test_fails()"), "{stdout}");
+    assert!(stdout.contains("assertion failed"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_seed_corpus_warns_without_corpus_dir(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzCorpusNoDir.t.sol",
+        r#"
+contract SymbolicFuzzCorpusNoDir {
+    function testFuzz_noop(uint256) public pure {}
+}
+"#,
+    );
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--match-test",
+            "testFuzz_noop",
+            "--symbolic-seed-corpus",
+            "--fuzz-runs",
+            "1",
+        ])
+        .assert_success()
+        .get_output()
+        .clone();
+    let stderr = output.stderr_lossy();
+
+    assert!(
+        stderr
+            .contains("`--symbolic-seed-corpus` requires `--fuzz-corpus-dir` or `fuzz.corpus_dir`"),
+        "{stderr}"
+    );
+}
+
+#[forgetest_init]
+fn symbolic_artifact_replay_uses_stored_fail_on_revert(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.fail_on_revert = false;
+    });
+    prj.add_test(
+        "SymbolicArtifactFailOnRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicArtifactFailOnRevert is Test {
+    uint256 ignored;
+
+    function setUp() public {
+        targetContract(address(this));
+    }
+
+    function step() external {
+        ignored = 1;
+        revert("boom");
+    }
+
+    function skip() external {
+        vm.assume(false);
+    }
+
+    function invariant_noop() public pure {}
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("fail-on-revert-artifact.json");
+    let artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "sequence",
+        "test": {
+            "contract": "test/SymbolicArtifactFailOnRevert.t.sol:SymbolicArtifactFailOnRevert",
+            "test": "invariant_noop()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": "boom"
+        },
+        "replay_semantics": {
+            "fail_on_revert": true
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 1,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [
+            {
+                "warp": null,
+                "roll": null,
+                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
+                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+                "calldata": "0x1d2aa5b3",
+                "value": null,
+                "contract_name": "SymbolicArtifactFailOnRevert",
+                "function_name": "skip",
+                "signature": "skip()",
+                "args": "",
+                "raw_args": ""
+            },
+            {
+                "warp": null,
+                "roll": null,
+                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
+                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+                "calldata": "0xe25fe175",
+                "value": null,
+                "contract_name": "SymbolicArtifactFailOnRevert",
+                "function_name": "step",
+                "signature": "step()",
+                "args": "",
+                "raw_args": ""
+            }
+        ]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let mut bare_contract_artifact = artifact.clone();
+    bare_contract_artifact["test"]["contract"] = serde_json::json!("SymbolicArtifactFailOnRevert");
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&bare_contract_artifact).unwrap())
+        .unwrap();
+    let stderr = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stderr_lossy();
+    assert!(stderr.contains("test.contract must be `path:Contract`"), "{stderr}");
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--json", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_noop()");
+    assert_eq!(result["status"], "Failure");
+    assert!(result["kind"].get("Invariant").is_some(), "{result}");
+    assert_eq!(result["kind"]["Invariant"]["runs"], 1);
+    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
+    assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
+    assert!(result["kind"].get("Unit").is_none(), "{result}");
+
+    let fixed_artifact_path = prj.root().join("fixed-artifact.json");
+    let mut fixed_artifact = artifact;
+    fixed_artifact["replay_semantics"]["fail_on_revert"] = serde_json::json!(false);
+    std::fs::write(&fixed_artifact_path, serde_json::to_vec_pretty(&fixed_artifact).unwrap())
+        .unwrap();
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--json",
+            "--replay-symbolic-artifact",
+            fixed_artifact_path.to_str().unwrap(),
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_noop()");
+    assert_eq!(result["status"], "Success");
+    assert!(result["kind"].get("Invariant").is_some(), "{result}");
+    assert_eq!(result["kind"]["Invariant"]["runs"], 1);
+    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
+    assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
+    assert!(result["kind"].get("Unit").is_none(), "{result}");
+}
+
+#[forgetest_init]
+fn symbolic_artifact_replay_matches_bracketed_path(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArtifact[Replay].t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicArtifactBracketPath is Test {
+    function setUp() public {
+        targetContract(address(this));
+    }
+
+    function step() external {
+        revert("boom");
+    }
+
+    function invariant_noop() public pure {}
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("bracketed-path-artifact.json");
+    let artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "sequence",
+        "test": {
+            "contract": "test/SymbolicArtifact[Replay].t.sol:SymbolicArtifactBracketPath",
+            "test": "invariant_noop()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": "boom"
+        },
+        "replay_semantics": {
+            "fail_on_revert": true
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 1,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [
+            {
+                "warp": null,
+                "roll": null,
+                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
+                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+                "calldata": "0xe25fe175",
+                "value": null,
+                "contract_name": "SymbolicArtifactBracketPath",
+                "function_name": "step",
+                "signature": "step()",
+                "args": "",
+                "raw_args": ""
+            }
+        ]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(stdout.contains("invariant_noop()"), "{stdout}");
+    assert!(stdout.contains("boom"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_artifact_replay_rejects_stale_sequence_target(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArtifactStaleTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicArtifactStaleTarget is Test {
+    function setUp() public {
+        targetContract(address(this));
+    }
+
+    function step() external {}
+
+    function invariant_noop() public pure {}
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("stale-sequence-selector-artifact.json");
+    let mut artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "sequence",
+        "test": {
+            "contract": "test/SymbolicArtifactStaleTarget.t.sol:SymbolicArtifactStaleTarget",
+            "test": "invariant_noop()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": null
+        },
+        "replay_semantics": {
+            "fail_on_revert": false
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 1,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [{
+            "warp": null,
+            "roll": null,
+            "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
+            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+            "calldata": "0xffffffff",
+            "value": null,
+            "contract_name": "SymbolicArtifactStaleTarget",
+            "function_name": "step",
+            "signature": "step()",
+            "args": "",
+            "raw_args": ""
+        }]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+
+    assert!(stdout.contains("targets unknown function"), "{stdout}");
+
+    let stale_target_artifact_path = prj.root().join("stale-sequence-target-artifact.json");
+    artifact["calls"][0]["target"] =
+        serde_json::json!("0x0000000000000000000000000000000000000000");
+    artifact["calls"][0]["calldata"] = serde_json::json!("0xe25fe175");
+    std::fs::write(&stale_target_artifact_path, serde_json::to_vec_pretty(&artifact).unwrap())
+        .unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", stale_target_artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+
+    assert!(stdout.contains("targets unknown function"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_artifact_replay_rejects_forbidden_sequence_sender(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArtifactForbiddenSender.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicArtifactForbiddenSender is Test {
+    bool drained;
+    address constant BOB = address(0xB0B);
+
+    function setUp() public {
+        targetContract(address(this));
+        excludeSender(BOB);
+    }
+
+    function step() external {
+        if (msg.sender == BOB) {
+            drained = true;
+        }
+    }
+
+    function invariant_notDrained() public view {
+        assert(!drained);
+    }
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("forbidden-sequence-sender-artifact.json");
+    let artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "sequence",
+        "test": {
+            "contract": "test/SymbolicArtifactForbiddenSender.t.sol:SymbolicArtifactForbiddenSender",
+            "test": "invariant_notDrained()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": null
+        },
+        "replay_semantics": {
+            "fail_on_revert": false
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 1,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [{
+            "warp": null,
+            "roll": null,
+            "sender": "0x0000000000000000000000000000000000000b0b",
+            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+            "calldata": "0xe25fe175",
+            "value": null,
+            "contract_name": "SymbolicArtifactForbiddenSender",
+            "function_name": "step",
+            "signature": "step()",
+            "args": "",
+            "raw_args": ""
+        }]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+
+    assert!(stdout.contains("uses forbidden sender"), "{stdout}");
+
+    let zero_sender_artifact_path = prj.root().join("zero-sequence-sender-artifact.json");
+    let mut zero_sender_artifact = artifact;
+    zero_sender_artifact["calls"][0]["sender"] =
+        serde_json::json!("0x0000000000000000000000000000000000000000");
+    std::fs::write(
+        &zero_sender_artifact_path,
+        serde_json::to_vec_pretty(&zero_sender_artifact).unwrap(),
+    )
+    .unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", zero_sender_artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+
+    assert!(stdout.contains("uses forbidden sender"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_artifact_replay_accepts_created_sequence_target(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArtifactCreatedTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract CreatedTarget {
+    SymbolicArtifactCreatedTarget invariantTest;
+
+    constructor(SymbolicArtifactCreatedTarget _invariantTest) {
+        invariantTest = _invariantTest;
+    }
+
+    function step() external {
+        invariantTest.trip();
+    }
+}
+
+contract Spawner {
+    SymbolicArtifactCreatedTarget invariantTest;
+
+    constructor(SymbolicArtifactCreatedTarget _invariantTest) {
+        invariantTest = _invariantTest;
+    }
+
+    function step() external {
+        new CreatedTarget(invariantTest);
+    }
+}
+
+contract SymbolicArtifactCreatedTarget is Test {
+    bool tripped;
+
+    function setUp() public {
+        new Spawner(this);
+    }
+
+    function trip() external {
+        tripped = true;
+    }
+
+    function invariant_notTripped() public view {
+        assert(!tripped);
+    }
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("created-sequence-target-artifact.json");
+    let artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "sequence",
+        "test": {
+            "contract": "test/SymbolicArtifactCreatedTarget.t.sol:SymbolicArtifactCreatedTarget",
+            "test": "invariant_notTripped()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": null
+        },
+        "replay_semantics": {
+            "fail_on_revert": false
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 2,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [
+            {
+                "warp": null,
+                "roll": null,
+                "sender": "0x0000000000000000000000000000000000000b0b",
+                "target": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
+                "calldata": "0xe25fe175",
+                "value": null,
+                "contract_name": "Spawner",
+                "function_name": "step",
+                "signature": "step()",
+                "args": "",
+                "raw_args": ""
+            },
+            {
+                "warp": null,
+                "roll": null,
+                "sender": "0x0000000000000000000000000000000000000b0b",
+                "target": "0x104fBc016F4bb334D775a19E8A6510109AC63E00",
+                "calldata": "0xe25fe175",
+                "value": null,
+                "contract_name": "CreatedTarget",
+                "function_name": "step",
+                "signature": "step()",
+                "args": "",
+                "raw_args": ""
+            }
+        ]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+
+    assert!(stdout.contains("panic: assertion failed"), "{stdout}");
+    assert!(!stdout.contains("targets unknown function"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_artifact_replay_ignores_non_target_network_passes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicArtifactNetworkReplay.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicArtifactNetworkReplay is Test {
+    function setUp() public {
+        targetContract(address(this));
+    }
+
+    function step() external {}
+
+    function invariant_noop() public pure {}
+
+    /// forge-config: default.networks.network = "tempo"
+    function test_tempo_marker() public pure {}
+}
+"#,
+    );
+
+    let artifact_path = prj.root().join("network-replay-artifact.json");
+    let artifact = serde_json::json!({
+        "schema_version": 1,
+        "schema": "foundry:symbolic.counterexample@v1",
+        "kind": "sequence",
+        "test": {
+            "contract": "test/SymbolicArtifactNetworkReplay.t.sol:SymbolicArtifactNetworkReplay",
+            "test": "invariant_noop()"
+        },
+        "replay": {
+            "required": true,
+            "status": "confirmed",
+            "reason": null
+        },
+        "replay_semantics": {
+            "fail_on_revert": false
+        },
+        "bounds": {
+            "timeout_seconds": null,
+            "loop_bound": null,
+            "max_depth": 0,
+            "max_paths": 0,
+            "invariant_depth": 1,
+            "exploration_order": "bfs",
+            "max_solver_queries": 0,
+            "default_dynamic_length": 0,
+            "max_dynamic_length": 0,
+            "array_lengths": [],
+            "dynamic_lengths": {},
+            "default_array_lengths": [],
+            "default_bytes_lengths": [],
+            "max_calldata_bytes": 0,
+            "symbolic_call_targets": false,
+            "storage_layout": "solidity"
+        },
+        "solver": {
+            "name": "manual",
+            "command": null,
+            "portfolio": [],
+            "stats": {
+                "paths": 0,
+                "solver_queries": 0,
+                "smt_queries": 0,
+                "sat_queries": 0,
+                "model_queries": 0,
+                "sat_cache_hits": 0,
+                "model_cache_hits": 0,
+                "heuristic_witnesses": 0,
+                "solver_time_ms": 0,
+                "smt_input_bytes": 0,
+                "smt_max_query_bytes": 0,
+                "smt_build_time_ms": 0,
+                "smt_max_query_time_ms": 0
+            }
+        },
+        "assumptions": [],
+        "call_trace": {
+            "available": false,
+            "source": null,
+            "format": null
+        },
+        "calls": [{
+            "warp": null,
+            "roll": null,
+            "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
+            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
+            "calldata": "0xe25fe175",
+            "value": null,
+            "contract_name": "SymbolicArtifactNetworkReplay",
+            "function_name": "step",
+            "signature": "step()",
+            "args": "",
+            "raw_args": ""
+        }]
+    });
+    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(stdout.contains("[PASS] invariant_noop()"), "{stdout}");
+    assert!(!stdout.contains("was not found"), "{stdout}");
+}
+
+// Scaling by a symbolic power of ten, as ERC-4626 decimal offsets and price feeds do, makes each
+// quote a selection among many constants, so every branch condition over a quote is a large
+// expression. One local witness search over such conditions must stay bounded by the work it
+// spends evaluating them, not only by its number of candidate assignments. A nested call also
+// repeats its branch conditions on every caller path, so a search that found nothing must not run
+// again. The solver answers `unknown`, so all time is spent before it and both tests end
+// incomplete.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_hard_arith_witness_search(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicFallbackBudget.t.sol",
+        r#"
+contract ScaledQuoter {
+    function remaining(uint256 a, uint256 b, uint256 price, uint8 decimals, uint256 limit)
+        external
+        pure
+        returns (uint256)
+    {
+        require(decimals <= 77);
+        uint256 quoteA = a * price / 10 ** decimals;
+        uint256 quoteB = b * price / 10 ** decimals;
+        require(quoteA + quoteB <= limit);
+        if (quoteA > limit) {
+            return type(uint256).max;
+        }
+        return limit - quoteA;
+    }
+}
+
+contract SymbolicFallbackRepeatedMiss {
+    ScaledQuoter quoter;
+
+    function setUp() public {
+        quoter = new ScaledQuoter();
+    }
+
+    function checkRemaining(
+        uint256 a,
+        uint256 b,
+        uint256 price,
+        uint8 decimals,
+        uint256 limit,
+        bool f0,
+        bool f1,
+        bool f2,
+        bool f3,
+        bool f4
+    ) public view {
+        uint256 fee = 1;
+        if (f0) fee += 1;
+        if (f1) fee += 2;
+        if (f2) fee += 4;
+        if (f3) fee += 8;
+        if (f4) fee += 16;
+        uint256 room = quoter.remaining(a, b, price, decimals, limit);
+        assert(room <= limit && fee != 0);
+    }
+}
+
+contract SymbolicFallbackLargeMiss {
+    function checkThreeQuotes(
+        uint256 a,
+        uint256 b,
+        uint256 c,
+        uint256 price,
+        uint8 decimalsA,
+        uint8 decimalsB,
+        uint256 limit
+    ) public pure {
+        uint256 quoteA = a * price / 10 ** decimalsA;
+        uint256 quoteB = b * price / 10 ** decimalsB;
+        uint256 quoteC = c * price / 10 ** decimalsA;
+        require(quoteA + quoteB + quoteC <= limit);
+        assert(quoteA <= limit);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicFallback"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "hard-arithmetic witness search exceeded its budget: {elapsed:?}"
+    );
+    for signature in [
+        "checkRemaining(uint256,uint256,uint256,uint8,uint256,bool,bool,bool,bool,bool)",
+        "checkThreeQuotes(uint256,uint256,uint256,uint256,uint8,uint8,uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["status"], "Failure", "{result}");
+        assert_eq!(
+            result["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+            "{result}"
+        );
+        assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+        assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    }
+}
+
+// A query the solver leaves undecided makes the test incomplete, so the rest of its search for
+// counterexamples gets one more timeout. The solver answers `unknown` after a second to each of
+// the 24 branch checks, which without that bound would take 24 seconds.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_bounds_search_after_solver_unknown(prj: _, cmd: _) {
+    let solver = prj.root().join("slow-unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+sleep 1
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+        config.symbolic.timeout = Some(2);
+    });
+    prj.add_test(
+        "SymbolicUnknownBudget.t.sol",
+        r#"
+contract SymbolicUnknownBudget {
+    function checkHashBits(uint256 x) public pure {
+        uint256 h = uint256(keccak256(abi.encode(x)));
+        uint256 found;
+        for (uint256 i; i < 24; ++i) {
+            if ((h >> i) & 1 == 1) {
+                found += 1;
+            }
+        }
+        assert(found < 25);
+    }
+}
+"#,
+    );
+    // Keep compiler installation and compilation outside the measurement.
+    cmd.arg("build").assert_success();
+    let started = Instant::now();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicUnknownBudget"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "search after unknown exceeded its budget: {elapsed:?}"
+    );
+    let result = json_test_result(&output, "checkHashBits(uint256)");
+    assert_eq!(
+        result["reason"],
+        "incomplete symbolic execution (Timeout): symbolic execution timeout exceeded (2s)",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+}
+
+// A path the solver leaves undecided makes the run incomplete for that reason, even when every
+// path it did decide reverts. The solver answers `unknown`, and the product of two 120-bit primes
+// leaves the local witness search nothing to find, so only the control reports revert-all.
+#[cfg(unix)]
+#[forgetest_init]
+fn symbolic_reports_undecided_path_before_revert_all(prj: _, cmd: _) {
+    let solver = prj.root().join("unknown-solver");
+    std::fs::write(
+        &solver,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    printf 'mock solver\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'unknown\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&solver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prj.update_config(|config| {
+        config.symbolic.solver_command = Some(solver.display().to_string());
+    });
+    prj.add_test(
+        "SymbolicUnknownNotRevertAll.t.sol",
+        r#"
+contract SymbolicUnknownNotRevertAll {
+    function checkUnknownFactor(uint256 a, uint256 b) public pure {
+        require(
+            a > 1 && b > 1
+                && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
+        );
+        assert(false);
+    }
+
+    function checkRevertAllControl(uint256 x) public pure {
+        require(x > 1);
+        revert();
+    }
+}
+"#,
+    );
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicUnknownNotRevertAll"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkUnknownFactor(uint256,uint256)");
+    assert_eq!(
+        result["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    let control = json_test_result(&output, "checkRevertAllControl(uint256)");
+    assert_eq!(
+        control["reason"], "incomplete symbolic execution (RevertAll): all symbolic paths reverted",
+        "{control}"
+    );
+}
