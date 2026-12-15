@@ -6619,6 +6619,14 @@ where
             timestamp,
             parent_beacon_block_root,
         } = prepared;
+        // Chains without a beacon chain, such as Polygon and Sonic, omit the root. Use the zero
+        // root that mining uses, so replay, stored header, and later traces agree.
+        let is_ethereum = matches!(
+            NamedChain::try_from(source_chain_id),
+            Ok(NamedChain::Mainnet | NamedChain::Sepolia | NamedChain::Holesky | NamedChain::Hoodi)
+        );
+        let parent_beacon_block_root =
+            parent_beacon_block_root.or((!is_ethereum).then_some(B256::ZERO));
         eyre::ensure!(!transactions.is_empty(), "fork transaction replay prefix is empty");
         let next_timestamp = timestamp.checked_add(1).ok_or_else(|| {
             eyre::eyre!("fork transaction replay timestamp cannot be incremented")

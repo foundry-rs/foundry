@@ -1135,12 +1135,13 @@ async fn test_fork_transaction_hash_replay_applies_source_beacon_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
+async fn test_fork_transaction_hash_replay_without_beacon_root() {
     // Scroll's l2geth applies EIP-2935 but never EIP-4788, and its headers carry no beacon root.
+    // Other non-Ethereum chains, such as Polygon, also omit the root and replay with a zero root.
     // Canonical Ethereum headers that lack the root must still fail the replay.
     const HISTORY_BUFFER_LENGTH: u64 = 8191;
     let timestamp = EthereumHardfork::Prague.mainnet_activation_timestamp().unwrap() + 100;
-    for chain in [NamedChain::Scroll, NamedChain::Mainnet] {
+    for chain in [NamedChain::Scroll, NamedChain::Polygon, NamedChain::Mainnet] {
         let (origin_api, origin) = spawn(
             NodeConfig::test()
                 .with_chain_id(Some(chain as u64))
@@ -1218,8 +1219,13 @@ async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
                 .collect::<Vec<_>>(),
             [deploy_hash, target_hash]
         );
-        // Neither the replay nor a later trace of it may call EIP-4788, so the lookup reverts.
-        assert_eq!(fork_api.storage_at(reader, U256::ZERO, None).await.unwrap(), B256::ZERO);
+        // Scroll's replay and later traces skip EIP-4788, so the lookup reverts. Polygon's call it
+        // with the zero root, so the lookup succeeds in both.
+        let calls_beacon_roots = chain != NamedChain::Scroll;
+        assert_eq!(
+            fork_api.storage_at(reader, U256::ZERO, None).await.unwrap(),
+            B256::with_last_byte(calls_beacon_roots.into())
+        );
         let trace = fork
             .http_provider()
             .debug_trace_transaction(
@@ -1230,7 +1236,10 @@ async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
             .unwrap()
             .try_into_call_frame()
             .unwrap();
-        assert_eq!(trace.calls[0].error.as_deref(), Some("execution reverted"));
+        assert_eq!(
+            trace.calls[0].error.as_deref(),
+            (!calls_beacon_roots).then_some("execution reverted")
+        );
         // The origin has the EIP-4788 contract, so a beacon-root call would store the timestamp.
         let beacon_slot = U256::from(timestamp % HISTORY_BUFFER_LENGTH);
         let stored_timestamp = fork_api
@@ -1241,7 +1250,10 @@ async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
             )
             .await
             .unwrap();
-        assert_eq!(stored_timestamp, B256::ZERO);
+        assert_eq!(
+            stored_timestamp,
+            if calls_beacon_roots { B256::from(U256::from(timestamp)) } else { B256::ZERO }
+        );
         let stored_parent_hash = fork_api
             .storage_at(
                 alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS,
