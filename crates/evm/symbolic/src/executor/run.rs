@@ -481,8 +481,10 @@ impl SymbolicExecutor {
         let mut deferred_worklist = VecDeque::new();
         let mut reverted_paths = 0usize;
         let mut normal_paths = 0usize;
-        let mut skipped_paths = Vec::new();
-        let mut skip_known_feasible = false;
+        // A skip known to be feasible, and the skips whose feasibility is checked only if no path
+        // succeeds or reverts.
+        let mut confirmed_skip = None;
+        let mut pending_skips = Vec::new();
         let mut success_input = None;
         let path_limit = self.config.path_width() as usize;
         let depth_limit = self.config.execution_depth() as usize;
@@ -508,6 +510,7 @@ impl SymbolicExecutor {
                 )?;
                 *completed_paths += 1;
                 reverted_paths += 1;
+                pending_skips.clear();
                 continue;
             }
             let _path_span = trace_span!(
@@ -564,17 +567,22 @@ impl SymbolicExecutor {
                 match outcome {
                     StepOutcome::Continue => {}
                     StepOutcome::AssumeRejected | StepOutcome::Forked => break,
-                    // Its feasibility is checked only if no path succeeds. One already known to be
-                    // feasible is the only one kept.
                     StepOutcome::Skipped => {
-                        if normal_paths == 0 && !skip_known_feasible {
+                        if normal_paths == 0 && reverted_paths == 0 && confirmed_skip.is_none() {
+                            let data = state
+                                .return_data
+                                .read_concrete(&mut self.cx, "symbolic revert data")?;
+                            let reason = SkipReason::decode(&data).and_then(|reason| reason.0);
                             if state.take_deferred_feasibility_check() {
-                                state.defer_feasibility_check();
+                                pending_skips.push((
+                                    std::mem::take(&mut state.constraints),
+                                    state.world.replay_storage_symbols(),
+                                    reason,
+                                ));
                             } else {
-                                skip_known_feasible = true;
-                                skipped_paths.clear();
+                                confirmed_skip = Some(reason);
+                                pending_skips.clear();
                             }
-                            skipped_paths.push(state);
                         }
                         break;
                     }
@@ -586,6 +594,7 @@ impl SymbolicExecutor {
                         )?;
                         *completed_paths += 1;
                         reverted_paths += 1;
+                        pending_skips.clear();
                         break;
                     }
                     StepOutcome::Halt if state.expectations_satisfied() => {
@@ -611,7 +620,7 @@ impl SymbolicExecutor {
                         }
                         *completed_paths += 1;
                         normal_paths += 1;
-                        skipped_paths.clear();
+                        pending_skips.clear();
                         break;
                     }
                     StepOutcome::Halt | StepOutcome::ExceptionalHalt | StepOutcome::Failure => {
@@ -727,22 +736,36 @@ impl SymbolicExecutor {
 
         // Like Forge, a test is skipped when no path succeeds or reverts and a feasible path skips.
         if normal_paths == 0 {
-            for mut state in skipped_paths {
-                if self.deferred_path_is_feasible(&mut state)? {
-                    let data =
-                        state.return_data.read_concrete(&mut self.cx, "symbolic revert data")?;
-                    return Ok(SymbolicRunResult::Skipped {
-                        reason: SkipReason::decode(&data).and_then(|reason| reason.0),
-                        stats: self.stats_with_paths(*completed_paths),
-                    });
+            if confirmed_skip.is_none() {
+                for (constraints, replayable_storage, reason) in pending_skips {
+                    match self.solver.is_sat_with_replayable_storage(
+                        &mut self.cx,
+                        &constraints,
+                        &replayable_storage,
+                    ) {
+                        Ok(true) => {
+                            confirmed_skip = Some(reason);
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(SymbolicError::SolverUnknown) => self.defer_solver_unknown(),
+                        Err(err) => return Err(err),
+                    }
                 }
             }
-        }
-
-        if normal_paths == 0 {
+            if let Some(reason) = confirmed_skip {
+                return Ok(SymbolicRunResult::Skipped {
+                    reason,
+                    stats: self.stats_with_paths(*completed_paths),
+                });
+            }
+            // A skip feasibility check the solver left undecided reports its own reason.
+            let (kind, reason) = self.deferred_incomplete().unwrap_or_else(|| {
+                (SymbolicStopReason::Stuck, "no successful symbolic paths".to_string())
+            });
             return Ok(SymbolicRunResult::Incomplete {
-                kind: SymbolicStopReason::Stuck,
-                reason: "no successful symbolic paths".to_string(),
+                kind,
+                reason,
                 stats: self.stats_with_paths(*completed_paths),
             });
         }

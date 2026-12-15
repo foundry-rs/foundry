@@ -2108,6 +2108,13 @@ contract SymbolicEmptyDomain is Test {
         vm.skip(true);
     }
 
+    // A skip checked once no path succeeds skips the test, after an infeasible one.
+    function checkSkipAfterInfeasibleSkip(uint256 x) public {
+        vm.assume(x < 10);
+        vm.skip(x >= 10);
+        vm.skip(x < 10);
+    }
+
     // A skip on an infeasible branch does not skip the test.
     function checkInfeasibleSkip(uint256 x) public {
         vm.assume(x < 5);
@@ -2171,7 +2178,7 @@ contract SymbolicEmptyDomain is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 18 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
+Ran 19 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 [PASS] checkAssumeAfterSymbolicAlloc(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeCaught(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkCaughtRepeatedAssumption(uint256) ([METRICS])
@@ -2182,6 +2189,7 @@ Ran 18 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkInfeasibleSkip(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkRejectedAndReverted(bool) ([METRICS])
 [SKIP] checkRethrownSkip() ([METRICS])
+[SKIP] checkSkipAfterInfeasibleSkip(uint256) ([METRICS])
 [PASS] checkSkipAfterSymbolicAlloc(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkipCaught(uint256) ([METRICS])
 [FAIL: vm.skip: `skip` can only be used at test level; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkipNested(uint256) ([METRICS])
