@@ -682,6 +682,34 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 "#]]);
 }
 
+#[forgetest]
+fn filtered_tests_skip_importers_of_non_runnable_scripts(prj: _, cmd: _) {
+    prj.add_test("Selected.t.sol", "contract Selected { function testDeploy() public pure {} }");
+    prj.add_script(
+        "Deploy.s.sol",
+        "contract Deploy { constructor(uint256) {} function testDeploy() public pure {} }",
+    );
+    prj.add_test(
+        "Other.t.sol",
+        r#"
+import "../script/Deploy.s.sol";
+contract Other { function testOther() public pure {} }
+"#,
+    );
+
+    cmd.args(["test", "--match-test", "testDeploy"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/Selected.t.sol:Selected
+[PASS] testDeploy() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
+
+"#]]);
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
+    assert!(!prj.artifacts().join("Deploy.s.sol").exists());
+}
+
 #[forgetest_init]
 fn rerun_with_only_setup_failure_runs_failed_suite(prj: _, cmd: _) {
     prj.update_config(|config| config.test_pattern = Some(Regex::new(r"^test\w*").unwrap().into()));

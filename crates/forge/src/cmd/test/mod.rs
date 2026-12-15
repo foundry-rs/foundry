@@ -1642,15 +1642,16 @@ impl TestArgs {
         // original absolute source paths so downstream compilation can locate them.
         let (mut files, scripts) = output
             .artifact_ids()
-            .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, abi)))
             .filter(|(id, _)| sources.contains(&id.source) || paths.is_script(&id.source))
-            .filter(|(id, abi)| {
+            .filter(|(id, artifact)| {
+                let Some(abi) = &artifact.abi else { return false };
                 if id.source.starts_with(&paths.sources) {
                     return true;
                 }
                 let stripped = id.clone().with_stripped_file_prefixes(&config.root);
                 if paths.is_script(&id.source) && !paths.is_test(&id.source) {
-                    return test_matcher.matches_contract(test_filter, &stripped, abi);
+                    return test_matcher.matches_contract(test_filter, &stripped, abi)
+                        && is_runnable_test_contract(&output, config, &stripped, artifact, abi);
                 }
                 // ABI-only compilation can omit test functions with invalid bodies, so preserve the
                 // existing filter behavior for conventional test files instead of treating them as
