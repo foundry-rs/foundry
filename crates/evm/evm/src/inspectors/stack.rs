@@ -3324,8 +3324,22 @@ mod tests {
 
         stack.tracing_requirements(TraceRequirements::none().with_all_steps(true));
         assert_eq!(steps(&mut stack), OpcodeSet::ALL);
+        // A state diff steps storage opcodes and the opcodes that end a frame, plus the revert
+        // diagnostic's.
         stack.tracing_requirements(TraceRequirements::none().with_state_changes(true));
-        assert_eq!(steps(&mut stack), OpcodeSet::ALL);
+        assert_eq!(
+            steps(&mut stack),
+            set(&[
+                op::REVERT,
+                op::EXTCODESIZE,
+                op::SLOAD,
+                op::SSTORE,
+                op::STOP,
+                op::RETURN,
+                op::INVALID,
+                op::SELFDESTRUCT,
+            ])
+        );
 
         // The fuzzer does not step, and cancellation polls at jumps and calls.
         stack.tracing_requirements(TraceRequirements::none().with_calls(true));

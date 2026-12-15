@@ -696,7 +696,8 @@ impl CallArgs {
                 } else {
                     InternalTraceMode::None
                 })
-                .with_state_changes(tracing.verbosity > 4);
+                .with_state_changes(tracing.verbosity > 4)
+                .with_state_diff_all_steps(shell::is_json());
             let mut executor = fork.into_executor(
                 executor_builder,
                 trace_requirements,
