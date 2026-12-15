@@ -34,7 +34,7 @@ use foundry_cli::{
         JsonError, JsonMessage, print_json_object, print_json_value_or_scalar, print_list,
         print_scalar, print_tokens, print_tokens_with_warnings,
     },
-    opts::RpcOpts,
+    opts::{GlobalArgs, RpcOpts},
     utils::{self, LoadConfig},
 };
 use foundry_common::{
@@ -119,9 +119,11 @@ macro_rules! with_network_provider {
 
 /// Run the `cast` command-line interface.
 pub fn run() -> Result<()> {
-    foundry_cli::opts::GlobalArgs::check_markdown_help::<CastArgs>();
+    GlobalArgs::check_markdown_help::<CastArgs>();
 
-    let warnings = setup()?;
+    let warnings = setup().inspect_err(|_| {
+        let _ = GlobalArgs::init_error_shell::<CastArgs>();
+    })?;
 
     let args = CastArgs::parse();
     args.global.init()?;
