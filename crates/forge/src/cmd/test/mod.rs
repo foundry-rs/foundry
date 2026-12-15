@@ -2819,7 +2819,7 @@ impl TestArgs {
 
                         if renders_trace && should_include_trace(kind) {
                             decoder.opcodes = self.opcodes.clone();
-                            decode_trace_arena(arena, &decoder).await;
+                            arena.decode(&decoder).await;
                             let rendered = match tracing.trace_depth {
                                 Some(trace_depth) => {
                                     let mut arena = arena.clone();
