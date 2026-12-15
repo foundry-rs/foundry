@@ -1,5 +1,5 @@
 use crate::{RepoConfig, symbolic::Sidecar};
-use eyre::Result;
+use eyre::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -64,11 +64,16 @@ impl HyperfineOutput {
     /// moves the statistics under `summary` and each run's times under `measurements`.
     pub fn parse(json: &str) -> Result<Self> {
         let mut value = serde_json::from_str::<serde_json::Value>(json)?;
-        if value.get("schema_version").and_then(serde_json::Value::as_u64).unwrap_or(1) < 2 {
-            return Ok(serde_json::from_value(value)?);
+        match value.get("schema_version") {
+            None => Ok(serde_json::from_value(value)?),
+            Some(version) if *version == 1 => Ok(serde_json::from_value(value)?),
+            Some(version) if *version == 2 => {
+                let results =
+                    serde_json::from_value::<Vec<HyperfineResultV2>>(value["results"].take())?;
+                Ok(Self { results: results.into_iter().map(Into::into).collect() })
+            }
+            Some(version) => bail!("unsupported hyperfine JSON schema_version {version}"),
         }
-        let results = serde_json::from_value::<Vec<HyperfineResultV2>>(value["results"].take())?;
-        Ok(Self { results: results.into_iter().map(Into::into).collect() })
     }
 }
 
@@ -78,7 +83,6 @@ struct HyperfineResultV2 {
     command: String,
     measurements: Vec<HyperfineMeasurementV2>,
     summary: HyperfineSummaryV2,
-    parameters: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +114,7 @@ struct HyperfineStatsV2 {
 
 impl From<HyperfineResultV2> for HyperfineResult {
     fn from(result: HyperfineResultV2) -> Self {
-        let HyperfineResultV2 { command, measurements, summary, parameters } = result;
+        let HyperfineResultV2 { command, measurements, summary } = result;
         let wall_clock = summary.time_wall_clock;
         Self {
             command,
@@ -123,7 +127,8 @@ impl From<HyperfineResultV2> for HyperfineResult {
             max: wall_clock.max,
             times: measurements.iter().map(|m| m.time_wall_clock.value).collect(),
             exit_codes: measurements.iter().map(|m| m.exit_code).collect(),
-            parameters,
+            // Version 2 nests each parameter value, and foundry-bench passes no parameters.
+            parameters: None,
             symbolic: None,
             symbolic_sidecar: None,
         }
@@ -740,36 +745,50 @@ mod tests {
         let legacy = r#"{"results": [{"command": "forge test", "mean": 2.0, "stddev": 0.1,
             "median": 1.9, "user": 1.5, "system": 0.3, "min": 1.8, "max": 2.2,
             "times": [1.8, 2.2], "exit_codes": [0, 0]}]}"#;
-        let current = r#"{"schema_version": 2, "primary_metric": "time_wall_clock",
-            "results": [{"command": "forge test",
-            "measurements": [
-                {"time_wall_clock": {"value": 1.8, "unit": "second"},
-                 "time_cpu": {"value": 9.0, "unit": "second"},
-                 "time_user": {"value": 7.0, "unit": "second"},
-                 "time_system": {"value": 2.0, "unit": "second"}, "exit_code": 0},
-                {"time_wall_clock": {"value": 2.2, "unit": "second"},
-                 "time_cpu": {"value": 9.0, "unit": "second"},
-                 "time_user": {"value": 7.0, "unit": "second"},
-                 "time_system": {"value": 2.0, "unit": "second"}, "exit_code": 0}],
-            "summary": {
-                "time_cpu": {"count": 2, "mean": 9.0, "stddev": 0.0, "median": 9.0, "min": 9.0,
-                    "max": 9.0},
-                "time_system": {"count": 2, "mean": 0.3, "stddev": 0.0, "median": 0.2,
-                    "min": 0.3, "max": 0.3},
-                "time_user": {"count": 2, "mean": 1.5, "stddev": 0.0, "median": 1.4, "min": 1.5,
-                    "max": 1.5},
-                "time_wall_clock": {"count": 2, "mean": 2.0, "stddev": 0.1, "median": 1.9,
-                    "min": 1.8, "max": 2.2}}}]}"#;
-        for json in [legacy, current] {
-            let result = HyperfineOutput::parse(json).unwrap().results.remove(0);
-            assert_eq!(result.command, "forge test");
+        let result = HyperfineOutput::parse(legacy).unwrap().results.remove(0);
+        assert_eq!(result.command, "forge test");
+        assert_eq!(
+            (result.mean, result.stddev, result.median, result.min, result.max),
+            (2.0, Some(0.1), 1.9, 1.8, 2.2)
+        );
+        assert_eq!((result.user, result.system), (1.5, 0.3));
+        assert_eq!(result.times, [1.8, 2.2]);
+        assert_eq!(result.exit_codes, Some(vec![0, 0]));
+
+        // Trimmed from `hyperfine --runs 1 --export-json` 2.0.0 output.
+        let current = r#"{"schema_version": 2,
+            "metadata": {"hyperfine_version": "2.0.0", "start_time": "2026-12-15T17:26:21Z",
+                "platform": {"os": "Linux", "architecture": "x86_64"}},
+            "primary_metric": "time_wall_clock",
+            "results": [{"command": "true",
+                "measurements": [{
+                    "time_wall_clock": {"value": 0.0023, "unit": "second"},
+                    "time_user": {"value": 0.0009, "unit": "second"},
+                    "time_system": {"value": 0.0, "unit": "second"},
+                    "exit_code": 0}],
+                "summary": {
+                    "time_system": {"unit": "second", "count": 1, "mean": 0.0, "stddev": null,
+                        "median": 0.0, "min": 0.0, "max": 0.0},
+                    "time_user": {"unit": "second", "count": 1, "mean": 0.0009, "stddev": null,
+                        "median": 0.0009, "min": 0.0009, "max": 0.0009},
+                    "time_wall_clock": {"unit": "second", "count": 1, "mean": 0.0023,
+                        "stddev": null, "median": 0.0023, "min": 0.0023, "max": 0.0023}}}]}"#;
+        let result = HyperfineOutput::parse(current).unwrap().results.remove(0);
+        assert_eq!(result.command, "true");
+        assert_eq!(
+            (result.mean, result.stddev, result.median, result.min, result.max),
+            (0.0023, None, 0.0023, 0.0023, 0.0023)
+        );
+        assert_eq!((result.user, result.system), (0.0009, 0.0));
+        assert_eq!(result.times, [0.0023]);
+        assert_eq!(result.exit_codes, Some(vec![0]));
+
+        for (version, error) in [("3", "3"), (r#""2""#, r#""2""#)] {
+            let json = format!(r#"{{"schema_version": {version}, "results": []}}"#);
             assert_eq!(
-                (result.mean, result.stddev, result.median, result.min, result.max),
-                (2.0, Some(0.1), 1.9, 1.8, 2.2)
+                HyperfineOutput::parse(&json).unwrap_err().to_string(),
+                format!("unsupported hyperfine JSON schema_version {error}")
             );
-            assert_eq!((result.user, result.system), (1.5, 0.3));
-            assert_eq!(result.times, [1.8, 2.2]);
-            assert_eq!(result.exit_codes, Some(vec![0, 0]));
         }
     }
 }
