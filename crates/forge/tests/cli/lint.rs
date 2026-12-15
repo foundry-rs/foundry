@@ -3099,6 +3099,13 @@ fn clean_removes_cache_dir_with_lint_result(prj: _, cmd: _) {
 
     cmd.forge_fuse().arg("clean").assert_success();
     assert!(!prj.root().join("cache").exists());
+
+    // A denied build stores only the lint result.
+    cmd.forge_fuse().args(["build", "-D", "warnings"]).assert_failure();
+    assert_eq!(fs::read_dir(prj.root().join("cache")).unwrap().count(), 1);
+
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!prj.root().join("cache").exists());
 }
 
 // `--force` lints again even when cleaning cannot remove the stored result.

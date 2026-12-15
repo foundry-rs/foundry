@@ -2968,14 +2968,33 @@ impl Config {
         // Remove the lint result cache first, so that the cleanup below can remove the then empty
         // cache directory.
         let lint_cache = self.lint_cache_path();
-        if let Err(err) = fs::remove_file(&lint_cache)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            warnings.push(format!("failed to remove lint cache {}: {err}", lint_cache.display()));
-        }
+        let removed_lint_cache = match fs::remove_file(&lint_cache) {
+            Ok(()) => true,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warnings.push(format!(
+                        "failed to remove lint cache {}: {err}",
+                        lint_cache.display()
+                    ));
+                }
+                false
+            }
+        };
 
         if let Err(err) = project.cleanup() {
             warnings.push(format!("failed to clean project artifacts: {err}"));
+        }
+
+        // The cleanup above removes the cache directory only when the compiler cache exists, so
+        // also remove it when the lint result was its only file.
+        if removed_lint_cache
+            && let Some(cache_dir) = lint_cache.parent()
+            && cache_dir != self.root
+            && cache_dir.read_dir().is_ok_and(|mut entries| entries.next().is_none())
+            && let Err(err) = fs::remove_dir(cache_dir)
+        {
+            warnings
+                .push(format!("failed to remove cache directory {}: {err}", cache_dir.display()));
         }
 
         // Remove last test run failures file.
