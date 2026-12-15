@@ -56,7 +56,6 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
-    resolver::ResolvedSources,
     utils::source_files_iter,
 };
 use foundry_config::{
@@ -82,7 +81,6 @@ use foundry_evm::{
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
-use itertools::Itertools;
 use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
 use regex::Regex;
@@ -1613,7 +1611,7 @@ impl TestArgs {
     fn get_sources_to_compile(
         &self,
         config: &Config,
-        project: &Project,
+        project: &mut Project,
         test_filter: &ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, Option<Arc<InlineConfig>>)> {
@@ -1679,12 +1677,29 @@ impl TestArgs {
         if !scripts.is_empty() && test_filter.rerun_failures().is_some() {
             // An importer can itself have failed under a different profile. Preserve its
             // qualified suite ID even if another root already covers the imported script.
-            retain_rerun_roots(project, &output, &sources, &mut files, &targets)?;
-        } else {
-            // Ordinary filters only need the nearest non-skipped inputs.
+            retain_rerun_roots(&output, &sources, &mut files, &targets);
+            project.preserve_input_versions(output.graph());
+        } else if !scripts.is_empty() {
+            // Walk the selected inputs once. A script they already import does not need
+            // any of its other importers to be compiled.
             let graph = output.graph();
-            let mut importers =
-                scripts.iter().flat_map(|path| graph.importers(path)).collect::<Vec<_>>();
+            let mut pending = graph
+                .source_files()
+                .filter(|&id| files.contains(graph.node_path(id)))
+                .collect::<Vec<_>>();
+            let mut reached = HashSet::new();
+            while let Some(id) = pending.pop() {
+                if reached.insert(graph.node_path(id)) {
+                    pending.extend_from_slice(graph.imported_nodes(id));
+                }
+            }
+
+            // For remaining scripts, stop at the nearest non-skipped inputs.
+            let mut importers = scripts
+                .iter()
+                .filter(|path| !reached.contains(path.as_path()))
+                .flat_map(|path| graph.importers(path))
+                .collect::<Vec<_>>();
             let mut visited = HashSet::new();
             while let Some(path) = importers.pop() {
                 if !visited.insert(path) {
@@ -1774,7 +1789,7 @@ impl TestArgs {
         self.apply_test_config_overrides(&mut config);
 
         // Set up the project.
-        let project = config.project()?;
+        let mut project = config.project()?;
         let project_root = project.paths.root.clone();
 
         let replay_symbolic_artifact = self.load_symbolic_artifact_replay()?;
@@ -1827,7 +1842,7 @@ impl TestArgs {
         } else {
             let (files, inline_config) = self.get_sources_to_compile(
                 &config,
-                &project,
+                &mut project,
                 &filter,
                 replay_symbolic_artifact.as_ref(),
             )?;
@@ -3372,14 +3387,12 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
 
 /// Preserves the version- and profile-qualified suites of failing tests and imported scripts.
 fn retain_rerun_roots(
-    project: &Project,
     output: &ProjectCompileOutput,
     sources: &BTreeSet<PathBuf>,
     files: &mut BTreeSet<PathBuf>,
     targets: &BTreeMap<PathBuf, BTreeSet<String>>,
-) -> Result<()> {
+) {
     let graph = output.graph();
-    let mut version_checks = Vec::new();
     for (target, profiles) in targets {
         let mut pending = VecDeque::from([(target.as_path(), 0)]);
         let mut distances = BTreeMap::new();
@@ -3395,76 +3408,44 @@ fn retain_rerun_roots(
 
         // Only a job's original inputs can supply its profile. A dependency can appear in
         // several jobs even though compiling it on its own would select just one profile.
-        let groups = graph
-            .input_groups()
-            .filter_map(|(version, profile, inputs)| {
-                let roots = inputs
-                    .iter()
-                    .map(|&id| graph.node_path(id))
-                    .filter(|path| distances.contains_key(path) && sources.contains(*path))
-                    .collect::<Vec<_>>();
-                (!roots.is_empty()).then_some((version, profile, roots))
-            })
-            .collect::<Vec<_>>();
-        let versioned = !groups.iter().map(|(version, ..)| version).all_equal();
-        let mut companion = None;
-        for (version, profile, roots) in groups {
-            let Some(root) =
-                roots.iter().copied().min_by_key(|path| (!files.contains(*path), distances[path]))
+        let mut versions = HashSet::new();
+        let mut companions = Vec::new();
+        for (version, profile, inputs) in graph.input_groups() {
+            let Some(root) = inputs
+                .iter()
+                .map(|&id| graph.node_path(id))
+                .filter(|path| distances.contains_key(path) && sources.contains(*path))
+                .min_by_key(|path| (!files.contains(*path), distances[path]))
             else {
                 continue;
             };
             if profiles.contains(profile) {
                 files.insert(root.to_path_buf());
-                if versioned && roots.len() > 1 {
-                    version_checks.push((target, version, profile, roots));
-                }
-            } else if !sources.contains(target) && profiles.len() == 1 {
-                // A lone failing script still needs a second profile to keep its qualified name.
-                let candidate = (!files.contains(root), distances[root], root);
-                companion =
-                    Some(companion.map_or(candidate, |other| std::cmp::min(other, candidate)));
+                versions.insert(version);
+            } else {
+                companions.push((version, root));
             }
         }
-        if let Some((_, _, root)) = companion {
+
+        // A second job can be needed for a version suffix, a profile suffix, or both.
+        // Prefer a different version when the matching profiles only cover one.
+        let needs_profile = !sources.contains(target) && profiles.len() == 1;
+        let companion = companions
+            .into_iter()
+            .filter_map(|(version, root)| {
+                let needs_version = versions.len() == 1 && !versions.contains(version);
+                (needs_version || needs_profile).then_some((
+                    !needs_version,
+                    !files.contains(root),
+                    distances[root],
+                    root,
+                ))
+            })
+            .min();
+        if let Some((.., root)) = companion {
             files.insert(root.to_path_buf());
         }
     }
-
-    // Dropping a pinned importer can make the remaining inputs compatible with a single solc.
-    // Check only ambiguous multi-version selections before generating bytecode.
-    if !version_checks.is_empty() {
-        let resolve = |inputs: &BTreeSet<PathBuf>| {
-            Graph::<MultiCompilerParser>::resolve_sources(
-                &project.paths,
-                Source::read_all(inputs)?,
-            )?
-            .into_sources_by_version(project)
-        };
-        let mut resolved = resolve(files)?;
-        for (target, version, profile, roots) in version_checks {
-            let covers = |resolved: &ResolvedSources<'_, MultiCompiler>| {
-                resolved.sources.values().flatten().any(|(v, sources, (p, _))| {
-                    v == version && *p == profile && sources.contains_key(target)
-                })
-            };
-            if covers(&resolved) {
-                continue;
-            }
-            // Only keep an additional root if its constraints bring the missing version back.
-            for root in roots {
-                if files.insert(root.to_path_buf()) {
-                    let candidate = resolve(files)?;
-                    if covers(&candidate) {
-                        resolved = candidate;
-                        break;
-                    }
-                    files.remove(root);
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Returns whether an ABI-discovered contract could be included in the test runner.

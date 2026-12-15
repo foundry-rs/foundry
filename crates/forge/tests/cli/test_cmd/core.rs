@@ -1,9 +1,12 @@
 //! Core test functionality tests
 
 use foundry_compilers::artifacts::output_selection::ContractOutputSelection;
-use foundry_test_utils::{str, util::OutputExt};
+use foundry_test_utils::{
+    str,
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
+};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -732,6 +735,41 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn filtered_tests_skip_other_importers_of_already_selected_scripts(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", "contract Deploy { function testDeploy() public pure {} }");
+    prj.add_script("Helper.sol", r#"import "./Deploy.s.sol";"#);
+    prj.add_test(
+        "Selected.t.sol",
+        r#"
+import "../script/Helper.sol";
+contract Selected { function testDeploy() public pure {} }
+"#,
+    );
+    prj.add_test(
+        "Big.t.sol",
+        r#"
+import "../script/Deploy.s.sol";
+contract Big { function testOther() public pure {} }
+"#,
+    );
+
+    cmd.args(["test", "--match-test", "testDeploy", "-j1"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy
+[PASS] testDeploy() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/Selected.t.sol:Selected
+[PASS] testDeploy() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 2 test suites [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
+
+"#]]);
+    assert!(!prj.artifacts().join("Big.t.sol").exists());
+}
+
+#[forgetest]
 fn rerun_preserves_imported_script_profiles(prj: _, cmd: _) {
     prj.create_file(
         "foundry.toml",
@@ -762,6 +800,86 @@ Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
 ...
 "#]]);
     assert!(!prj.artifacts().join("Another.t.sol").exists());
+}
+
+#[forgetest]
+fn rerun_preserves_imported_script_versions(prj: _, cmd: _) {
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+pragma solidity ^0.8.0;
+contract Deploy { function testDeploy() public pure { revert("broken"); } }
+"#,
+    );
+    // Anchor sorts first and pins the newer compiler without importing Deploy. Without it,
+    // Flexible and Pinned can both compile with the older version.
+    prj.add_test("Anchor.t.sol", "contract Anchor {}");
+    prj.add_test(
+        "Flexible.t.sol",
+        &format!(
+            r#"pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};
+import "../script/Deploy.s.sol";
+contract Flexible {{}}"#
+        ),
+    );
+    prj.add_test(
+        "Pinned.t.sol",
+        &format!(
+            r#"pragma solidity ={OTHER_SOLC_VERSION};
+import "../script/Deploy.s.sol";
+contract Pinned {{}}"#
+        ),
+    );
+
+    cmd.arg("test").assert_failure();
+    prj.clear_artifacts();
+    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(format!(
+        r#"...
+Ran 1 test for script/Deploy.s.sol:Deploy.{OTHER_SOLC_VERSION}
+[FAIL: broken] testDeploy() ([GAS])
+...
+Ran 1 test for script/Deploy.s.sol:Deploy.{SOLC_VERSION}
+[FAIL: broken] testDeploy() ([GAS])
+...
+Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
+...
+"#
+    ));
+    assert!(!prj.artifacts().join("Anchor.t.sol").exists());
+}
+
+#[forgetest]
+fn rerun_preserves_script_version_and_profile_suffixes(prj: _, cmd: _) {
+    prj.create_file(
+        "foundry.toml",
+        r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true }]
+compilation_restrictions = [{ paths = "test/Prod*.t.sol", via_ir = true }]
+"#,
+    );
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"pragma solidity ^0.8.0;
+contract Deploy { function testDeploy() public pure { revert("broken"); } }"#,
+    );
+    let import = r#"import "../script/Deploy.s.sol";"#;
+    prj.add_test("Default.t.sol", import);
+    prj.add_test("Prod.t.sol", import);
+    prj.add_test("ProdOld.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; {import}"));
+
+    // Only the default suite failed. Prod alone would preserve the profile but lose the version.
+    let suite = format!("script/Deploy.s.sol:Deploy.{SOLC_VERSION}.default");
+    let failures = json!({"version": 1, "failures": [{"contract": suite, "test": "testDeploy"}]});
+    prj.create_file("cache/test-failures", &failures.to_string());
+    cmd.args(["test", "--rerun"]).assert_failure().stdout_eq(format!(
+        r#"...
+Ran 1 test for {suite}
+[FAIL: broken] testDeploy() ([GAS])
+...
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+...
+"#
+    ));
 }
 
 #[forgetest]
