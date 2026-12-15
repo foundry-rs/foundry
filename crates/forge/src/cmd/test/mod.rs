@@ -47,7 +47,7 @@ use foundry_common::{
     sh_status, sh_warn, shell,
 };
 use foundry_compilers::{
-    Artifact, ArtifactId, Graph, Project, ProjectCompileOutput, ProjectPathsConfig,
+    Artifact, ArtifactId, Graph, Project, ProjectCompileOutput,
     artifacts::{
         BytecodeObject, ConfigurableContractArtifact, Source, ast::NodeType,
         output_selection::ContractOutputSelection,
@@ -56,7 +56,6 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
-    resolver::GraphEdges,
     utils::source_files_iter,
 };
 use foundry_config::{
@@ -87,7 +86,8 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc::channel},
@@ -1571,24 +1571,25 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        // A path filter on a recorded script can exclude its only compilation input.
-        let rerun_script = test_filter.rerun_failures().is_some_and(|failures| {
-            failures.iter().any(|failure| {
-                failure.contract.rsplit_once(':').is_some_and(|(source, _)| {
-                    let path = Path::new(source);
-                    project.paths.is_script(path) && test_filter.matches_path(path)
-                })
-            })
-        });
+        // A positive script glob can exclude its own importer. Keep the inverse glob.
+        let mut discovery = Cow::Borrowed(test_filter);
+        let args = test_filter.args();
+        let rerun_script = test_filter.rerun_scripts().next().is_some();
+        if args.path_pattern.is_some() && rerun_script {
+            discovery.to_mut().args_mut().path_pattern = None;
+        }
         let sources = source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
             .chain(
                 // Preserve path-filter behavior for conventional test files while still
                 // scanning non-test fixtures under the test root.
-                source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS).filter(
-                    |path| rerun_script || !path.is_sol_test() || test_filter.matches_path(path),
-                ),
+                source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
+                    .filter(|path| !path.is_sol_test() || discovery.matches_path(path)),
             )
             .collect::<BTreeSet<_>>();
+        // An empty list makes ProjectCompiler fall back to every input, including excluded files.
+        if sources.is_empty() && args.path_pattern_inverse.is_some() && rerun_script {
+            bail!("Cannot rerun scripts because --no-match-path excluded all compilation inputs");
+        }
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
@@ -1608,6 +1609,18 @@ impl TestArgs {
             bail!("Compilation failed");
         }
 
+        // An excluded importer can leave a selected script outside the graph.
+        if args.path_pattern_inverse.is_some() || project.sparse_output.is_some() {
+            for script in test_filter.rerun_scripts() {
+                let path = config.root.join(script);
+                if !output.graph().contains(&path)
+                    && project.sparse_output.as_ref().is_none_or(|filter| filter.is_match(&path))
+                    && path.is_file()
+                {
+                    bail!("Cannot rerun {} without a matching compilation input", script.display());
+                }
+            }
+        }
         Ok((sources, output))
     }
 
@@ -1637,98 +1650,75 @@ impl TestArgs {
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
+        let rerun = test_filter.rerun_failures().is_some();
+        let mut discovery = Cow::Borrowed(test_filter);
+        if rerun {
+            discovery.to_mut().resolve_rerun_scripts(&output)?;
+        }
+        let test_filter = discovery.as_ref();
         let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
         let paths = &project.paths;
         let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
-        let has_contract_filter = filter_args.contract_pattern.is_some()
+        let has_contract_or_test_filter = filter_args.test_pattern.is_some()
+            || filter_args.test_pattern_inverse.is_some()
+            || filter_args.contract_pattern.is_some()
             || filter_args.contract_pattern_inverse.is_some();
-        let has_contract_or_test_filter = has_contract_filter
-            || filter_args.test_pattern.is_some()
-            || filter_args.test_pattern_inverse.is_some();
 
         // `MultiContractRunner::build` strips the root prefix from artifact source paths so the
         // identifiers it constructs are project-relative. Match that here for the filter check
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
-        let rerun = test_filter.rerun_failures.as_ref();
-        let mut discovery;
-        let test_filter = if rerun.is_some() {
-            discovery = test_filter.clone();
-            discovery.resolve_rerun_scripts(&output)?;
-            &discovery
-        } else {
-            test_filter
-        };
-
         let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut files = BTreeSet::new();
         let mut scripts = BTreeSet::new();
-        for (mut id, artifact) in output.artifact_ids() {
-            let Some(abi) = &artifact.abi else { continue };
-            let input = sources.contains(&id.source);
-            let is_script = paths.is_script(&id.source);
-            if !input && !is_script {
-                continue;
-            }
-            let selected = if input { &mut files } else { &mut scripts };
-            if id.source.starts_with(&paths.sources) {
-                selected.insert(id.source);
-                continue;
-            }
-            let source = id.source.clone();
-            id.strip_file_prefixes(&config.root);
-            let script = is_script && !paths.is_test(&source);
-            if !script {
-                // ABI discovery can omit tests with invalid bodies. Keep the path filter for
-                // conventional tests and preserve non-test fixtures.
-                if id.source.is_sol_test() {
-                    if !has_contract_or_test_filter {
-                        if test_filter.matches_path(&id.source) {
-                            selected.insert(source);
+        let mut files = output
+            .artifact_ids()
+            .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, artifact, abi)))
+            // Imported dependencies must remain attached to their roots so compilation restrictions
+            // apply to the entire source graph instead of compiling dependencies with default
+            // settings.
+            .filter(|(id, ..)| sources.contains(&id.source) || paths.is_script(&id.source))
+            .filter(|(id, artifact, abi)| {
+                if id.source.starts_with(&paths.sources) {
+                    return true;
+                }
+                let stripped = id.clone().with_stripped_file_prefixes(&config.root);
+                let script = paths.is_script(&id.source) && !paths.is_test(&id.source);
+                // ABI-only compilation can omit test functions with invalid bodies, so preserve the
+                // existing filter behavior for conventional test files instead of treating them as
+                // fixtures.
+                if !script {
+                    if stripped.source.is_sol_test() {
+                        if !has_contract_or_test_filter {
+                            return test_filter.matches_path(&stripped.source);
                         }
-                        continue;
+                    } else if !test_matcher.matches_contract(&empty_filter, &stripped, abi) {
+                        return true;
                     }
-                } else if !test_matcher.matches_contract(&empty_filter, &id, abi) {
-                    selected.insert(source);
-                    continue;
                 }
-            }
-            if test_matcher.matches_contract(test_filter, &id, abi)
-                && (!script || is_runnable_test_contract(&output, config, &id, artifact, abi))
-            {
-                // Distinct script variants need one input per job, not every importer.
-                if rerun.is_some() || (!input && id.name.contains('.')) {
-                    targets.entry(source.clone()).or_default().insert(id.profile);
+                if !test_matcher.matches_contract(test_filter, &stripped, abi)
+                    || (script
+                        && !is_runnable_test_contract(&output, config, &stripped, artifact, abi))
+                {
+                    return false;
                 }
-                selected.insert(source);
-            }
-        }
+                let input = sources.contains(&id.source);
+                if !input && !rerun && !id.name.contains('.') {
+                    scripts.insert(id.source.clone());
+                } else if !input || rerun {
+                    targets.entry(id.source.clone()).or_default().insert(id.profile.clone());
+                }
+                input
+            })
+            .map(|(id, ..)| id.source)
+            .collect();
 
-        if !scripts.is_empty() {
+        if !scripts.is_empty() || targets.keys().any(|p| !sources.contains(p)) {
             let graph = output.graph();
-            if !targets.is_empty() {
-                // Explicit contract patterns can depend on suffixes. Otherwise a saved job
-                // identifies the script even if the final build gives it a shorter name.
-                let jobs = rerun
-                    .filter(|_| !has_contract_filter)
-                    .map(|record| record.script_jobs(&config.root))
-                    .unwrap_or_default();
-                retain_rerun_roots(
-                    graph,
-                    &sources,
-                    &mut files,
-                    &targets,
-                    &jobs,
-                    rerun.is_none() && !has_contract_filter,
-                )?;
-            }
-            if rerun.is_none() && scripts.len() > targets.len() {
-                retain_script_roots(graph, &sources, &mut files, &scripts);
-            }
-            // Removing another input can change a flexible importer's compiler version.
+            test_filter.retain_script_roots(graph, &sources, &mut files, targets, scripts)?;
+            // Narrowing the inputs can otherwise change a flexible importer's compiler version.
             project.preserve_input_versions(graph);
         }
         Ok((files, Some(inline_config)))
@@ -2186,7 +2176,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome, output, filter.paths());
+                persist_run_failures(&config_for_mutation, &outcome, output, &filter);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3405,170 +3395,6 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
     }
 }
 
-/// Returns the graph nodes for the selected compilation inputs.
-fn selected_input_ids(
-    graph: &GraphEdges<MultiCompilerParser>,
-    files: &BTreeSet<PathBuf>,
-) -> Vec<usize> {
-    files.iter().filter(|path| graph.is_input_file(path)).map(|path| graph.node_id(path)).collect()
-}
-
-/// Cover each matching script with one nearest non-skipped input.
-fn retain_script_roots(
-    graph: &GraphEdges<MultiCompilerParser>,
-    sources: &BTreeSet<PathBuf>,
-    files: &mut BTreeSet<PathBuf>,
-    scripts: &BTreeSet<PathBuf>,
-) {
-    let mut reached = vec![false; graph.files().count()];
-    let mut pending = selected_input_ids(graph, files);
-    for script in scripts {
-        // Include the imports of any root selected for the previous script.
-        while let Some(id) = pending.pop() {
-            if !reached[id] {
-                reached[id] = true;
-                pending.extend_from_slice(graph.imported_nodes(id));
-            }
-        }
-        if !graph.contains(script) {
-            continue;
-        }
-        let start = graph.node_id(script);
-        if reached[start] {
-            continue;
-        }
-        if let Some(id) = nearest_importer(graph, start, |id| sources.contains(graph.node_path(id)))
-        {
-            files.insert(graph.node_path(id).to_path_buf());
-            pending.push(id);
-        }
-    }
-}
-
-/// Find a compilation input through skipped intermediates, tolerating import cycles.
-fn nearest_importer(
-    graph: &GraphEdges<MultiCompilerParser>,
-    start: usize,
-    eligible: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    let mut seen = HashSet::new();
-    let mut queue = VecDeque::from([start]);
-    while let Some(id) = queue.pop_front() {
-        if seen.insert(id) {
-            if id < graph.num_source_files() && eligible(id) {
-                return Some(id);
-            }
-            queue.extend(graph.importer_nodes(id));
-        }
-    }
-    None
-}
-
-/// Preserves the version- and profile-qualified suites of failing tests and imported scripts.
-fn retain_rerun_roots(
-    graph: &GraphEdges<MultiCompilerParser>,
-    sources: &BTreeSet<PathBuf>,
-    files: &mut BTreeSet<PathBuf>,
-    targets: &BTreeMap<PathBuf, BTreeSet<String>>,
-    jobs: &BTreeMap<PathBuf, Vec<filter::ScriptJob<'_>>>,
-    skip_reached: bool,
-) -> Result<()> {
-    // Only inputs matched by the filter can make us skip a script entirely. An input added
-    // for another script may cover just one of its compiler jobs.
-    let initial_inputs = if skip_reached { selected_input_ids(graph, files) } else { Vec::new() };
-    let mut distances = vec![usize::MAX; graph.files().count()];
-    let mut pending = VecDeque::new();
-    for (target, profiles) in targets {
-        if !graph.contains(target) {
-            continue;
-        }
-        let start = graph.node_id(target);
-        if graph.importer_nodes(start).iter().all(|&id| id == start) {
-            continue;
-        }
-        distances.fill(usize::MAX);
-        distances[start] = 0;
-        pending.push_back(start);
-        while let Some(id) = pending.pop_front() {
-            for &parent in graph.importer_nodes(id) {
-                if distances[parent] == usize::MAX {
-                    distances[parent] = distances[id] + 1;
-                    pending.push_back(parent);
-                }
-            }
-        }
-
-        if initial_inputs.iter().any(|&id| distances[id] != usize::MAX) {
-            continue;
-        }
-
-        // Only a job's original inputs can supply its profile. A dependency can appear in
-        // several jobs even though compiling it on its own would select just one profile.
-        let nearest = |inputs: &[usize], preferred: Option<&Path>, selected: &BTreeSet<PathBuf>| {
-            inputs
-                .iter()
-                .filter(|&&id| distances[id] != usize::MAX)
-                .map(|&id| (graph.node_path(id), distances[id]))
-                .filter(|(path, _)| sources.contains(*path))
-                .min_by_key(|(path, depth)| {
-                    (!selected.contains(*path), preferred != Some(*path), *depth)
-                })
-        };
-        if let Some(recorded) = jobs.get(target) {
-            // A warm ABI cache can still contain a profile that no input now builds.
-            for job in recorded {
-                let Some((root, _)) = graph
-                    .input_groups()
-                    .filter(|&(v, p, _)| v == job.version && p == job.profile)
-                    .find_map(|(_, _, inputs)| nearest(inputs, job.input.as_deref(), files))
-                else {
-                    bail!(
-                        "Cannot rerun {} with compiler {} and profile {}",
-                        target.display(),
-                        job.version,
-                        job.profile
-                    );
-                };
-                files.insert(root.to_path_buf());
-            }
-            continue;
-        }
-
-        // Legacy records and explicit contract patterns can depend on display suffixes.
-        let mut versions = HashSet::new();
-        let mut companions = Vec::new();
-        for (version, profile, inputs) in graph.input_groups() {
-            let Some((root, depth)) = nearest(inputs, None, files) else { continue };
-            if profiles.contains(profile) {
-                files.insert(root.to_path_buf());
-                versions.insert(version);
-            } else {
-                companions.push((version, root, depth));
-            }
-        }
-
-        // A second job can be needed for a version suffix, a profile suffix, or both.
-        // Prefer a different version when the matching profiles only cover one.
-        let needs_profile = !sources.contains(target) && profiles.len() == 1;
-        let companion = companions
-            .into_iter()
-            .filter_map(|(version, root, depth)| {
-                let needs_version = versions.len() == 1 && !versions.contains(version);
-                (needs_version || needs_profile).then_some((
-                    !needs_version,
-                    !files.contains(root),
-                    depth,
-                    root,
-                ))
-            })
-            .min();
-        if let Some((.., root)) = companion {
-            files.insert(root.to_path_buf());
-        }
-    }
-    Ok(())
-}
-
 /// Returns whether an ABI-discovered contract could be included in the test runner.
 fn is_runnable_test_contract(
     output: &ProjectCompileOutput,
@@ -3811,7 +3637,7 @@ fn persist_run_failures(
     config: &Config,
     outcome: &TestOutcome,
     output: &ProjectCompileOutput,
-    paths: &ProjectPathsConfig,
+    filter: &ProjectPathsAwareFilter,
 ) {
     if outcome.failed() == 0 {
         let _ = fs::remove_file(&config.test_failures_file);
@@ -3838,7 +3664,7 @@ fn persist_run_failures(
             .collect::<Vec<_>>();
 
         let mut record = RerunFailures::new(failures);
-        record.record_scripts(output, paths);
+        record.record_scripts(output, filter.paths());
         if let Ok(output) = serde_json::to_string(&record) {
             let _ = fs::write(&config.test_failures_file, output);
         }

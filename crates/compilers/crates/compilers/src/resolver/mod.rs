@@ -1301,46 +1301,6 @@ mod tests {
     }
 
     #[test]
-    fn preserved_input_versions_do_not_constrain_importers() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
-        std::fs::create_dir_all(&paths.sources).unwrap();
-        let anchor = paths.sources.join("Anchor.sol");
-        let shared = paths.sources.join("Shared.sol");
-        let user = paths.sources.join("User.sol");
-        std::fs::write(&anchor, "pragma solidity =0.8.25;").unwrap();
-        std::fs::write(&shared, "pragma solidity ^0.8.0;").unwrap();
-        std::fs::write(&user, r#"pragma solidity =0.8.20; import "./Shared.sol";"#).unwrap();
-        let mut project = ProjectBuilder::<VersionsOnly>::new(Default::default())
-            .paths(paths)
-            .build(VersionsOnly(vec![
-                CompilerVersion::Installed(Version::new(0, 8, 20)),
-                CompilerVersion::Installed(Version::new(0, 8, 25)),
-            ]))
-            .unwrap();
-        let graph = Graph::<MultiCompilerParser>::resolve(&project.paths).unwrap();
-        let edges = graph.into_sources_by_version(&project).unwrap().edges;
-        project.preserve_input_versions(&edges);
-
-        // Shared keeps its own version after removing Anchor, but also builds with User.
-        let graph = Graph::<MultiCompilerParser>::resolve_sources(
-            &project.paths,
-            Source::read_all([&shared, &user]).unwrap(),
-        )
-        .unwrap();
-        let resolved = graph.into_sources_by_version(&project).unwrap();
-        let mut versions = resolved
-            .sources
-            .into_values()
-            .flatten()
-            .filter(|(_, sources, _)| sources.contains_key(&shared))
-            .map(|(version, ..)| version)
-            .collect::<Vec<_>>();
-        versions.sort_unstable();
-        assert_eq!(versions, [Version::new(0, 8, 20), Version::new(0, 8, 25)]);
-    }
-
-    #[test]
     fn batched_imports_preserve_order_cycles_and_missing_files() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();

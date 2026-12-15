@@ -654,338 +654,181 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 "#]]);
 }
 
+const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
+const SCRIPT_PROFILES: &str = r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true }]
+compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
+"#;
+
+const FAILING_SCRIPT: &str = r#"pragma solidity ^0.8.0;
+contract Deploy { function testDeploy() public pure { revert("broken"); } }"#;
+
+fn rerun_deploy(cmd: &mut TestCommand, suffixes: &[&str], args: &[&str]) {
+    let mut suites = json!({});
+    for suffix in suffixes {
+        suites[format!("script/Deploy.s.sol:Deploy{suffix}")] = json!({
+            "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
+            "...":"{...}"
+        });
+    }
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json"])
+        .args(args)
+        .assert_json_stdout_with_status(false, suites.to_string());
+}
+
 #[forgetest]
 fn rerun_failure_in_imported_script(prj: _, cmd: _) {
-    // Keep the filtered build from falling back to compiling the whole project.
+    // Prevent an empty selection from falling back to a full build.
     prj.add_source("App.sol", "contract App {}");
-    prj.add_script(
-        "Deploy.s.sol",
-        r#"contract Deploy { function testDeploy() public pure { revert("broken"); } }"#,
-    );
-    // Helper is skipped as a compilation root, so the rerun must reach Smoke.
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
     prj.update_config(|config| config.skip.push("test/Helper.t.sol".parse().unwrap()));
-    prj.add_test("Helper.t.sol", r#"import "../script/Deploy.s.sol";"#);
+    prj.add_test("Helper.t.sol", IMPORT_DEPLOY);
     prj.add_test(
         "Smoke.t.sol",
-        r#"
-import "./Helper.t.sol";
-contract Smoke { function testDeploy() public pure {} }
-"#,
+        r#"import "./Helper.t.sol";
+contract Smoke { function testDeploy() public pure {} }"#,
     );
-
     cmd.arg("test").assert_failure();
-    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy
-[FAIL: broken] testDeploy() ([GAS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
-...
-"#]]);
-}
+    // Excluding the only input must not silently clear a still-selected failure.
+    for flag in ["--nmp", "--skip"] {
+        cmd.forge_fuse().args(["test", "--rerun", flag, "test/*"]).assert_failure().stderr_eq(
+            "Error: Cannot rerun script/Deploy.s.sol without a matching compilation input\n",
+        );
+    }
 
-#[forgetest]
-fn filtered_tests_skip_importers_of_non_runnable_scripts(prj: _, cmd: _) {
-    prj.add_test("Selected.t.sol", "contract Selected { function testDeploy() public pure {} }");
-    prj.add_script(
-        "Deploy.s.sol",
-        "contract Deploy { constructor(uint256) {} function testDeploy() public pure {} }",
-    );
-    prj.add_test(
-        "Other.t.sol",
-        r#"
-import "../script/Deploy.s.sol";
-contract Other { function testOther() public pure {} }
-"#,
-    );
-
-    cmd.args(["test", "--match-test", "testDeploy"]).assert_success().stdout_eq(str![[r#"
-...
-Ran 1 test for test/Selected.t.sol:Selected
-[PASS] testDeploy() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
-
-"#]]);
+    // Keep Smoke through the skipped helper even though a nearer importer now exists.
+    prj.add_test("Broken.t.sol", "contract Broken { invalid }");
+    prj.add_test("Other.t.sol", &format!("{IMPORT_DEPLOY} contract Other {{}}"));
+    prj.clear_artifacts();
+    rerun_deploy(&mut cmd, &[""], &["--nmp", "test/Broken.t.sol"]);
+    assert!(prj.artifacts().join("Smoke.t.sol/Smoke.json").is_file());
     assert!(!prj.artifacts().join("Other.t.sol").exists());
-    assert!(!prj.artifacts().join("Deploy.s.sol").exists());
-}
-
-#[forgetest]
-fn filtered_tests_skip_importers_of_script_fixtures(prj: _, cmd: _) {
-    prj.add_script("Deploy.s.sol", "contract Deploy { function testDeploy() public pure {} }");
-    prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
-    prj.add_test(
-        "Other.t.sol",
-        r#"import "./Base.sol"; contract Other is Base { function testOther() public pure {} }"#,
-    );
-
-    cmd.args(["test", "--match-test", "testDeploy"]).assert_success().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy
-[PASS] testDeploy() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
-
-"#]]);
-    assert!(!prj.artifacts().join("Other.t.sol").exists());
-}
-
-#[forgetest]
-fn filtered_tests_skip_other_importers_of_already_selected_scripts(prj: _, cmd: _) {
-    prj.add_script("Deploy.s.sol", "contract Deploy { function testDeploy() public pure {} }");
-    prj.add_script("Helper.sol", r#"import "./Deploy.s.sol";"#);
-    prj.add_test(
-        "Selected.t.sol",
-        r#"
-import "../script/Helper.sol";
-contract Selected { function testDeploy() public pure {} }
-"#,
-    );
-    prj.add_test(
-        "Big.t.sol",
-        r#"
-import "../script/Deploy.s.sol";
-contract Big { function testOther() public pure {} }
-"#,
-    );
-
-    cmd.args(["test", "--match-test", "testDeploy", "-j1"]).assert_success().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy
-[PASS] testDeploy() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/Selected.t.sol:Selected
-[PASS] testDeploy() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 2 test suites [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
-
-"#]]);
-    assert!(!prj.artifacts().join("Big.t.sol").exists());
 }
 
 #[forgetest]
 fn filtered_tests_select_one_importer_per_script(prj: _, cmd: _) {
-    prj.add_source("App.sol", "contract App {}");
     prj.add_script("Deploy.s.sol", "contract Deploy { function testDeploy() public pure {} }");
-    let import = r#"import "../script/Deploy.s.sol";"#;
-    prj.add_test(
-        "A.t.sol",
-        &format!("{import} contract A {{ function testA() public pure {{}} }}"),
-    );
-    // Huge passes ABI discovery but hits stack too deep during bytecode generation.
+    prj.add_test("A.t.sol", &format!("{IMPORT_DEPLOY} contract A {{}}"));
+    // Huge passes ABI discovery but fails bytecode generation.
     let params = ["uint"; 17].join(", ");
+    let huge = format!("contract Huge {{ function testHuge({params}) public pure {{}} }}");
+    prj.add_test("Huge.t.sol", &format!("{IMPORT_DEPLOY} {huge}"));
+    // Selected already covers Shared indirectly. Invalid cannot run at all.
+    prj.add_script("Shared.sol", "contract Shared { function testDeploy() public pure {} }");
+    prj.add_test("Base.sol", r#"import "../script/Shared.sol"; abstract contract Base {}"#);
     prj.add_test(
-        "Huge.t.sol",
-        &format!("{import} contract Huge {{ function testHuge({params}) public pure {{}} }}"),
+        "Selected.t.sol",
+        r#"import "./Base.sol";
+contract Selected is Base { function testDeploy() public pure {} }"#,
     );
-
-    cmd.args(["test", "--match-test", "testDeploy"]).assert_success().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy
-[PASS] testDeploy() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
-
+    prj.add_script(
+        "Invalid.sol",
+        "contract Invalid { constructor(uint) {} function testDeploy() public pure {} }",
+    );
+    prj.add_test(
+        "Other.t.sol",
+        r#"import "../script/Invalid.sol"; import "../script/Shared.sol"; contract Other {}"#,
+    );
+    cmd.args(["test", "--match-test", "testDeploy", "--json"]).assert_json_stdout(str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "script/Shared.sol:Shared": "{...}",
+  "test/Selected.t.sol:Selected": "{...}"
+}
 "#]]);
     assert!(prj.artifacts().join("A.t.sol/A.json").is_file());
-    assert!(!prj.artifacts().join("Huge.t.sol").exists());
+    for file in ["Huge.t.sol", "Other.t.sol", "Invalid.sol"] {
+        assert!(!prj.artifacts().join(file).exists(), "{file}");
+    }
 }
 
 #[forgetest]
 fn filtered_tests_share_script_importers_within_each_profile(prj: _, cmd: _) {
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-compilation_restrictions = [{ paths = "test/Prod*.t.sol", via_ir = true }]
-"#,
-    );
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
     prj.add_source("App.sol", "contract App {}");
+    prj.add_script("Alone.sol", "contract Alone { function testDeploy() public pure {} }");
     prj.add_script("First.s.sol", "contract First { function testDeploy() public pure {} }");
     prj.add_script("Second.s.sol", "contract Second { function testDeploy() public pure {} }");
     let first = r#"import "../script/First.s.sol";"#;
     let second = r#"import "../script/Second.s.sol";"#;
+    let shared = format!(r#"{second} import "../script/Alone.sol";"#);
     prj.add_test("ProdFirst.t.sol", first);
     prj.add_test("ProdSecond.t.sol", second);
-    prj.add_test("Both.t.sol", &format!("{first}\n{second}"));
-    // Although Alternative sorts first, Both already supplies Second's default build.
-    prj.add_test("Alternative.t.sol", &format!("{second} contract Alternative {{}}"));
-
-    cmd.args(["test", "--match-test", "testDeploy", "-j1"]).assert_success().stdout_eq(str![[r#"
-...
-Ran 1 test for script/First.s.sol:First.default
-...
-Ran 1 test for script/First.s.sol:First.prod
-...
-Ran 1 test for script/Second.s.sol:Second.default
-...
-Ran 1 test for script/Second.s.sol:Second.prod
-...
-Ran 4 test suites [ELAPSED]: 4 tests passed, 0 failed, 0 skipped (4 total tests)
-
+    prj.add_test("Both.t.sol", &format!("{first}\n{shared}"));
+    // Both covers Alone and Second.default even though Alternative sorts first.
+    prj.add_test("Alternative.t.sol", &format!("{shared} contract Alternative {{}}"));
+    cmd.args(["test", "--match-test", "testDeploy", "--json"]).assert_json_stdout(str![[r#"
+{
+  "script/Alone.sol:Alone": "{...}",
+  "script/First.s.sol:First.default": "{...}",
+  "script/First.s.sol:First.prod": "{...}",
+  "script/Second.s.sol:Second.default": "{...}",
+  "script/Second.s.sol:Second.prod": "{...}"
+}
 "#]]);
     assert!(!prj.artifacts().join("Alternative.t.sol").exists());
+
+    for (flag, pattern) in [
+        ("--match-contract", r"^First\.prod$"),
+        ("--no-match-contract", r"^Second|^Alone|\.default$"),
+    ] {
+        prj.clear_artifacts();
+        cmd.forge_fuse()
+            .args(["test", "--match-test", "testDeploy", flag, pattern, "--json"])
+            .assert_json_stdout(r#"{"script/First.s.sol:First.prod": "{...}"}"#);
+    }
 }
 
 #[forgetest]
-fn rerun_preserves_imported_script_profiles(prj: _, cmd: _) {
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true, optimizer = true }]
-compilation_restrictions = [{ paths = "test/Outer.t.sol", via_ir = true }]
-"#,
-    );
-    prj.add_script(
-        "Deploy.s.sol",
-        "contract Deploy { function testDeploy() public pure { revert(); } }",
-    );
-    prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
-    prj.add_test("Outer.t.sol", r#"import "./Base.sol"; contract Outer is Base {}"#);
-    // Only Outer contributes a missing profile. Its importer inherits the same restriction.
-    prj.add_test("Another.t.sol", r#"import "./Outer.t.sol"; contract Another is Outer {}"#);
-
-    cmd.arg("test").assert_failure();
-    // Rebuild both profiles instead of reusing the first run's artifacts.
-    prj.clear_artifacts();
-    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.default
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.prod
-...
-Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
-...
-"#]]);
-    assert!(!prj.artifacts().join("Another.t.sol").exists());
-}
-
-#[forgetest]
-fn rerun_preserves_imported_script_versions(prj: _, cmd: _) {
-    prj.add_script(
-        "Deploy.s.sol",
-        r#"
-pragma solidity ^0.8.0;
-contract Deploy { function testDeploy() public pure { revert("broken"); } }
-"#,
-    );
-    // Anchor sorts first and pins the newer compiler without importing Deploy. Without it,
-    // Flexible and Pinned can both compile with the older version.
+fn rerun_preserves_imported_script_versions_and_profiles(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    // Anchor pins the newer compiler. After filtering it out, Flexible can also build
+    // with the older compiler as a dependency of Prod, but must keep its own version.
     prj.add_test("Anchor.t.sol", "contract Anchor {}");
     prj.add_test(
         "Flexible.t.sol",
-        &format!(
-            r#"pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};
-import "../script/Deploy.s.sol";
-contract Flexible {{}}"#
-        ),
+        &format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION}; {IMPORT_DEPLOY}"),
     );
-    prj.add_test(
-        "Pinned.t.sol",
-        &format!(
-            r#"pragma solidity ={OTHER_SOLC_VERSION};
-import "../script/Deploy.s.sol";
-contract Pinned {{}}"#
-        ),
-    );
-
+    let old = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    prj.add_test("Prod.t.sol", &format!(r#"{old} import "./Flexible.t.sol";"#));
+    prj.add_test("Other.t.sol", &format!(r#"{old} import "./Prod.t.sol"; contract Other {{}}"#));
     cmd.arg("test").assert_failure();
     prj.clear_artifacts();
-    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(format!(
-        r#"...
-Ran 1 test for script/Deploy.s.sol:Deploy.{OTHER_SOLC_VERSION}
-[FAIL: broken] testDeploy() ([GAS])
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.{SOLC_VERSION}
-[FAIL: broken] testDeploy() ([GAS])
-...
-Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
-...
-"#
-    ));
+    let current = format!(".{SOLC_VERSION}.default");
+    let pinned = format!(".{OTHER_SOLC_VERSION}.prod");
+    rerun_deploy(&mut cmd, &[&current, &pinned], &[]);
     assert!(!prj.artifacts().join("Anchor.t.sol").exists());
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
 }
 
 fn run_filtered_script(prj: &TestProject, cmd: &mut TestCommand, version: &str) {
-    // The first run builds only Selected, so Deploy has no version or profile suffix.
-    prj.add_source("App.sol", "contract App {}");
-    prj.add_script(
-        "Deploy.s.sol",
-        r#"pragma solidity ^0.8.0;
-contract Deploy { function testDeploy() public pure { revert("broken"); } }"#,
-    );
-    let import = r#"import "../script/Deploy.s.sol";"#;
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", &format!("{IMPORT_DEPLOY} contract Default {{}}"));
     prj.add_test(
-        "Default.t.sol",
-        &format!("{import} contract Default {{ function testOther() public pure {{}} }}"),
-    );
-    prj.add_test(
-        "Selected.t.sol",
+        "Prod.t.sol",
         &format!(
-            "pragma solidity ={version}; {import}
-contract Selected {{ function testDeploy() public pure {{}} }}"
+            "pragma solidity ={version}; {IMPORT_DEPLOY}
+contract Prod {{ function testDeploy() public pure {{}} }}"
         ),
     );
     cmd.args(["test", "--match-test", "testDeploy"]).assert_failure();
     assert!(!prj.artifacts().join("Default.t.sol").exists());
 }
 
-fn assert_filtered_script_rerun(prj: &TestProject, cmd: &mut TestCommand) {
-    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy
-[FAIL: broken] testDeploy() ([GAS])
-...
-Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
-...
-"#]]);
-    assert!(prj.artifacts().join("Selected.t.sol/Selected.json").is_file());
-    assert!(!prj.artifacts().join("Default.t.sol").exists());
-}
-
 #[forgetest]
 fn rerun_filtered_script_profile(prj: _, cmd: _) {
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-compilation_restrictions = [{ paths = "test/Selected.t.sol", via_ir = true }]
-"#,
-    );
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
     run_filtered_script(&prj, &mut cmd, SOLC_VERSION);
-    assert_filtered_script_rerun(&prj, &mut cmd);
-    cmd.forge_fuse()
-        .args(["test", "--rerun", "--match-path", "script/Deploy.s.sol"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy
-[FAIL: broken] testDeploy() ([GAS])
-...
-"#]]);
-}
+    rerun_deploy(&mut cmd, &[""], &["--mp", "script/Deploy.s.sol"]);
+    assert!(!prj.artifacts().join("Default.t.sol").exists());
 
-#[forgetest]
-fn rerun_rejects_stale_script_profile(prj: _, cmd: _) {
-    let profiles = r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-"#;
-    prj.create_file("foundry.toml", &format!(
-        r#"{profiles}compilation_restrictions = [{{ paths = "test/Selected.t.sol", via_ir = true }}]
-"#,
-    ));
-    run_filtered_script(&prj, &mut cmd, SOLC_VERSION);
+    // Leave the cached artifact but remove the only input assigned to prod.
     let failures = prj.root().join("cache/test-failures");
     let original = std::fs::read(&failures).unwrap();
-    // Keep the cached artifact but remove the only input assigned to prod.
-    prj.create_file("foundry.toml", profiles);
+    prj.update_config(|config| config.compilation_restrictions.clear());
     cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stderr_eq(format!(
         "Error: Cannot rerun [..]Deploy.s.sol[..] with compiler {SOLC_VERSION} and profile prod\n"
     ));
@@ -994,73 +837,6 @@ additional_compiler_profiles = [{ name = "prod", via_ir = true }]
 
 #[forgetest]
 fn rerun_filtered_script_version(prj: _, cmd: _) {
-    run_filtered_script(&prj, &mut cmd, OTHER_SOLC_VERSION);
-    prj.clear_artifacts();
-    assert_filtered_script_rerun(&prj, &mut cmd);
-}
-
-#[forgetest]
-fn filtered_tests_preserve_qualified_script_contracts(prj: _, cmd: _) {
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-compilation_restrictions = [{ paths = "test/Prod.t.sol", via_ir = true }]
-"#,
-    );
-    prj.add_script("Deploy.s.sol", "contract Deploy { function testDeploy() public pure {} }");
-    let import = r#"import "../script/Deploy.s.sol";"#;
-    prj.add_test(
-        "Default.t.sol",
-        &format!("{import} contract Default {{ function testA() public pure {{}} }}"),
-    );
-    prj.add_test(
-        "Prod.t.sol",
-        &format!("{import} contract Prod {{ function testB() public pure {{}} }}"),
-    );
-    cmd.args(["test", "--match-test", "testDeploy", "-j1"]).assert_success().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.default
-[PASS] testDeploy() ([GAS])
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.prod
-[PASS] testDeploy() ([GAS])
-...
-Ran 2 test suites [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
-
-"#]]);
-    for (flag, pattern) in
-        [("--match-contract", r"^Deploy\.prod$"), ("--no-match-contract", r"^Deploy\.default$")]
-    {
-        prj.clear_artifacts();
-        cmd.forge_fuse()
-            .args(["test", "--match-test", "testDeploy", flag, pattern])
-            .assert_success()
-            .stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.prod
-[PASS] testDeploy() ([GAS])
-...
-Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
-
-"#]]);
-    }
-}
-
-#[forgetest]
-fn rerun_prefers_original_script_input(prj: _, cmd: _) {
-    run_filtered_script(&prj, &mut cmd, SOLC_VERSION);
-    let params = ["uint"; 17].join(", ");
-    prj.add_test(
-        "Default.t.sol",
-        &format!(r#"import "../script/Deploy.s.sol"; contract Default {{ function testOther({params}) public pure {{}} }}"#),
-    );
-    prj.clear_artifacts();
-    assert_filtered_script_rerun(&prj, &mut cmd);
-}
-
-#[forgetest]
-fn rerun_filtered_script_coverage(prj: _, cmd: _) {
     run_filtered_script(&prj, &mut cmd, OTHER_SOLC_VERSION);
     cmd.forge_fuse().args(["coverage", "--rerun"]).assert_failure().stdout_eq(format!(
         r#"...
@@ -1071,91 +847,47 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 ...
 "#
     ));
-    // A qualified coverage suite must still select just its original compiler job.
+    // The same job loses its version suffix on a filtered rebuild.
     prj.clear_artifacts();
-    assert_filtered_script_rerun(&prj, &mut cmd);
+    rerun_deploy(&mut cmd, &[""], &[]);
+    assert!(prj.artifacts().join("Prod.t.sol/Prod.json").is_file());
+    assert!(!prj.artifacts().join("Default.t.sol").exists());
 }
 
 #[forgetest]
-fn rerun_preserves_ambiguous_legacy_script_failures(prj: _, cmd: _) {
-    run_filtered_script(&prj, &mut cmd, OTHER_SOLC_VERSION);
-    let failures = r#"{"version":1,"failures":[{"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy"}]}"#;
-    prj.create_file("cache/test-failures", failures);
-    prj.clear_artifacts();
-    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stderr_eq(str![[r#"
+fn rerun_legacy_script_failures(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
+    prj.add_test(
+        "ProdOld.t.sol",
+        &format!("pragma solidity ={OTHER_SOLC_VERSION}; {IMPORT_DEPLOY}"),
+    );
+    let record = |suffix: &str| {
+        let failure =
+            json!({"contract":format!("script/Deploy.s.sol:Deploy{suffix}"),"test":"testDeploy"});
+        json!({"version": 1, "failures": [failure]}).to_string()
+    };
+    let ambiguous = record("");
+    let failures = prj.create_file("cache/test-failures", &ambiguous);
+    cmd.args(["test", "--rerun"]).assert_failure().stderr_eq(str![[r#"
 Error: Ambiguous script failure script/Deploy.s.sol:Deploy. Run the original test selection again to record the compiler version and profile.
 
 "#]]);
-    assert_eq!(std::fs::read_to_string(prj.root().join("cache/test-failures")).unwrap(), failures);
-}
+    assert_eq!(std::fs::read_to_string(failures).unwrap(), ambiguous);
 
-#[forgetest]
-fn rerun_preserves_script_version_and_profile_suffixes(prj: _, cmd: _) {
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-compilation_restrictions = [{ paths = "test/Prod*.t.sol", via_ir = true }]
-"#,
-    );
-    prj.add_script(
-        "Deploy.s.sol",
-        r#"pragma solidity ^0.8.0;
-contract Deploy { function testDeploy() public pure { revert("broken"); } }"#,
-    );
-    let import = r#"import "../script/Deploy.s.sol";"#;
-    prj.add_test("Default.t.sol", import);
-    prj.add_test("Prod.t.sol", import);
-    prj.add_test("ProdOld.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; {import}"));
+    // A companion built with the same solc would preserve only the profile suffix.
+    let suffix = format!(".{SOLC_VERSION}.default");
+    prj.create_file("cache/test-failures", &record(&suffix));
+    rerun_deploy(&mut cmd, &[&suffix], &[]);
 
-    // Only the default suite failed. Prod alone would preserve the profile but lose the version.
-    let suite = format!("script/Deploy.s.sol:Deploy.{SOLC_VERSION}.default");
-    let failures = json!({"version": 1, "failures": [{"contract": suite, "test": "testDeploy"}]});
-    prj.create_file("cache/test-failures", &failures.to_string());
-    cmd.args(["test", "--rerun"]).assert_failure().stdout_eq(format!(
-        r#"...
-Ran 1 test for {suite}
-[FAIL: broken] testDeploy() ([GAS])
-...
-Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
-...
-"#
-    ));
-}
-
-#[forgetest]
-fn rerun_skips_redundant_script_importers(prj: _, cmd: _) {
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true, optimizer = true }]
-compilation_restrictions = [{ paths = "test/Prod.sol", via_ir = true }]
-"#,
+    // Excluding every input must not fall back to compiling a broken test.
+    prj.create_file("cache/test-failures", &ambiguous);
+    prj.add_test("Broken.t.sol", "contract Broken { invalid }");
+    cmd.forge_fuse().args(["test", "--rerun", "--nmp", "test/*"]).assert_failure().stderr_eq(
+        "Error: Cannot rerun scripts because --no-match-path excluded all compilation inputs\n",
     );
-    prj.add_script(
-        "Deploy.s.sol",
-        "contract Deploy { function testDeploy() public pure { revert(); } }",
-    );
-    prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
-    prj.add_test("Prod.sol", r#"import "../script/Deploy.s.sol"; abstract contract Prod {}"#);
-    prj.add_test(
-        "Other.t.sol",
-        r#"import "./Base.sol"; contract Other is Base { function testOther() public pure {} }"#,
-    );
-
-    cmd.args(["test", "--match-test", "testDeploy"]).assert_failure();
-    assert!(!prj.artifacts().join("Other.t.sol").exists());
-    prj.clear_artifacts();
-    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.default
-...
-Ran 1 test for script/Deploy.s.sol:Deploy.prod
-...
-Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
-...
-"#]]);
-    assert!(!prj.artifacts().join("Other.t.sol").exists());
 }
 
 #[forgetest_init]
