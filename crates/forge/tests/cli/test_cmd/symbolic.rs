@@ -2303,6 +2303,49 @@ contract SymbolicArrayAssertions is Test {
         assertEq(values, copy);
     }
 
+    function checkBoolAndAddressArrays(bool flag, address account) public pure {
+        bool[] memory flags = new bool[](1);
+        flags[0] = flag;
+        bool[] memory flipped = new bool[](1);
+        flipped[0] = !flag;
+        assertEq(flags, flags);
+        assertEq(flags, flags, "flags");
+        assertNotEq(flags, flipped);
+        assertNotEq(flags, flipped, "flags");
+
+        address[] memory accounts = new address[](1);
+        accounts[0] = account;
+        assertEq(accounts, accounts);
+        assertEq(accounts, accounts, "accounts");
+
+        uint256[] memory values = new uint256[](1);
+        values[0] = uint160(account);
+        assertEq(values, values, "values");
+    }
+
+    function checkAddressArrayWitness(address account) public pure {
+        address[] memory accounts = new address[](1);
+        accounts[0] = account;
+        address[] memory other = new address[](1);
+        other[0] = address(7);
+        assertNotEq(accounts, other, "accounts");
+    }
+
+    function checkMalformedMessageOffset(uint256 value) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(uint256[],uint256[],string)"));
+        bool success;
+        assembly {
+            mstore(0x80, selector)
+            mstore(0x84, 0x60)
+            mstore(0xa4, 0x60)
+            mstore(0xc4, 0xffffffffffffff6c)
+            mstore(0xe4, 1)
+            mstore(0x104, value)
+            success := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, 0x80, 0xa4, 0, 0)
+        }
+        assertTrue(success);
+    }
+
     function checkConcretePointerWithSymbolicSize(bool padded) public view {
         assembly {
             mstore(0x80, shl(224, 0x975d5a12))
@@ -2399,6 +2442,29 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 Ran 1 test for test/SymbolicArrayAssertions.t.sol:SymbolicArrayAssertions
 [FAIL: assertion failed: [0] != [1]; counterexample: 		[SENDER] [SENDER] calldata=0x0ec64af5000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000 args=[[0]]] checkCorruptedArrayCopy(uint256[]) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(
+        cmd.forge_fuse().args(args).args(["--match-test", "^check(BoolAndAddressArrays|AddressArrayWitness)\\("]),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicArrayAssertions.t.sol:SymbolicArrayAssertions
+[FAIL: accounts: [0x0000000000000000000000000000000000000007] == [0x0000000000000000000000000000000000000007]; counterexample: 		[SENDER] [SENDER] calldata=0x865adbee0000000000000000000000000000000000000000000000000000000000000007 args=[0x0000000000000000000000000000000000000007]] checkAddressArrayWitness(address) ([METRICS])
+[PASS] checkBoolAndAddressArrays(bool,address) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args(args).args(["--match-test", "^checkMalformedMessageOffset\\("]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicArrayAssertions.t.sol:SymbolicArrayAssertions
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: short symbolic array assertion CALL] checkMalformedMessageOffset(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
