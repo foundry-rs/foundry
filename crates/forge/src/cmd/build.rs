@@ -457,7 +457,8 @@ struct LintCacheEntry {
 ///
 /// Several lints analyze the whole project (inheritance, internal call graphs), so a result is
 /// only reused when the entire source set, the project paths, the lint configuration and the
-/// binary are unchanged.
+/// binary are unchanged. A new lint input, such as an environment variable or a CLI flag, must be
+/// added to the key in [`Self::new`].
 struct LintCache {
     path: PathBuf,
     key: B256,
@@ -478,13 +479,17 @@ impl LintCache {
             return None;
         }
         // Development builds can share a version string, so the binary is part of the key too.
-        let exe = std::env::current_exe().and_then(std::fs::metadata).ok()?;
+        // Its path tells apart builds whose modification times are pinned, such as in Nix.
+        let exe_path = std::env::current_exe().ok()?;
+        let exe_path = foundry_common::fs::canonicalize_path(&exe_path).unwrap_or(exe_path);
+        let exe = std::fs::metadata(&exe_path).ok()?;
         let mut hasher = Keccak256::new();
         let mut hash = |part: &str| {
             hasher.update((part.len() as u64).to_le_bytes());
             hasher.update(part);
         };
         hash(foundry_common::version::SHORT_VERSION);
+        hash(&exe_path.to_string_lossy());
         hash(&format!("{} {:?}", exe.len(), exe.modified().ok()));
         hash(&format!("{:?}", std::env::current_dir().ok()));
         hash(&format!("{:?} {format_json}", LintCapture::stderr_color()));
