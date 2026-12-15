@@ -6082,6 +6082,7 @@ name = "forge-lint"
 version = "1.10.2"
 dependencies = [
  "alloy-primitives",
+ "anstream",
  "eyre",
  "foundry-common",
  "foundry-compilers",
