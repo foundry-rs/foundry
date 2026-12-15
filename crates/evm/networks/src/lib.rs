@@ -50,7 +50,7 @@ use foundry_evm_hardforks::{OpHardfork, op_hardfork_at};
 use foundry_evm_hardforks::MonadHardfork;
 
 #[cfg(feature = "arc")]
-use foundry_evm_hardforks::{ArcHardfork, arc_hardfork};
+use foundry_evm_hardforks::{ArcHardfork, ArcSpecId};
 
 /// The Monad cheatcode handler address.
 pub const MONAD_CHEATCODE_ADDRESS: Address = address!("0xc0FFeeCD43A10e1C2b0De63c6CDCFe5B7d0e0CEA");
@@ -299,8 +299,7 @@ impl NetworkVariant {
                 BaseUpgrade::from_chain_and_timestamp(chain_id, timestamp).map(Into::into)
             }
             #[cfg(feature = "arc")]
-            Self::Arc => arc_evm2::arc_spec_at_timestamp(chain_id, timestamp)
-                .map(|spec| FoundryHardfork::Arc(arc_hardfork(spec))),
+            Self::Arc => arc_evm2::arc_spec_at_timestamp(chain_id, timestamp).map(Into::into),
         }
     }
 
@@ -591,7 +590,7 @@ impl NetworkConfigs {
         }
         #[cfg(feature = "arc")]
         if self.is_arc() {
-            return ArcHardfork::from(hardfork).into();
+            return ArcSpecId::from(hardfork).into();
         }
         hardfork
     }
@@ -1034,9 +1033,9 @@ pub fn resolved_precompile_labels(hardfork: Option<FoundryHardfork>) -> AddressH
             .map(|(label, address)| (*address, (*label).to_string()))
             .collect(),
         #[cfg(feature = "arc")]
-        Some(FoundryHardfork::Arc(hardfork)) => ARC_PRECOMPILES
+        Some(hardfork @ FoundryHardfork::Arc(_)) => ARC_PRECOMPILES
             .iter()
-            .filter(|(_, address)| is_arc_precompile_active_at(*address, hardfork))
+            .filter(|(_, address)| is_arc_precompile_active_at(*address, hardfork.into()))
             .map(|(label, address)| (*address, (*label).to_string()))
             .collect(),
         _ => AddressHashMap::default(),
@@ -2103,20 +2102,22 @@ mod tests {
             let arc = NetworkVariant::Arc;
             assert_eq!(
                 arc.historical_hardfork(5_042, 1_789_052_400),
-                Some(FoundryHardfork::Arc(ArcHardfork::Zero8))
+                Some(FoundryHardfork::arc(ArcHardfork::Zero8))
             );
             assert_eq!(arc.historical_hardfork(1, 0), None);
-            assert_eq!(arc.hardfork_at(1, 0), FoundryHardfork::Arc(ArcHardfork::Zero8));
+            assert_eq!(arc.hardfork_at(1, 0), FoundryHardfork::arc(ArcHardfork::Zero8));
+            let osaka = arc.hardfork_at(5_042_002, 1_779_890_400);
+            assert_eq!(NetworkConfigs::with_arc().executed_hardfork(osaka).name(), "Zero4Osaka");
             assert_eq!(
                 NetworkConfigs::default()
-                    .normalize_for_hardfork(FoundryHardfork::Arc(ArcHardfork::Zero7))
+                    .normalize_for_hardfork(FoundryHardfork::arc(ArcHardfork::Zero7))
                     .unwrap()
                     .resolved_network(),
                 Some(arc)
             );
             assert_eq!(
                 NetworkConfigs::with_arc().executed_hardfork(EthereumHardfork::Prague.into()),
-                FoundryHardfork::Arc(ArcHardfork::Zero8)
+                FoundryHardfork::arc(ArcHardfork::Zero8)
             );
         }
 
@@ -2133,12 +2134,12 @@ mod tests {
         #[test]
         fn call_from_precompile_arrives_in_zero7() {
             let labels = |hardfork| {
-                NetworkConfigs::with_arc().precompiles(Some(FoundryHardfork::Arc(hardfork)))
+                NetworkConfigs::with_arc().precompiles(Some(FoundryHardfork::arc(hardfork)))
             };
             assert_eq!(labels(ArcHardfork::Zero6).len(), 4);
             assert_eq!(labels(ArcHardfork::Zero7)["CallFrom"], arc_evm2::CALL_FROM_ADDRESS);
             let resolved =
-                resolved_precompile_labels(Some(FoundryHardfork::Arc(ArcHardfork::Zero8)));
+                resolved_precompile_labels(Some(FoundryHardfork::arc(ArcHardfork::Zero8)));
             assert_eq!(resolved[&arc_evm2::NATIVE_COIN_AUTHORITY_ADDRESS], "NativeCoinAuthority");
         }
     }

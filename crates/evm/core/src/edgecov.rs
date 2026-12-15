@@ -390,7 +390,7 @@ mod tests {
         }
         #[cfg(feature = "arc")]
         for spec in arc_evm2::ArcHardfork::ALL {
-            assert_adds_only_instrumentation::<arc_evm2::ArcEvmFactory>(spec);
+            assert_adds_only_instrumentation::<arc_evm2::ArcEvmFactory>(spec.into());
         }
     }
 }
