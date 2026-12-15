@@ -32,7 +32,10 @@ use foundry_config::{
     SymbolicConfig, SymbolicExplorationOrder, SymbolicIntegerEncoding, SymbolicStorageLayout,
 };
 use foundry_evm::{
-    constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS},
+    constants::{
+        CALLER, CHEATCODE_ADDRESS, CHEATCODE_CONTRACT_HASH, DEFAULT_CREATE2_DEPLOYER,
+        HARDHAT_CONSOLE_ADDRESS,
+    },
     core::{abi::console, evm::FoundryEvmNetwork},
     executors::Executor,
     inspectors::cheatcodes::{decode_cheatcode_call, parse_value},

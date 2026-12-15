@@ -1677,7 +1677,7 @@ impl SymbolicExecutor {
                 "symbolic vm.expectRevert pending after vm.assumeNoRevert",
             ));
         }
-        if state.call_depth != 0 {
+        if state.call_depth != 0 || self.equivalence.is_some() {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");

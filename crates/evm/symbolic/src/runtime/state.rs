@@ -1,6 +1,9 @@
 use super::*;
 use alloy_sol_types::{Revert, SolError};
-use evm2::interpreter::{InstrStop, gas::CALL_STIPEND};
+use evm2::{
+    evm::AccountInfo,
+    interpreter::{InstrStop, gas::CALL_STIPEND},
+};
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::{
@@ -3148,9 +3151,6 @@ impl SymbolicWorld {
         if !self.symbolic_accounts
             || self.created_accounts.contains(&address)
             || self.destroyed_accounts.contains(&address)
-            || address == CHEATCODE_ADDRESS
-            || address == SYMBOLIC_VM_COMPAT_ADDRESS
-            || address == HARDHAT_CONSOLE_ADDRESS
             || is_precompile_for_spec(address, executor.spec_id)
         {
             return Ok(false);
@@ -3522,8 +3522,9 @@ impl SymbolicWorld {
         }
         if self.code_cache.get(&address).is_some_and(|code| code.is_empty())
             && !self.existing_accounts.contains(&address)
-            && !executor.account_addresses.contains(&address)
-            && address != CHEATCODE_ADDRESS
+            && (!executor.account_addresses.contains(&address)
+                || self.ignores_backend_cheatcode_account(executor, address))
+            && (self.symbolic_accounts || address != CHEATCODE_ADDRESS)
         {
             return self.code_write_history.contains(&representative);
         }
@@ -4615,7 +4616,10 @@ impl SymbolicWorld {
         if let Some(code) = self.code_cache.get(&address) {
             return Ok(code.clone());
         }
-        let account = executor.backend.basic(address)?;
+        let account = executor
+            .backend
+            .basic(address)?
+            .filter(|info| !self.ignores_backend_cheatcode_info(address, Some(info)));
         if let Some(account) = account.as_ref()
             && (account.nonce != 0
                 || !account.balance.is_zero()
@@ -4623,7 +4627,8 @@ impl SymbolicWorld {
         {
             Arc::make_mut(&mut self.state).existing_accounts.insert(address);
         }
-        if address == CHEATCODE_ADDRESS
+        if !self.symbolic_accounts
+            && address == CHEATCODE_ADDRESS
             && account.as_ref().is_none_or(|account| account.code.is_none())
         {
             let code = SymCode::concrete(cx, vec![0]);
@@ -4718,7 +4723,8 @@ impl SymbolicWorld {
         }
         // Cheatcode accounts keep Forge's fixed code hash, not the hash of their stub code,
         // until `vm.etch` or a self-destruct writes their code.
-        if (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS)
+        if !self.symbolic_accounts
+            && (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS)
             && !self.written_code.contains(&address)
             && let Some(account) = executor.backend.basic(address)?
         {
@@ -4763,8 +4769,9 @@ impl SymbolicWorld {
         // Like halmos, a query that names the empty compatibility address sees one byte of code,
         // so Solidity's code-size check lets calls to it through. Forge leaves it empty, so a
         // symbolic address that may denote it does not.
-        if address_expr.clone().address_operand(cx).as_const()
-            == Some(address_word(SYMBOLIC_VM_COMPAT_ADDRESS))
+        if !self.symbolic_accounts
+            && address_expr.clone().address_operand(cx).as_const()
+                == Some(address_word(SYMBOLIC_VM_COMPAT_ADDRESS))
             && self.extcode(cx, executor, SYMBOLIC_VM_COMPAT_ADDRESS)?.is_empty()
         {
             return Ok(SymExpr::constant(cx, U256::ONE));
@@ -4911,8 +4918,8 @@ impl SymbolicWorld {
             .candidate_addresses(executor, |world, address| world.written_code.contains(&address));
         for address in candidates {
             if is_precompile_for_spec(address, executor.spec_id)
-                || address == CHEATCODE_ADDRESS
-                || address == SYMBOLIC_VM_COMPAT_ADDRESS
+                || (!self.symbolic_accounts
+                    && (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS))
             {
                 continue;
             }
@@ -4958,31 +4965,75 @@ impl SymbolicWorld {
     /// Returns the accounts a symbolic address may alias, in address order.
     ///
     /// Includes accounts that exist only in the backend, such as contracts deployed in `setUp`,
-    /// which the world caches only once touched, and the cheatcode address, which has code and
-    /// can hold balances. A representative account only carries the state written through
-    /// its expression, so it is a candidate only where `has_state` holds; elsewhere the
-    /// expression may denote a real account whose state must show through.
+    /// which the world caches only once touched, and (outside equivalence mode) the cheatcode
+    /// address, which has code and can hold balances. Equivalence mode treats test-harness
+    /// addresses as ordinary accounts and ignores `Executor::new`'s seeded cheatcode stub. A
+    /// representative account only carries the state written through its expression, so it is a
+    /// candidate only where `has_state` holds; elsewhere the expression may denote a real account
+    /// whose state must show through.
     fn candidate_addresses(
         &self,
         executor: &ExecutorView<'_>,
         has_state: impl Fn(&Self, Address) -> bool,
     ) -> Vec<Address> {
-        let mut addresses = self
-            .code_cache
-            .keys()
-            .chain(self.balances.keys())
-            .chain(&self.existing_accounts)
-            .chain(&executor.account_addresses)
-            .chain(self.storage.iter().map(|write| &write.address))
-            .copied()
-            .chain([CHEATCODE_ADDRESS])
-            .filter(|address| {
-                self.symbolic_word_for_address(*address).is_none() || has_state(self, *address)
-            })
-            .collect::<Vec<_>>();
+        let mut addresses =
+            self.code_cache
+                .keys()
+                .chain(self.balances.keys())
+                .chain(&self.existing_accounts)
+                .chain(
+                    executor.account_addresses.iter().filter(|&&address| {
+                        !self.ignores_backend_cheatcode_account(executor, address)
+                    }),
+                )
+                .chain(self.storage.iter().map(|write| &write.address))
+                .copied()
+                .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
+                .filter(|address| {
+                    self.symbolic_word_for_address(*address).is_none() || has_state(self, *address)
+                })
+                .collect::<Vec<_>>();
         addresses.sort_unstable();
         addresses.dedup();
         addresses
+    }
+
+    /// Returns whether `account` at `address` is only `Executor::new`'s seeded cheatcode stub,
+    /// which equivalence checks ignore.
+    ///
+    /// `CHEATCODE_CONTRACT_HASH` is also accepted defensively for library callers of
+    /// [`SymbolicExecutor::run_equivalence`] that did not clear the `Executor` stub beforehand.
+    fn ignores_backend_cheatcode_info(
+        &self,
+        address: Address,
+        account: Option<&AccountInfo>,
+    ) -> bool {
+        self.ignores_backend_cheatcode_slot(address) && Self::is_seeded_cheatcode_stub(account)
+    }
+
+    fn ignores_backend_cheatcode_account(
+        &self,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> bool {
+        self.ignores_backend_cheatcode_slot(address)
+            && Self::is_seeded_cheatcode_stub(
+                executor.backend.basic(address).ok().flatten().as_ref(),
+            )
+    }
+
+    fn ignores_backend_cheatcode_slot(&self, address: Address) -> bool {
+        self.symbolic_accounts
+            && address == CHEATCODE_ADDRESS
+            && !self.written_code.contains(&address)
+    }
+
+    fn is_seeded_cheatcode_stub(account: Option<&AccountInfo>) -> bool {
+        account.is_none_or(|account| {
+            account.balance.is_zero()
+                && account.nonce == 0
+                && (account.is_empty_code_hash() || account.code_hash == CHEATCODE_CONTRACT_HASH)
+        })
     }
 }
 
