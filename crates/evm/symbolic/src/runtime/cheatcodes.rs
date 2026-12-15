@@ -663,9 +663,12 @@ pub(crate) fn abi_dynamic_bytes_args_equal(
         let offset = state.expect_constrained_usize(cx, offset, REASON)?;
         let len_offset =
             args_offset.checked_add(offset).ok_or(SymbolicError::Unsupported(REASON))?;
+        let data_offset = len_offset
+            .checked_add(32)
+            .filter(|data_offset| *data_offset <= end)
+            .ok_or(SymbolicError::Unsupported(REASON))?;
         let len = state.memory.load_word(cx, len_offset)?;
         let len = state.expect_constrained_usize(cx, len, REASON)?;
-        let data_offset = len_offset.checked_add(32).ok_or(SymbolicError::Unsupported(REASON))?;
         if data_offset.checked_add(len).is_none_or(|data_end| data_end > end) {
             return Err(SymbolicError::Unsupported(REASON));
         }

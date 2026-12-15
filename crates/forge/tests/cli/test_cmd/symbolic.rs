@@ -2438,8 +2438,56 @@ contract SymbolicBytesAssertions is Test {
         vm.assertNotEq(string(abi.encodePacked(b)), "a");
     }
 
-    function checkSymbolicLength(uint8 n) public pure {
-        vm.assertEq(new bytes(n), new bytes(0));
+    // A length that is not fixed on the path cannot be compared byte by byte.
+    function checkSymbolicLength(uint8 n) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(bytes,bytes)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0x40)
+            mstore(add(p, 0x24), 0x60)
+            mstore(add(p, 0x44), and(n, 1))
+            mstore(add(p, 0x64), 0)
+            mstore(add(p, 0x84), 0)
+            if iszero(staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)) {
+                revert(0, 0)
+            }
+        }
+    }
+
+    // An offset that puts a length word past the end of the address space is rejected before the
+    // length is read.
+    function checkOverflowingOffset(bytes1 b) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(bytes,bytes)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), sub(0xffffffffffffffff, add(p, 4)))
+            mstore(add(p, 0x24), 0x40)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), b)
+            if iszero(staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x84, 0, 0)) {
+                revert(0, 0)
+            }
+        }
+    }
+
+    // Different bytes that decode to the same lossy string are equal to Forge, so the symbolic
+    // failure does not replay.
+    function checkLossyStringEq(bytes1 b) public pure {
+        bytes memory left = hex"ff";
+        bytes memory right = hex"fe";
+        vm.assertEq(string(left), string(right), string(abi.encodePacked(b)));
+    }
+
+    // With soft assertions a symbolic string comparison would set the fail slot where Forge does
+    // not, so it stays unsupported.
+    /// forge-config: default.assertions_revert = false
+    function checkSoftStringEq(bytes1 b) public view {
+        bytes memory right = hex"ff";
+        vm.assertEq(string(abi.encodePacked(b)), string(right));
+        vm.assume(vm.load(address(vm), bytes32("failed")) == 0);
+        assert(b == 0xff);
     }
 
     // An argument that ends past the call input is rejected, as Forge's decoder rejects it.
@@ -2477,18 +2525,21 @@ contract SymbolicBytesAssertions is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 10 tests for test/SymbolicBytesAssertions.t.sol:SymbolicBytesAssertions
+Ran 13 tests for test/SymbolicBytesAssertions.t.sol:SymbolicBytesAssertions
 [FAIL: assertion failed: 0x0000000000000000000000000000000000000000000000000000000000000000 != 0x0000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBytesMismatch(uint256) ([METRICS])
 [PASS] checkBytesNotEq(uint256) ([METRICS])
 [PASS] checkBytesSame(uint256) ([METRICS])
 [PASS] checkInvalidUtf8() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLossyStringEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkOverflowingOffset(bytes1) ([METRICS])
 [FAIL: assertion failed: 0x07 == 0x07; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedNotEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic memory read] checkSoftStringEq(bytes1) ([METRICS])
 [FAIL: words: 0x0000000000000000000000000000000000000000000000000000000000000000 != 0x0000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStdBytesEq(uint256) ([METRICS])
 [FAIL: assertion failed:  != a; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStringEq(bytes1) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic memory read] checkStringNotEq(bytes1) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input offset] checkSymbolicLength(uint8) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkSymbolicLength(uint8) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkTruncatedInput(bytes1) ([METRICS])
-Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
