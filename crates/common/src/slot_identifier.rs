@@ -1389,7 +1389,7 @@ fn resolve_sol_type(id: &str, storage_type: &StorageType) -> Option<DynSolType> 
 ///
 /// Handles `contract X` types (which are addresses under the hood) and `enum X` types
 /// (which are uint8) that `DynSolType::parse` doesn't recognize.
-fn parse_sol_type(label: &str) -> Option<DynSolType> {
+pub fn parse_sol_type(label: &str) -> Option<DynSolType> {
     let scalar = if label.starts_with("contract ") {
         "address"
     } else if label.starts_with("enum ") {

@@ -1,4 +1,5 @@
 use crate::opts::parse_slot;
+use alloy_dyn_abi::DynSolType;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -19,7 +20,9 @@ use foundry_cli::{
 use foundry_common::{
     abi::find_source,
     compile::{ProjectCompiler, add_storage_layout_output, etherscan_project},
+    fmt::format_token_raw,
     has_metadata_hash, shell,
+    slot_identifier::{SlotInfo, StorageTypeInfo, parse_sol_type},
 };
 use foundry_compilers::{
     Artifact, ArtifactId, Project, ProjectCompileOutput,
@@ -446,19 +449,52 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
     table.set_header(["Name", "Type", "Slot", "Offset", "Bytes", "Value", "Hex Value", "Contract"]);
     for (slot, value) in layout.storage.iter().zip(values) {
         let storage_type = layout.types.get(&slot.storage_type);
+        let label = storage_type.map_or("?", |t| t.label.as_str());
+        let displayed = format_layout_value(label, value);
         table.add_row([
             slot.label.as_str(),
-            storage_type.map_or("?", |t| &t.label),
+            label,
             &slot.slot,
             &slot.offset.to_string(),
             storage_type.map_or("?", |t| &t.number_of_bytes),
-            &Into::<U256>::into(value).to_string(),
+            &displayed,
             &value.to_string(),
             &slot.contract,
         ]);
     }
     sh_println!("\n{table}\n")?;
     Ok(())
+}
+
+/// Value column. Hex and `--json` keep the sliced word.
+///
+/// Mappings, structs, arrays, long `string`/`bytes` and an unparsed label stay decimal.
+fn format_layout_value(label: &str, word: B256) -> String {
+    let raw = || Into::<U256>::into(word).to_string();
+    let Some(dyn_sol_type) = parse_sol_type(label) else { return raw() };
+    if matches!(
+        dyn_sol_type,
+        DynSolType::Array(_) | DynSolType::FixedArray(..) | DynSolType::Tuple(_)
+    ) {
+        return raw();
+    }
+    // `SlotInfo::decode` clamps an even length marker above 62. That marker is not a short value.
+    if matches!(dyn_sol_type, DynSolType::String | DynSolType::Bytes) {
+        let marker = word.0[31];
+        if marker & 1 == 0 && marker > 62 {
+            return raw();
+        }
+    }
+    let info = SlotInfo {
+        label: label.to_string(),
+        slot_type: StorageTypeInfo { label: label.to_string(), dyn_sol_type },
+        offset: 0,
+        slot: "0".to_string(),
+        members: None,
+        decoded: None,
+        keys: None,
+    };
+    info.decode(word).map(|value| format_token_raw(&value)).unwrap_or_else(raw)
 }
 
 #[cfg(test)]
@@ -851,5 +887,25 @@ contract Pinned {
             .map(|slot| slot.label)
             .collect::<Vec<_>>();
         assert_eq!(labels, ["value"]);
+    }
+
+    #[test]
+    fn layout_value_falls_back_to_decimal() {
+        let raw = |word: B256| Into::<U256>::into(word).to_string();
+
+        let long = B256::from(U256::from(65u8));
+        assert_eq!(format_layout_value("string", long), raw(long));
+        let mut marker = B256::ZERO;
+        marker.0[31] = 64;
+        assert_eq!(format_layout_value("string", marker), raw(marker));
+        let mut bad = B256::ZERO;
+        bad.0[0] = 0xff;
+        bad.0[31] = 2;
+        assert_eq!(format_layout_value("string", bad), raw(bad));
+
+        let five = B256::from(U256::from(5u8));
+        assert_eq!(format_layout_value("mapping(address => uint256)", five), "5");
+        let packed = B256::left_padding_from(&[1, 2, 3, 4]);
+        assert_eq!(format_layout_value("uint8[4]", packed), raw(packed));
     }
 }
