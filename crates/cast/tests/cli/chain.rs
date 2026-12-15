@@ -281,6 +281,17 @@ fn curl_gas_price(cmd: _) {
 }
 
 #[casttest]
+async fn explicit_dotenv_selects_rpc(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    fs::write(prj.root().join(".env"), "ETH_RPC_URL=invalid").unwrap();
+    fs::write(prj.root().join(".env.local"), format!("ETH_RPC_URL={}", handle.http_endpoint()))
+        .unwrap();
+    cmd.unset_env("ETH_RPC_URL");
+    cmd.env("FOUNDRY_ENV_FILE", ".env.local");
+    cmd.arg("block-number").assert_success().stdout_eq("0\n");
+}
+
+#[casttest]
 async fn chain_unknown(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test()).await;
     cmd.args(["chain", "--rpc-url", &handle.http_endpoint()])

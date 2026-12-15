@@ -277,13 +277,13 @@ pub fn common_setup() -> Vec<String> {
     warnings
 }
 
-/// Loads dotenv files from the cwd and project root, deferring diagnostics until shell setup.
+/// Loads the file selected by `FOUNDRY_ENV_FILE`, or the project and working directory
+/// `.env` files. Relative paths resolve from the working directory. Defer warnings until setup.
 pub fn load_dotenv() -> Vec<String> {
-    // we only want the .env file of the cwd and project root
-    // `find_project_root` calls `current_dir` internally so both paths are either both `Ok` or
-    // both `Err`
     let mut paths = Vec::new();
-    if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+    if let Some(path) = std::env::var_os("FOUNDRY_ENV_FILE").filter(|path| !path.is_empty()) {
+        paths.push(PathBuf::from(path));
+    } else if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
         let project_env = project_root.join(".env");
         if project_env.is_file() {
             paths.push(project_env);
