@@ -5991,7 +5991,7 @@ impl<N: Network> Backend<N> {
             staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
-        staged_cfg.disable_eip3607 = true;
+        staged_cfg.disable_eip3607 = !staged_config.enable_eip3607;
         staged_cfg.disable_block_gas_limit = staged_config.disable_block_gas_limit;
         if let Some(memory_limit) = staged_config.memory_limit {
             staged_cfg.memory_limit = memory_limit;
@@ -12802,6 +12802,17 @@ mod tests {
             instance_id,
             source_fork_block_number: None,
             source_fork_block_hash: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn eip3607_is_opt_in_until_impersonation() {
+        for enabled in [false, true] {
+            let (api, _handle) = spawn(NodeConfig::test().with_eip3607(enabled)).await;
+            let env = api.backend.evm_env();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
+            api.backend.impersonate(Address::random());
+            assert!(env.read().cfg_env.disable_eip3607);
         }
     }
 
