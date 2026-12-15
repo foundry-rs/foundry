@@ -317,11 +317,28 @@ contract ExpectEmitProjectAbiFailureTest {
     CodexProjectAbiEmitter10342 emitter = new CodexProjectAbiEmitter10342();
 
     event CodexExpectEmitProjectAbi10342(uint256 indexed topicValue, uint256 dataValue);
+    event Note(string text, uint256 indexed id);
 
     function testMismatch() public {
         vm.expectEmit(true, true, true, true);
         emit CodexExpectEmitProjectAbi10342(1, 2);
         emitter.emitEvent(1, 3);
+    }
+
+    function emitNote(string calldata text, uint256 id) external {
+        emit Note(text, id);
+    }
+
+    function testTopicAfterData() public {
+        vm.expectEmit(true, false, false, false);
+        emit Note("old", 1);
+        this.emitNote("new", 2);
+    }
+
+    function testDynamicData() public {
+        vm.expectEmit(false, false, false, true);
+        emit Note("old", 1);
+        this.emitNote("new", 2);
     }
 }
 "#,
@@ -332,8 +349,10 @@ contract ExpectEmitProjectAbiFailureTest {
         .assert_failure()
         .stdout_eq(str![[r#"[COMPILING_FILES] with [SOLC_VERSION]
 ...
+[FAIL: Note param mismatch at text: expected="old", got="new"] testDynamicData() ([GAS])
 [FAIL: CodexExpectEmitProjectAbi10342 param mismatch at dataValue: expected=2, got=3] testMismatch() ([GAS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[FAIL: Note param mismatch at id: expected=1, got=2] testTopicAfterData() ([GAS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

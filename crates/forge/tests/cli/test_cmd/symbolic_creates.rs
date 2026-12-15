@@ -1,19 +1,10 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, z3_available,
+    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness,
 };
-use crate::skip_unless_z3;
-use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 #[forgetest_init]
 fn symbolic_create_contains_invalid_initcode_halt(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_contains_invalid_initcode_halt because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvalidInitcode.t.sol",
         r#"
@@ -68,13 +59,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create_respects_configured_runtime_code_limit(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_respects_configured_runtime_code_limit because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| config.code_size_limit = Some(24_576));
     prj.add_test(
         "SymbolicCreateCodeLimit.t.sol",
@@ -296,13 +280,6 @@ Ran 2 tests for test/SymbolicCreateCodeLimit.t.sol:SymbolicCreateCodeLimit
 
 #[forgetest_init]
 fn symbolic_create_deploys_and_calls_helper(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_deploys_and_calls_helper because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreate.t.sol",
         r#"
@@ -339,13 +316,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create_respects_eip3541_runtime_prefix(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_respects_eip3541_runtime_prefix because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreateEip3541.t.sol",
         r#"
@@ -765,8 +735,6 @@ contract DeployCodeCaller {
 // CREATE and CREATE2 with symbolic constructor args, initcode offset or size, and salt are modeled.
 #[forgetest_init]
 fn symbolic_create_accepts_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create_accepts_symbolic_operands");
-
     prj.add_test(
         "SymbolicCreateConstructorArgs.t.sol",
         r#"
@@ -930,13 +898,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create_size_respects_path_width(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_size_respects_path_width because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreateSize.t.sol",
         r#"
@@ -1001,13 +962,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create2_deploys_and_calls_helper(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create2_deploys_and_calls_helper because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreate2.t.sol",
         r#"
@@ -1055,8 +1009,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // addresses compare their preimages and a deploy collides with an earlier one at the same address.
 #[forgetest_init]
 fn symbolic_create2_addresses_compare_by_preimage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create2_addresses_compare_by_preimage");
-
     prj.add_test(
         "SymbolicCreate2Preimage.t.sol",
         r#"
@@ -1578,8 +1530,6 @@ Suite result: FAILED. 11 passed; 25 failed; 0 skipped; [ELAPSED]
 // with symbolic inputs collides with it exactly when the salts and initcode match.
 #[forgetest_init]
 fn symbolic_create2_collides_with_setup_deployments(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create2_collides_with_setup_deployments");
-
     prj.add_test(
         "SymbolicCreate2SetUp.t.sol",
         r#"
@@ -1759,13 +1709,6 @@ Ran 2 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2Hook
 
 #[forgetest_init]
 fn symbolic_vm_expect_create_matches_and_reports_missing(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_create_matches_and_reports_missing because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectCreate.t.sol",
         r#"
@@ -1980,8 +1923,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // Failed creations: CREATE2 collisions, nonce bumps and revert data.
 #[forgetest_init]
 fn symbolic_create_failure_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create_failure_semantics");
-
     prj.add_test(
         "SymbolicCreate2Collision.t.sol",
         r#"
@@ -2109,13 +2050,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_compute_create_address_cheatcodes(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_compute_create_address_cheatcodes because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicComputeCreateAddresses.t.sol",
         r#"
@@ -2230,11 +2164,6 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_nonce_cheatcodes(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic_vm_nonce_cheatcodes because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicNonceCheatcodes.t.sol",
         r#"
@@ -2301,13 +2230,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_set_nonce_rejects_decrement(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_set_nonce_rejects_decrement because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSetNonceRejectsDecrement.t.sol",
         r#"
@@ -2342,8 +2264,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // CREATE and CREATE2 with concrete, symbolic and insufficient value.
 #[forgetest_init]
 fn symbolic_create_value_transfers(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create_value_transfers");
-
     prj.add_test(
         "SymbolicCreateValue.t.sol",
         r#"
@@ -2494,12 +2414,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_staticcall_rejects_create(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_staticcall_rejects_create because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicStaticCreate.t.sol",
         r#"
@@ -2547,13 +2461,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // the engine must report the unsupported feature.
 #[forgetest_init]
 fn symbolic_create_with_symbolic_runtime_size_reports_unsupported(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_with_symbolic_runtime_size_reports_unsupported because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreateRuntimeLen.t.sol",
         r#"
@@ -2600,7 +2507,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // which the engine does not model, while a CREATE2 from another contract runs as usual.
 #[forgetest_init]
 fn symbolic_create2_factory_routing_reports_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create2_factory_routing_reports_incomplete");
     prj.update_config(|config| config.always_use_create_2_factory = true);
     prj.add_test(
         "SymbolicCreate2Factory.t.sol",

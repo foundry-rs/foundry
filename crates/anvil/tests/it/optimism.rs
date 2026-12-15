@@ -2,9 +2,11 @@
 
 use crate::utils::{http_provider, http_provider_with_signer};
 use alloy_consensus::{
-    Eip658Value, Receipt, SidecarBuilder, SimpleCoder, proofs::calculate_receipt_root,
+    EMPTY_ROOT_HASH, Eip658Value, Header, Receipt, SidecarBuilder, SimpleCoder,
+    proofs::calculate_receipt_root,
 };
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip2718::Encodable2718};
+use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::{
     EthereumWallet, NetworkTransactionBuilder, ReceiptResponse, TransactionBuilder,
     TransactionBuilder4844,
@@ -25,9 +27,12 @@ use foundry_common::provider::redact_url;
 use foundry_evm_hardforks::OpHardfork;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_primitives::FoundryReceiptEnvelope;
-use op_alloy_consensus::{OpDepositReceipt, OpDepositReceiptWithBloom, TxDeposit};
+use op_alloy_consensus::{
+    L2_TO_L1_MESSAGE_PASSER_ADDRESS, OpDepositReceipt, OpDepositReceiptWithBloom, TxDeposit,
+};
 use op_alloy_rpc_types::OpTransactionFields;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[cfg(feature = "base")]
 use foundry_evm_hardforks::BaseUpgrade;
@@ -1156,4 +1161,104 @@ fn deposit_request(from: Address, to: Address) -> WithOtherFields<TransactionReq
         .with_value(U256::ONE)
         .with_gas_limit(21000);
     WithOtherFields { inner, other }
+}
+
+// From Isthmus, the header's `withdrawalsRoot` is the storage root of the `L2ToL1MessagePasser`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_isthmus_withdrawals_root_is_message_passer_storage_root() {
+    let mut configs = vec![
+        (NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Isthmus.into())), true),
+        (NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Jovian.into())), true),
+        (
+            NodeConfig::test().with_optimism().with_hardfork(Some(OpHardfork::Holocene.into())),
+            false,
+        ),
+        (NodeConfig::test(), false),
+    ];
+    #[cfg(feature = "base")]
+    configs.extend([
+        (NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Isthmus.into())), true),
+        (NodeConfig::test_base(), true),
+        (NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Holocene.into())), false),
+    ]);
+    for (config, commits_storage) in configs {
+        let (api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        let mut senders = handle.dev_wallets().map(|wallet| wallet.address());
+        // Records the caller like a sent message: `sstore(caller(), 1)`.
+        api.anvil_set_code(L2_TO_L1_MESSAGE_PASSER_ADDRESS, bytes!("6001335500")).await.unwrap();
+        let send = |from| {
+            let tx = TransactionRequest::default()
+                .with_from(from)
+                .with_to(L2_TO_L1_MESSAGE_PASSER_ADDRESS);
+            provider.send_transaction(WithOtherFields::new(tx))
+        };
+
+        send(senders.next().unwrap()).await.unwrap().get_receipt().await.unwrap();
+        let mined_root =
+            provider.get_proof(L2_TO_L1_MESSAGE_PASSER_ADDRESS, vec![]).await.unwrap().storage_hash;
+        assert_ne!(mined_root, EMPTY_ROOT_HASH);
+        let mined = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+        let expected = if commits_storage { mined_root } else { EMPTY_ROOT_HASH };
+        assert_eq!(mined.header.withdrawals_root, Some(expected));
+        // The block hash commits to the root.
+        assert_eq!(
+            mined.header.hash,
+            Header::try_from(mined.header.inner.clone()).unwrap().hash_slow()
+        );
+
+        // A pending block records the slot its queued transaction writes.
+        api.anvil_set_auto_mine(false).await.unwrap();
+        let queued = send(senders.next().unwrap()).await.unwrap();
+        let pending = provider.get_block(BlockId::pending()).await.unwrap().unwrap();
+        api.evm_mine(None).await.unwrap();
+        queued.get_receipt().await.unwrap();
+        let pending_root =
+            provider.get_proof(L2_TO_L1_MESSAGE_PASSER_ADDRESS, vec![]).await.unwrap().storage_hash;
+        assert_ne!(pending_root, mined_root);
+        let expected = if commits_storage { pending_root } else { EMPTY_ROOT_HASH };
+        assert_eq!(pending.header.withdrawals_root, Some(expected));
+        let mined = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+        assert_eq!(mined.header.withdrawals_root, Some(expected));
+    }
+}
+
+// From Isthmus, the genesis `withdrawalsRoot` is the storage root of the `L2ToL1MessagePasser` in
+// the `genesis.json` alloc.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_isthmus_genesis_withdrawals_root_is_message_passer_storage_root() {
+    let storage = BTreeMap::from([(B256::with_last_byte(1), B256::with_last_byte(2))]);
+    let alloc = BTreeMap::from([(
+        L2_TO_L1_MESSAGE_PASSER_ADDRESS,
+        GenesisAccount::default().with_storage(Some(storage)),
+    )]);
+    let minimal = Genesis { gas_limit: 30_000_000, alloc, ..Default::default() };
+    let mut shanghai = minimal.clone();
+    shanghai.config.london_block = Some(0);
+    shanghai.config.shanghai_time = Some(0);
+    // A genesis without Shanghai has no `withdrawalsRoot` field.
+    for (genesis, hardfork, commits_storage) in [
+        (&shanghai, OpHardfork::Isthmus, Some(true)),
+        (&shanghai, OpHardfork::Holocene, Some(false)),
+        (&minimal, OpHardfork::Isthmus, None),
+    ] {
+        let config = NodeConfig::test()
+            .with_optimism()
+            .with_hardfork(Some(hardfork.into()))
+            .with_genesis(Some(genesis.clone()));
+        let (_api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+
+        let storage_root =
+            provider.get_proof(L2_TO_L1_MESSAGE_PASSER_ADDRESS, vec![]).await.unwrap().storage_hash;
+        assert_ne!(storage_root, EMPTY_ROOT_HASH);
+        let block = provider.get_block(BlockId::number(0)).await.unwrap().unwrap();
+        let expected = commits_storage
+            .map(|commits_storage| if commits_storage { storage_root } else { EMPTY_ROOT_HASH });
+        assert_eq!(block.header.withdrawals_root, expected);
+        assert_eq!(
+            block.header.hash,
+            Header::try_from(block.header.inner.clone()).unwrap().hash_slow()
+        );
+    }
 }
