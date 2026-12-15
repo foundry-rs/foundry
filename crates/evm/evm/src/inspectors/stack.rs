@@ -541,9 +541,10 @@ pub struct InspectorStackInner {
     /// The opcodes at which a step hook runs: every stepped opcode but the ones that only poll
     /// the cancellation. Refreshed with [`Self::cheat_steps`].
     hooked_steps: OpcodeSet,
-    /// Whether line coverage is the only step inspector without a `step_end` hook, so that an
-    /// opcode that no other hook steps calls it directly. Refreshed with [`Self::cheat_steps`].
-    line_coverage_only: bool,
+    /// The opcodes that the line coverage fast path in `step_hooks` leaves to the other hooks: all
+    /// of them unless line coverage is the only step inspector without a `step_end` hook.
+    /// Refreshed with [`Self::cheat_steps`].
+    line_coverage_slow_steps: OpcodeSet,
     /// Which hooks stepped the running instruction, as [`STEPPED_STATIC`] and [`STEPPED_CHEAT`].
     stepped: u8,
     /// [`Self::stepped`] of the instruction that made each message in flight. The frames of a
@@ -1958,10 +1959,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
             // what `step_hooks_slow` does for such an opcode.
             let inner = &mut *self.inner;
-            if inner.line_coverage_only
-                && !inner.cheat_steps.contains(opcode)
-                && !inner.static_end_steps.contains(opcode)
-                && !(inner.cheat_records_branches && opcode == op::JUMPI)
+            if !inner.line_coverage_slow_steps.contains(opcode)
                 && !self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active)
                 && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
             {
@@ -2085,12 +2083,16 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let inner = &mut *self.inner;
         inner.cheat_steps = hook_steps;
         inner.cheat_records_branches = records_branches;
-        (inner.static_steps, inner.static_end_steps, inner.line_coverage_only) =
-            inner.static_steps::<FEN>();
+        let (static_steps, static_end_steps, line_coverage_only) = inner.static_steps::<FEN>();
+        (inner.static_steps, inner.static_end_steps) = (static_steps, static_end_steps);
         inner.hooked_steps = hook_steps.union(inner.static_steps);
+        let mut slow_steps = hook_steps.union(inner.static_end_steps);
         if records_branches {
             inner.hooked_steps.insert(op::JUMPI);
+            slow_steps.insert(op::JUMPI);
         }
+        inner.line_coverage_slow_steps =
+            if line_coverage_only { slow_steps } else { OpcodeSet::ALL };
     }
 
     /// Saves which hooks stepped the instruction that makes a message, before the frames of the
@@ -3146,27 +3148,40 @@ mod tests {
     }
 
     #[test]
-    fn line_coverage_fast_path_needs_line_coverage_alone() {
+    fn line_coverage_fast_path_leaves_other_hooks_their_opcodes() {
         let mut backend = Backend::spawn(None, default_env::<EthEvmNetwork>()).unwrap();
-        let mut line_coverage_only = |stack: &mut InspectorStack| {
+        let mut slow_steps = |stack: &mut InspectorStack| {
             stack.as_inspector(&mut backend).refresh_cheat_steps();
-            stack.inner.line_coverage_only
+            stack.inner.line_coverage_slow_steps
         };
+        let set = |opcodes: &[u8]| opcodes.iter().copied().collect::<OpcodeSet>();
         let mut stack = InspectorStack::<EthEvmNetwork>::new();
-        assert!(!line_coverage_only(&mut stack));
-        stack.collect_edge_coverage(true);
-        assert!(!line_coverage_only(&mut stack));
-        stack.collect_edge_coverage(false);
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::ALL);
         stack.collect_line_coverage(true);
-        assert!(line_coverage_only(&mut stack));
-        // A `step_end` inspector does not disable it, since the fast path skips its opcodes.
-        stack.print(true);
-        assert!(line_coverage_only(&mut stack));
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::EMPTY);
+
+        // `step_end` inspectors and the cheatcodes keep the opcodes they step.
+        stack.tracing_requirements(TraceRequirements::none().with_calls(true));
+        assert_eq!(slow_steps(&mut stack), set(&[op::REVERT, op::EXTCODESIZE]));
+        stack.set_cheatcodes(Cheatcodes::new(Default::default()));
+        stack.cheatcodes.as_mut().unwrap().recording_accesses = true;
+        assert_eq!(
+            slow_steps(&mut stack),
+            set(&[op::REVERT, op::EXTCODESIZE, op::SLOAD, op::SSTORE])
+        );
+        stack.cheatcodes.as_mut().unwrap().recording_accesses = false;
+        stack.collect_failure_provenance(true);
+        assert_eq!(
+            slow_steps(&mut stack),
+            set(&[op::JUMPI, op::REVERT, op::INVALID, op::EXTCODESIZE])
+        );
+
+        // Another inspector without a `step_end` hook takes every opcode.
         stack.collect_edge_coverage(true);
-        assert!(!line_coverage_only(&mut stack));
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::ALL);
         stack.collect_edge_coverage(false);
         stack.script(Address::with_last_byte(1));
-        assert!(!line_coverage_only(&mut stack));
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::ALL);
     }
 
     #[test]
