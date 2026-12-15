@@ -799,6 +799,42 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn filtered_tests_share_script_importers_within_each_profile(prj: _, cmd: _) {
+    prj.create_file(
+        "foundry.toml",
+        r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true }]
+compilation_restrictions = [{ paths = "test/Prod*.t.sol", via_ir = true }]
+"#,
+    );
+    prj.add_source("App.sol", "contract App {}");
+    prj.add_script("First.s.sol", "contract First { function testDeploy() public pure {} }");
+    prj.add_script("Second.s.sol", "contract Second { function testDeploy() public pure {} }");
+    let first = r#"import "../script/First.s.sol";"#;
+    let second = r#"import "../script/Second.s.sol";"#;
+    prj.add_test("ProdFirst.t.sol", first);
+    prj.add_test("ProdSecond.t.sol", second);
+    prj.add_test("Both.t.sol", &format!("{first}\n{second}"));
+    // Although Alternative sorts first, Both already supplies Second's default build.
+    prj.add_test("Alternative.t.sol", &format!("{second} contract Alternative {{}}"));
+
+    cmd.args(["test", "--match-test", "testDeploy", "-j1"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for script/First.s.sol:First.default
+...
+Ran 1 test for script/First.s.sol:First.prod
+...
+Ran 1 test for script/Second.s.sol:Second.default
+...
+Ran 1 test for script/Second.s.sol:Second.prod
+...
+Ran 4 test suites [ELAPSED]: 4 tests passed, 0 failed, 0 skipped (4 total tests)
+
+"#]]);
+    assert!(!prj.artifacts().join("Alternative.t.sol").exists());
+}
+
+#[forgetest]
 fn rerun_preserves_imported_script_profiles(prj: _, cmd: _) {
     prj.create_file(
         "foundry.toml",

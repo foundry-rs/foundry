@@ -3405,6 +3405,14 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
     }
 }
 
+/// Returns the graph nodes for the selected compilation inputs.
+fn selected_input_ids(
+    graph: &GraphEdges<MultiCompilerParser>,
+    files: &BTreeSet<PathBuf>,
+) -> Vec<usize> {
+    files.iter().filter(|path| graph.is_input_file(path)).map(|path| graph.node_id(path)).collect()
+}
+
 /// Cover each matching script with one nearest non-skipped input.
 fn retain_script_roots(
     graph: &GraphEdges<MultiCompilerParser>,
@@ -3413,11 +3421,7 @@ fn retain_script_roots(
     scripts: &BTreeSet<PathBuf>,
 ) {
     let mut reached = vec![false; graph.files().count()];
-    let mut pending = files
-        .iter()
-        .filter(|path| graph.is_input_file(path))
-        .map(|path| graph.node_id(path))
-        .collect::<Vec<_>>();
+    let mut pending = selected_input_ids(graph, files);
     for script in scripts {
         // Include the imports of any root selected for the previous script.
         while let Some(id) = pending.pop() {
@@ -3469,6 +3473,9 @@ fn retain_rerun_roots(
     jobs: &BTreeMap<PathBuf, Vec<filter::ScriptJob<'_>>>,
     skip_reached: bool,
 ) -> Result<()> {
+    // Only inputs matched by the filter can make us skip a script entirely. An input added
+    // for another script may cover just one of its compiler jobs.
+    let initial_inputs = if skip_reached { selected_input_ids(graph, files) } else { Vec::new() };
     let mut distances = vec![usize::MAX; graph.files().count()];
     let mut pending = VecDeque::new();
     for (target, profiles) in targets {
@@ -3491,10 +3498,7 @@ fn retain_rerun_roots(
             }
         }
 
-        // Ordinary filters keep the variants already provided by selected inputs.
-        if skip_reached
-            && files.iter().any(|p| graph.contains(p) && distances[graph.node_id(p)] != usize::MAX)
-        {
+        if initial_inputs.iter().any(|&id| distances[id] != usize::MAX) {
             continue;
         }
 
