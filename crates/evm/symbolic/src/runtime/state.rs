@@ -590,18 +590,6 @@ impl PathState {
         for signer in cheats.private_key_signers.values() {
             signer_address(cx, signer);
         }
-        // CREATE2 deployments in setUp hash these preimages, so their addresses compare with the
-        // run's CREATE2 addresses.
-        for (_, (deployer, salt, init_code_hash)) in &executor.create2_preimages {
-            let bytes = [0xff]
-                .iter()
-                .chain(deployer.as_slice())
-                .chain(salt.as_slice())
-                .chain(init_code_hash.as_slice())
-                .map(|&byte| SymExpr::constant(cx, U256::from(byte)))
-                .collect::<Vec<_>>();
-            keccak_word(cx, bytes);
-        }
         self.labels.extend(cheats.labels.iter().map(|(address, label)| (*address, label.clone())));
         Ok(())
     }
@@ -3329,10 +3317,10 @@ impl SymbolicWorld {
             .collect()
     }
 
-    /// Returns each other account the run created or gave code, a nonce, or a balance, other than
-    /// `address`, with the condition under which the address word `expr`, the low 160 bits of a
-    /// Keccak hash or a constant, names it: one at the low 160 bits of a hash, or one at a concrete
-    /// address whose hash preimage the run recorded.
+    /// Returns each other account the run created or gave code, a nonce, or a balance, or a
+    /// CREATE2 in setup created, other than `address`, with the condition under which the address
+    /// word `expr`, the low 160 bits of a Keccak hash or a constant, names it: one at the low 160
+    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded.
     pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
@@ -3340,17 +3328,20 @@ impl SymbolicWorld {
         expr: &SymExpr,
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
-        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too, and
-        // so are those `setUp` created with CREATE2, whose preimages the run starts with.
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
         let mut candidates = self
             .created_accounts
             .iter()
             .chain(&self.written_code)
             .chain(self.nonces.keys())
             .chain(self.balances.keys())
-            .chain(executor.create2_preimages.iter().map(|(address, _)| address))
             .copied()
             .collect::<Vec<_>>();
+        // Only a symbolic address may equal a concrete address setup created.
+        if expr.as_const().is_none() {
+            candidates
+                .extend(executor.setup_create2_deployments().iter().map(|(address, ..)| *address));
+        }
         candidates.sort();
         candidates.dedup();
         // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
@@ -3406,12 +3397,13 @@ impl SymbolicWorld {
                 None if expr.as_const().is_some() => continue,
                 None => SymExpr::constant(cx, address_word(account)),
             };
-            let condition = SymBoolExpr::eq(cx, expr.clone(), word);
-            // A concrete address without a recorded preimage stays fresh, as before.
+            let condition = SymBoolExpr::eq(cx, expr.clone(), word.clone());
+            // Only the original address equality means the preimage was unavailable. Comparing
+            // known preimages can itself yield a hash comparison inside a constructor argument.
             let unresolved = matches!(
                 condition.kind(),
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
-                    if left.address_keccak().is_some() || right.address_keccak().is_some()
+                    if (left == expr && right == &word) || (left == &word && right == expr)
             );
             if unresolved && chosen()? {
                 return Err(UNHASHED_COLLISION);
