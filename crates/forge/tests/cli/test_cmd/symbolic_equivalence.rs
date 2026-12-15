@@ -1028,7 +1028,11 @@ contract BrokenFallbackRouter {
             "--value",
             "0",
         ])
-        .assert_failure();
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 8 calls into unknown code, depends on GAS
+
+"#]]);
 }
 
 #[forgetest]
@@ -1160,7 +1164,11 @@ contract CommutedBa {
             "--value",
             "0",
         ])
-        .assert_failure();
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 4 calls into unknown code, depends on GAS
+
+"#]]);
 
     // Commuted independent STATICCALLs remain equivalent even when `a == b`.
     cmd.forge_fuse()
@@ -1329,5 +1337,9 @@ contract HardcodedDefaultSenderTarget {
             "--value",
             "0",
         ])
-        .assert_failure();
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS, needs tx.origin to differ from the sender
+
+"#]]);
 }
