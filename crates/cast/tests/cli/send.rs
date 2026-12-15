@@ -914,7 +914,7 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
     api.anvil_set_fee_token(from, ALPHA_USD_ADDRESS).await.unwrap();
 
     let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-    let call = browser_wallet_request(&prj, &rpc, from, &[to, "0x"]).await;
+    let call = browser_wallet_request(&prj, &rpc, from, &["send"], &[to, "0x"]).await.unwrap();
     assert_data_eq!(
         call.to_string(),
         str![[r#"
@@ -934,7 +934,8 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
         .is_json()
     );
 
-    let create = browser_wallet_request(&prj, &rpc, from, &["--create", "0x00"]).await;
+    let create =
+        browser_wallet_request(&prj, &rpc, from, &["send"], &["--create", "0x00"]).await.unwrap();
     assert_data_eq!(
         create.to_string(),
         str![[r#"
@@ -976,15 +977,41 @@ Error: --tempo.sponsor cannot be combined with --browser: browser wallets sign s
     }
 }
 
-/// Runs `cast send <args> --browser` as the wallet page does with `from` connected, and returns the
-/// transaction request the page receives. The page rejects it, so nothing is sent.
+// A legacy transaction cannot carry Tempo options such as a nonce key, so a browser send or
+// keychain change fails before the wallet sees it instead of using the lane's nonce.
+#[casttest]
+async fn browser_rejects_legacy_tempo_options(prj: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let from = handle.dev_accounts().next().unwrap();
+    let legacy = ["--legacy", "--tempo.nonce-key", "2", "--gas-limit", "100000"];
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    for command in [&["send", to, "0x"][..], &["keychain", "revoke", to]] {
+        let error = browser_wallet_request(&prj, &rpc, from, command, &legacy).await.unwrap_err();
+        assert_data_eq!(
+            error,
+            str![[r#"
+Waiting for wallet connection...
+Wallet connected: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Chain ID: 31337
+Error: Tempo transaction options cannot be combined with a legacy transaction
+
+"#]]
+        );
+    }
+}
+
+/// Runs `cast <command> <args> --browser` as the wallet page does with `from` connected, and
+/// returns the transaction request the page receives, or cast's remaining stderr when it exits
+/// before asking the page. The page rejects the request, so nothing is sent.
 async fn browser_wallet_request(
     prj: &TestProject,
     rpc: &str,
     from: Address,
+    command: &[&str],
     args: &[&str],
-) -> serde_json::Value {
-    let flow = browser_wallet_flow(prj, rpc, from, args);
+) -> Result<serde_json::Value, String> {
+    let flow = browser_wallet_flow(prj, rpc, from, command, args);
     tokio::time::timeout(Duration::from_secs(120), flow)
         .await
         .expect("browser wallet flow timed out")
@@ -994,12 +1021,13 @@ async fn browser_wallet_flow(
     prj: &TestProject,
     rpc: &str,
     from: Address,
+    command: &[&str],
     args: &[&str],
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut child = tokio::process::Command::from(prj.cast_bin())
         .env("FOUNDRY_NETWORK", "tempo")
-        .arg("send")
+        .args(command)
         .args(["--rpc-url", rpc, "--browser", "--browser-disable-open"])
         .args(["--browser-port", &port.to_string()])
         .args(args)
@@ -1055,11 +1083,12 @@ async fn browser_wallet_flow(
     let pending = tokio::select! {
         pending = request => pending,
         _ = child.wait() => {
+            let mut output = String::new();
             while let Ok(Some(line)) = stderr.next_line().await {
                 output.push_str(&line);
                 output.push('\n');
             }
-            panic!("cast exited before asking the page to send a transaction:\n{output}");
+            return Err(output);
         }
     };
 
@@ -1072,5 +1101,5 @@ async fn browser_wallet_flow(
         .error_for_status()
         .unwrap();
     assert!(!child.wait().await.unwrap().success());
-    pending["request"].clone()
+    Ok(pending["request"].clone())
 }
