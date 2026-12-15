@@ -955,24 +955,28 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
     );
 }
 
-// A browser wallet cannot carry a sponsor's signature, so a sponsored send or permit fails before
-// the wallet opens instead of charging the sender.
+// A browser wallet cannot carry a sponsor's signature, and a permit is signed before its
+// transaction is built, so these fail before the wallet is asked to sign anything.
 #[casttest]
-fn browser_rejects_tempo_sponsor(cmd: _) {
+fn browser_rejects_tempo_options_before_signing(cmd: _) {
     let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
     let sig = format!("0x{}1b", "11".repeat(64));
     let sponsor = ["--tempo.sponsor", to, "--tempo.sponsor-sig", &sig];
     let permit = ["erc20", "permit", to, to, "1", "--deadline", "1", "--broadcast"];
-    for command in [&["send", to, "0x"][..], &permit] {
+    let sponsor_error = "--tempo.sponsor cannot be combined with --browser: browser wallets sign \
+                         standard EVM transactions, which a sponsor cannot pay for";
+    let tempo_error = "Tempo transaction options cannot be combined with --browser: browser \
+                       wallets sign standard EVM transactions";
+    for (args, error) in [
+        ([&["send", to, "0x"][..], &sponsor].concat(), sponsor_error),
+        ([&permit[..], &sponsor].concat(), tempo_error),
+        ([&permit[..], &["--tempo.fee-token", to]].concat(), tempo_error),
+    ] {
         cmd.cast_fuse()
-            .args(command)
-            .args(sponsor)
+            .args(args)
             .args(["--browser", "--browser-disable-open", "--rpc-url", "http://127.0.0.1:1"])
             .assert_failure()
-            .stderr_eq(str![[r#"
-Error: --tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM transactions, which a sponsor cannot pay for
-
-"#]]);
+            .stderr_eq(format!("Error: {error}\n"));
     }
 }
 

@@ -797,6 +797,10 @@ pub fn is_lane_nonce_key(nonce_key: U256) -> bool {
     !nonce_key.is_zero() && nonce_key != TEMPO_EXPIRING_NONCE_KEY
 }
 
+/// Why `--browser` rejects Tempo transaction options.
+pub const BROWSER_TEMPO_OPTIONS_ERROR: &str = "Tempo transaction options cannot be combined with \
+    --browser: browser wallets sign standard EVM transactions";
+
 /// Rejects a request a browser wallet would sign wrongly: the page hands it to a standard EVM
 /// wallet, which drops every Tempo transaction field, such as a nonce key, validity window or
 /// calls.
@@ -805,10 +809,6 @@ where
     N: Network,
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    eyre::ensure!(
-        !tx.is_tempo_aa(),
-        "Tempo transaction options cannot be combined with --browser: browser wallets sign \
-         standard EVM transactions"
-    );
+    eyre::ensure!(!tx.is_tempo_aa(), BROWSER_TEMPO_OPTIONS_ERROR);
     Ok(())
 }
