@@ -1428,8 +1428,9 @@ impl<N: Network> Backend<N> {
     ///
     /// Returns `true` if the account is already impersonated
     pub fn impersonate(&self, addr: Address) -> bool {
-        // A reset can restore the configured check while retaining the account.
-        self.evm_env.write().cfg_env.disable_eip3607 = true;
+        // Publish the override and the account together with respect to memory resets.
+        let mut env = self.evm_env.write();
+        env.cfg_env.disable_eip3607 = true;
         self.cheats.impersonate(addr)
     }
 
@@ -6098,7 +6099,12 @@ impl<N: Network> Backend<N> {
         *live_config = node_config;
         *live_db = db;
         self.fees.replace_from(&fees);
-        *self.evm_env.write() = evm_env;
+        {
+            // Explicitly impersonated accounts survive a memory reset.
+            let mut env = self.evm_env.write();
+            *env = evm_env;
+            env.cfg_env.disable_eip3607 |= self.cheats.has_explicit_impersonation();
+        }
         *self.hardfork.write() = hardfork;
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
@@ -12813,10 +12819,30 @@ mod tests {
             assert!(env.read().cfg_env.disable_eip3607);
 
             api.anvil_reset(None).await.unwrap();
-            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
-            assert!(api.backend.impersonate(sender));
             assert!(env.read().cfg_env.disable_eip3607);
+            assert!(api.backend.impersonate(sender));
+
+            api.backend.stop_impersonating(sender);
+            api.backend.auto_impersonate_account(true);
+            api.anvil_reset(None).await.unwrap();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
         }
+    }
+
+    #[tokio::test]
+    async fn eip3607_mines_impersonated_contract_after_reset() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, _handle) = spawn(config).await;
+        let sender = Address::random();
+        api.anvil_impersonate_account(sender).await.unwrap();
+        api.anvil_reset(None).await.unwrap();
+
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+        api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
     }
 
     #[tokio::test]
