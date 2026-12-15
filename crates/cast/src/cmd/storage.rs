@@ -450,7 +450,7 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
     for (slot, value) in layout.storage.iter().zip(values) {
         let storage_type = layout.types.get(&slot.storage_type);
         let label = storage_type.map_or("?", |t| t.label.as_str());
-        let displayed = format_layout_value(label, value);
+        let displayed = format_layout_value(&slot.storage_type, label, value);
         table.add_row([
             slot.label.as_str(),
             label,
@@ -468,9 +468,14 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
 
 /// Value column. Hex and `--json` keep the sliced word.
 ///
-/// Mappings, structs, arrays, long `string`/`bytes` and an unparsed label stay decimal.
-fn format_layout_value(label: &str, word: B256) -> String {
+/// Mappings, structs, arrays, user-defined value types, long `string`/`bytes` and an unparsed
+/// label stay decimal.
+fn format_layout_value(type_id: &str, label: &str, word: B256) -> String {
     let raw = || Into::<U256>::into(word).to_string();
+    // A UDVT label (`C.Price`) names no underlying type, and alloy parses dotted names as `uint8`.
+    if type_id.contains("t_userDefinedValueType(") {
+        return raw();
+    }
     let Some(dyn_sol_type) = parse_sol_type(label) else { return raw() };
     if matches!(
         dyn_sol_type,
@@ -894,18 +899,31 @@ contract Pinned {
         let raw = |word: B256| Into::<U256>::into(word).to_string();
 
         let long = B256::from(U256::from(65u8));
-        assert_eq!(format_layout_value("string", long), raw(long));
+        assert_eq!(format_layout_value("t_string_storage", "string", long), raw(long));
         let mut marker = B256::ZERO;
         marker.0[31] = 64;
-        assert_eq!(format_layout_value("string", marker), raw(marker));
+        assert_eq!(format_layout_value("t_string_storage", "string", marker), raw(marker));
         let mut bad = B256::ZERO;
         bad.0[0] = 0xff;
         bad.0[31] = 2;
-        assert_eq!(format_layout_value("string", bad), raw(bad));
+        assert_eq!(format_layout_value("t_string_storage", "string", bad), raw(bad));
 
         let five = B256::from(U256::from(5u8));
-        assert_eq!(format_layout_value("mapping(address => uint256)", five), "5");
+        assert_eq!(
+            format_layout_value(
+                "t_mapping(t_address,t_uint256)",
+                "mapping(address => uint256)",
+                five
+            ),
+            "5"
+        );
         let packed = B256::left_padding_from(&[1, 2, 3, 4]);
-        assert_eq!(format_layout_value("uint8[4]", packed), raw(packed));
+        assert_eq!(
+            format_layout_value("t_array(t_uint8)4_storage", "uint8[4]", packed),
+            raw(packed)
+        );
+
+        let price = B256::from(U256::from(300u16));
+        assert_eq!(format_layout_value("t_userDefinedValueType(Price)4", "C.Price", price), "300");
     }
 }
