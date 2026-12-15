@@ -398,6 +398,27 @@ async fn send_sync(cmd: _) {
     assert!(output.contains("gasUsed"));
 }
 
+#[casttest]
+fn send_rejects_zero_poll_interval(cmd: _) {
+    let error = str![[r#"
+error: invalid value '0' for '--poll-interval <POLL_INTERVAL>': 0 is not in 1..=18446744073709551
+
+For more information, try '--help'.
+
+"#]];
+    for args in [&["send"][..], &["safe", "create"], &["safe", "execute"]] {
+        cmd.cast_fuse()
+            .args(args)
+            .args(["--poll-interval", "0"])
+            .assert_failure()
+            .stderr_eq(error.clone());
+    }
+
+    cmd.cast_fuse().arg("send");
+    cmd.env("ETH_POLL_INTERVAL", "0");
+    cmd.assert_failure().stderr_eq(error);
+}
+
 // A send that times out names the hash of the transaction it sent, which is still pending.
 #[casttest]
 async fn send_timeout_names_tx_hash(cmd: _) {

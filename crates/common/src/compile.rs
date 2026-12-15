@@ -997,7 +997,7 @@ pub fn etherscan_project(metadata: &Metadata, target_path: &Path) -> Result<Proj
     let v = metadata.compiler_version()?;
     let solc = Solc::find_or_install(&v)?;
 
-    let compiler = MultiCompiler { solc: Some(SolcCompiler::Specific(solc)), vyper: None };
+    let compiler = MultiCompiler::new(Some(SolcCompiler::Specific(solc)), None)?;
 
     // The debugger decodes internal calls with the function tables, and reads the stack layout
     // from the metadata.

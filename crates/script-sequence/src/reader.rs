@@ -188,7 +188,7 @@ impl BroadcastReader {
     ///
     /// Transactions that don't have a corresponding receipt are ignored.
     ///
-    /// Sorts the transactions by descending block number.
+    /// Sorts transactions by block number and transaction index, both descending.
     pub fn into_tx_receipts<N: Network>(
         &self,
         broadcast: ScriptSequence<N>,
@@ -206,8 +206,7 @@ impl BroadcastReader {
             })
             .collect();
 
-        // Sort by descending block number
-        targets.sort_by_key(|t| std::cmp::Reverse(t.1.block_number()));
+        targets.sort_by_key(|(_, r)| std::cmp::Reverse((r.block_number(), r.transaction_index())));
 
         targets
     }
@@ -524,5 +523,46 @@ mod tests {
         assert!(lookup("WethPool").is_err());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn orders_broadcasts_by_block_and_transaction_index() {
+        // Deployments in script order, as `(block, transaction index)`. Within block 2 the
+        // transaction index differs from script order, and block 1 has the highest index.
+        let positions = [(2u8, 1u8), (2, 2), (1, 5), (2, 0)];
+        let mut sequence = ScriptSequence::<Ethereum> { chain: 1, ..Default::default() };
+        for (n, &(block, index)) in (1u8..).zip(&positions) {
+            let mut deployment = deployment(Address::with_last_byte(n));
+            let hash = B256::with_last_byte(n);
+            deployment.transactions[0].hash = Some(hash);
+            sequence.transactions.extend(deployment.transactions);
+            sequence.receipts.push(
+                serde_json::from_value(serde_json::json!({
+                    "type": "0x0",
+                    "status": "0x1",
+                    "cumulativeGasUsed": "0x5208",
+                    "logs": [],
+                    "logsBloom": Bloom::ZERO,
+                    "transactionHash": hash,
+                    "transactionIndex": format!("{index:#x}"),
+                    "blockHash": B256::ZERO,
+                    "blockNumber": format!("{block:#x}"),
+                    "gasUsed": "0x5208",
+                    "effectiveGasPrice": "0x1",
+                    "from": Address::ZERO,
+                    "to": null,
+                    "contractAddress": Address::with_last_byte(n),
+                }))
+                .unwrap(),
+            );
+        }
+
+        let reader = BroadcastReader::new("Counter".to_string(), 1, &std::env::temp_dir()).unwrap();
+        let positions = reader
+            .into_tx_receipts(sequence)
+            .into_iter()
+            .map(|(_, r)| (r.block_number().unwrap(), r.transaction_index().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, [(2, 2), (2, 1), (2, 0), (1, 5)]);
     }
 }

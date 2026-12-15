@@ -162,9 +162,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab52ed42291916c408cc77fd83400d3b71c906b75aae0728c3f55aa47ecbe6c"
+checksum = "eb7250a046438f22aeed55cf8499c047fc6f608b11312f1e224b418420839479"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -189,9 +189,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus-any"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d971602c0b784d55941f70ac2a4991731f959aeb00fd3c62b48f62f1223b78c"
+checksum = "4a82eed402c003696b159cd62b8796891044502ab19a912ce785c21a75b1a94d"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -203,9 +203,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-contract"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c7e4d3ccaa49e8ddb6506284863dfc5451b8c4e4a973c7b0872bcf34a62a26e"
+checksum = "4981df7c9c37654678d5d4464d4470d0b73133867b9fd0e973a8a089e2614924"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -242,8 +242,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-dyn-abi"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "487930810161f9a8473fb7c6e03a8f79d53894fcf3864dc030e05607817ac251"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -285,9 +286,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eip5792"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d536fc222528f1f1a5cda31484ee59720a9a297e99dfd94db2aae53e0ebf7206"
+checksum = "1e8e6fc55595b606cfb32385fbc8438ead2c28167c9c5ec1f85beb001d68f19b"
 dependencies = [
  "alloy-primitives",
  "alloy-serde",
@@ -338,9 +339,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eips"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db131c562f39838fe25e22215c03c8431cca80d7d6780b8950d5d6290dbe3a4"
+checksum = "d95dd0bede85e42c9bd86eb706b7f87c5eab42426c5fb9856575608c957ded9e"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -365,9 +366,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-ens"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec386340a5dbe35e636568cee9a0dca3ef780ae4d359fa1602895d6d22545dc2"
+checksum = "6f9002afbaafae140f7ad3372dbfd4693858851730821fad25c3b7c559cc3987"
 dependencies = [
  "alloy-contract",
  "alloy-primitives",
@@ -399,9 +400,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-genesis"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e51839fd7c1f82e6506a4122a769166143347f3b9ca225f2d7353f92f85ca382"
+checksum = "64b53295f30a4e4553a32a7fa09833088edaa16f84145246bb7ae3e80def4f78"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -414,9 +415,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-hardforks"
-version = "0.4.11"
+version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f03efb8382bf3b19f0bd0b3cdfaa59cb13e57a3a6650f75fae47645873723d5"
+checksum = "936f59d346e620ac4818fece791adb0ad383a7e8aeeff92f5f81dcc88a739a03"
 dependencies = [
  "alloy-chains",
  "alloy-eip2124",
@@ -428,8 +429,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-json-abi"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c69358905073c5005eb49d2b3d252ae9a391778d32cb74fb0a4569df9e0f4faf"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-type-parser",
@@ -439,9 +441,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-json-rpc"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8298c3fe4876c081ff1eb183cce4bddf0ead0b8b46ad44b8266f3fb02a26aca1"
+checksum = "995fb5e9f5977739abede9d78c9396548d851bb51498c1c7ce0c5f873a1bbab1"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -454,9 +456,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-network"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c2b2ff92853843b66dea504aafa51a3580db70a6287b1ae72838fdd6ed919d6"
+checksum = "4a296135f300a9368b196d9d4819bac9295c3ba9a0dbb3f07f3ca33d56f97456"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -480,9 +482,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-network-primitives"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b958a7f212cf0c5e76ed3aa1766ce7e1dd6fb067ed4684b02b221e06b28d50ba"
+checksum = "1b7efc182067afd491514eb1186c4d30bb1a337472086b34976f9aec06601975"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -505,8 +507,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-primitives"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd254868e6760bcd7f113827296e1e8a0172c3c54940b84f0e206713c233891c"
 dependencies = [
  "alloy-rlp",
  "arbitrary",
@@ -522,7 +525,6 @@ dependencies = [
  "itoa",
  "k256 0.13.4",
  "keccak-asm",
- "paste",
  "proptest",
  "proptest-derive",
  "rand 0.9.5",
@@ -536,9 +538,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-provider"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a5625db66c419e00870f1e439f6fb76ad5204e068bbf5b8b4b74945e53cf38"
+checksum = "8e039786b1ccc66af29fe49fa9c34fec967b12d96f923d1a911687028ea02288"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -583,9 +585,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-pubsub"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0bb0dd5222059621cbdc0701820240c8d6697aeeae16627508c4c91dc2be550"
+checksum = "0f0fd0b713a61e7fd2d0abf12faf5907b9bbb3332620854b9c6345bb7d80205e"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -627,9 +629,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-client"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8778ae4252b5316e633f48cd7b3823ffe67f15bf5df785e0dff34ba80580f515"
+checksum = "6e15b43791a7e48570cd7037d5d901324eb7963dc806f9b12f9e5769579ba332"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -653,9 +655,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28c10fd166e11e1218a2c8fa59225602136da3c9e0298f8a01b6d7b1640fb64a"
+checksum = "d3294984ab231f97b6838a34ad33e7c439945799bf88a5925bed9d584f4e69cd"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-anvil",
@@ -670,9 +672,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-anvil"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb512c76194eeb42f2f5db5ee65ac7522e0bb5dc967383e5426e7c1ba48365a7"
+checksum = "f85b19f466c9455ada73fbd2dee323bfd6157ee96ac0238e18e71e0f0a217429"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -682,9 +684,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-any"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5550bbf1402d1c238add6a19919fcd66190fb59b96c8ffa98bdecfdae9a79a44"
+checksum = "89f71f997a66ee00102111d897710b3c327a6b8593946823b439f5a1754c894e"
 dependencies = [
  "alloy-consensus-any",
  "alloy-network-primitives",
@@ -697,9 +699,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-beacon"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57326be37f301382c2bc24c04c48a5e999449592350c5d39d18c924e0d6bfa5d"
+checksum = "b98e771656b7430e2c2b5cf34efc085722366a377f84553036872ca21ecaac33"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -713,9 +715,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-debug"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5d26043c4dfadcceac6c161ef9b9e6cd050fe1a619ef439e5f9af1abb38cef6"
+checksum = "75fd886b38efeef6ac2d9f7f928ea9d5263b086855fdb740b5c1b4ecf2799f3f"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -726,9 +728,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-engine"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fab4377d03650b6afb35f1f6dcf123cdc6046bf58022a3bfbc59ca96943ff252"
+checksum = "3b131b1593e583c83de63630dbb2f378707a5f825716258e3e948c5ebae09766"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -746,9 +748,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-eth"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86ad9ec4154507ab53704c81c94502feea58bf9ab665a8bf41028e679959ea7"
+checksum = "5b06f0f2d6ba34e1a8baaa2467fe12ddf515f896adc467a5b8da5e8b0762432c"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -768,9 +770,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-mev"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2828b422063dc9a2308636c1c712c81cb42ba138916d0c3a6f0d9ac8c2869941"
+checksum = "c75b5aa645749e041589e0df8700552f7266a5bbf867bbef96af024bb954517f"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -783,9 +785,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-trace"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "600fd9020bab4a7ab82b645256e7f0f9cd3dae5569b4ba1ecde214b456ea3a98"
+checksum = "ec5296fa6e821590a40ccff03a5622b85613ae93930dc78913beb4db93c60f99"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -797,9 +799,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-txpool"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db83bc74f1ca11b9315ebe7dc7e30790d6e9e7f868ce0c0bb38c0e67a73da29b"
+checksum = "3485bdb80b121ba9cf30af83c60c684f2a65451d884a095feac3c67f28021d6e"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -809,9 +811,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-serde"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91f8ede21a55491cdc0394efce1917f090db84638d52273546b4433970c76dc2"
+checksum = "aae3a04d3272f8c8da5e982b2a4bb9bbee02996b49dca61abca38de15b2325dd"
 dependencies = [
  "alloy-primitives",
  "serde",
@@ -820,9 +822,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa689ab44ddcce7b5685736c611ef28637e0215a07443835dd8d0ee40f0ad516"
+checksum = "75026e10052da54084e54c49ff7fb4d26a235c8345bd051b088c796afbf2b158"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
@@ -914,9 +916,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-local"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab78f32b06fc14287b03512fc2d3a306c0b878f20b7342e8f124be099e622e92"
+checksum = "8aec665cb9868437d83444c87728382f9b145c6acf949d77444e967dec330b20"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -967,21 +969,23 @@ dependencies = [
 
 [[package]]
 name = "alloy-sol-macro"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "373f2d0b176589b80dedd958a689752d3f710b087503dbd7d4d70296a8dbbb83"
 dependencies = [
  "alloy-sol-macro-expander",
  "alloy-sol-macro-input",
  "proc-macro-error3",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
 name = "alloy-sol-macro-expander"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbbbce726c72a0443f0d1a07010e8e4c489e5e0f6b4f92154dd4195a18de453e"
 dependencies = [
  "alloy-json-abi",
  "alloy-sol-macro-input",
@@ -991,15 +995,16 @@ dependencies = [
  "proc-macro-error3",
  "proc-macro2",
  "quote",
- "sha3 0.11.0",
- "syn 2.0.119",
+ "syn 3.0.9",
  "syn-solidity",
+ "tiny-keccak",
 ]
 
 [[package]]
 name = "alloy-sol-macro-input"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e53415a187677852bb51fe68a2ac1c30bdb49786e4ee473fbb100d19ab8622"
 dependencies = [
  "alloy-json-abi",
  "const-hex",
@@ -1009,14 +1014,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "serde_json",
- "syn 2.0.119",
+ "syn 3.0.9",
  "syn-solidity",
 ]
 
 [[package]]
 name = "alloy-sol-type-parser"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e839e276e05769b55744ff314342edeb792434f6e8272354dca1ababbd31383"
 dependencies = [
  "serde",
  "winnow",
@@ -1024,8 +1030,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-sol-types"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1489e47bc5d88964e2679d6535f6b9051e1b546c1cdbf183d9393933460e6bdb"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
@@ -1035,9 +1042,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-transport"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85bffa80728de237e68cffcaf6d2d4505221741670af6585029fc85af191e4bd"
+checksum = "58f102946059d59c34ad0c9f39ca062614ed630324b24da20587b25452101202"
 dependencies = [
  "alloy-json-rpc",
  "auto_impl",
@@ -1059,9 +1066,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-transport-http"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d14077e1717975764812ec35e2bf01df83eccbf326234e42ebea6a47a69e6e7"
+checksum = "d90edf9d8e8fa7505ecc8d58dec1f133653dcfd1ba4687206a653d16a8ff90f3"
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
@@ -1075,9 +1082,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-transport-ipc"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf64ffa2f077ad5768d086c4b0d295660530980a65e819979b1064ab16e7dc8"
+checksum = "0ee0127cb1bd3bb578e9429002576e87bf46dd66054dd9840e591942f9995e98"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -1121,9 +1128,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-transport-ws"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3df6f7ee3c595b20021d297a4d05035736dba485ebc5935b8c920566826bcd1"
+checksum = "90e49cb00de5f9e4df148e337dab95b08d367558e67b68fc8c90179bf3f313e3"
 dependencies = [
  "alloy-pubsub",
  "alloy-transport",
@@ -1157,9 +1164,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-tx-macros"
-version = "2.7.0"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e937f4b8a5c54091d0f7b4d53a15e14cb6834989f695a91aaa92ad77c29752f"
+checksum = "70c3ac3b64fef863fe54cf3cab6a93280a8fad9f4b6e347c3427da89029bcaa0"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -1457,7 +1464,7 @@ dependencies = [
  "evm2",
  "rand_chacha 0.10.0",
  "reth-evm",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "serde",
  "serde_json",
  "tempo-dkg-onchain-artifacts",
@@ -2113,9 +2120,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.18.2"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -2124,14 +2131,13 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.46.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
- "fs_extra",
  "pkg-config",
 ]
 
@@ -3268,7 +3274,7 @@ checksum = "2706da6c749998cc555d04184909608956a69ad3f8ab1a076fbc867b4a3c3ce5"
 dependencies = [
  "darling 0.24.1",
  "ident_case",
- "prettyplease 0.3.0",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -4106,7 +4112,7 @@ dependencies = [
  "crc-fast",
  "ctutils",
  "curve25519-dalek",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "fixedbitset",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
@@ -4721,9 +4727,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.5"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a52aa3fcda4e6302a9f48734f234d35d4721b96f8fe07d073f07ce9df4f0271"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -4778,9 +4784,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.5"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38d28fb6aa7dd680b3ffd1a3e64e115c177bdba63c0ae7f9cd48129ff05c4fa0"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -5319,13 +5325,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
  "serdect 0.4.3",
  "signature 3.0.0",
@@ -5393,12 +5399,12 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "ff 0.14.0",
@@ -6098,6 +6104,7 @@ name = "forge-lint"
 version = "1.10.2"
 dependencies = [
  "alloy-primitives",
+ "anstream",
  "eyre",
  "foundry-common",
  "foundry-compilers",
@@ -6183,11 +6190,11 @@ dependencies = [
  "eyre",
  "foundry-common",
  "heck",
- "prettyplease 0.2.37",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "rayon",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -6662,7 +6669,7 @@ dependencies = [
  "solar-compiler",
  "soldeer-core",
  "strum 0.28.0",
- "syn 2.0.119",
+ "syn 3.0.9",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -7015,7 +7022,7 @@ version = "1.10.2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -7048,7 +7055,7 @@ version = "1.10.2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -7774,6 +7781,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -8566,8 +8574,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "serdect 0.4.3",
  "sha2 0.11.1",
@@ -8818,13 +8826,13 @@ dependencies = [
 
 [[package]]
 name = "macro-string"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59a9dbbfc75d2688ed057456ce8a3ee3f48d12eec09229f560f3643b9f275653"
+checksum = "6e7b3a5bbb2f63aaa223a671ea1bd0e7bc16bd30ce387324cf63995deaddbbd2"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -8979,6 +8987,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "shake",
+ "signature 3.0.0",
+]
+
+[[package]]
 name = "mockall"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9023,6 +9045,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
 ]
 
 [[package]]
@@ -9793,8 +9826,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "serdect 0.4.3",
@@ -10305,16 +10338,6 @@ dependencies = [
 
 [[package]]
 name = "prettyplease"
-version = "0.2.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
-dependencies = [
- "proc-macro2",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "prettyplease"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
@@ -10329,7 +10352,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "ff 0.14.0",
  "rand_core 0.10.1",
@@ -10353,7 +10376,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
  "serdect 0.4.3",
@@ -11165,8 +11188,8 @@ dependencies = [
 
 [[package]]
 name = "reth-chainspec"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -11178,7 +11201,7 @@ dependencies = [
  "derive_more",
  "reth-ethereum-forks",
  "reth-network-peers",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "serde_json",
 ]
 
@@ -11219,6 +11242,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "reth-codecs"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc1af14dd1c10c87669faa4fe11a3892d9c3a218ba10292932f96fb95836486"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-trie",
+ "bytes",
+ "modular-bitfield",
+ "reth-codecs-derive 0.9.0",
+ "reth-zstd-compressors 0.9.0",
+ "serde",
+]
+
+[[package]]
 name = "reth-codecs-derive"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11240,22 +11281,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "reth-codecs-derive"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d7654fa152aae1c073c54c798196df97cdad05fa563f08e86b55acfe71e465f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "reth-concurrency"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "crossbeam-channel",
  "either",
+ "futures-util",
+ "once_cell",
  "parking_lot 0.12.5",
+ "rand 0.9.5",
  "rayon",
  "reth-concurrency-macros",
- "reth-primitives-traits 0.8.2",
 ]
 
 [[package]]
 name = "reth-concurrency-macros"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11264,48 +11318,48 @@ dependencies = [
 
 [[package]]
 name = "reth-consensus"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
  "alloy-primitives",
  "auto_impl",
  "reth-execution-types",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "reth-consensus-common"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
  "reth-chainspec",
  "reth-consensus",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
 ]
 
 [[package]]
 name = "reth-db-models"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "bytes",
- "reth-codecs 0.8.2",
- "reth-primitives-traits 0.8.2",
+ "reth-codecs 0.9.0",
+ "reth-primitives-traits 0.9.0",
  "serde",
 ]
 
 [[package]]
 name = "reth-ethereum-consensus"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11314,14 +11368,14 @@ dependencies = [
  "reth-consensus",
  "reth-consensus-common",
  "reth-execution-types",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "tracing",
 ]
 
 [[package]]
 name = "reth-ethereum-forks"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eip2124",
  "alloy-hardforks",
@@ -11333,21 +11387,21 @@ dependencies = [
 
 [[package]]
 name = "reth-ethereum-primitives"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-rpc-types-eth",
- "reth-codecs 0.8.2",
- "reth-primitives-traits 0.8.2",
+ "reth-codecs 0.9.0",
+ "reth-primitives-traits 0.9.0",
  "serde",
 ]
 
 [[package]]
 name = "reth-evm"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11362,7 +11416,7 @@ dependencies = [
  "reth-concurrency",
  "reth-execution-errors",
  "reth-execution-types",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "reth-storage-api",
  "reth-storage-errors",
  "reth-trie-common",
@@ -11371,8 +11425,8 @@ dependencies = [
 
 [[package]]
 name = "reth-evm-ethereum"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11386,14 +11440,14 @@ dependencies = [
  "reth-ethereum-primitives",
  "reth-evm",
  "reth-execution-types",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "reth-storage-errors",
 ]
 
 [[package]]
 name = "reth-execution-errors"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11405,8 +11459,8 @@ dependencies = [
 
 [[package]]
 name = "reth-execution-types"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11416,7 +11470,7 @@ dependencies = [
  "derive_more",
  "evm2",
  "reth-ethereum-primitives",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "reth-trie-common",
  "serde",
  "serde_with",
@@ -11424,8 +11478,8 @@ dependencies = [
 
 [[package]]
 name = "reth-network-peers"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11478,20 +11532,44 @@ dependencies = [
  "derive_more",
  "evm2",
  "once_cell",
- "quanta 0.13.0",
  "reth-codecs 0.8.2",
  "serde",
  "thiserror 2.0.21",
 ]
 
 [[package]]
+name = "reth-primitives-traits"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "492f2f6818709cce850328ee353fe038cdd23342e011f4f2485c0b786c9c95af"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eip7928",
+ "alloy-eips",
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-types-eth",
+ "alloy-trie",
+ "bytes",
+ "dashmap",
+ "derive_more",
+ "evm2",
+ "once_cell",
+ "quanta 0.13.0",
+ "reth-codecs 0.9.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "reth-prune-types"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "derive_more",
- "reth-codecs 0.8.2",
+ "reth-codecs 0.9.0",
  "serde",
  "strum 0.27.2",
  "thiserror 2.0.21",
@@ -11515,21 +11593,21 @@ dependencies = [
 
 [[package]]
 name = "reth-stages-types"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "bytes",
- "reth-codecs 0.8.2",
- "reth-primitives-traits 0.8.2",
+ "reth-codecs 0.9.0",
+ "reth-primitives-traits 0.9.0",
  "reth-trie-common",
  "serde",
 ]
 
 [[package]]
 name = "reth-static-file-types"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-primitives",
  "derive_more",
@@ -11542,8 +11620,8 @@ dependencies = [
 
 [[package]]
 name = "reth-storage-api"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11551,10 +11629,11 @@ dependencies = [
  "alloy-primitives",
  "auto_impl",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-db-models",
  "reth-ethereum-primitives",
  "reth-execution-types",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "reth-prune-types",
  "reth-stages-types",
  "reth-storage-errors",
@@ -11564,15 +11643,15 @@ dependencies = [
 
 [[package]]
 name = "reth-storage-errors"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
  "derive_more",
- "reth-codecs 0.8.2",
- "reth-primitives-traits 0.8.2",
+ "reth-codecs 0.9.0",
+ "reth-primitives-traits 0.9.0",
  "reth-prune-types",
  "reth-static-file-types",
  "thiserror 2.0.21",
@@ -11580,8 +11659,8 @@ dependencies = [
 
 [[package]]
 name = "reth-trie-common"
-version = "2.11.0"
-source = "git+https://github.com/paradigmxyz/reth?rev=f53574ac72c369c7d3f0a74c5e763722c6c6501c#f53574ac72c369c7d3f0a74c5e763722c6c6501c"
+version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -11595,9 +11674,9 @@ dependencies = [
  "evm2",
  "itertools 0.14.0",
  "nybbles",
- "reth-codecs 0.8.2",
+ "reth-codecs 0.9.0",
  "reth-concurrency",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "serde",
  "serde_with",
  "thiserror 2.0.21",
@@ -11616,6 +11695,15 @@ dependencies = [
 name = "reth-zstd-compressors"
 version = "0.8.2"
 source = "git+https://github.com/paradigmxyz/reth-core?rev=5dabd396f4b041b0bde4104e449bbaa39ff1d99e#5dabd396f4b041b0bde4104e449bbaa39ff1d99e"
+dependencies = [
+ "zstd 0.14.3",
+]
+
+[[package]]
+name = "reth-zstd-compressors"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fce5b7d80a634903d336941cde0700ec238f91d1f8e4b99e6bce6097c98804b4"
 dependencies = [
  "zstd 0.14.3",
 ]
@@ -12032,7 +12120,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "hmac 0.13.0",
 ]
 
@@ -12251,9 +12339,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -12316,9 +12404,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.16"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -12938,6 +13026,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13065,9 +13164,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slh-dsa"
-version = "0.2.0-rc.5"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371c02fe34044d8866ddf7cb0e8204a87ef31a39f0408bed41c4253ea9dd61ed"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
 dependencies = [
  "const-oid 0.10.2",
  "digest 0.11.3",
@@ -13076,7 +13175,7 @@ dependencies = [
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sha2 0.11.1",
- "sha3 0.11.0",
+ "shake",
  "signature 3.0.0",
  "typenum",
  "zerocopy",
@@ -13876,13 +13975,14 @@ dependencies = [
 
 [[package]]
 name = "syn-solidity"
-version = "1.7.3"
-source = "git+https://github.com/alloy-rs/core?rev=1e17055e111d087cd303186f9c4eeaee9af11684#1e17055e111d087cd303186f9c4eeaee9af11684"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cce80c16442b5b4203baafbebb00906eb21ddfa69d52ead08556478deed43951"
 dependencies = [
  "paste",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -14026,7 +14126,7 @@ dependencies = [
 [[package]]
 name = "tempo-alloy"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -14083,7 +14183,7 @@ dependencies = [
 [[package]]
 name = "tempo-chainspec"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -14120,7 +14220,7 @@ dependencies = [
 [[package]]
 name = "tempo-contracts"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -14136,8 +14236,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
-version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+version = "1.19.3"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14147,8 +14247,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-evm"
-version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+version = "1.19.3"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14170,7 +14270,7 @@ dependencies = [
  "reth-evm",
  "reth-evm-ethereum",
  "reth-execution-types",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "reth-storage-api",
  "serde",
  "tempo-chainspec 1.16.0",
@@ -14197,7 +14297,7 @@ dependencies = [
 [[package]]
 name = "tempo-hardfork"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -14209,8 +14309,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-nitro-attestation"
-version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+version = "1.19.3"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -14224,8 +14324,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles"
-version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+version = "1.19.3"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -14249,8 +14349,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles-macros"
-version = "1.19.2"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+version = "1.19.3"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14284,7 +14384,7 @@ dependencies = [
 [[package]]
 name = "tempo-primitives"
 version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=16e4740df51b6c2c588c482b86d2788c149e8fc7#16e4740df51b6c2c588c482b86d2788c149e8fc7"
+source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14296,17 +14396,21 @@ dependencies = [
  "commonware-cryptography",
  "derive_more",
  "evm2",
+ "ml-dsa",
  "once_cell",
  "p256 0.13.2",
  "rand 0.9.5",
- "reth-codecs 0.8.2",
+ "reth-codecs 0.9.0",
  "reth-ethereum-primitives",
- "reth-primitives-traits 0.8.2",
+ "reth-primitives-traits 0.9.0",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.11.0",
+ "slh-dsa",
  "tempo-contracts 1.16.0",
+ "tempo-hardfork 1.16.0",
 ]
 
 [[package]]
@@ -14462,6 +14566,15 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
+]
+
+[[package]]
+name = "tiny-keccak"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
+dependencies = [
+ "crunchy",
 ]
 
 [[package]]

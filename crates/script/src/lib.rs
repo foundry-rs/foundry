@@ -932,6 +932,10 @@ impl ScriptArgs {
                     )
                 })?;
             eyre::ensure!(self.args_json.is_none(), "--args-json cannot be used with raw calldata");
+            eyre::ensure!(
+                self.args.is_empty(),
+                "Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments."
+            );
             return Ok((func.clone(), decoded.into()));
         }
 

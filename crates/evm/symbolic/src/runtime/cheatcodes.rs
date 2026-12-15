@@ -767,12 +767,26 @@ pub(crate) fn vm_params(selector: [u8; 4]) -> Vec<DynSolType> {
 pub(crate) const fn is_full_word_array_assertion(selector: [u8; 4]) -> bool {
     matches!(
         selector,
-        assertEq_16Call::SELECTOR
+        assertEq_14Call::SELECTOR
+            | assertEq_15Call::SELECTOR
+            | assertEq_16Call::SELECTOR
+            | assertEq_17Call::SELECTOR
             | assertEq_18Call::SELECTOR
+            | assertEq_19Call::SELECTOR
+            | assertEq_20Call::SELECTOR
+            | assertEq_21Call::SELECTOR
             | assertEq_22Call::SELECTOR
+            | assertEq_23Call::SELECTOR
+            | assertNotEq_14Call::SELECTOR
+            | assertNotEq_15Call::SELECTOR
             | assertNotEq_16Call::SELECTOR
+            | assertNotEq_17Call::SELECTOR
             | assertNotEq_18Call::SELECTOR
+            | assertNotEq_19Call::SELECTOR
+            | assertNotEq_20Call::SELECTOR
+            | assertNotEq_21Call::SELECTOR
             | assertNotEq_22Call::SELECTOR
+            | assertNotEq_23Call::SELECTOR
     )
 }
 
@@ -903,8 +917,23 @@ pub(crate) fn private_key_signer(private_key: U256) -> Result<PrivateKeySigner, 
         .map_err(|_| SymbolicError::Unsupported("symbolic private key parse"))
 }
 
-pub(crate) fn private_key_address(private_key: U256) -> Result<Address, SymbolicError> {
-    Ok(private_key_signer(private_key)?.address())
+/// Returns the address of `private_key` and records its public key as the preimage of the hash
+/// the address is cut from, so the address compares with other hashed addresses.
+pub(crate) fn private_key_address(
+    cx: &mut SymCx,
+    private_key: U256,
+) -> Result<Address, SymbolicError> {
+    Ok(signer_address(cx, &private_key_signer(private_key)?))
+}
+
+/// Returns the address of `signer` and records its public key as the preimage of the hash the
+/// address is cut from, so the address compares with other hashed addresses.
+pub(crate) fn signer_address(cx: &mut SymCx, signer: &PrivateKeySigner) -> Address {
+    let public_key = signer.public_key();
+    let hash = keccak256(public_key);
+    let bytes = public_key.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
+    cx.record_concrete_keccak_preimage(hash.into(), bytes);
+    Address::from_word(hash)
 }
 
 pub(crate) fn sign_hash_words(

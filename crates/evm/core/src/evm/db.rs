@@ -59,6 +59,10 @@ pub trait FoundryDatabase: DynDatabase {
         _overrides: bool,
     ) {
     }
+
+    /// Stops sharing the code this handle builds from its source with the handles it was cloned
+    /// from, see [`ExecutionLifecycle::unshare_code`](super::ExecutionLifecycle::unshare_code).
+    fn unshare_code(&mut self) {}
 }
 
 impl FoundryDatabase for EmptyDB {}
@@ -110,12 +114,17 @@ impl FoundryDatabase for Box<dyn BackingDb> {
     ) {
         (**self).prefetch_call(caller, target, value, input, local, overrides);
     }
+
+    fn unshare_code(&mut self) {
+        (**self).unshare_code();
+    }
 }
 
 /// Converts accounts of the fork cache, which holds raw code, into evm2 accounts.
 ///
-/// Each distinct code is built into [`Bytecode`] once and shared by every account and handle that
-/// reads it, so loads do not copy code and its jump analysis is reused.
+/// Each distinct code is built into [`Bytecode`] once and shared by every account that reads it
+/// and every handle cloned from this one, so loads do not copy code and its jump analysis is
+/// reused.
 #[derive(Clone, Debug, Default)]
 pub struct ForkCode(Arc<RwLock<B256Map<Bytecode>>>);
 
@@ -167,7 +176,7 @@ pub struct ForkDb<D> {
     source_chain_id: u64,
     /// Whether empty accounts do not exist (EIP-161), local to this execution's handle.
     eip161: AtomicBool,
-    /// Bytecode built from the fork cache, shared by every handle.
+    /// Bytecode built from the fork cache, shared by the handles cloned from this one.
     code: ForkCode,
 }
 
@@ -252,6 +261,10 @@ impl<N: Network, B: ForkBlockEnv> FoundryDatabase for ForkDb<SharedBackend<N, B>
         overrides: bool,
     ) {
         prefetch::prefetch_call(&self.db, caller, target, value, input, local, overrides);
+    }
+
+    fn unshare_code(&mut self) {
+        self.code = ForkCode::default();
     }
 }
 

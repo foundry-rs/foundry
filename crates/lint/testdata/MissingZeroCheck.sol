@@ -28,6 +28,23 @@ contract MissingZeroCheck {
         owner = newOwner;
     }
 
+    // Several findings in one function are reported in declaration order.
+    function setOwnerMany(
+        address a, //~WARN: address parameter is used in a state write or value transfer without a zero-address check
+        address b, //~WARN: address parameter is used in a state write or value transfer without a zero-address check
+        address c, //~WARN: address parameter is used in a state write or value transfer without a zero-address check
+        address d, //~WARN: address parameter is used in a state write or value transfer without a zero-address check
+        address e, //~WARN: address parameter is used in a state write or value transfer without a zero-address check
+        address f //~WARN: address parameter is used in a state write or value transfer without a zero-address check
+    ) external {
+        owner = a;
+        owner = b;
+        owner = c;
+        owner = d;
+        owner = e;
+        owner = f;
+    }
+
     constructor(address initialOwner) { //~WARN: address parameter is used in a state write or value transfer without a zero-address check
         owner = initialOwner;
     }

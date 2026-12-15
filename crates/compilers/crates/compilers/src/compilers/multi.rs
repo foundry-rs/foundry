@@ -1,8 +1,8 @@
 use super::{
     CompilationError, Compiler, CompilerInput, CompilerOutput, CompilerSettings, CompilerVersion,
     Language, ParsedSource,
-    restrictions::CompilerSettingsRestrictions,
-    solc::{SOLC_EXTENSIONS, SolcCompiler, SolcSettings, SolcVersionedInput},
+    restrictions::{CompilerSettingsRestrictions, svm_tagged},
+    solc::{SOLC_EXTENSIONS, Solc, SolcCompiler, SolcSettings, SolcVersionedInput},
     vyper::{
         VYPER_EXTENSIONS, Vyper, VyperLanguage, input::VyperVersionedInput,
         parser::VyperParsedSource,
@@ -24,7 +24,7 @@ use foundry_compilers_artifacts::{
     sources::{Source, Sources},
 };
 use foundry_compilers_core::error::{Result, SolcError};
-use semver::Version;
+use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -38,6 +38,9 @@ use std::{
 pub struct MultiCompiler {
     pub solc: Option<SolcCompiler>,
     pub vyper: Option<Vyper>,
+    /// The Solidity compilers that build the files restricted to them, see
+    /// [`RestrictionsWithVersion::compiler`](crate::RestrictionsWithVersion::compiler).
+    pub restricted_solc: Vec<Solc>,
 }
 
 impl Default for MultiCompiler {
@@ -49,14 +52,14 @@ impl Default for MultiCompiler {
         #[cfg(not(feature = "svm-solc"))]
         let solc = crate::solc::Solc::new("solc").map(SolcCompiler::Specific).ok();
 
-        Self { solc, vyper }
+        Self { solc, vyper, restricted_solc: Vec::new() }
     }
 }
 
 impl MultiCompiler {
     pub fn new(solc: Option<SolcCompiler>, vyper_path: Option<PathBuf>) -> Result<Self> {
         let vyper = vyper_path.map(Vyper::new).transpose()?;
-        Ok(Self { solc, vyper })
+        Ok(Self { solc, vyper, restricted_solc: Vec::new() })
     }
 }
 
@@ -366,7 +369,12 @@ impl Compiler for MultiCompiler {
     ) -> Result<CompilerOutput<Self::CompilationError, Self::CompilerContract>> {
         match input {
             MultiCompilerInput::Solc(input) => {
-                if let Some(solc) = &self.solc {
+                let restricted = self
+                    .restricted_solc
+                    .iter()
+                    .find(|solc| restricted_versions(solc).any(|version| version == input.version))
+                    .map(|solc| SolcCompiler::Specific(solc.clone()));
+                if let Some(solc) = restricted.as_ref().or(self.solc.as_ref()) {
                     solc.compile_with_jobs(input, jobs)
                         .map(|res| res.map_err(MultiCompilerError::Solc))
                 } else {
@@ -394,6 +402,44 @@ impl Compiler for MultiCompiler {
             }
         }
     }
+
+    fn restricted_versions(
+        &self,
+        language: &Self::Language,
+        build: &BuildMetadata,
+    ) -> Vec<CompilerVersion> {
+        match language {
+            #[cfg(feature = "svm-solc")]
+            MultiCompilerLanguage::Solc(language) if build.as_str() == crate::SVM_BUILD => {
+                SolcCompiler::AutoDetect
+                    .available_versions(language)
+                    .into_iter()
+                    .map(|version| match version {
+                        CompilerVersion::Installed(v) => CompilerVersion::Installed(svm_tagged(v)),
+                        CompilerVersion::Remote(v) => CompilerVersion::Remote(svm_tagged(v)),
+                    })
+                    .collect()
+            }
+            MultiCompilerLanguage::Solc(_) => self
+                .restricted_solc
+                .iter()
+                .flat_map(restricted_versions)
+                .filter(|version| version.build.as_str().ends_with(build.as_str()))
+                .map(CompilerVersion::Installed)
+                .collect(),
+            // Vyper sources keep their compiler.
+            MultiCompilerLanguage::Vyper(_) => self.available_versions(language),
+        }
+    }
+}
+
+/// Returns the versions `solc` builds as the compiler of restricted files. Unlike the project's
+/// compiler, they keep its build metadata, which identifies it.
+fn restricted_versions(solc: &Solc) -> impl Iterator<Item = Version> + '_ {
+    SolcCompiler::Specific(solc.clone())
+        .available_versions(&SolcLanguage::Solidity)
+        .into_iter()
+        .map(|version| Version { build: solc.version.build.clone(), ..version.into() })
 }
 
 impl SourceParser for MultiCompilerParser {

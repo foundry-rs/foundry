@@ -11,6 +11,12 @@ pub(crate) struct SymCx {
     replayable_inputs: SymbolicVars,
     /// Ordered so that the closest hash below a constant is a range lookup.
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
+    /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
+    concrete_keccak_addresses: HashMap<U256, U256>,
+    /// How many byte comparisons compare words of a preimage by their own preimages, nested.
+    pub(in crate::runtime::expr) word_eq_depth: usize,
+    /// How many more words of preimages the byte comparison in progress may compare as words.
+    pub(in crate::runtime::expr) word_eq_budget: usize,
     /// Storage-read `(address, key)` recorded for each initial symbolic storage symbol.
     storage_read_keys: HashMap<Symbol, (Address, SymExpr)>,
     /// Initial storage symbols of slots the backend has not loaded where, without a fork, it holds
@@ -21,6 +27,9 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Scoped recorder used during cheatcode dispatch to capture the first splittable `Ite`
+    /// condition encountered by `PathState::constrained_word`.
+    pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
 }
 
 struct SymCxCache {
@@ -51,10 +60,14 @@ impl SymCx {
             symbols: Interner::with_hasher(DefaultHashBuilder::default()),
             replayable_inputs: SymbolicVars::default(),
             concrete_keccak_preimages: BTreeMap::new(),
+            concrete_keccak_addresses: HashMap::default(),
+            word_eq_depth: 0,
+            word_eq_budget: 0,
             storage_read_keys: HashMap::default(),
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            pending_concrete_ite_split: None,
         }
     }
 
@@ -107,6 +120,8 @@ impl SymCx {
         bytes: Arc<[SymExpr]>,
     ) {
         self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
+        let address = hash & ((U256::ONE << 160) - U256::ONE);
+        self.concrete_keccak_addresses.entry(address).or_insert(hash);
     }
 
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
@@ -114,6 +129,11 @@ impl SymCx {
         hash: U256,
     ) -> Option<Arc<[SymExpr]>> {
         self.concrete_keccak_preimages.get(&hash).cloned()
+    }
+
+    /// Returns a recorded concrete hash whose low 160 bits are `address`.
+    pub(in crate::runtime) fn concrete_keccak_with_address(&self, address: U256) -> Option<U256> {
+        self.concrete_keccak_addresses.get(&address).copied()
     }
 
     /// Returns the closest recorded concrete hash below `value` that `value` is a storage layout
@@ -178,6 +198,44 @@ impl SymCx {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`.
+    pub(crate) fn start_recording_concrete_ite_split(&mut self) {
+        self.pending_concrete_ite_split = Some(None);
+    }
+
+    /// Stops recording and returns any captured `Ite` split condition.
+    pub(crate) const fn finish_recording_concrete_ite_split(&mut self) -> Option<SymBoolExpr> {
+        self.pending_concrete_ite_split.take().flatten()
+    }
+
+    /// Suspends recording while a nested frame executes, returning the saved recorder state.
+    pub(crate) const fn suspend_recording_concrete_ite_split(
+        &mut self,
+    ) -> Option<Option<SymBoolExpr>> {
+        self.pending_concrete_ite_split.take()
+    }
+
+    /// Restores a recorder state previously returned by
+    /// [`Self::suspend_recording_concrete_ite_split`].
+    pub(crate) fn restore_recording_concrete_ite_split(
+        &mut self,
+        saved: Option<Option<SymBoolExpr>>,
+    ) {
+        self.pending_concrete_ite_split = saved;
+    }
+
+    /// Returns whether recording is active and has not captured a split condition yet.
+    pub(in crate::runtime) const fn is_recording_concrete_ite_split(&self) -> bool {
+        matches!(self.pending_concrete_ite_split, Some(None))
+    }
+
+    /// Records the first splittable `Ite` condition encountered in the current scope.
+    pub(in crate::runtime) fn record_concrete_ite_split(&mut self, cond: SymBoolExpr) {
+        if let Some(slot @ None) = &mut self.pending_concrete_ite_split {
+            *slot = Some(cond);
+        }
     }
 }
 

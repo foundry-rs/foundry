@@ -22,7 +22,7 @@ use figment::{
 use filter::GlobMatcher;
 use foundry_compilers::{
     ArtifactOutput, ConfigurableArtifacts, Graph, Project, ProjectBuilder, ProjectPathsConfig,
-    RestrictionsWithVersion, VyperLanguage,
+    RestrictionsWithVersion, SVM_BUILD, VyperLanguage,
     artifacts::{
         BytecodeHash, Contract, DebuggingSettings, EvmVersion, Libraries, ModelCheckerSettings,
         ModelCheckerTarget, Optimizer, OptimizerDetails, RevertStrings, Settings, SettingsMetadata,
@@ -47,7 +47,7 @@ use foundry_compilers::{
     utils::canonicalize,
 };
 use regex::Regex;
-use semver::Version;
+use semver::{BuildMetadata, Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
     borrow::Cow,
@@ -354,18 +354,20 @@ pub struct Config {
     pub libraries: Vec<String>,
     /// Whether to cache compiler output so that unchanged sources are not recompiled.
     ///
-    /// The cache is stored in `cache_path`. When disabled, every build compiles all sources. The
-    /// `--no-cache` flag disables the cache for one run, and `force` (or `--force`) clears it
-    /// before building. The cache is also bypassed while `deny` is `warnings` or `notes`, so that
-    /// warnings are reported on every build.
+    /// The cache is stored in `cache_path`. When disabled, every build compiles and lints all
+    /// sources. The `--no-cache` flag disables the cache for one run, and `force` (or `--force`)
+    /// clears it before building. The compiler cache is also bypassed while `deny` is `warnings`
+    /// or `notes`, so that warnings are reported on every build.
     pub cache: bool,
     /// Directory for the compiler cache and other project caches, relative to the project root.
     ///
-    /// It holds the compiler cache file (`solidity-files-cache.json`), the `forge coverage` and
-    /// external compiler caches, and the sensitive parts of `forge script` broadcast logs, such as
-    /// RPC URLs, which are kept out of `broadcast`. `test_failures_file` and `mutation_dir`
-    /// default to paths under `cache` but are set separately, so changing `cache_path` does not
-    /// move them. The `--cache-path` flag overrides this setting.
+    /// It holds the compiler cache file (`solidity-files-cache.json`), the last lint-on-build
+    /// result (`lint-cache.json`), which `forge build` replays while the lint inputs are
+    /// unchanged, the `forge coverage` and external compiler caches, and the sensitive parts of
+    /// `forge script` broadcast logs, such as RPC URLs, which are kept out of `broadcast`.
+    /// `test_failures_file` and `mutation_dir` default to paths under `cache` but are set
+    /// separately, so changing `cache_path` does not move them. The `--cache-path` flag overrides
+    /// this setting.
     pub cache_path: PathBuf,
     /// Whether to compile tests and scripts with dynamic test linking.
     ///
@@ -1374,22 +1376,24 @@ pub struct Config {
     /// Which chains and RPC endpoints have their fork state cached on disk.
     ///
     /// Fork data (accounts, storage and block data) is cached per chain and block under
-    /// `~/.foundry/cache/rpc/<chain>/<block>/`, so later runs of the same fork block reuse it
+    /// `~/.foundry/cache/rpc/<chain>/<block>`, so later runs of the same fork block reuse it
     /// instead of fetching it again. A fork is cached only if both `chains` and `endpoints` match
     /// it. Local development chains (chain IDs 99, 1337 and 31337) are never cached.
-    /// `no_storage_caching` disables caching regardless of this table, and `forge cache clean`
-    /// removes the cache.
+    /// `no_storage_caching` disables caching regardless of this table. `path` stores the cache in
+    /// another directory, such as one inside the project; `forge cache clean` only removes the
+    /// cache in the default directory.
     ///
     /// ```toml
     /// [profile.default.rpc_storage_caching]
     /// chains = ["mainnet", "optimism"]
     /// endpoints = "remote"
+    /// path = "fork-cache"
     /// ```
     pub rpc_storage_caching: StorageCachingConfig,
     /// Whether to disable on-disk caching of fork state entirely.
     ///
     /// When enabled, every account and storage slot is fetched from the endpoint and nothing is
-    /// read from or written to `~/.foundry/cache/rpc`, overriding `rpc_storage_caching`. This also
+    /// read from or written to the fork cache, overriding `rpc_storage_caching`. This also
     /// applies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork
     /// block from an older cache. The `--no-storage-caching` flag enables it for a single run.
     pub no_storage_caching: bool,
@@ -1862,6 +1866,10 @@ pub struct Config {
     ///   project root, such as `src/Counter.sol`, `src/{Counter,Factory}.sol` or `src/v1/**`.
     /// - `version`: a solc version requirement with an explicit operator, such as `=0.8.11`,
     ///   `>=0.8.11` or `>=0.8.11 <0.9.0`; bare versions such as `0.8.11` are rejected.
+    /// - `compiler`: the compiler that builds the matched paths instead of the one set by `solc`
+    ///   or `--use`: `solc` for a solc release selected by version, or any value `solc` takes,
+    ///   such as `solar`, `solar:<version>` or a path. Unlike the other keys, it doesn't extend to
+    ///   importing files: a file builds its imports with its own compiler.
     /// - `via_ir`: the required `via_ir` setting.
     /// - `bytecode_hash`: the required metadata hash method.
     /// - `optimizer_runs`, or a range with `min_optimizer_runs` and/or `max_optimizer_runs`.
@@ -2189,7 +2197,11 @@ impl Config {
     /// Applies an inline provider on top of the current config without reloading external
     /// providers such as `foundry.toml`, env vars, or remappings.
     pub fn merge_inline_provider<T: Provider>(&self, provider: T) -> Result<Self, Error> {
-        let provider = Figment::from(provider.legacy_labels()).select(self.profile.clone());
+        self.merge_inline_figment(Figment::from(provider.legacy_labels()))
+    }
+
+    fn merge_inline_figment(&self, provider: Figment) -> Result<Self, Error> {
+        let provider = provider.select(self.profile.clone());
         let invariant_corpus_random_sequence_weight_configured =
             self.invariant.corpus_random_sequence_weight_configured
                 || provider.contains("invariant.corpus_random_sequence_weight")
@@ -2556,6 +2568,9 @@ impl Config {
         if let Some(build_info_path) = self.build_info_path {
             self.build_info_path = Some(p(&root, &build_info_path));
         }
+        if let Some(path) = self.rpc_storage_caching.path {
+            self.rpc_storage_caching.path = Some(p(&root, &path));
+        }
 
         self.libs = self.libs.into_iter().map(|lib| p(&root, &lib)).collect();
 
@@ -2745,12 +2760,27 @@ impl Config {
         let (sources, _) = graph.into_sources();
 
         for res in &self.compilation_restrictions {
+            let compiler = res.compiler.as_ref().map(restriction_build).transpose()?;
+            // A version names the solc release with exactly that version.
+            let exact = match &res.compiler {
+                Some(SolcReq::Version(version)) => {
+                    Some(VersionReq::parse(&format!("={version}")).map_err(SolcError::msg)?)
+                }
+                _ => None,
+            };
             for source in sources.keys().filter(|path| {
                 res.paths.is_match(path)
                     || path.strip_prefix(&paths.root).is_ok_and(|path| res.paths.is_match(path))
             }) {
-                let res: RestrictionsWithVersion<_> =
+                let mut res: RestrictionsWithVersion<_> =
                     res.clone().try_into().map_err(SolcError::msg)?;
+                res.compiler.clone_from(&compiler);
+                if let Some(exact) = &exact {
+                    res.version
+                        .get_or_insert_default()
+                        .comparators
+                        .extend(exact.comparators.clone());
+                }
                 if let Some(value) = map.remove(source.as_path()) {
                     if let Some(merged) = value.clone().merge(res) {
                         map.insert(source.clone(), merged);
@@ -2767,6 +2797,17 @@ impl Config {
                     }
                 } else {
                     map.insert(source.clone(), res);
+                }
+            }
+        }
+
+        // Without a configured compiler the project already builds with solc releases, so a
+        // restriction to them needs no tag to tell its builds apart. Conflicting restrictions
+        // were detected above, so dropping it doesn't lose the choice.
+        if self.solc.is_none() {
+            for res in map.values_mut() {
+                if res.compiler.as_ref().is_some_and(|build| build.as_str() == SVM_BUILD) {
+                    res.compiler = None;
                 }
             }
         }
@@ -2817,7 +2858,7 @@ impl Config {
         // already chose that, so the notice is not a project warning, including under `deny`. A
         // Solar pin counts before its first install, since the compiler is resolved after
         // this.
-        let solar_codes = self.is_solar().then_some(2264);
+        let solar_codes = self.uses_solar().then_some(2264);
 
         let mut builder = ProjectBuilder::<C>::default()
             .artifacts(self.configured_artifacts_handler())
@@ -2924,8 +2965,36 @@ impl Config {
             ));
         }
 
+        // Remove the lint result cache first, so that the cleanup below can remove the then empty
+        // cache directory.
+        let lint_cache = self.lint_cache_path();
+        let removed_lint_cache = match fs::remove_file(&lint_cache) {
+            Ok(()) => true,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    warnings.push(format!(
+                        "failed to remove lint cache {}: {err}",
+                        lint_cache.display()
+                    ));
+                }
+                false
+            }
+        };
+
         if let Err(err) = project.cleanup() {
             warnings.push(format!("failed to clean project artifacts: {err}"));
+        }
+
+        // The cleanup above removes the cache directory only when the compiler cache exists, so
+        // also remove it when the lint result was its only file.
+        if removed_lint_cache
+            && let Some(cache_dir) = lint_cache.parent()
+            && cache_dir != self.root
+            && cache_dir.read_dir().is_ok_and(|mut entries| entries.next().is_none())
+            && let Err(err) = fs::remove_dir(cache_dir)
+        {
+            warnings
+                .push(format!("failed to remove cache directory {}: {err}", cache_dir.display()));
         }
 
         // Remove last test run failures file.
@@ -3003,6 +3072,11 @@ impl Config {
         Some(cache)
     }
 
+    /// Returns the file that stores the last lint-on-build result.
+    pub fn lint_cache_path(&self) -> PathBuf {
+        self.root.join(&self.cache_path).join("lint-cache.json")
+    }
+
     /// Locks the coverage cache for loading, publishing, or cleanup without waiting.
     ///
     /// Keep the lock file outside the cache directory and never remove it: all operations must
@@ -3028,7 +3102,12 @@ impl Config {
     ///
     /// If `solc` is [`SolcReq::Local`] then this will ensure that the path exists.
     fn ensure_solc(&self) -> Result<Option<Solc>, SolcError> {
-        if let Some(solc) = &self.solc {
+        self.ensure_solc_req(self.solc.as_ref())
+    }
+
+    /// Ensures that `solc` is installed, as [`Self::ensure_solc`] does for the configured one.
+    fn ensure_solc_req(&self, solc: Option<&SolcReq>) -> Result<Option<Solc>, SolcError> {
+        if let Some(solc) = solc {
             let solc = match solc {
                 SolcReq::Version(version) => {
                     if let Some(solc) = Solc::find_svm_installed_version(version)? {
@@ -3147,11 +3226,31 @@ impl Config {
         solc.extra_args.push(format!("--threads={}", rayon::current_num_threads()));
     }
 
+    /// Returns the compiler a restriction names, or `None` for solc releases.
+    fn restriction_solc(&self, solc: &SolcReq) -> Result<Option<Solc>, SolcError> {
+        if restriction_selects_solc_releases(solc) {
+            return Ok(None);
+        }
+        let Some(mut solc) = self.ensure_solc_req(Some(solc))? else { return Ok(None) };
+        self.forward_solar_threads(&mut solc);
+        Ok(Some(solc))
+    }
+
     /// Returns whether the configured compiler is Solar, either a Solar pin or an executable that
     /// reports a Solar version.
     pub fn is_solar(&self) -> bool {
-        matches!(self.solc, Some(SolcReq::Solar(_)))
-            || self.solc_version().is_some_and(|version| version.build.as_str().contains("solar"))
+        self.solc.as_ref().is_some_and(SolcReq::is_solar)
+    }
+
+    /// Returns whether Solar builds any source, as the configured compiler or as the compiler of
+    /// a restriction.
+    pub fn uses_solar(&self) -> bool {
+        self.is_solar()
+            || self
+                .compilation_restrictions
+                .iter()
+                .filter_map(|restriction| restriction.compiler.as_ref())
+                .any(SolcReq::is_solar)
     }
 
     /// Returns the solc version, if any.
@@ -3175,7 +3274,17 @@ impl Config {
 
     /// Returns configuration for a compiler to use when setting up a [Project].
     pub fn compiler(&self) -> Result<MultiCompiler, SolcError> {
-        Ok(MultiCompiler { solc: Some(self.solc_compiler()?), vyper: self.vyper_compiler()? })
+        let restricted_solc = self
+            .compilation_restrictions
+            .iter()
+            .filter_map(|restriction| restriction.compiler.as_ref())
+            .filter_map(|solc| self.restriction_solc(solc).transpose())
+            .collect::<Result<_, _>>()?;
+        Ok(MultiCompiler {
+            solc: Some(self.solc_compiler()?),
+            vyper: self.vyper_compiler()?,
+            restricted_solc,
+        })
     }
 
     /// Returns configured [MultiCompilerSettings].
@@ -4841,6 +4950,31 @@ fn parse_solar_pin(req: &str) -> Option<Version> {
         .then_some(version)
 }
 
+/// Returns whether a restriction's `compiler` selects solc releases: `solc` or a version.
+fn restriction_selects_solc_releases(solc: &SolcReq) -> bool {
+    matches!(solc, SolcReq::Version(_)) || *solc == SolcReq::Local("solc".into())
+}
+
+/// Returns what identifies the compiler a restriction names, without installing it: the end of
+/// the build metadata of its versions, or [`SVM_BUILD`] for solc releases.
+fn restriction_build(solc: &SolcReq) -> Result<BuildMetadata, SolcError> {
+    let build = match solc {
+        _ if restriction_selects_solc_releases(solc) => SVM_BUILD.to_string(),
+        SolcReq::Solar(version) => format!("solar.{version}"),
+        SolcReq::Version(_) | SolcReq::Local(_) => solc.try_version()?.build.to_string(),
+    };
+    if let SolcReq::Local(path) = solc
+        && build.is_empty()
+    {
+        return Err(SolcError::msg(format!(
+            "compiler {} in `compilation_restrictions` must report build metadata, which tells \
+             it apart from solc releases",
+            path.display()
+        )));
+    }
+    BuildMetadata::new(&build).map_err(SolcError::msg)
+}
+
 fn resolve_solc_path(solc: &Path) -> Result<PathBuf, SolcError> {
     if solc.is_file() {
         Ok(solc.to_path_buf())
@@ -4868,6 +5002,13 @@ impl SolcReq {
                 .ok_or_else(|| SolcError::msg(format!("solar {version} is not installed"))),
             Self::Local(path) => Solc::new(resolve_solc_path(path)?).map(|solc| solc.version),
         }
+    }
+
+    /// Returns whether this is Solar, either a Solar pin or an executable that reports a Solar
+    /// version.
+    pub fn is_solar(&self) -> bool {
+        matches!(self, Self::Solar(_))
+            || self.try_version().is_ok_and(|version| version.build.as_str().contains("solar"))
     }
 }
 
@@ -6415,6 +6556,7 @@ mod tests {
                             Chain::from_id(999999)
                         ]),
                         endpoints: CachedEndpoints::All,
+                        path: None,
                     },
                     use_literal_content: false,
                     bytecode_hash: BytecodeHash::Ipfs,
@@ -10869,6 +11011,41 @@ mod tests {
         });
     }
 
+    // `compiler` takes `solc` or any value `solc` takes, and round-trips.
+    #[test]
+    fn parses_compiler_in_compilation_restrictions() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                compilation_restrictions = [
+                    { paths = "src/Old.sol", compiler = "solc", version = "=0.7.6" },
+                    { paths = "test/**", compiler = "solar:0.3.0" },
+                ]
+                "#,
+            )?;
+            let config = Config::load().unwrap();
+            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+            let compilers = config
+                .compilation_restrictions
+                .iter()
+                .map(|restriction| restriction.compiler.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                compilers,
+                [Some(SolcReq::Local("solc".into())), Some(SolcReq::Solar(Version::new(0, 3, 0)))]
+            );
+            let reloaded = Config::from_provider(
+                Config::figment().merge(Toml::string(&config.to_string_pretty().unwrap())),
+            )
+            .unwrap();
+            assert_eq!(reloaded.compilation_restrictions, config.compilation_restrictions);
+
+            Ok(())
+        });
+    }
+
     #[test]
     fn warns_on_unknown_keys_in_all_config_sections() {
         figment::Jail::expect_with(|jail| {
@@ -11765,7 +11942,7 @@ mod tests {
         fs::write(&artifact, "existing artifact").unwrap();
         fs::write(&cache, "existing cache").unwrap();
 
-        let compiler = MultiCompiler { solc: None, vyper: None };
+        let compiler = MultiCompiler::new(None, None).unwrap();
         let project = config.create_project_with_compiler(|| Ok(compiler), true, true).unwrap();
 
         assert!(project.compiler.solc.is_none());
@@ -12027,6 +12204,27 @@ mod tests {
                 }
             }
             assert!(failures.is_empty(), "empty env overrode config:\n{}", failures.join("\n"));
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rpc_storage_caching_path_is_resolved_against_root() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                rpc_storage_caching = { chains = "all", endpoints = "all", path = "cache/rpc" }
+            "#,
+            )?;
+            let loaded = Config::load().unwrap().sanitized();
+
+            let dir = foundry_compilers::utils::canonicalize(jail.directory())
+                .expect("Could not canonicalize jail path");
+            assert_eq!(loaded.rpc_storage_caching.path, Some(dir.join("cache/rpc")));
+            assert_eq!(loaded.warnings, vec![]);
 
             Ok(())
         });

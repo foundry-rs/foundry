@@ -14,9 +14,6 @@ self-hosted-runner:
 config-variables: null
 
 paths:
-  .github/workflows/docs.yml:
-    ignore:
-      - '^unexpected key "queue" for "concurrency" section\.'
   .github/workflows/finalize-release.yml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section\.'

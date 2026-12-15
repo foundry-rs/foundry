@@ -71,7 +71,7 @@ tokio = { workspace = true, features = ["macros"] }
 tracing-subscriber = { workspace = true, features = ["registry", "env-filter"] }
 tracing.workspace = true
 yansi.workspace = true
-rustls = { workspace = true, features = ["ring"] }
+rustls.workspace = true
 
 tracing-tracy = { version = "0.12", optional = true, features = ["demangle"] }
 

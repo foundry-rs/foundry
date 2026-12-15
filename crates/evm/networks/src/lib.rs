@@ -44,7 +44,7 @@ use base_evm2::precompiles::{
 use foundry_evm_hardforks::BaseUpgrade;
 
 #[cfg(feature = "optimism")]
-use foundry_evm_hardforks::OpHardfork;
+use foundry_evm_hardforks::{OpHardfork, op_hardfork_at};
 
 #[cfg(feature = "monad")]
 use foundry_evm_hardforks::MonadHardfork;
@@ -57,6 +57,7 @@ pub const MONAD_CHEATCODE_ADDRESS: Address = address!("0xc0FFeeCD43A10e1C2b0De63
 
 pub mod arbitrum;
 pub mod celo;
+pub mod hyperevm;
 
 /// Arc mainnet and testnet chain IDs, which `alloy-chains` does not name.
 const ARC_CHAIN_IDS: [ChainId; 2] = [5_042, 5_042_002];
@@ -288,10 +289,7 @@ impl NetworkVariant {
                 TempoHardfork::from_chain_and_timestamp(chain_id, timestamp).map(Into::into)
             }
             #[cfg(feature = "optimism")]
-            Self::Optimism => {
-                OpHardfork::from_chain_and_timestamp(Chain::from_id(chain_id), timestamp)
-                    .map(Into::into)
-            }
+            Self::Optimism => op_hardfork_at(Chain::from_id(chain_id), timestamp).map(Into::into),
             #[cfg(feature = "monad")]
             Self::Monad => {
                 MonadHardfork::from_chain_and_timestamp(chain_id, timestamp).map(Into::into)

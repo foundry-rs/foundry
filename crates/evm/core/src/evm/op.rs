@@ -8,7 +8,7 @@ use crate::edgecov;
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::Encodable2718;
 use alloy_network::AnyRpcTransaction;
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, Bytes, U256};
 use evm2::{
     ExecutionConfig, TxResult, Version, evm::precompile::PrecompileProvider, registry::TxRegistry,
 };
@@ -44,6 +44,10 @@ impl FoundryEvmExt<OpTxEnvelope> for OpEvmExt {
 impl FoundryTxResultExt for OpTxResultExt {
     fn is_failed_deposit(&self) -> bool {
         self.failed_deposit
+    }
+
+    fn l1_fee(&self) -> Option<U256> {
+        Some(self.l1_fee)
     }
 }
 

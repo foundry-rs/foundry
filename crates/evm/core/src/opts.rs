@@ -1234,7 +1234,12 @@ impl EvmOpts {
             evm_opts.fork_block_number_is_inferred = fork_block_number.is_some();
         }
 
-        Some(CreateFork { url, enable_caching, evm_opts })
+        Some(CreateFork {
+            url,
+            enable_caching,
+            cache_dir: config.rpc_storage_caching.path.clone(),
+            evm_opts,
+        })
     }
 
     /// Returns the gas limit to use

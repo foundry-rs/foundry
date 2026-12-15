@@ -302,9 +302,9 @@ pub enum ConversionSubcommand {
     /// Format a number from smallest unit to decimal with arbitrary decimals
     ///
     /// Examples:
-    /// - 1000000 6       (for USDC, result: 1.0)
-    /// - 2500000000000 12 (for 12 decimals, result: 2.5)
-    /// - 1230 3          (for 3 decimals, result: 1.23)
+    /// - 1000000 6       (for USDC, result: 1)
+    /// - 2500000000000 12 (for 12 decimals, result: 2.500000000000)
+    /// - 1230 3          (for 3 decimals, result: 1.230)
     #[command(verbatim_doc_comment, visible_aliases = &["--format-units", "fun"])]
     FormatUnits {
         /// The value to format.
@@ -1241,7 +1241,10 @@ pub enum QuerySubcommand {
         #[arg(value_parser = NameOrAddress::from_str)]
         token: NameOrAddress,
 
-        /// User-supplied channel salt.
+        /// Channel salt, as passed to `open`. From T15, opening a channel requires the salt to be
+        /// the voucher signer's configuration commitment when it has one (the authorized signer,
+        /// or else the payer). For an existing channel, pass the salt it was opened with, even if
+        /// the signer's configuration changed since (TIP-1166).
         salt: B256,
 
         /// Optional relayer allowed to submit settlements for the payee.

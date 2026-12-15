@@ -212,6 +212,7 @@ impl SymbolicExecutor {
 
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
+            reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
             parent.constraints = std::mem::take(&mut outcome.state.constraints);
             parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);
@@ -550,6 +551,9 @@ impl SymbolicExecutor {
                 | opcode::SELFDESTRUCT
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
+        }
+        if self.split_concrete_ite_operands(state, worklist, op) {
+            return Ok(StepOutcome::Forked);
         }
 
         match op {
@@ -1199,7 +1203,7 @@ impl SymbolicExecutor {
                     }
                     Some(false) => {}
                     None => {
-                        let true_cond = cond.nonzero_bool(&mut self.cx);
+                        let true_cond = cond.clone().nonzero_bool(&mut self.cx);
                         let dest = match self.resolve_jump_destination(
                             state,
                             code,
@@ -1230,6 +1234,20 @@ impl SymbolicExecutor {
                         }
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
+                        // A forward branch whose arms only compute stack words continues as one
+                        // path. A pending branch target may constrain the comparisons they run.
+                        // A condition the constraints already fix forks, so the arm that cannot
+                        // run is dropped instead of counted against the depth limit.
+                        if dest > op_pc
+                            && state.satisfies_branch_target()
+                            && state.constrained_word(&mut self.cx, &cond).is_none()
+                            && state.constrained_bool(&mut self.cx, &true_cond).is_none()
+                            && self.try_merge_jumpi_diamond(
+                                executor, code, state, used_paths, &true_cond, dest,
+                            )
+                        {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let false_cond = true_cond.clone().not(&mut self.cx);
                         let fallthrough = state.pc;
                         let (true_seed_models, false_seed_models) =
@@ -1682,24 +1700,31 @@ impl SymbolicExecutor {
             }
             // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
             // ends here without checking a count left unmet or other pending expectations.
-            state.expected_emit = None;
+            state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
-        // or a `vm.skip` that reaches the top frame discards the run. Invariant predicates still
-        // treat it as a revert.
+        // or a `vm.skip` that reaches the top frame discards the run, and a test whose runs all
+        // skip is skipped. Invariant predicates still treat it as a revert. In the test frame, only
+        // the exact revert data of a `vm.skip` skips, and other revert data that starts like it is
+        // an ordinary revert.
         if !state.invariant_predicate
-            && data
-                .as_deref()
-                .is_ok_and(|data| data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
+            && let Ok(data) = data.as_deref()
+            && (data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
         {
-            return Ok(StepOutcome::AssumeRejected);
+            if data == MAGIC_ASSUME || state.root_calldata.is_none() {
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            if state.skip_payloads.iter().any(|payload| payload == data) {
+                return Ok(StepOutcome::Skipped);
+            }
         }
         // Like Forge, a test that reverts after a failed assertion fails, even when the assertion
-        // was caught or only set the fail slot.
-        if state.root_calldata.is_some() && state.assertion_failed {
+        // was caught or only set the fail slot, or after `vm.revertToState` restored a failure.
+        if state.root_calldata.is_some() && (state.assertion_failed || state.state_snapshot_failure)
+        {
             return Ok(StepOutcome::Failure);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
@@ -1732,9 +1757,7 @@ impl SymbolicExecutor {
         }
         // A call that failed a pending `vm.expectEmit` reverted with a bare string, so an
         // uncaught failure is classified from the expectation, not from the revert data.
-        if state.root_calldata.is_some()
-            && state.expected_emit.as_ref().is_some_and(ExpectedEmit::failed)
-        {
+        if state.root_calldata.is_some() && state.expected_emit_failed() {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)
