@@ -1574,8 +1574,8 @@ impl TestArgs {
         // A positive script glob can exclude its own importer. Keep the inverse glob.
         let mut discovery = Cow::Borrowed(test_filter);
         let args = test_filter.args();
-        let rerun_script = test_filter.rerun_scripts().next().is_some();
-        if args.path_pattern.is_some() && rerun_script {
+        let mut scripts = test_filter.rerun_scripts().peekable();
+        if args.path_pattern.is_some() && scripts.peek().is_some() {
             discovery.to_mut().args_mut().path_pattern = None;
         }
         let sources = source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
@@ -1587,7 +1587,7 @@ impl TestArgs {
             )
             .collect::<BTreeSet<_>>();
         // An empty list makes ProjectCompiler fall back to every input, including excluded files.
-        if sources.is_empty() && args.path_pattern_inverse.is_some() && rerun_script {
+        if sources.is_empty() && args.path_pattern_inverse.is_some() && scripts.peek().is_some() {
             bail!("Cannot rerun scripts because --no-match-path excluded all compilation inputs");
         }
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
@@ -1611,7 +1611,7 @@ impl TestArgs {
 
         // An excluded importer can leave a selected script outside the graph.
         if args.path_pattern_inverse.is_some() || project.sparse_output.is_some() {
-            for script in test_filter.rerun_scripts() {
+            for script in scripts {
                 let path = config.root.join(script);
                 if !output.graph().contains(&path)
                     && project.sparse_output.as_ref().is_none_or(|filter| filter.is_match(&path))
@@ -1650,12 +1650,9 @@ impl TestArgs {
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
-        let rerun = test_filter.rerun_failures().is_some();
-        let mut discovery = Cow::Borrowed(test_filter);
-        if rerun {
-            discovery.to_mut().resolve_rerun_scripts(&output)?;
-        }
+        let discovery = test_filter.for_output(&output)?;
         let test_filter = discovery.as_ref();
+        let rerun = test_filter.rerun_failures().is_some();
         let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
@@ -1672,7 +1669,6 @@ impl TestArgs {
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
         let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut scripts = BTreeSet::new();
         let mut files = output
             .artifact_ids()
             .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, artifact, abi)))
@@ -1689,14 +1685,13 @@ impl TestArgs {
                 // ABI-only compilation can omit test functions with invalid bodies, so preserve the
                 // existing filter behavior for conventional test files instead of treating them as
                 // fixtures.
-                if !script {
-                    if stripped.source.is_sol_test() {
-                        if !has_contract_or_test_filter {
-                            return test_filter.matches_path(&stripped.source);
-                        }
-                    } else if !test_matcher.matches_contract(&empty_filter, &stripped, abi) {
-                        return true;
-                    }
+                let test = stripped.source.is_sol_test();
+                if !script && test && !has_contract_or_test_filter {
+                    return test_filter.matches_path(&stripped.source);
+                }
+                if !script && !test && !test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                {
+                    return true;
                 }
                 if !test_matcher.matches_contract(test_filter, &stripped, abi)
                     || (script
@@ -1705,19 +1700,22 @@ impl TestArgs {
                     return false;
                 }
                 let input = sources.contains(&id.source);
-                if !input && !rerun && !id.name.contains('.') {
-                    scripts.insert(id.source.clone());
-                } else if !input || rerun {
-                    targets.entry(id.source.clone()).or_default().insert(id.profile.clone());
+                if !input || rerun {
+                    // Sort single builds last so they can reuse roots selected for qualified jobs.
+                    let single = !rerun && !id.name.contains('.');
+                    let profiles = targets.entry((single, id.source.clone())).or_default();
+                    if !single {
+                        profiles.insert(id.profile.clone());
+                    }
                 }
                 input
             })
             .map(|(id, ..)| id.source)
             .collect();
 
-        if !scripts.is_empty() || targets.keys().any(|p| !sources.contains(p)) {
+        if targets.keys().any(|(_, p)| !sources.contains(p)) {
             let graph = output.graph();
-            test_filter.retain_script_roots(graph, &sources, &mut files, targets, scripts)?;
+            test_filter.retain_script_roots(graph, &sources, &mut files, targets)?;
             // Narrowing the inputs can otherwise change a flexible importer's compiler version.
             project.preserve_input_versions(graph);
         }
@@ -2060,30 +2058,31 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        let mut filter = filter.clone();
-        filter.resolve_rerun_scripts(output)?;
+        let resolved = filter.for_output(output)?;
+        let filter = resolved.as_ref();
         if self.list {
             return list_from_output(
                 output,
                 &config,
                 &execution.inline_config,
-                &filter,
+                filter,
                 self.fuzz_only,
                 execution.replay_symbolic_artifact.as_ref(),
             );
         }
 
         execution.fuzz_input =
-            self.load_fuzz_input(output, &config, &execution.inline_config, &filter)?;
+            self.load_fuzz_input(output, &config, &execution.inline_config, filter)?;
         self.warn_unsupported_engine_flags(
             output,
             &config,
             &execution.inline_config,
-            &filter,
+            filter,
             &execution.multi_network,
         )?;
-        self.warn_skipped_test_suites(output, &config, &execution.inline_config, &filter)?;
+        self.warn_skipped_test_suites(output, &config, &execution.inline_config, filter)?;
 
+        let mut filter = resolved.into_owned();
         self.apply_gas_report_overrides(&mut config, &mut evm_opts);
 
         // Generate a random fuzz seed if none provided, for reproducibility.
@@ -3056,9 +3055,7 @@ impl TestArgs {
             filter.path_pattern = self.path.clone();
         }
         let mut filter = filter.merge_with_config(config);
-        if let Some(failures) = rerun_failures {
-            filter.rerun_failures = Some(failures);
-        }
+        filter.rerun_failures = rerun_failures;
         Ok(filter)
     }
 

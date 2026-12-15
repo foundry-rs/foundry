@@ -118,8 +118,9 @@ pub struct GraphEdges<P: SourceParser> {
     /// Combined with the `indices` this way we can determine if a file was original added to the
     /// graph as input or was added as resolved import, see [`Self::is_input_file()`]
     num_input_files: usize,
-    /// Input nodes grouped by language, compiler version and settings profile before imports.
-    input_groups: Vec<(Version, String, Vec<usize>)>,
+    /// Job assigned to each input before expanding dependencies.
+    input_jobs: Vec<usize>,
+    jobs: Vec<(Version, String)>,
     /// tracks all imports that we failed to resolve for a file
     unresolved_imports: HashSet<(PathBuf, PathBuf)>,
     /// tracks additional include paths resolved by scanning all imports of the graph
@@ -128,6 +129,19 @@ pub struct GraphEdges<P: SourceParser> {
     /// nice with the standard-json import format, since the VFS won't be able to resolve
     /// "src/Contract.sol" without help via `--include-path`
     resolved_solc_include_paths: BTreeSet<PathBuf>,
+}
+
+/// A compilation root reached by following imports backwards.
+#[derive(Clone, Copy, Debug)]
+pub struct InputImporter<'a> {
+    /// Source path of the root in the graph.
+    pub path: &'a Path,
+    /// Compiler selected for this root.
+    pub version: &'a Version,
+    /// Settings profile selected for this root.
+    pub profile: &'a str,
+    /// Shortest import distance to the requested file.
+    pub depth: usize,
 }
 
 impl<P: SourceParser> Default for GraphEdges<P> {
@@ -141,7 +155,8 @@ impl<P: SourceParser> Default for GraphEdges<P> {
             data: Default::default(),
             parser: Default::default(),
             num_input_files: Default::default(),
-            input_groups: Default::default(),
+            input_jobs: Vec::new(),
+            jobs: Vec::new(),
             unresolved_imports: Default::default(),
             resolved_solc_include_paths: Default::default(),
         }
@@ -174,12 +189,11 @@ impl<P: SourceParser> GraphEdges<P> {
         0..self.num_input_files
     }
 
-    /// Returns the original inputs of each compiler job, excluding dependencies added to that job.
-    /// Empty until [`Graph::into_sources_by_version`] resolves the versions and profiles.
-    pub fn input_groups(&self) -> impl Iterator<Item = (&Version, &str, &[usize])> {
-        self.input_groups
-            .iter()
-            .map(|(version, profile, inputs)| (version, profile.as_str(), inputs.as_slice()))
+    /// Compiler version and profile assigned to a root. Returns `None` for dependencies
+    /// and before [`Graph::into_sources_by_version`] resolves the inputs.
+    pub(crate) fn input_job(&self, id: usize) -> Option<(&Version, &str)> {
+        let (version, profile) = &self.jobs[*self.input_jobs.get(id)?];
+        Some((version, profile))
     }
 
     /// Returns an iterator over all library files
@@ -202,9 +216,23 @@ impl<P: SourceParser> GraphEdges<P> {
         &self.edges[from]
     }
 
-    /// Returns the nodes that directly import the given node.
-    pub fn importer_nodes(&self, id: usize) -> &[usize] {
-        &self.rev_edges[id]
+    /// Yields resolved roots importing `file` in breadth-first order, including itself if
+    /// it is a root. Unknown files and unresolved graphs yield no inputs.
+    pub fn input_importers(&self, file: &Path) -> impl Iterator<Item = InputImporter<'_>> {
+        let mut queue = VecDeque::from_iter(self.indices.get(file).map(|&id| (id, 0)));
+        let mut seen = HashSet::new();
+        std::iter::from_fn(move || {
+            while let Some((id, depth)) = queue.pop_front() {
+                if seen.insert(id) {
+                    queue.extend(self.rev_edges[id].iter().map(|&parent| (parent, depth + 1)));
+                    if let Some((version, profile)) = self.input_job(id) {
+                        let path = self.node_path(id);
+                        return Some(InputImporter { path, version, profile, depth });
+                    }
+                }
+            }
+            None
+        })
     }
 
     /// Returns an iterator that yields all imports of a node and all their imports
@@ -513,7 +541,8 @@ impl<P: SourceParser> Graph<P> {
             rev_indices: index.iter().map(|(k, v)| (*v, k.clone())).collect(),
             indices: index,
             num_input_files,
-            input_groups: Default::default(),
+            input_jobs: Vec::new(),
+            jobs: Vec::new(),
             versions: nodes
                 .iter()
                 .enumerate()
@@ -580,6 +609,7 @@ impl<P: SourceParser> Graph<P> {
         let versioned_nodes = self.get_input_node_versions(project)?;
         let versioned_nodes = self.resolve_settings(project, versioned_nodes)?;
         let (nodes, mut edges) = self.split();
+        edges.input_jobs.resize(edges.num_input_files, 0);
 
         let mut all_nodes = nodes.into_iter().enumerate().collect::<HashMap<_, _>>();
 
@@ -600,7 +630,8 @@ impl<P: SourceParser> Graph<P> {
                     let mut processed_sources = input_node_indexes.iter().copied().collect();
 
                     // we only process input nodes (from sources, tests for example)
-                    for &idx in &input_node_indexes {
+                    for idx in input_node_indexes {
+                        edges.input_jobs[idx] = edges.jobs.len();
                         // insert the input node in the sources set and remove it from the available
                         // set
                         let (path, source) =
@@ -616,11 +647,7 @@ impl<P: SourceParser> Graph<P> {
                             &mut processed_sources,
                         );
                     }
-                    edges.input_groups.push((
-                        version.clone(),
-                        profiles[profile_idx].0.to_owned(),
-                        input_node_indexes,
-                    ));
+                    edges.jobs.push((version.clone(), profiles[profile_idx].0.to_owned()));
                     versioned_sources.push((version.clone(), sources, profiles[profile_idx]));
                 }
             }

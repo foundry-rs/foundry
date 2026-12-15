@@ -6,15 +6,16 @@ use foundry_common::{
     fs::{canonicalize_path, normalize_path},
 };
 use foundry_compilers::{
-    ArtifactFile, ArtifactOutput, ConfigurableArtifacts, FileFilter, ProjectCompileOutput,
-    ProjectPathsConfig, artifacts::ConfigurableContractArtifact,
-    compilers::multi::MultiCompilerParser, resolver::GraphEdges,
+    ArtifactOutput, ConfigurableArtifacts, FileFilter, ProjectCompileOutput, ProjectPathsConfig,
+    compilers::multi::MultiCompilerParser, resolver::GraphEdges, utils::source_name,
 };
 use foundry_config::{Config, filter::GlobMatcher};
+use itertools::Itertools;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     path::{Path, PathBuf},
 };
@@ -58,6 +59,10 @@ struct ScriptArtifact {
 }
 
 impl ScriptArtifact {
+    fn job(&self) -> (&Version, &str) {
+        (&self.version, &self.profile)
+    }
+
     fn unavailable(&self, target: impl fmt::Display) -> eyre::Report {
         let Self { version, profile, .. } = self;
         eyre::eyre!("Cannot rerun {target} with compiler {version} and profile {profile}")
@@ -75,34 +80,23 @@ impl RerunFailures {
         output: &ProjectCompileOutput,
         paths: &ProjectPathsConfig,
     ) {
-        for failure in &self.failures {
+        for failure in self.failures.iter().dedup_by(|a, b| a.contract == b.contract) {
             let Some((source, suite)) = failure.script(paths) else { continue };
-            if self.scripts.contains_key(&failure.contract) {
-                continue;
-            }
             let path = paths.root.join(source);
-            let mut candidates =
-                script_artifacts(output, &path, &paths.root).filter(|(_, file)| {
-                    ConfigurableArtifacts::contract_name(&file.file).as_deref() == Some(suite)
-                });
-            if let Some((name, file)) = candidates.next()
-                && !candidates.any(|(_, other)| {
-                    file.version != other.version || file.profile != other.profile
-                })
+            if let Ok((name, job)) = script_artifacts(output, &path, &paths.root)
+                .filter_map(|(name, actual, job)| (actual == suite).then_some((name, job)))
+                .all_equal_value()
             {
-                let graph = output.graph();
-                let input = graph
-                    .input_groups()
-                    .find(|&(v, p, _)| *v == file.version && p == file.profile)
-                    .and_then(|(_, _, inputs)| {
-                        let (id, _) =
-                            input_importers(graph, &path).find(|(i, _)| inputs.contains(i))?;
-                        graph.node_path(id).strip_prefix(&paths.root).ok().map(Path::to_owned)
-                    });
+                let input = output
+                    .graph()
+                    .input_importers(&path)
+                    .find(|root| (root.version, root.profile) == job)
+                    .and_then(|root| root.path.strip_prefix(&paths.root).ok())
+                    .map(Path::to_owned);
                 let artifact = ScriptArtifact {
                     name: name.to_owned(),
-                    version: file.version.clone(),
-                    profile: file.profile.clone(),
+                    version: job.0.clone(),
+                    profile: job.1.to_owned(),
                     input,
                 };
                 self.scripts.insert(failure.contract.clone(), artifact);
@@ -111,42 +105,24 @@ impl RerunFailures {
     }
 }
 
-/// Yields the compiler's contract names and their artifacts, regardless of cache state.
+/// Original contract name, displayed suite and compiler job, including cache hits.
 fn script_artifacts<'a>(
     output: &'a ProjectCompileOutput,
     path: &'a Path,
     root: &Path,
-) -> impl Iterator<Item = (&'a str, &'a ArtifactFile<ConfigurableContractArtifact>)> {
-    let source = path.strip_prefix(root).unwrap_or(path);
+) -> impl Iterator<Item = (&'a str, String, (&'a Version, &'a str))> {
+    // Coverage strips the project root from artifact keys before running tests.
+    let source = source_name(path, root);
     [output.cached_artifacts(), output.compiled_artifacts()]
         .into_iter()
-        // Coverage strips the project root from artifact keys before running tests.
         .filter_map(move |artifacts| artifacts.get(path).or_else(|| artifacts.get(source)))
         .flatten()
-        .flat_map(|(name, files)| files.iter().map(move |file| (name.as_str(), file)))
-}
-
-/// Walk backwards through imports in breadth-first order, including skipped intermediates.
-fn input_importers<'a>(
-    graph: &'a GraphEdges<MultiCompilerParser>,
-    target: &Path,
-) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let mut queue = VecDeque::new();
-    if graph.contains(target) {
-        queue.push_back((graph.node_id(target), 0));
-    }
-    let mut seen = HashSet::new();
-    std::iter::from_fn(move || {
-        while let Some((id, depth)) = queue.pop_front() {
-            if seen.insert(id) {
-                queue.extend(graph.importer_nodes(id).iter().map(|&parent| (parent, depth + 1)));
-                if id < graph.num_source_files() {
-                    return Some((id, depth));
-                }
-            }
-        }
-        None
-    })
+        .flat_map(|(name, files)| {
+            files.iter().filter_map(move |file| {
+                let suite = ConfigurableArtifacts::contract_name(&file.file)?;
+                Some((name.as_str(), suite, (&file.version, file.profile.as_str())))
+            })
+        })
 }
 
 /// The filter to use during testing.
@@ -354,51 +330,48 @@ impl ProjectPathsAwareFilter {
 
     /// Bind saved script identities to this compilation's suite names. ABI discovery and the
     /// filtered build can assign different names to the same artifact.
-    pub(super) fn resolve_rerun_scripts(&mut self, output: &ProjectCompileOutput) -> Result<()> {
-        let Some(record) = &mut self.rerun_failures else { return Ok(()) };
-        for failure in &mut record.failures {
+    pub(super) fn for_output(&self, output: &ProjectCompileOutput) -> Result<Cow<'_, Self>> {
+        let mut filter = Cow::Borrowed(self);
+        let Some(record) = &self.rerun_failures else { return Ok(filter) };
+        for (i, failure) in record.failures.iter().enumerate() {
             let Some((source, suite)) = failure.script(&self.paths) else { continue };
             if !self.args_filter.matches_path(source) {
                 continue;
             }
             let path = self.paths.root.join(source);
             let saved = record.scripts.get(&failure.contract);
-            let name = saved
-                .map_or_else(|| suite.split_once('.').map_or(suite, |(name, _)| name), |s| &s.name);
+            let name = saved.map_or_else(|| suite.split('.').next().unwrap_or(suite), |s| &s.name);
             let mut files = script_artifacts(output, &path, &self.paths.root)
-                .filter_map(|(contract, file)| (contract == name).then_some(file))
-                .peekable();
+                .filter_map(|(contract, actual, job)| (contract == name).then_some((actual, job)));
             // A removed or renamed contract is stale, like a renamed test.
-            let Some(&first) = files.peek() else { continue };
-            let file = if let Some(saved) = saved {
-                files
-                    .find(|f| f.version == saved.version && f.profile == saved.profile)
+            let Some((first, job)) = files.next() else { continue };
+            let actual = if let Some(saved) = saved {
+                std::iter::once((first, job))
+                    .chain(files)
+                    .find_map(|(suite, job)| (job == saved.job()).then_some(suite))
                     .ok_or_else(|| saved.unavailable(&failure.contract))?
             } else if name != suite {
-                // Retain exact legacy suite names when they still exist.
                 ensure!(
-                    files
-                        .any(|f| ConfigurableArtifacts::contract_name(&f.file).as_deref()
-                            == Some(suite)),
+                    first == suite || files.any(|(actual, _)| actual == suite),
                     "Cannot rerun {}. Run the original test selection again to record the compiler version and profile.",
                     failure.contract
                 );
                 continue;
             } else {
                 ensure!(
-                    !files.any(|f| f.version != first.version || f.profile != first.profile),
+                    files.all(|(_, other)| other == job),
                     "Ambiguous script failure {}. Run the original test selection again to record the compiler version and profile.",
                     failure.contract
                 );
                 first
             };
-            if let Some(actual) = ConfigurableArtifacts::contract_name(&file.file)
-                && actual != suite
+            if actual != suite
+                && let Some(rerun) = &mut filter.to_mut().rerun_failures
             {
-                failure.contract = format!("{}:{actual}", source.display());
+                rerun.failures[i].contract = format!("{}:{actual}", source.display());
             }
         }
-        Ok(())
+        Ok(filter)
     }
 
     /// Select a root for each required version and compiler profile.
@@ -407,8 +380,7 @@ impl ProjectPathsAwareFilter {
         graph: &GraphEdges<MultiCompilerParser>,
         sources: &BTreeSet<PathBuf>,
         files: &mut BTreeSet<PathBuf>,
-        targets: BTreeMap<PathBuf, BTreeSet<String>>,
-        scripts: BTreeSet<PathBuf>,
+        targets: BTreeMap<(bool, PathBuf), BTreeSet<String>>,
     ) -> Result<()> {
         let by_contract = self.args_filter.contract_pattern.is_some()
             || self.args_filter.contract_pattern_inverse.is_some();
@@ -417,37 +389,28 @@ impl ProjectPathsAwareFilter {
             for (suite, job) in &record.scripts {
                 if let Some((file, _)) = suite.rsplit_once(':') {
                     let builds = jobs.entry(self.paths.root.join(file)).or_default();
-                    builds.insert((&job.version, job.profile.as_str()), job);
+                    builds.insert(job.job(), job);
                 }
             }
         }
-        // Only the initial selection covers a whole script. A root added for another
-        // script may cover just one job.
+        // Only a root from the original selection covers all builds of a script.
+        // Resolve qualified jobs first so single builds can reuse their roots.
         let skip_covered = !by_contract && self.rerun_failures.is_none();
-        let mut inputs = vec![None; graph.num_source_files()];
-        for (v, p, ids) in graph.input_groups() {
-            for &id in ids {
-                let path = graph.node_path(id);
-                if sources.contains(path) {
-                    inputs[id] = Some(((v, p), path, skip_covered && files.contains(path)));
-                }
-            }
-        }
-
-        // Resolve constrained jobs first. Their inputs may also cover single builds.
-        let single = scripts.into_iter().map(|path| (path, BTreeSet::new()));
-        'targets: for (target, profiles) in targets.into_iter().chain(single) {
+        let mut added = BTreeSet::<&Path>::new();
+        'targets: for ((_, target), profiles) in targets {
             let saved = jobs.get(&target);
             let mut roots = BTreeMap::new();
-            for (id, depth) in input_importers(graph, &target) {
-                let Some((key, path, covered)) = inputs[id] else { continue };
-                if covered {
+            for root in graph.input_importers(&target).filter(|root| sources.contains(root.path)) {
+                let selected = files.contains(root.path);
+                if skip_covered && selected {
                     continue 'targets;
                 }
+                let key = (root.version, root.profile);
                 let preferred =
                     saved.and_then(|jobs| jobs.get(&key)).and_then(|job| job.input.as_deref());
-                let relative = path.strip_prefix(&self.paths.root).unwrap_or(path);
-                let rank = (!files.contains(path), preferred != Some(relative), depth, path);
+                let relative = source_name(root.path, &self.paths.root);
+                let selected = selected || added.contains(root.path);
+                let rank = (!selected, preferred != Some(relative), root.depth, root.path);
                 let best = roots.entry(key).or_insert(rank);
                 *best = (*best).min(rank);
             }
@@ -455,7 +418,7 @@ impl ProjectPathsAwareFilter {
                 for (key, job) in saved {
                     let &(.., path) =
                         roots.get(key).ok_or_else(|| job.unavailable(target.display()))?;
-                    files.insert(path.to_owned());
+                    added.insert(path);
                 }
                 continue;
             }
@@ -464,7 +427,7 @@ impl ProjectPathsAwareFilter {
             for ((version, _), (.., path)) in
                 roots.extract_if(.., |(_, p), _| profiles.contains(*p))
             {
-                files.insert(path.to_owned());
+                added.insert(path);
                 versions.insert(version);
             }
             // An unqualified script needs just one root. A qualified name may need
@@ -478,9 +441,10 @@ impl ProjectPathsAwareFilter {
                 })
                 .min();
             if let Some((_, (.., root))) = companion {
-                files.insert(root.to_owned());
+                added.insert(root);
             }
         }
+        files.extend(added.into_iter().map(Path::to_owned));
         Ok(())
     }
 

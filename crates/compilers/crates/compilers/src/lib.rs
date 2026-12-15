@@ -272,11 +272,10 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
     pub fn preserve_input_versions(&mut self, graph: &GraphEdges<C::Parser>) {
         self.input_versions.clear();
         self.input_versions.reserve(graph.num_source_files());
-        for (version, _, inputs) in graph.input_groups() {
-            self.input_versions.extend(
-                inputs.iter().map(|&id| (graph.node_path(id).to_path_buf(), version.clone())),
-            );
-        }
+        self.input_versions.extend(graph.source_files().filter_map(|id| {
+            let (version, _) = graph.input_job(id)?;
+            Some((graph.node_path(id).to_owned(), version.clone()))
+        }));
     }
 
     /// Returns all sources found under the project's configured sources path
