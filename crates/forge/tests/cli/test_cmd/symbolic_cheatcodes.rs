@@ -7951,6 +7951,27 @@ contract SymbolicLabel is Test {
         assertTrue(x != 7);
     }
 
+    function labelCall(address account, uint256 size) internal returns (bool ok) {
+        bytes4 selector = bytes4(keccak256("label(address,string)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), account)
+            mstore(add(p, 0x24), 0x40)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), shl(248, 0x61))
+            ok := call(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, 0, p, size, 0, 0)
+        }
+    }
+
+    function checkLabelTruncatedCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 100 + (x & 32)));
+    }
+
+    function checkLabelSymbolicSizeCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 101 + (x & 32)));
+    }
+
     function checkGetLabelMayAlias(address account) public {
         vm.label(account, "account");
         assertEq(vm.getLabel(address(0xBEEF)), "unlabeled:0x000000000000000000000000000000000000bEEF");
@@ -7963,10 +7984,12 @@ contract SymbolicLabel is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicLabel.t.sol:SymbolicLabel
+Ran 4 tests for test/SymbolicLabel.t.sol:SymbolicLabel
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLabelSymbolicAddress(address,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+[PASS] checkLabelSymbolicSizeCall(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelTruncatedCall(address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

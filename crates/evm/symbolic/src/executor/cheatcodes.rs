@@ -2492,10 +2492,16 @@ impl SymbolicExecutor {
                     1,
                     max_len,
                     REASON,
-                )?
-                .iter()
-                .map(|byte| byte.as_const().map(|byte| byte.to::<u8>()))
-                .collect::<Option<Vec<_>>>();
+                )?;
+                // `in_size` is only the largest input size, and Forge rejects an input that ends
+                // before the label, so every feasible size must hold it.
+                if !self.proves_expr_at_least(state, input_size, 4 + offset + 32 + label.len())? {
+                    return Err(SymbolicError::Unsupported("symbolic vm.label CALL input size"));
+                }
+                let label = label
+                    .iter()
+                    .map(|byte| byte.as_const().map(|byte| byte.to::<u8>()))
+                    .collect::<Option<Vec<_>>>();
                 // A symbolic label changes nothing but `vm.getLabel`, which fails closed on it.
                 if let (Some(word), Some(label)) = (account.as_const(), label) {
                     state.symbolic_labels.retain(|labeled| *labeled != account);
