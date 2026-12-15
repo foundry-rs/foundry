@@ -496,7 +496,11 @@ impl LintCache {
         hash(&format!("{} {:?}", exe.len(), exe.modified().ok()));
         hash(&format!("{:?}", std::env::current_dir().ok()));
         hash(&format!("{:?} {format_json}", LintCapture::stderr_color()));
-        hash(&format!("{:?}", config.project_paths::<SolcLanguage>()));
+        // On Windows, canonicalization only switches existing paths to `/` separators, so the
+        // cache directory created by the first run would otherwise change the key.
+        let mut project_paths = config.project_paths::<SolcLanguage>();
+        project_paths.slash_paths();
+        hash(&format!("{project_paths:?}"));
         hash(&format!("{:?} {:?}", config.lint, config.deny));
         hash(&format!("{:?}", solar_sources.cli_settings));
         hash(&format!("{input_files:?}"));
