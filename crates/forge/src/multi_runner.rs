@@ -151,7 +151,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
         let matcher = self.test_function_matcher();
         self.contracts
             .iter()
-            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_contract(&id.name))
+            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_artifact(id))
             .flat_map(move |(id, c)| {
                 matcher.test_functions(id.identifier(), &c.abi, |_, _, kind| kind.is_any_test())
             })
@@ -1139,7 +1139,7 @@ impl<'a> TestFunctionMatcher<'a> {
     ) -> bool {
         external_artifact_is_test_eligible(&id.build_id)
             && filter.matches_path(&id.source)
-            && filter.matches_contract(&id.name)
+            && filter.matches_artifact(id)
             && self.matching_test_functions(filter, id, abi).next().is_some()
     }
 }

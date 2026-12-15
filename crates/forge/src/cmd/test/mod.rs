@@ -47,7 +47,7 @@ use foundry_common::{
     sh_status, sh_warn, shell,
 };
 use foundry_compilers::{
-    Artifact, ArtifactId, Graph, Project, ProjectCompileOutput,
+    Artifact, ArtifactId, Graph, ProjectCompileOutput,
     artifacts::{
         BytecodeObject, ConfigurableContractArtifact, Source, ast::NodeType,
         output_selection::ContractOutputSelection,
@@ -86,7 +86,7 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc::channel},
@@ -1572,6 +1572,7 @@ impl TestArgs {
         let mut project = config.create_project(config.cache, true)?;
         let args = test_filter.args();
         let mut scripts = test_filter.rerun_scripts().peekable();
+        let mut excluded = Vec::new();
         let mut sources = source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
             .collect::<BTreeSet<_>>();
         let find_importers = args.path_pattern.is_some() && test_filter.rerun_failures().is_some();
@@ -1588,55 +1589,70 @@ impl TestArgs {
                 && project.sparse_output.as_ref().is_none_or(|filter| filter.is_match(&path))
             {
                 candidates.insert(path);
+            } else if scripts.peek().is_some() {
+                excluded.push(path);
             }
         }
-        if !candidates.is_empty() {
-            test_filter.add_script_inputs(&mut project, &mut sources, candidates)?;
-        }
-        // An empty list makes ProjectCompiler fall back to every input, including excluded files.
-        if sources.is_empty()
-            && let Some(&(script, input)) = scripts.peek()
+        if scripts.peek().is_some()
+            && let Some(skip) = &project.sparse_output
         {
-            if args.path_pattern_inverse.is_some() {
-                bail!(
-                    "Cannot rerun scripts because --no-match-path excluded all compilation inputs"
-                );
-            }
-            if input == Some(script) {
-                bail!(COVERAGE_RERUN_HINT);
-            }
-            bail!("Cannot rerun {} without a matching compilation input", script.display());
+            excluded.extend(sources.extract_if(.., |path| !skip.is_match(path)));
         }
-        // ABI discovery does not need dynamic linking, whose job-specific cache prevents
-        // incremental ABI compilation after edits.
-        let output = compile_abi_project_cached(
-            &mut project,
-            ProjectCompiler::new()
-                .external_compilers(config)
-                .files(sources.iter().cloned())
-                .source_order_fallback(
-                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
-                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
-                    ),
-                )
-                .quiet(true),
-        )?;
+        let mut versions = HashMap::new();
+        test_filter.add_script_inputs(&project, &mut versions, &mut sources, candidates)?;
+        let output = if sources.is_empty()
+            && test_filter.rerun_failures().is_some()
+            && config.external_compilers.is_empty()
+        {
+            // ProjectCompiler would fall back to all inputs, including excluded files.
+            project.compile_files(sources.iter().cloned())?
+        } else {
+            // ABI discovery does not need dynamic linking, whose job-specific cache prevents
+            // incremental ABI compilation after edits.
+            compile_abi_project_cached(
+                &mut project,
+                ProjectCompiler::new()
+                    .external_compilers(config)
+                    .files(sources.iter().cloned())
+                    .input_versions(&versions)
+                    .source_order_fallback(
+                        source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
+                            .chain(source_files_iter(
+                                &config.test,
+                                MultiCompilerLanguage::FILE_EXTENSIONS,
+                            )),
+                    )
+                    .quiet(true),
+            )?
+        };
         if output.has_compiler_errors() {
             sh_println!("{output}")?;
             bail!("Compilation failed");
         }
 
-        // An excluded importer can leave a selected script outside the graph.
-        if args.path_pattern_inverse.is_some() || project.sparse_output.is_some() {
-            for (script, input) in scripts {
+        // A removed import is stale. Only check excluded roots for scripts missing from discovery.
+        let mut missing = scripts
+            .filter_map(|(script, input)| {
                 let path = config.root.join(script);
-                if input != Some(script)
+                (input != Some(script)
                     && !output.graph().contains(&path)
                     && project.sparse_output.as_ref().is_none_or(|filter| filter.is_match(&path))
-                    && path.is_file()
-                {
-                    bail!("Cannot rerun {} without a matching compilation input", script.display());
+                    && path.is_file())
+                .then_some((script, path))
+            })
+            .peekable();
+        if !excluded.is_empty() && missing.peek().is_some() {
+            let graph = Graph::<MultiCompilerParser>::resolve_sources(
+                &project.paths,
+                Source::read_all(excluded)?,
+            )?;
+            if let Some((script, _)) = missing.find(|(_, path)| graph.files().contains_key(path)) {
+                if sources.is_empty() && args.path_pattern_inverse.is_some() {
+                    bail!(
+                        "Cannot rerun scripts because --no-match-path excluded all compilation inputs"
+                    );
                 }
+                bail!("Cannot rerun {} without a matching compilation input", script.display());
             }
         }
         Ok((sources, output))
@@ -1653,8 +1669,8 @@ impl TestArgs {
     fn get_sources_to_compile(
         &self,
         config: &Config,
-        project: &mut Project,
         test_filter: &mut ProjectPathsAwareFilter,
+        versions: &mut HashMap<PathBuf, semver::Version>,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, Option<Arc<InlineConfig>>)> {
         let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
@@ -1668,14 +1684,12 @@ impl TestArgs {
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
-        let skipped = test_filter.select_test_jobs(&output);
-        let discovery = test_filter.for_output(&output)?;
-        let test_filter = discovery.as_ref();
-        let rerun = test_filter.rerun_failures().is_some();
+        test_filter.select_test_jobs(&output);
+        test_filter.bind_script_jobs(&output)?;
         let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
-        if skipped {
+        if test_filter.skipped_coverage() {
             if !matching_test_contracts(&output, config, &test_matcher, test_filter).any(
                 |(id, artifact, abi)| {
                     is_runnable_test_contract(&output, config, &id, artifact, abi)
@@ -1685,7 +1699,7 @@ impl TestArgs {
             }
             sh_warn!("Skipping script failures that require a standalone coverage build.")?;
         }
-        let paths = &project.paths;
+        let paths = test_filter.paths();
         let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
         let has_contract_or_test_filter = filter_args.test_pattern.is_some()
@@ -1697,7 +1711,7 @@ impl TestArgs {
         // identifiers it constructs are project-relative. Match that here for the filter check
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
-        let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut targets = Vec::new();
         let mut files = output
             .artifact_ids()
             .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, artifact, abi)))
@@ -1729,25 +1743,15 @@ impl TestArgs {
                     return false;
                 }
                 let input = sources.contains(&id.source);
-                if !input || rerun {
-                    // Sort single builds last so they can reuse roots selected for qualified jobs.
-                    let single = !rerun && !id.name.contains('.');
-                    let profiles = targets.entry((single, id.source.clone())).or_default();
-                    if !single {
-                        profiles.insert(id.profile.clone());
-                    }
+                if !input {
+                    targets.push(stripped);
                 }
                 input
             })
             .map(|(id, ..)| id.source)
             .collect();
 
-        if targets.keys().any(|(_, p)| !sources.contains(p)) {
-            let graph = output.graph();
-            test_filter.retain_script_roots(graph, &sources, &mut files, targets)?;
-            // Narrowing the inputs can otherwise change a flexible importer's compiler version.
-            project.preserve_input_versions(graph);
-        }
+        *versions = test_filter.retain_script_roots(output.graph(), &mut files, targets);
         Ok((files, Some(inline_config)))
     }
 
@@ -1825,7 +1829,7 @@ impl TestArgs {
         self.apply_test_config_overrides(&mut config);
 
         // Set up the project.
-        let mut project = config.project()?;
+        let project = config.project()?;
         let project_root = project.paths.root.clone();
 
         let replay_symbolic_artifact = self.load_symbolic_artifact_replay()?;
@@ -1876,10 +1880,11 @@ impl TestArgs {
             let mut project = config.create_project(config.cache, true)?;
             (compile_abi_project_cached(&mut project, compiler)?, BTreeSet::new(), None)
         } else {
+            let mut versions = HashMap::new();
             let (files, inline_config) = self.get_sources_to_compile(
                 &config,
-                &mut project,
                 &mut filter,
+                &mut versions,
                 replay_symbolic_artifact.as_ref(),
             )?;
             let compile = |files: &BTreeSet<PathBuf>| {
@@ -1894,7 +1899,14 @@ impl TestArgs {
                             )),
                     )
                 };
-                compiler.files(files.iter().cloned()).compile(&project)
+                // An empty exact rerun must not fall back to all project inputs.
+                if files.is_empty()
+                    && filter.rerun_failures().is_some()
+                    && config.external_compilers.is_empty()
+                {
+                    return Ok(project.compile_files(files.iter().cloned())?);
+                }
+                compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
             let mut output = compile(&files);
             let mut reresolved = false;
@@ -1937,7 +1949,7 @@ impl TestArgs {
                     &project.paths,
                     Source::read_all(&roots)?,
                 )?
-                .into_sources_by_version(&project)?
+                .into_sources_with_versions(&project, &versions)?
                 .sources
                 .into_values()
                 .flatten()
@@ -2087,8 +2099,9 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        let resolved = filter.for_output(output)?;
-        let filter = resolved.as_ref();
+        let mut resolved = filter.clone();
+        resolved.bind_script_jobs(output)?;
+        let filter = &resolved;
         if self.list {
             return list_from_output(
                 output,
@@ -2111,7 +2124,7 @@ impl TestArgs {
         )?;
         self.warn_skipped_test_suites(output, &config, &execution.inline_config, filter)?;
 
-        let mut filter = resolved.into_owned();
+        let mut filter = resolved;
         self.apply_gas_report_overrides(&mut config, &mut evm_opts);
 
         // Generate a random fuzz seed if none provided, for reproducibility.
@@ -3071,9 +3084,10 @@ impl TestArgs {
         let mut filter = self.filter.clone();
         let rerun_failures = if self.rerun {
             let failures = last_run_failures(config);
-            // Exact failure pairs already restrict --mt. Legacy regex records still need
-            // their saved pattern to prevent unrelated tests from running.
-            if filter.test_pattern.is_none() || failures.failures.is_none() {
+            // Keep an explicit --mt only to skip validation of excluded script jobs.
+            let has_script_jobs =
+                failures.failures.as_ref().is_some_and(RerunFailures::has_script_jobs);
+            if !has_script_jobs || filter.test_pattern.is_none() {
                 filter.test_pattern = failures.test_pattern;
             }
             failures.failures
@@ -3674,7 +3688,7 @@ fn persist_run_failures(
     output: &ProjectCompileOutput,
     filter: &ProjectPathsAwareFilter,
 ) {
-    if outcome.failed() == 0 {
+    if outcome.failed() == 0 && !filter.skipped_coverage() {
         let _ = fs::remove_file(&config.test_failures_file);
     } else if fs::create_file(&config.test_failures_file).is_ok() {
         let failures = outcome
@@ -3700,6 +3714,7 @@ fn persist_run_failures(
 
         let mut record = RerunFailures::new(failures);
         record.record_scripts(output, filter.paths());
+        filter.restore_coverage(&mut record);
         if let Ok(output) = serde_json::to_string(&record) {
             let _ = fs::write(&config.test_failures_file, output);
         }

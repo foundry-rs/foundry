@@ -402,13 +402,22 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Multiple (`Solc` -> `Sources`) pairs can be compiled in parallel if the `Project` allows
     /// multiple `jobs`, see [`crate::Project::set_solc_jobs()`].
     #[instrument(name = "ProjectCompiler::new", skip_all)]
-    pub fn with_sources(project: &'a Project<C, T>, mut sources: Sources) -> Result<Self> {
+    pub fn with_sources(project: &'a Project<C, T>, sources: Sources) -> Result<Self> {
+        Self::with_sources_and_versions(project, sources, &HashMap::new())
+    }
+
+    /// Like [`Self::with_sources`] with per-input version preferences for this compilation.
+    pub fn with_sources_and_versions(
+        project: &'a Project<C, T>,
+        mut sources: Sources,
+        versions: &HashMap<PathBuf, Version>,
+    ) -> Result<Self> {
         if let Some(filter) = &project.sparse_output {
             sources.retain(|f, _| filter.is_match(f))
         }
         let graph = Graph::resolve_sources(&project.paths, sources)?;
         let ResolvedSources { sources, primary_profiles, edges } =
-            graph.into_sources_by_version(project)?;
+            graph.into_sources_with_versions(project, versions)?;
 
         // With multiple jobs, different versions and profiles compile in parallel, and the
         // compiler can split one large input across processes.

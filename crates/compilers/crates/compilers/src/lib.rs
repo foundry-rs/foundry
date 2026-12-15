@@ -63,7 +63,6 @@ use foundry_compilers_artifacts::{
 use foundry_compilers_core::error::{Result, SolcError, SolcIoError};
 use output::sources::{VersionedSourceFile, VersionedSourceFiles};
 use project::ProjectCompiler;
-use resolver::GraphEdges;
 use semver::Version;
 use solar::parse::{
     Parser,
@@ -116,8 +115,6 @@ pub struct Project<
     pub compiler_severity_filter: Severity,
     /// Maximum number of `solc` processes to run simultaneously.
     solc_jobs: usize,
-    /// Compiler versions assigned to roots before narrowing the input set.
-    input_versions: HashMap<PathBuf, Version>,
     /// Offline mode, if set, network access (download solc) is disallowed
     pub offline: bool,
     /// If set, compiling fails with [`SolcError::StaleSources`] instead of invoking a compiler
@@ -263,26 +260,6 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
     pub fn set_solc_jobs(&mut self, jobs: usize) {
         assert!(jobs > 0);
         self.solc_jobs = jobs;
-    }
-
-    /// Reuses compiler versions from a resolved graph when compiling a subset of its inputs.
-    ///
-    /// Unlike source restrictions, each version applies only when the file is a compilation
-    /// root. Other roots can still import the same file under a different compiler version.
-    pub fn preserve_input_versions(&mut self, graph: &GraphEdges<C::Parser>) {
-        self.input_versions.clear();
-        self.input_versions.reserve(graph.num_source_files());
-        self.input_versions.extend(graph.source_files().filter_map(|id| {
-            let (version, _) = graph.input_job(id)?;
-            Some((graph.node_path(id).to_owned(), version.clone()))
-        }));
-    }
-
-    /// Prefer a previously resolved version for an absolute input path if it still
-    /// satisfies the root's imports and compiler restrictions. This has no effect
-    /// when the file is only a dependency of another input.
-    pub fn prefer_input_version(&mut self, path: PathBuf, version: Version) {
-        self.input_versions.insert(path, version);
     }
 
     /// Returns all sources found under the project's configured sources path
@@ -789,7 +766,6 @@ impl<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>> Pro
             ignored_error_codes_from,
             ignored_file_paths,
             compiler_severity_filter,
-            input_versions: HashMap::new(),
             solc_jobs: solc_jobs
                 .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
                 .unwrap_or(1),

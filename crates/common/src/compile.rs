@@ -45,6 +45,7 @@ use foundry_config::{Config, INTERNAL_CALL_OUTPUT, providers::dependency_library
 use itertools::Itertools;
 use num_format::{Locale, ToFormattedString};
 use path_slash::PathExt;
+use semver::Version;
 use solar::{
     ast::{Arena, ContractKind, ItemKind},
     interface::{Session, source_map::FileName},
@@ -97,6 +98,9 @@ pub struct ProjectCompiler {
     /// Extra files to include, that are not necessarily in the project's source directory.
     files: Vec<PathBuf>,
 
+    /// Preferred compiler versions for selected input paths in this compilation.
+    input_versions: HashMap<PathBuf, Version>,
+
     /// Complete source roots to retry if filtering changed Solidity's inheritance ordering.
     source_order_fallback: Vec<PathBuf>,
 
@@ -141,6 +145,7 @@ impl ProjectCompiler {
             ignore_eip_3860: false,
             size_limits: ContractSizeLimits::default(),
             files: Vec::new(),
+            input_versions: HashMap::new(),
             source_order_fallback: Vec::new(),
             selected_paths: Vec::new(),
             dynamic_test_linking: false,
@@ -205,6 +210,12 @@ impl ProjectCompiler {
     #[inline]
     pub fn files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
         self.files.extend(files);
+        self
+    }
+
+    /// Prefer previously resolved compiler versions when compiling a subset of inputs.
+    pub fn input_versions(mut self, versions: &HashMap<PathBuf, Version>) -> Self {
+        self.input_versions.clone_from(versions);
         self
     }
 
@@ -301,6 +312,7 @@ impl ProjectCompiler {
         // Taking is fine since we don't need these in `compile_with`.
         let files = std::mem::take(&mut self.files);
         let fallback_files = std::mem::take(&mut self.source_order_fallback);
+        let input_versions = std::mem::take(&mut self.input_versions);
         let explicit_selection = !files.is_empty() || !self.selected_paths.is_empty();
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
@@ -328,9 +340,12 @@ impl ProjectCompiler {
             let preprocessor = DynamicTestLinkingPreprocessor::default();
             let compile = |preprocess| -> Result<ProjectCompileOutput<C>> {
                 let compile_sources = |sources| {
-                    let mut compiler = foundry_compilers::project::ProjectCompiler::with_sources(
-                        project, sources,
-                    )?;
+                    let mut compiler =
+                        foundry_compilers::project::ProjectCompiler::with_sources_and_versions(
+                            project,
+                            sources,
+                            &input_versions,
+                        )?;
                     if preprocess {
                         compiler = compiler.with_preprocessor(preprocessor.clone());
                     }
