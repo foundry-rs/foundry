@@ -379,6 +379,7 @@ impl SymbolicExecutor {
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
         root.world.alias_symbolic_address(env.caller.clone(), input.sender);
+        root.world.set_origin_word(env.origin.clone());
         if input.executor.spec_id >= SpecId::SPURIOUS_DRAGON {
             root.world.set_non_empty_nonce_words(vec![env.caller.clone(), env.origin.clone()]);
         }
@@ -757,6 +758,7 @@ impl SymbolicExecutor {
             |expr: &SymExpr| -> Result<Address, SymbolicError> { Ok(word_to_address(word(expr)?)) };
         let env_address = address(&env.address)?;
         let caller = address(&env.caller)?;
+        let origin = address(&env.origin)?;
         let mut balances = Vec::new();
         for account in union(
             vec![input.sender, input.address],
@@ -793,7 +795,18 @@ impl SymbolicExecutor {
             let size =
                 usize::try_from(word(&codesize)?).unwrap_or(max_code_size).min(max_code_size);
             if size > 0 {
-                let placeholder = Bytes::from(vec![0u8; size]);
+                let placeholder = if concrete == origin {
+                    let designator = Bytecode::new_eip7702(Address::ZERO).original_bytes();
+                    if input.executor.spec_id >= SpecId::PRAGUE && size == designator.len() {
+                        designator
+                    } else {
+                        return Err(SymbolicError::Unsupported(
+                            "counterexample assigns invalid deployed code to tx.origin",
+                        ));
+                    }
+                } else {
+                    Bytes::from(vec![0u8; size])
+                };
                 if state_a.world.has_symbolic_codehash(raw_account)
                     || state_b.world.has_symbolic_codehash(raw_account)
                 {
@@ -849,7 +862,7 @@ impl SymbolicExecutor {
         let env = SymbolicEquivalenceEnv {
             address: env_address,
             caller,
-            origin: address(&env.origin)?,
+            origin,
             value: word(&env.value)?,
             timestamp: word(&env.timestamp)?,
             number: word(&env.number)?,

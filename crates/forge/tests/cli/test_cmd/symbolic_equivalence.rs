@@ -980,7 +980,7 @@ contract InitializerOverwriteByCodehash {
   "out_of_gas": false,
   "env": {
     "code_sizes": {
-      "0x0000000000000000000000000000000000000000": 1
+      "0x0000000000000000000000000000000000000000": 23
     },
     "...": "{...}"
   },
@@ -1263,4 +1263,188 @@ Equivalent: no explored input distinguishes the two contracts.
 Explored [..]
 
 "#]]);
+}
+
+#[forgetest]
+fn equivalence_enforces_cancun_origin_codesize_and_preserves_contract_caller(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Cancun);
+    prj.add_source(
+        "OriginAndSenderCode.sol",
+        r#"
+contract OriginHasCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length > 0;
+    }
+}
+
+contract SenderHasCode {
+    function check() external view returns (bool) {
+        return msg.sender.code.length > 0;
+    }
+}
+
+contract SubcallTarget {
+    function check() external view returns (bool) {
+        return msg.sender != tx.origin && msg.sender.code.length > 0 && tx.origin.code.length == 0;
+    }
+}
+
+contract CallsTargetContract {
+    function check() external returns (bool) {
+        SubcallTarget target = new SubcallTarget();
+        return target.check();
+    }
+}
+
+contract CreatesOnlyAndFalse {
+    function check() external returns (bool) {
+        new SubcallTarget();
+        return false;
+    }
+}
+
+contract AlwaysFalse {
+    function check() external pure returns (bool) {
+        return false;
+    }
+}
+"#,
+    );
+    let origin_has_code = deployed_bytecode(&mut cmd, "OriginHasCode");
+    let sender_has_code = deployed_bytecode(&mut cmd, "SenderHasCode");
+    let calls_target = deployed_bytecode(&mut cmd, "CallsTargetContract");
+    let creates_only = deployed_bytecode(&mut cmd, "CreatesOnlyAndFalse");
+    let always_false = deployed_bytecode(&mut cmd, "AlwaysFalse");
+
+    // On Cancun, EIP-3607 forbids deployed code at `tx.origin`, so `tx.origin.code.length > 0` is
+    // unreachable and equivalent to `false`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &origin_has_code,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check()",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    // A contract calling the contract under test (`msg.sender != tx.origin`) can still have
+    // deployed code on Cancun and replays concretely.
+    let sender_json = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sender_has_code,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check()",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let sender_json: serde_json::Value = serde_json::from_str(sender_json.trim()).unwrap();
+    assert_eq!(sender_json["status"], "not_equivalent", "{sender_json}");
+    let caller = sender_json["env"]["caller"].as_str().unwrap();
+    let origin = sender_json["env"]["origin"].as_str().unwrap();
+    assert_ne!(caller, origin, "{sender_json}");
+    assert!(
+        sender_json["env"]["code_sizes"][caller].as_u64().is_some_and(|len| len > 0),
+        "{sender_json}"
+    );
+    assert!(sender_json["env"]["code_sizes"][origin].is_null(), "{sender_json}");
+
+    // When a contract calls another contract during the transaction, the callee observes
+    // `msg.sender != tx.origin`, `msg.sender.code.length > 0`, and `tx.origin.code.length == 0`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &calls_target,
+            "--code-b",
+            &creates_only,
+            "--sig",
+            "check()",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ()
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_allows_eip7702_origin_only_at_designator_length_on_osaka(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    prj.add_source(
+        "OsakaOriginCode.sol",
+        r#"
+contract OriginHasAnyCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length > 0;
+    }
+}
+
+contract OriginHasOneByteCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length == 1;
+    }
+}
+
+contract AlwaysFalse {
+    function check() external pure returns (bool) {
+        return false;
+    }
+}
+"#,
+    );
+    let any_code = deployed_bytecode(&mut cmd, "OriginHasAnyCode");
+    let one_byte = deployed_bytecode(&mut cmd, "OriginHasOneByteCode");
+    let always_false = deployed_bytecode(&mut cmd, "AlwaysFalse");
+
+    // On Osaka (EIP-7702), `tx.origin` cannot have arbitrary 1-byte contract code...
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", &one_byte, "--code-b", &always_false, "--sig", "check()"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    // ...but an EOA with a 23-byte EIP-7702 delegation designator can originate a transaction and
+    // replays legally with EIP-3607 enabled.
+    let osaka_json = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &any_code,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check()",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let osaka_json: serde_json::Value = serde_json::from_str(osaka_json.trim()).unwrap();
+    assert_eq!(osaka_json["status"], "not_equivalent", "{osaka_json}");
+    let origin = osaka_json["env"]["origin"].as_str().unwrap();
+    assert_eq!(osaka_json["env"]["code_sizes"][origin].as_u64(), Some(23), "{osaka_json}");
 }
