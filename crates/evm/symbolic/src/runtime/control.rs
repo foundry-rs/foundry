@@ -23,6 +23,8 @@ pub(crate) enum StepOutcome {
     ExceptionalHalt,
     Failure,
     AssumeRejected,
+    /// A `vm.skip(true)` of the root frame whose revert reached it, as in a `check*` test.
+    Skipped,
 }
 
 pub(crate) enum CheatcodeOutcome {

@@ -157,7 +157,8 @@ pub fn apply_chain_specific_tx_replay_env_changes_for_chain(
     cfg.disable_base_fee |= !env.version.feature(EvmFeatures::BASE_FEE_CHECK);
 }
 
-/// Applies [`utils::apply_chain_and_block_specific_env_changes_for_chain`] to `evm_env`.
+/// Applies [`utils::apply_chain_and_block_specific_env_changes_for_chain`] to `evm_env`, except
+/// for the difficulty.
 pub fn apply_chain_and_block_specific_env_changes_for_chain<N: Network>(
     evm_env: &mut EvmEnv,
     block: &N::BlockResponse,
@@ -180,7 +181,8 @@ pub fn apply_chain_and_block_specific_env_changes_for_chain<N: Network>(
     );
     let block_env = &mut evm_env.block_env;
     block_env.number = env.block.number;
-    block_env.difficulty = env.block.difficulty;
+    // For a zero-difficulty (post-Merge) block the helper sets the difficulty to prevrandao for
+    // pre-Merge `DIFFICULTY` semantics. Keep the source difficulty, which local headers carry.
     let prevrandao = B256::from(env.block.prevrandao);
     if prevrandao != block_env.prevrandao.unwrap_or_default() {
         block_env.prevrandao = Some(prevrandao);

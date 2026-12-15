@@ -1,16 +1,8 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, z3_available};
-use foundry_common::sh_eprintln;
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
 #[forgetest_init]
 fn symbolic_precompiles_execute_concrete_inputs(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_precompiles_execute_concrete_inputs because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrecompiles.t.sol",
         r#"
@@ -128,13 +120,6 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_hash_precompiles_accept_symbolic_input(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_hash_precompiles_accept_symbolic_input because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrecompileInput.t.sol",
         r#"
@@ -215,13 +200,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_ecrecover_return_data_conformance(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_ecrecover_return_data_conformance because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "EcrecoverReturnData.t.sol",
         r#"
@@ -287,13 +265,6 @@ contract EcrecoverReturnData {
 
 #[forgetest_init]
 fn symbolic_identity_precompile_accepts_symbolic_input(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_identity_precompile_accepts_symbolic_input because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicIdentityPrecompileInput.t.sol",
         r#"
@@ -335,13 +306,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_advanced_precompiles_accept_symbolic_payloads(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_advanced_precompiles_accept_symbolic_payloads because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAdvancedPrecompileInput.t.sol",
         r#"
@@ -488,13 +452,6 @@ Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_precompiles_accept_symbolic_input_size(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_precompiles_accept_symbolic_input_size because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrecompileInputSize.t.sol",
         r#"
@@ -577,13 +534,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_kzg_precompile_models_symbolic_witnesses(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_kzg_precompile_models_symbolic_witnesses because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicKzgPrecompileInput.t.sol",
         r#"
@@ -745,13 +695,6 @@ Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_kzg_precompile_explores_invalid_symbolic_length(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_kzg_precompile_explores_invalid_symbolic_length because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicKzgInvalidLength.t.sol",
         r#"
@@ -794,13 +737,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_kzg_precompile_inactive_before_cancun(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_kzg_precompile_inactive_before_cancun because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPreCancunKzg.t.sol",
         r#"
@@ -846,13 +782,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_precompile_codehash_matches_account_state(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_precompile_codehash_matches_account_state because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "PrecompileAccounts.t.sol",
         r#"
@@ -979,13 +908,6 @@ contract PrecompileAccounts is Test {
 
 #[forgetest_init]
 fn symbolic_kzg_precompile_residual_reports_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_kzg_precompile_residual_reports_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicKzgResidual.t.sol",
         r#"
@@ -1019,13 +941,6 @@ contract SymbolicKzgResidual {
 
 #[forgetest_init]
 fn symbolic_precompiles_follow_active_spec(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_precompiles_follow_active_spec because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicOsakaPrecompiles.t.sol",
         r#"

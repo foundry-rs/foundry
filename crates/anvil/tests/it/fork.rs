@@ -1512,6 +1512,39 @@ async fn test_fork_reset_to_memory_rebuilds_complete_block_environment() {
     );
 }
 
+// Post-Merge headers must have zero difficulty, including the first block after forking.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_post_merge_headers_have_zero_difficulty() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let mine_origin = async |prevrandao: B256| {
+        origin_api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
+        origin_api.mine_one().await.unwrap();
+        let block = origin_api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        assert_eq!(block.header.mix_hash, Some(prevrandao));
+        assert_eq!(block.header.difficulty, U256::ZERO);
+    };
+    mine_origin(B256::repeat_byte(0x42)).await;
+    let (api, _handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+
+    for reset in [false, true] {
+        if reset {
+            mine_origin(B256::repeat_byte(0x43)).await;
+            api.anvil_reset(Some(Forking {
+                json_rpc_url: Some(origin_handle.http_endpoint()),
+                block_number: None,
+            }))
+            .await
+            .unwrap();
+        }
+        let pending = api.block_by_number(BlockNumberOrTag::Pending).await.unwrap().unwrap();
+        assert_eq!(pending.header.difficulty, U256::ZERO, "pending, reset {reset}");
+        api.mine_one().await.unwrap();
+        let mined = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        assert_eq!(mined.header.difficulty, U256::ZERO, "mined, reset {reset}");
+    }
+}
+
 // `debug_getRawReceipts` must serve pre-fork blocks from the upstream provider.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_debug_get_raw_receipts() {

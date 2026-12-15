@@ -86,8 +86,8 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256, address, hex,
-    keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
+    address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};
@@ -204,7 +204,8 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, calc_gas_balance_spending,
+        MlDsa65Signature, PrimitiveSignature, SlhDsa128sSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        calc_gas_balance_spending,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -220,7 +221,7 @@ use evm2_inspectors::tracing::{TransactionContext, js::JsInspector};
 #[cfg(any(feature = "base", feature = "optimism"))]
 use foundry_primitives::get_deposit_tx_parts;
 #[cfg(any(feature = "base", feature = "optimism"))]
-use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
+use op_alloy_consensus::{DEPOSIT_TX_TYPE_ID, L2_TO_L1_MESSAGE_PASSER_ADDRESS};
 
 #[cfg(feature = "base")]
 use crate::eth::backend::evm::BaseEvmNetwork;
@@ -886,6 +887,19 @@ const DEFAULT_BASE_L1_BASE_FEE: u64 = 1_000_000_000;
 #[cfg(feature = "base")]
 const DEFAULT_BASE_L1_FEE_SCALAR: u32 = 1_000_000;
 
+/// Returns whether OP Stack Isthmus is active at `hardfork`, which makes a header's
+/// `withdrawalsRoot` the storage root of the `L2ToL1MessagePasser` predeploy.
+#[cfg(any(feature = "optimism", feature = "base"))]
+fn is_isthmus(hardfork: FoundryHardfork) -> bool {
+    match hardfork {
+        #[cfg(feature = "optimism")]
+        FoundryHardfork::Optimism(hardfork) => hardfork >= OpHardfork::Isthmus,
+        #[cfg(feature = "base")]
+        FoundryHardfork::Base(upgrade) => upgrade >= BaseUpgrade::Isthmus,
+        _ => false,
+    }
+}
+
 fn tempo_nonce(
     state: &dyn DatabaseRef,
     caller: Address,
@@ -924,6 +938,8 @@ fn mock_tempo_signature(
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
+        SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa65 => PrimitiveSignatureType::MlDsa65,
     };
     let signature = mock_primitive_signature(key_type, key_data, MAX_MOCK_WEBAUTHN_DATA_LEN);
     Some(if key_id.is_some() {
@@ -967,6 +983,19 @@ fn mock_primitive_signature(
                 })
                 .unwrap_or(DEFAULT_SIZE);
             mock_webauthn_signature(size.min(max_webauthn_data_len))
+        }
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::SlhDsa128 => {
+            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
+        PrimitiveSignatureType::MlDsa65 => {
+            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
         }
     }
 }
@@ -1975,6 +2004,25 @@ impl<N: Network> Backend<N> {
         _decoded: Option<bool>,
     ) -> bool {
         false
+    }
+
+    /// Returns the `withdrawalsRoot` of a block executed on `db` once OP Stack Isthmus is active:
+    /// the storage root of the `L2ToL1MessagePasser` predeploy after the block.
+    ///
+    /// Returns `None` on a fork, where the local state only holds the slots used since the fork
+    /// and the header keeps the empty withdrawals root, like it keeps no state root.
+    #[cfg(any(feature = "optimism", feature = "base"))]
+    fn isthmus_withdrawals_root(&self, db: &dyn MaybeFullDatabase) -> Option<B256> {
+        if !is_isthmus(self.hardfork()) || self.is_fork() {
+            return None;
+        }
+        db.maybe_full_account(L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+            .map(|account| storage_root(&account.storage))
+    }
+
+    #[cfg(not(any(feature = "optimism", feature = "base")))]
+    const fn isthmus_withdrawals_root(&self, _db: &dyn MaybeFullDatabase) -> Option<B256> {
+        None
     }
 
     /// Returns an error if EIP1559 is not active (pre Berlin)
@@ -5005,13 +5053,22 @@ impl<N: Network> Backend<N> {
         node_config: Arc<AsyncRwLock<NodeConfig>>,
     ) -> Result<Self> {
         let last_fork_cache_source = fork.read().as_ref().and_then(ForkCacheSource::from_fork);
+        let (slots_in_an_epoch, precompile_factory, disable_pool_balance_checks, hardfork) = {
+            let cfg = node_config.read().await;
+            (
+                cfg.slots_in_an_epoch,
+                cfg.precompile_factory.clone(),
+                cfg.disable_pool_balance_checks,
+                cfg.get_hardfork(),
+            )
+        };
         // if this is a fork then adjust the blockchain storage
         let blockchain = if let Some(fork) = fork.read().as_ref() {
             trace!(target: "backend", "using forked blockchain at {}", fork.block_number());
             Blockchain::forked(fork.block_number(), fork.block_hash(), fork.total_difficulty())
         } else {
             let header = if let Some(genesis) = genesis.genesis_init.as_ref() {
-                genesis_json_header(genesis)
+                genesis_json_header(genesis, hardfork)
             } else {
                 genesis_header(
                     &env.read(),
@@ -5073,15 +5130,6 @@ impl<N: Network> Backend<N> {
         };
         let states = new_states();
 
-        let (slots_in_an_epoch, precompile_factory, disable_pool_balance_checks, hardfork) = {
-            let cfg = node_config.read().await;
-            (
-                cfg.slots_in_an_epoch,
-                cfg.precompile_factory.clone(),
-                cfg.disable_pool_balance_checks,
-                cfg.get_hardfork(),
-            )
-        };
         if networks.is_tempo() {
             let cfg = node_config.read().await;
             let source = fork.read().clone();
@@ -6616,7 +6664,6 @@ where
             source_chain_id,
             self.networks,
         );
-        replay_env.block_env.difficulty = source_block.header().difficulty();
         replay_env.block_env.blob_excess_gas_and_price = blob_excess_gas_and_price;
         let arbitrum_rpc_block_number = arbitrum_block_numbers.map(|(rpc, evm)| {
             replay_env.block_env.number = evm;
@@ -7244,7 +7291,12 @@ where
                 );
                 match &mut block_info.block.header {
                     FoundryHeader::Tempo(header) => header.inner.state_root = state_root,
-                    FoundryHeader::Ethereum(header) => header.state_root = state_root,
+                    FoundryHeader::Ethereum(header) => {
+                        header.state_root = state_root;
+                        if let Some(root) = self.isthmus_withdrawals_root(&**db) {
+                            header.withdrawals_root = Some(root);
+                        }
+                    }
                 }
 
                 // Update the new blockhash in the db itself.
@@ -7504,8 +7556,11 @@ where
         self.with_pending_execution(
             pool_transactions,
             BlockExecutionKind::Complete,
-            |state, header, pool, receipts| {
+            |state, mut header, pool, receipts| {
                 let root = state.maybe_state_root().unwrap_or_default();
+                if let Some(root) = self.isthmus_withdrawals_root(&state) {
+                    header.withdrawals_root = Some(root);
+                }
                 let mut block =
                     self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
                 // Report the millisecond timestamp the next mined block will use.
@@ -8242,6 +8297,89 @@ where
         }
 
         Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
+    }
+
+    /// Executes a closure with the state and network context of a block after its first
+    /// `transaction_index` transactions, or after the whole block for `None` and for an index
+    /// that covers all of its transactions.
+    ///
+    /// A transaction prefix is replayed on the parent state and runs in the block's environment,
+    /// before the block's post-execution transitions. It needs a mined block stored locally. With
+    /// any index, the closure also receives the environment and hardfork the block executed with.
+    async fn with_database_at_transaction_and_context<F, T>(
+        &self,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            &dyn DatabaseRef,
+            BlockEnv,
+            Option<MonadReplayContext>,
+            Option<(EvmEnv, FoundryHardfork)>,
+        ) -> Result<T, BlockchainError>,
+    {
+        let Some(index) = transaction_index else {
+            return self
+                .with_database_at_and_context(block_request, |state, block_env, context| {
+                    f(&*state, block_env, context, None)
+                })
+                .await;
+        };
+        let number = match block_request {
+            Some(BlockRequest::Pending(_)) => {
+                return Err(BlockchainError::RpcError(RpcError::invalid_params(
+                    "transactionIndex is not supported for the pending block".to_string(),
+                )));
+            }
+            Some(BlockRequest::Number(number)) => number,
+            None => self.best_number(),
+        };
+        let block = self.get_block(number).ok_or(BlockchainError::BlockNotFound)?;
+        let mined = self.mined_block_transactions(&block)?;
+        if index >= block.body.transactions.len() {
+            let (evm_env, hardfork) = self.tx_replay_evm_env(&block, &mined);
+            return self
+                .with_database_at_and_context(
+                    Some(BlockRequest::Number(number)),
+                    |state, _, context| {
+                        f(&*state, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+                    },
+                )
+                .await;
+        }
+
+        let context = self.active_monad_context_before_mined_transaction(
+            block.header.parent_hash,
+            &block.body.transactions,
+            mined.iter().map(|tx| &tx.info),
+            index,
+        )?;
+        let replay = |parent_state: &StateDb| -> Result<T, BlockchainError> {
+            let (mut cache_db, evm_env, hardfork) =
+                self.prepare_block_replay_with_db(&block, &mined, parent_state)?;
+            self.replay_mined_transaction_prefix(
+                &mut cache_db,
+                &evm_env,
+                hardfork,
+                &block,
+                &mined,
+                index,
+            )?;
+            f(&cache_db, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+        };
+
+        let read_guard = self.states.upgradable_read();
+        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
+            replay(state)
+        } else {
+            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+            let state = write_guard
+                .get_on_disk_state(&block.header.parent_hash)
+                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
+            replay(state)
+        }
     }
 
     pub async fn storage_at(
@@ -10061,10 +10199,14 @@ impl Backend<FoundryNetwork> {
     }
 
     /// Executes bundles of call requests and returns each call output.
+    ///
+    /// With a `transaction_index` the calls run on the state before that transaction of the
+    /// block.
     pub async fn call_many(
         &self,
         bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
         state_override: Option<alloy_rpc_types::state::StateOverride>,
     ) -> Result<Vec<Vec<EthCallResponse>>, BlockchainError> {
         if bundles.is_empty() {
@@ -10079,10 +10221,16 @@ impl Backend<FoundryNetwork> {
             .map(|request| request.from)
             .collect::<Vec<_>>();
         self.prefetch_impersonated_configurable_accounts(senders).await;
-        self.with_database_at_and_context(
+        self.with_database_at_transaction_and_context(
             block_request,
-            |state, mut block_env, mut monad_context| {
-                let mut cache_db = CacheDB::new(&*state);
+            transaction_index,
+            |state, mut block_env, mut monad_context, historical_execution| {
+                let base_evm_env = historical_execution.as_ref().map(|(evm_env, _)| evm_env);
+                let hardfork = historical_execution
+                    .as_ref()
+                    .map(|(_, hardfork)| *hardfork)
+                    .unwrap_or_else(|| self.hardfork());
+                let mut cache_db = CacheDB::new(state);
                 if let Some(state_override) = state_override {
                     apply_state_overrides(state_override, &mut cache_db)?;
                 }
@@ -10104,17 +10252,26 @@ impl Backend<FoundryNetwork> {
                         )?
                         .or_zero_fees();
                         let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
-                            .prepare_call_env(&cache_db, request, fee_details, block_env.clone())?;
+                            .prepare_call_env_from_base(
+                                &cache_db,
+                                request,
+                                fee_details,
+                                block_env.clone(),
+                                base_evm_env,
+                            )?;
                         apply_tempo_envelope_identity(&mut tx, simulated_tempo_tx.as_ref());
 
                         let mut inspector = self.build_inspector();
-                        let Executed { result, state } = self.transact_call_with_inspector_ref(
-                            &cache_db,
-                            &evm_env,
-                            &mut inspector,
-                            &tx,
-                            monad_context.as_mut().map(next_monad_context),
-                        )?;
+                        let Executed { result, state } = self
+                            .transact_call_with_inspector_ref_at_hardfork(
+                                &cache_db,
+                                &evm_env,
+                                &mut inspector,
+                                &tx,
+                                monad_context.as_mut().map(next_monad_context),
+                                hardfork,
+                                &PrecompileOverrides::default(),
+                            )?;
 
                         let output = result.output.clone();
                         let response = if result.status {
@@ -12319,7 +12476,7 @@ fn genesis_header(
 }
 
 /// Creates an Ethereum header from a `genesis.json` configuration.
-fn genesis_json_header(genesis: &Genesis) -> Header {
+fn genesis_json_header(genesis: &Genesis, hardfork: FoundryHardfork) -> Header {
     let number = genesis.number.unwrap_or_default();
     let timestamp = genesis.timestamp;
     let is_london = genesis.config.is_london_active_at_block(number);
@@ -12345,7 +12502,9 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
                 .map(|fee| fee as u64)
                 .unwrap_or(crate::eth::fees::INITIAL_BASE_FEE)
         }),
-        withdrawals_root: is_shanghai.then_some(EMPTY_WITHDRAWALS),
+        withdrawals_root: is_shanghai.then(|| {
+            isthmus_genesis_withdrawals_root(genesis, hardfork).unwrap_or(EMPTY_WITHDRAWALS)
+        }),
         parent_beacon_block_root: is_cancun.then_some(B256::ZERO),
         blob_gas_used: is_cancun.then_some(genesis.blob_gas_used.unwrap_or_default()),
         excess_blob_gas: is_cancun.then_some(genesis.excess_blob_gas.unwrap_or_default()),
@@ -12354,6 +12513,26 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
         slot_number: is_amsterdam.then_some(genesis.slot_number.unwrap_or_default()),
         ..Default::default()
     }
+}
+
+/// Returns the genesis `withdrawalsRoot` once OP Stack Isthmus is active: the storage root of the
+/// `L2ToL1MessagePasser` predeploy in the `genesis.json` alloc.
+#[cfg(any(feature = "optimism", feature = "base"))]
+fn isthmus_genesis_withdrawals_root(genesis: &Genesis, hardfork: FoundryHardfork) -> Option<B256> {
+    is_isthmus(hardfork).then(|| {
+        genesis
+            .alloc
+            .get(&L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+            .map_or(EMPTY_ROOT_HASH, |account| TrieAccount::from(account.clone()).storage_root)
+    })
+}
+
+#[cfg(not(any(feature = "optimism", feature = "base")))]
+const fn isthmus_genesis_withdrawals_root(
+    _genesis: &Genesis,
+    _hardfork: FoundryHardfork,
+) -> Option<B256> {
+    None
 }
 
 /// Wraps an Ethereum-shaped header in the consensus header of the network: a Tempo header when

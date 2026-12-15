@@ -418,8 +418,9 @@ impl SymbolicExecutor {
         Ok(Some(state.call_mocks[idx].next_outcome(&mut self.cx)))
     }
 
-    /// Selects the most specific `vm.mockCall` matching this call, with the constraints of the
-    /// match, before deciding whether it answers the call, as Forge does.
+    /// Selects the most specific `vm.mockCall` matching this call, the latest of equally specific
+    /// ones, with the constraints of the match, before deciding whether it answers the call, as
+    /// Forge does.
     fn select_call_mock(
         &mut self,
         state: &PathState,
@@ -442,7 +443,7 @@ impl SymbolicExecutor {
             let specificity = state.call_mocks[idx].specificity();
             if best.as_ref().is_none_or(
                 |(_, best_specificity, _): &(usize, (usize, bool), Vec<SymBoolExpr>)| {
-                    specificity > *best_specificity
+                    specificity >= *best_specificity
                 },
             ) {
                 best = Some((idx, specificity, constraints));
@@ -2507,7 +2508,7 @@ impl SymbolicExecutor {
         let mut mocks = (0..state.call_mocks.len()).collect::<Vec<_>>();
         mocks.sort_by_key(|idx| {
             let (len, has_value) = state.call_mocks[*idx].specificity();
-            (std::cmp::Reverse(len), std::cmp::Reverse(has_value), *idx)
+            (std::cmp::Reverse(len), std::cmp::Reverse(has_value), std::cmp::Reverse(*idx))
         });
         for idx in mocks {
             if let Some(condition) =

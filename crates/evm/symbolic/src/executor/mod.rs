@@ -2,6 +2,7 @@ use super::{abi::*, runtime::*, *};
 use evm2::interpreter::InstrStop;
 use foundry_evm::{
     constants::{MAGIC_ASSUME, MAGIC_SKIP},
+    decode::SkipReason,
     inspectors::cheatcodes::{DUMMY_CALL_OUTPUT, DUMMY_CREATE_ADDRESS},
 };
 
@@ -620,7 +621,9 @@ impl SymbolicExecutor {
                         outcomes.push(CallOutcome { status: CallStatus::Failure, state });
                         break;
                     }
-                    StepOutcome::AssumeRejected | StepOutcome::Forked => break,
+                    StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        break;
+                    }
                 }
             }
         }
@@ -628,13 +631,16 @@ impl SymbolicExecutor {
         Ok(outcomes)
     }
 
-    /// Like Forge, a sequence call that reverts still fails if an assertion failed in it.
+    /// Like Forge, a sequence call that reverts still fails if an assertion failed in it or it
+    /// restored away a failure with `vm.revertToState`.
     const fn failed_call_status(
         kind: CallPathKind,
         state: &PathState,
         status: CallStatus,
     ) -> CallStatus {
-        if matches!(kind, CallPathKind::Sequence) && state.assertion_failed {
+        if matches!(kind, CallPathKind::Sequence)
+            && (state.assertion_failed || state.state_snapshot_failure)
+        {
             CallStatus::Failure
         } else {
             status

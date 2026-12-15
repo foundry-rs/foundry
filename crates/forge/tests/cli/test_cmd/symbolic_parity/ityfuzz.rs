@@ -1,5 +1,4 @@
 use super::assert_symbolic;
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -10,8 +9,6 @@ use foundry_test_utils::{forgetest_init, str};
 // sequence of magic numbers) and assert the symbolic engine catches it.
 #[forgetest_init]
 fn ityfuzz_simple_state_buggy(prj: _, cmd: _) {
-    skip_unless_z3!("ityfuzz_simple_state_buggy");
-
     prj.add_test(
         "IfFuzzSimpleStateBuggy.t.sol",
         r#"

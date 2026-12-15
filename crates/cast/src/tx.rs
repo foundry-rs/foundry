@@ -9,7 +9,7 @@ use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{AccessList, Authorization, TransactionInputKind};
 use alloy_signer::Signer;
 use alloy_transport::TransportError;
-use clap::Args;
+use clap::{Args, builder::RangedU64ValueParser};
 use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{CliAuthorizationList, EthereumOpts, TempoOpts, TransactionOpts},
@@ -62,7 +62,7 @@ pub struct SendTxOpts {
     pub timeout: Option<u64>,
 
     /// Polling interval for transaction receipts (in seconds).
-    #[arg(long, alias = "poll-interval", env = "ETH_POLL_INTERVAL")]
+    #[arg(long, alias = "poll-interval", env = "ETH_POLL_INTERVAL", value_parser = poll_interval_parser())]
     pub poll_interval: Option<u64>,
 
     /// Ethereum options
@@ -72,6 +72,11 @@ pub struct SendTxOpts {
     /// Browser wallet options
     #[command(flatten)]
     pub browser: BrowserWalletOpts,
+}
+
+/// Alloy stores the interval in milliseconds and Tokio requires a nonzero period.
+pub(crate) fn poll_interval_parser() -> RangedU64ValueParser {
+    RangedU64ValueParser::new().range(1..=u64::MAX / 1_000)
 }
 
 /// Sets a provider's receipt polling to `--poll-interval` (in seconds) when one was given, and
