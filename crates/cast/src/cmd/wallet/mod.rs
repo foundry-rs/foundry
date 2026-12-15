@@ -38,6 +38,9 @@ use std::{
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use yansi::Paint;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 pub mod vanity;
 use vanity::VanityArgs;
 
@@ -868,6 +871,7 @@ flag to set your key via:
                     &password,
                     Some(&account_name),
                 )?;
+                restrict_keystore_permissions(&keystore_path)?;
                 let address = wallet.address();
                 // An imported key is not linked to a configurable account; drop a link that a
                 // removed keystore of the same name left.
@@ -1050,6 +1054,7 @@ flag to set your key via:
                     &new_password,
                     Some(&account_name),
                 )?;
+                restrict_keystore_permissions(&keypath)?;
 
                 #[cfg(all(target_os = "macos", feature = "touch-id"))]
                 if let Some(policy) = touch_id_policy {
@@ -1159,6 +1164,7 @@ fn new_keystores(
         let (wallet, uuid) =
             PrivateKeySigner::new_keystore(dir, &mut rng, &password, name.as_deref())?;
         let keystore_path = dir.join(name.as_deref().unwrap_or(&uuid));
+        restrict_keystore_permissions(&keystore_path)?;
 
         if touch_id {
             let action = format!("keystore was created at {}", keystore_path.display());
@@ -1566,6 +1572,20 @@ fn indexed_account_name(base: &str, number: u32, index: u32) -> String {
     if number == 1 { base.to_string() } else { format!("{base}_{}", index + 1) }
 }
 
+/// Makes a keystore file readable and writable by its owner only, like `geth` does.
+///
+/// The keystore library creates the file with the default mode, which leaves it readable by other
+/// local users and open to offline password guessing.
+fn restrict_keystore_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        sh_warn!("Failed to restrict permissions of keystore {}: {err}", path.display())?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn remove_touch_id_sidecar(keystore_path: &Path) -> Result<bool> {
     let sidecar = touch_id_sidecar_path(keystore_path);
     match touch_id_sidecar_state(&sidecar)? {
@@ -1888,5 +1908,27 @@ mod tests {
         assert!(!is_bare_account_name(r"C:\keystores"));
         assert!(!is_bare_account_name("C:foo"));
         assert!(!is_bare_account_name("foo:bar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_keystore_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        new_keystores(dir.path(), Some("alice"), Some("secret".to_string()), 1, true, false, false)
+            .unwrap();
+        let mode = std::fs::metadata(dir.path().join("alice")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_keystore_is_restricted_to_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bob");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        restrict_keystore_permissions(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
