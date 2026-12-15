@@ -1653,6 +1653,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 }
                 return outcome;
             }
+            // A failed fork read, such as an endpoint error, stops the running transaction as it
+            // would without isolation, instead of becoming a revert the caller can handle.
+            Err(HandlerError::Database(error)) if error.is_fatal() => {
+                let _ = interp.fail(error);
+                return not_executed(Bytes::new());
+            }
             // Should we match, encode and propagate error as a revert reason?
             Err(_) => return not_executed(Bytes::new()),
         };

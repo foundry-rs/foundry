@@ -1099,14 +1099,15 @@ contract HyperEvmReadTest is Test {
     }
 
     // An endpoint that cannot answer fails the test instead of reverting the call, which the
-    // caller could take for a result.
+    // caller could take for a result. `read` is not `view`, so with isolation, the default, it
+    // runs as a nested transaction.
     function test_endpoint_error_fails() public {
         vm.createSelectFork("<unavailable>");
 
         try this.read() {} catch {}
     }
 
-    function read() external view {
+    function read() external {
         oraclePx(gasleft());
     }
 }
@@ -1123,6 +1124,29 @@ contract HyperEvmReadTest is Test {
 
     cmd.forge_fuse()
         .args(["test", "--mt", "test_endpoint_error_fails"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+Ran 1 test for test/HyperEvmRead.t.sol:HyperEvmReadTest
+[FAIL: EVM error; database error: failed to process AnyRequest: failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807; error code -32003: state unavailable] test_endpoint_error_fails() (block: 0) ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+
+Failing tests:
+Encountered 1 failing test in test/HyperEvmRead.t.sol:HyperEvmReadTest
+[FAIL: EVM error; database error: failed to process AnyRequest: failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807; error code -32003: state unavailable] test_endpoint_error_fails() (block: 0) ([GAS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_endpoint_error_fails", "--no-isolate"])
         .assert_failure()
         .stdout_eq(str![[r#"
 No files changed, compilation skipped
