@@ -983,3 +983,37 @@ contract TransientTest is Test {
 "#]],
     );
 }
+
+#[forgetest]
+fn transient_storage_at_trace_depth(prj: _, cmd: _) {
+    prj.add_test(
+        "Depth.t.sol",
+        r#"
+contract DepthTest {
+    function testDepth() public { this.child(); }
+
+    function child() external {
+        assembly {
+            sstore(0, 1)
+            tstore(5, 42)
+            tstore(5, 99)
+        }
+        this.grandchild();
+    }
+
+    function grandchild() external { assembly { tstore(6, 100) } }
+}
+"#,
+    );
+    cmd.args(["test", "-vvvvv", "--trace-depth", "1"]).assert_success().stdout_eq(str![[r#"
+...
+  [..] DepthTest::testDepth()
+    ├─ [..] DepthTest::child()
+    │   ├─ transient @ 5: 0 → 99
+    │   ├─  storage changes:
+    │   │   @ 0: 0 → 1
+    │   └─ ← [Stop]
+    └─ ← [Stop]
+...
+"#]]);
+}

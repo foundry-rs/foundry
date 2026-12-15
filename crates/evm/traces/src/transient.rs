@@ -132,15 +132,24 @@ pub(super) fn retain_visible(arena: &CallTraceArena, changes: &mut TransientStor
 pub(super) fn annotate(arena: &mut CallTraceArena, changes: &TransientStorage) {
     for (&idx, accesses) in changes {
         let Some(node) = arena.nodes_mut().get_mut(idx) else { continue };
+        let pruned = node.ordering.is_empty();
         let mut writes = U256Map::default();
         for change in accesses {
             if let Some(before) = change.had_value
                 && before != change.value
                 && let Some(step) = node.trace.steps.get(change.step_idx)
-                && step.decoded().is_none()
+                && (pruned || step.decoded().is_none())
             {
                 writes.entry(change.key).or_insert((before, change)).1 = change;
             }
+        }
+        // At the depth limit only restore the net writes, in execution order.
+        if pruned {
+            node.ordering.extend(accesses.iter().filter_map(|change| {
+                let (before, last) = writes.get(&change.key)?;
+                (*before != last.value && last.step_idx == change.step_idx)
+                    .then_some(TraceMemberOrder::Step(change.step_idx))
+            }));
         }
         for (key, (before, last)) in writes {
             if before != last.value {

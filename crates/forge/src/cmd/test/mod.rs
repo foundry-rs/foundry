@@ -22,7 +22,7 @@ use crate::{
         debug::{ContractSources, DebugTraceIdentifier, lower_sources},
         decode_trace_arena, folded_stack_trace,
         identifier::SignaturesIdentifier,
-        render_trace_arena_inner, speedscope,
+        render_trace_arena_with_depth, speedscope,
     },
     workspace,
 };
@@ -74,10 +74,7 @@ use foundry_evm::{
     executors::{ExecutorBuilder, ShowmapDomain},
     fuzz::{BaseCounterExample, BasicTxDetails, CounterExample},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
-    traces::{
-        backtrace::BacktraceBuilder, identifier::TraceIdentifiers, prune_trace_depth,
-        trace_arena_at_depth,
-    },
+    traces::{backtrace::BacktraceBuilder, identifier::TraceIdentifiers, trace_arena_at_depth},
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
@@ -2820,14 +2817,12 @@ impl TestArgs {
                         if renders_trace && should_include_trace(kind) {
                             decoder.opcodes = self.opcodes.clone();
                             arena.decode(&decoder).await;
-                            let rendered = match tracing.trace_depth {
-                                Some(trace_depth) => {
-                                    let mut arena = arena.clone();
-                                    prune_trace_depth(&mut arena, trace_depth);
-                                    render_trace_arena_inner(&arena, false, trace_verbosity > 4)
-                                }
-                                None => render_trace_arena_inner(arena, false, trace_verbosity > 4),
-                            };
+                            let rendered = render_trace_arena_with_depth(
+                                arena,
+                                false,
+                                trace_verbosity > 4,
+                                tracing.trace_depth,
+                            );
                             decoded_traces.push(rendered);
                         }
                     }

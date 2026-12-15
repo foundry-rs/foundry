@@ -487,6 +487,22 @@ pub fn render_trace_arena_inner(
     with_bytecodes: bool,
     with_storage_changes: bool,
 ) -> String {
+    render_trace_arena_with_depth(arena, with_bytecodes, with_storage_changes, None)
+}
+
+/// Resolve paused ranges before pruning, since they refer to the original ordering.
+pub fn render_trace_arena_with_depth(
+    arena: &SparsedTraceArena,
+    with_bytecodes: bool,
+    with_storage_changes: bool,
+    depth: Option<usize>,
+) -> String {
+    if shell::is_json()
+        && let Some(depth) = depth
+    {
+        let projected = trace_arena_at_depth(arena, depth);
+        return serde_json::to_string(&projected).expect("Failed to serialize traces");
+    }
     let mut resolved = arena.resolve_arena();
     let mut changes = Cow::Borrowed(&arena.transient_storage);
     if !arena.ignored.is_empty() && !changes.is_empty() {
@@ -499,6 +515,10 @@ pub fn render_trace_arena_inner(
             transient_storage: &changes,
         })
         .expect("Failed to serialize traces");
+    }
+
+    if let Some(depth) = depth {
+        prune_trace_depth(resolved.to_mut(), depth);
     }
 
     let mut tempo_changes = None;
