@@ -22,6 +22,7 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
+            equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
             unwritten_storage_counterexample: None,
         }
@@ -42,6 +43,7 @@ impl SymbolicExecutor {
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
+        self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.solver.set_deadline(self.deadline);
