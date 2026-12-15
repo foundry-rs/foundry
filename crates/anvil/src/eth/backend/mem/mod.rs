@@ -7614,11 +7614,9 @@ where
         ) -> T,
     {
         let db = self.db.read().await;
-        let evm_env = self.next_evm_env(&**db)?;
-
-        let mut cache_db = CacheDB::new(&**db);
-
         let (block_number, parent_hash) = self.next_block_number_and_parent()?;
+        let evm_env = self.next_evm_env(&**db)?;
+        let mut cache_db = CacheDB::new(&**db);
 
         #[cfg(feature = "base")]
         let (pool_transactions, system_transaction_count) = {
@@ -12660,7 +12658,9 @@ mod tests {
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
-    use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
+    use alloy_rpc_types::{
+        Block, BlockId, BlockTransactions, TransactionRequest, state::EvmOverrides,
+    };
     use alloy_serde::WithOtherFields;
     use foundry_config::NamedChain;
     use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
@@ -12745,6 +12745,15 @@ mod tests {
         ));
         assert!(matches!(
             backend.mine_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        let request = WithOtherFields::new(TransactionRequest::default().to(Address::ZERO));
+        assert!(matches!(
+            api.estimate_gas(request.clone(), None, EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            api.call(request, Some(BlockId::pending()), EvmOverrides::default()).await,
             Err(BlockchainError::Internal(message)) if message == "block height overflow"
         ));
         assert_eq!(backend.best_number(), u64::MAX);
