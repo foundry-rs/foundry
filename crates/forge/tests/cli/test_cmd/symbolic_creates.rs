@@ -1707,6 +1707,42 @@ Ran 2 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2Hook
 "#]]);
 }
 
+// A hash comparison inside a constructor argument can decide whether a CREATE2 collides.
+#[forgetest_init]
+fn symbolic_create2_setup_collision_with_hash_derived_argument(prj: _, cmd: _) {
+    prj.add_test(
+        "Mask.t.sol",
+        r#"
+contract ChildWithMask {
+    constructor(uint256) {}
+}
+
+contract MaskTest {
+    function setUp() public {
+        new ChildWithMask{salt: 0}(type(uint256).max);
+    }
+
+    function checkMask(uint256 x, address expected) public {
+        bool matchFound = address(uint160(uint256(keccak256(abi.encode(x))))) == expected;
+        uint256 mask;
+        assembly { mask := sub(0, matchFound) }
+        try new ChildWithMask{salt: 0}(mask) {} catch { assert(false); }
+    }
+}
+"#,
+    );
+
+    // When the addresses match, the mask is all ones and the deployment collides with setup.
+    // Without a replayable witness the result must stay incomplete.
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMask"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution [..]] checkMask(uint256,address) ([METRICS])
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_expect_create_matches_and_reports_missing(prj: _, cmd: _) {
     prj.add_test(

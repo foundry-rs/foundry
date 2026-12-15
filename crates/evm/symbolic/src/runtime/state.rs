@@ -3397,12 +3397,13 @@ impl SymbolicWorld {
                 None if expr.as_const().is_some() => continue,
                 None => SymExpr::constant(cx, address_word(account)),
             };
-            let condition = SymBoolExpr::eq(cx, expr.clone(), word);
-            // A concrete address without a recorded preimage stays fresh, as before.
+            let condition = SymBoolExpr::eq(cx, expr.clone(), word.clone());
+            // Only the original address equality means the preimage was unavailable. Comparing
+            // known preimages can itself yield a hash comparison inside a constructor argument.
             let unresolved = matches!(
                 condition.kind(),
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
-                    if left.address_keccak().is_some() || right.address_keccak().is_some()
+                    if (left == expr && right == &word) || (left == &word && right == expr)
             );
             if unresolved && chosen()? {
                 return Err(UNHASHED_COLLISION);
