@@ -13,7 +13,6 @@ use crate::{
 };
 use foundry_compilers_artifacts::{
     Remapping, Settings,
-    output_selection::OutputSelection,
     sources::{Source, Sources},
 };
 use foundry_compilers_core::{
@@ -54,6 +53,9 @@ pub struct CompilerCache<S = Settings> {
     pub files: BTreeMap<PathBuf, CacheEntry>,
     pub builds: BTreeSet<String>,
     pub profiles: BTreeMap<String, S>,
+    /// Actual settings for builds that requested fewer outputs than their shared profile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub narrowed_builds: BTreeMap<String, S>,
     pub preprocessed: bool,
     /// Version of the preprocessor policy used to produce this cache.
     #[serde(default)]
@@ -79,6 +81,7 @@ impl<S> CompilerCache<S> {
             files: Default::default(),
             builds: Default::default(),
             profiles: Default::default(),
+            narrowed_builds: Default::default(),
             preprocessed,
             preprocessor_version: 0,
             preprocessor_source_units: Default::default(),
@@ -302,6 +305,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
             self.builds.iter().filter(|id| !self.references_build(id)).cloned().collect::<Vec<_>>();
         for build_id in outdated {
             self.builds.remove(&build_id);
+            self.narrowed_builds.remove(&build_id);
             let path = build_infos.join(build_id).with_extension("json");
             let _ = std::fs::remove_file(path);
         }
@@ -565,6 +569,7 @@ impl<S> Default for CompilerCache<S> {
             files: Default::default(),
             paths: Default::default(),
             profiles: Default::default(),
+            narrowed_builds: Default::default(),
             preprocessed: false,
             preprocessor_version: 0,
             preprocessor_source_units: Default::default(),
@@ -589,7 +594,7 @@ pub struct CachedArtifact {
     pub path: PathBuf,
     /// Build id which produced the given artifact.
     pub build_id: String,
-    /// Hash of the serialized artifact, absent for legacy entries and incomplete outputs.
+    /// Hash of the serialized artifact, absent for legacy entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
 }
@@ -856,6 +861,9 @@ pub(crate) struct ArtifactsCacheInner<
     /// All already existing artifacts.
     pub cached_artifacts: Artifacts<T::Artifact>,
 
+    /// Original output paths for profiles retired before preprocessing updates.
+    previous_artifacts: BTreeMap<PathBuf, CachedArtifacts>,
+
     /// All already existing build infos.
     pub cached_builds: Builds<C::Language>,
 
@@ -1064,14 +1072,22 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing linked artifacts");
         }
 
-        if entry.artifacts.keys().any(|name| {
-            entry.find_artifact(name, version, profile).is_some()
-                && self
-                    .cached_artifacts
-                    .find_artifact_with_profile(file, name, version, profile)
-                    .is_none()
-        }) {
-            return Err("missing artifact");
+        let settings =
+            self.project.additional_settings.get(profile).unwrap_or(&self.project.settings);
+        for name in entry.artifacts.keys() {
+            let Some(artifact) = entry.find_artifact(name, version, profile) else { continue };
+            if self
+                .cached_artifacts
+                .find_artifact_with_profile(file, name, version, profile)
+                .is_none()
+            {
+                return Err("missing artifact");
+            }
+            if let Some(actual) = self.cache.narrowed_builds.get(&artifact.build_id)
+                && !settings.can_use_cached(actual)
+            {
+                return Err("missing requested outputs");
+            }
         }
 
         // If any requested extra files are missing for any artifact, mark source as dirty to
@@ -1577,6 +1593,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 project,
                 storage_paths,
                 dirty_sources,
+                previous_artifacts: Default::default(),
                 content_hashes: Default::default(),
                 sources_in_scope: Default::default(),
                 interface_repr_hashes: Default::default(),
@@ -1620,7 +1637,13 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     pub fn output_ctx(&self) -> OutputContext<'_> {
         match self {
             ArtifactsCache::Ephemeral(..) => Default::default(),
-            ArtifactsCache::Cached(inner) => OutputContext::new(&inner.cache),
+            ArtifactsCache::Cached(inner) => {
+                let mut ctx = OutputContext::new(&inner.cache);
+                for (file, artifacts) in &inner.previous_artifacts {
+                    ctx.existing_artifacts.insert(file, artifacts);
+                }
+                ctx
+            }
         }
     }
 
@@ -1763,6 +1786,14 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         if let Self::Cached(cache) = self
             && let Some(entry) = cache.cache.files.get_mut(file)
         {
+            // Retire dependency observations now, but reuse the original profile paths when
+            // writing replacements. ABI generations write to a separate staging directory.
+            if cache.storage_paths.is_none() && !entry.artifacts.is_empty() {
+                cache
+                    .previous_artifacts
+                    .entry(file.to_owned())
+                    .or_insert_with(|| entry.artifacts.clone());
+            }
             entry.artifacts.retain(|_, versions| {
                 versions.retain(|cached_version, profiles| {
                     if cached_version == version {
@@ -1807,6 +1838,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             sources_in_scope,
             project,
             edges,
+            previous_artifacts: _,
             content_hashes: _,
             interface_repr_hashes: _,
             storage_paths,
@@ -1844,31 +1876,10 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         });
 
         if !written_artifacts.is_empty() {
-            // A narrower request can reuse a full profile but write fewer outputs.
-            let partial_profiles = project
-                .settings_profiles()
-                .filter_map(|(name, settings)| {
-                    let cached = cache.profiles.get(name)?;
-                    if cached.can_use_cached(settings) {
-                        return None;
-                    }
-                    // A normal build may omit extra outputs like storage layouts. Check what
-                    // was requested since even a complete Yul object can lack runtime code.
-                    let mut required = cached.clone();
-                    let basic = OutputSelection::default_output_selection();
-                    required.update_output_selection(|selection| {
-                        if basic.is_subset_of(selection) {
-                            *selection = basic.clone();
-                        }
-                    });
-                    (!required.can_use_cached(settings)).then_some(name)
-                })
-                .collect::<HashSet<_>>();
-
             // Hash our own output, since the file could already have been overwritten.
             let mut json = Vec::new();
             let mut content_hash = |artifact: &ArtifactFile<A>| {
-                if !write_to_disk || partial_profiles.contains(artifact.profile.as_str()) {
+                if !write_to_disk {
                     return Ok(None);
                 }
                 json.clear();
@@ -1892,18 +1903,31 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 entry.coverage_builds.retain(|_, id| cached_builds.contains_key(id));
             }
         }
-        // Every build compiles at least one source, which records the build's profile.
+        // Yul builds can emit artifacts without source entries.
         let profiles = written_output
             .sources
             .0
             .values()
             .flatten()
             .map(|source| (source.build_id.as_str(), source.profile.as_str()))
+            .chain(
+                written_artifacts
+                    .artifact_files()
+                    .map(|a| (a.build_id.as_str(), a.profile.as_str())),
+            )
             .collect::<HashMap<_, _>>();
         for build_info in written_build_infos {
             cache.builds.insert(build_info.id.clone());
             let context = &build_info.build_context;
             let Some(&profile) = profiles.get(build_info.id.as_str()) else { continue };
+            // A narrower request can reuse a shared profile but write fewer outputs.
+            // Keep other builds reusable for the full profile.
+            let settings = project.additional_settings.get(profile).unwrap_or(&project.settings);
+            if cache.profiles.get(profile).is_some_and(|cached| !cached.can_use_cached(settings)) {
+                cache.narrowed_builds.insert(build_info.id.clone(), settings.clone());
+            } else {
+                cache.narrowed_builds.remove(&build_info.id);
+            }
             for source_id in context.coverage.keys() {
                 if let Some(path) = context.source_id_to_path.get(source_id)
                     && let Some(entry) = cache.files.get_mut(&project.root().join(path))

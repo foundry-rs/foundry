@@ -713,12 +713,24 @@ fn preprocessor_state_replaces_only_compiled_profile() {
         },
     );
 
-    ProjectCompiler::new(project.project())
-        .unwrap()
-        .with_preprocessor(ClassifyCommon(true))
-        .compile()
-        .unwrap()
-        .assert_success();
+    let compile = || {
+        ProjectCompiler::new(project.project())
+            .unwrap()
+            .with_preprocessor(ClassifyCommon(true))
+            .compile()
+            .unwrap()
+    };
+    let output = compile();
+    output.assert_success();
+
+    // A partial rebuild must preserve the suffix that distinguishes the two test suites.
+    let optimized_path =
+        output.artifact_ids().find(|(id, _)| id.name == "Common.optimized").unwrap().0.path;
+    fs::write(&optimized_path, "{}").unwrap();
+    let rebuilt = compile();
+    rebuilt.assert_success();
+    assert!(rebuilt.compiled_artifacts().has_artifact(&optimized_path));
+
     // Regenerate only the optimized context while the default artifacts remain cached.
     let cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
     for file in [Path::new("src/Common.sol"), Path::new("src/Optimized.sol")] {
@@ -2550,6 +2562,27 @@ fn cached_compile_rejects_overwritten_artifact() {
     partial.assert_success();
     assert!(partial.compiled_artifacts().find_first("A").unwrap().bytecode.is_none());
     assert_rebuilt();
+
+    // Repairing A without layouts must not satisfy a later request for them.
+    let mut with_layout = project.project().clone();
+    with_layout.settings.solc.push_output_selection("storageLayout");
+    with_layout.artifacts.additional_values.storage_layout = true;
+    with_layout.compile().unwrap().assert_success();
+    uncached.compile_file(&source).unwrap().assert_success();
+    assert_rebuilt();
+    let restored = with_layout.compile().unwrap();
+    restored.assert_success();
+    assert!(restored.find_first("A").unwrap().storage_layout.is_some());
+    assert!(restored.cached_artifacts().find_first("B").is_some());
+
+    // Changing only Vyper outputs can reuse the same Solidity build ID.
+    let mut wide = project.project().clone();
+    wide.settings.vyper.output_selection = OutputSelection::complete_output_selection();
+    wide.compile().unwrap().assert_success();
+    uncached.compile_file(&source).unwrap().assert_success();
+    assert_rebuilt();
+    wide.compile().unwrap().assert_success();
+    assert!(wide.compile().unwrap().is_unchanged());
 }
 
 #[test]
