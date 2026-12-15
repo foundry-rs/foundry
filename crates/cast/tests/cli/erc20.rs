@@ -930,21 +930,6 @@ Error: EIP-712 domain does not match DOMAIN_SEPARATOR(); check --domain-name and
 "#]]);
 }
 
-// A browser wallet cannot carry a sponsor's signature, so a sponsored permit fails before the
-// wallet is asked to sign it.
-#[casttest]
-fn erc20_permit_browser_rejects_tempo_sponsor(cmd: _) {
-    cmd.args(["erc20", "permit", anvil_const::TOKEN, anvil_const::ADDR2, "1", "--deadline", "1"])
-        .args(["--broadcast", "--browser", "--browser-disable-open"])
-        .args(["--rpc-url", "http://127.0.0.1:1", "--tempo.sponsor", anvil_const::ADDR2])
-        .args(["--tempo.sponsor-sig", &format!("0x{}1b", "11".repeat(64))])
-        .assert_failure()
-        .stderr_eq(str![[r#"
-Error: --tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM transactions, which a sponsor cannot pay for
-
-"#]]);
-}
-
 #[casttest]
 async fn erc20_permit_rejects_wrong_owner_and_expired_submission(prj: _, cmd: _) {
     let (rpc, token, _handle) = setup_permit_test(&prj, &mut cmd).await;

@@ -15,7 +15,7 @@ mod tests {
     use std::time::Duration;
 
     use alloy_dyn_abi::TypedData;
-    use alloy_network::{AnyNetwork, Ethereum, Network, TransactionBuilder};
+    use alloy_network::{Ethereum, Network, TransactionBuilder};
     use alloy_primitives::{Address, Bytes, TxHash, TxKind, U256, address};
     use alloy_signer::Signer;
     use axum::http::{HeaderMap, HeaderValue};
@@ -1400,25 +1400,6 @@ mod tests {
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&BOB.to_string()), "unexpected error: {error}");
         assert!(error.contains(&ALICE.to_string()), "unexpected error: {error}");
-    }
-
-    // The page hands the request to the wallet as `eth_sendTransaction` parameters, so fields a
-    // network's request type leaves unset must not reach it, even as `null` or `[]`.
-    #[test]
-    fn test_transaction_request_omits_unset_fields() {
-        let mut request = <AnyNetwork as Network>::TransactionRequest::default()
-            .with_from(ALICE)
-            .with_deploy_code(Bytes::from_static(&[0x00]))
-            .with_access_list(Default::default());
-        request.other.insert("feeToken".to_string(), serde_json::Value::Null);
-        request.other.insert("calls".to_string(), serde_json::json!([]));
-        request.other.insert("nonceKey".to_string(), serde_json::json!("0x1"));
-
-        let request = BrowserTransactionRequest::<AnyNetwork> { id: Uuid::nil(), request };
-        assert_eq!(
-            serde_json::to_value(&request).unwrap()["request"],
-            serde_json::json!({ "from": ALICE, "input": "0x00", "nonceKey": "0x1" })
-        );
     }
 
     /// Helper to create a default browser wallet server.

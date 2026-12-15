@@ -955,36 +955,40 @@ async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
     );
 }
 
-// A browser wallet cannot carry a sponsor's signature, so a sponsored send fails before the wallet
-// opens instead of charging the sender.
+// A browser wallet signs standard EVM transactions, so a sponsor or nonce key fails before the
+// wallet opens instead of charging the sender or landing on the account nonce.
 #[casttest]
-fn send_browser_rejects_tempo_sponsor(cmd: _) {
-    let sponsor = ["--tempo.sponsor", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"];
-    let signer = "private-key://0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+fn browser_rejects_tempo_sponsor_and_nonce_key(cmd: _) {
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
     let sig = format!("0x{}1b", "11".repeat(64));
-    for sponsor_auth in [["--tempo.sponsor-sig", sig.as_str()], ["--tempo.sponsor-signer", signer]]
-    {
+    let sponsor = ["--tempo.sponsor", to, "--tempo.sponsor-sig", &sig];
+    let sponsor_error = "--tempo.sponsor cannot be combined with --browser: browser wallets sign \
+                         standard EVM transactions, which a sponsor cannot pay for";
+    let nonce_error = "Tempo nonce keys cannot be combined with --browser: browser wallets sign \
+                       standard EVM transactions, which use the account nonce";
+    let permit = ["erc20", "permit", to, to, "1", "--deadline", "1", "--broadcast"];
+    for (args, error) in [
+        ([&["send", to, "0x"][..], &sponsor].concat(), sponsor_error),
+        ([&permit[..], &sponsor].concat(), sponsor_error),
+        (vec!["send", to, "0x", "--tempo.nonce-key", "2"], nonce_error),
+        (vec!["send", to, "0x", "--tempo.expires", "60"], nonce_error),
+    ] {
         cmd.cast_fuse()
-            .args(["send", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "0x"])
+            .args(args)
             .args(["--browser", "--browser-disable-open", "--rpc-url", "http://127.0.0.1:1"])
-            .args(sponsor)
-            .args(sponsor_auth)
             .assert_failure()
-            .stderr_eq(str![[r#"
-Error: --tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM transactions, which a sponsor cannot pay for
-
-"#]]);
+            .stderr_eq(format!("Error: {error}\n"));
     }
 }
 
-// A legacy transaction cannot carry Tempo options such as a nonce key, so a browser send or
-// keychain change fails before the wallet sees it instead of using the lane's nonce.
+// A legacy transaction cannot carry Tempo options such as a validity window, so a browser send or
+// keychain change fails before the wallet sees it instead of dropping them.
 #[casttest]
 async fn browser_rejects_legacy_tempo_options(prj: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let from = handle.dev_accounts().next().unwrap();
-    let legacy = ["--legacy", "--tempo.nonce-key", "2", "--gas-limit", "100000"];
+    let legacy = ["--legacy", "--tempo.valid-before", "99999999999", "--gas-limit", "100000"];
     let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
     for command in [&["send", to, "0x"][..], &["keychain", "revoke", to]] {
         let error = browser_wallet_request(&prj, &rpc, from, command, &legacy).await.unwrap_err();

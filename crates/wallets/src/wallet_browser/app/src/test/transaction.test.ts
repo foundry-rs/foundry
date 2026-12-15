@@ -74,30 +74,13 @@ test("passes unrecognized types through to viem", () => {
 });
 
 // Tempo selects viem's `tempo` chain, whose formatter turns a request with any Tempo field into a
-// Tempo transaction, so these must reach the wallet as plain EIP-1559 requests.
-const eip1559 = {
-  chainId: "0x1079",
-  type: "0x2",
-  maxFeePerGas: "0x2",
-  maxPriorityFeePerGas: "0x1",
-};
-const evmFields = {
-  from,
-  gas: "0x5208",
-  nonce: "0x0",
-  value: "0x0",
-  type: "0x2",
-  maxFeePerGas: "0x2",
-  maxPriorityFeePerGas: "0x1",
-};
-
-test("sends a Tempo call request as a generic EVM request", async () => {
-  const request = await capture({ ...base, ...eip1559, input: "0xa9059cbb" }, tempo);
-  assert.deepEqual(request, { ...evmFields, to, data: "0xa9059cbb" });
-});
-
-test("sends a Tempo CREATE request as a generic EVM request", async () => {
-  const { to: _, ...create } = base;
-  const request = await capture({ ...create, ...eip1559, input: "0x6000" }, tempo);
-  assert.deepEqual(request, { ...evmFields, data: "0x6000" });
+// Tempo transaction, so calls and CREATEs must reach the wallet as plain EIP-1559 requests.
+test("sends Tempo call and CREATE requests as generic EVM requests", async () => {
+  const fees = { type: "0x2", maxFeePerGas: "0x2", maxPriorityFeePerGas: "0x1" };
+  const { to: _to, input: _input, ...fields } = base;
+  const tempoFees = { ...fees, chainId: "0x1079" };
+  const call = await capture({ ...base, ...tempoFees, input: "0xa9059cbb" }, tempo);
+  assert.deepEqual(call, { ...fields, ...fees, to, data: "0xa9059cbb" });
+  const create = await capture({ ...fields, ...tempoFees, input: "0x6000" }, tempo);
+  assert.deepEqual(create, { ...fields, ...fees, data: "0x6000" });
 });

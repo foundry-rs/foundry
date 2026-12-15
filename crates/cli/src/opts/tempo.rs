@@ -270,15 +270,27 @@ impl TempoOpts {
         self.has_sponsor_submission() || self.sponsor_url.is_some() || self.print_sponsor_hash
     }
 
-    /// Rejects a Tempo sponsor for a `--browser` send, before any signer or wallet starts.
+    /// Rejects Tempo options a `--browser` send cannot carry, before any signer or wallet starts.
     ///
-    /// A browser wallet signs a standard EVM transaction, which carries no fee payer signature,
-    /// so the sender would pay the fee instead of the sponsor.
-    pub fn ensure_browser_unsponsored(&self, browser: bool) -> Result<()> {
+    /// A browser wallet signs a standard EVM transaction. It carries no fee payer signature, so
+    /// the sender would pay instead of the sponsor, and it uses the account nonce, so a nonce
+    /// lane or expiring nonce would be dropped.
+    pub fn ensure_browser_signable(&self, browser: bool) -> Result<()> {
+        if !browser {
+            return Ok(());
+        }
         eyre::ensure!(
-            !browser || !self.has_sponsor_submission(),
+            !self.has_sponsor_submission(),
             "--tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM \
              transactions, which a sponsor cannot pay for"
+        );
+        eyre::ensure!(
+            self.nonce_key.is_none_or(|key| key.is_zero())
+                && self.lane.is_none()
+                && !self.expiring_nonce
+                && self.expires.is_none(),
+            "Tempo nonce keys cannot be combined with --browser: browser wallets sign standard \
+             EVM transactions, which use the account nonce"
         );
         Ok(())
     }

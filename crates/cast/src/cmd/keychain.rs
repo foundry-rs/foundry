@@ -3133,7 +3133,7 @@ pub(crate) async fn send_keychain_tx(
     let explicit = tx_opts.tempo.has_configurable_account_options();
     let root_signer = if send_tx.browser.browser {
         eyre::ensure!(!explicit, "browser wallets cannot approve as a configurable account owner");
-        tx_opts.tempo.ensure_browser_unsponsored(true)?;
+        tx_opts.tempo.ensure_browser_signable(true)?;
         resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
     } else {
         // Only the account's owners can manage its keys.
