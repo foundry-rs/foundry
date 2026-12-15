@@ -2495,7 +2495,8 @@ impl SymbolicExecutor {
                 )?;
                 // `in_size` is only the largest input size, and Forge rejects an input that ends
                 // before the label, so every feasible size must hold it.
-                if !self.proves_expr_at_least(state, input_size, 4 + offset + 32 + label.len())? {
+                let required = (4 + offset + 32 + label.len()).max(abi_static_input_size(2));
+                if !self.proves_expr_at_least(state, input_size, required)? {
                     return Err(SymbolicError::Unsupported("symbolic vm.label CALL input size"));
                 }
                 let label = label

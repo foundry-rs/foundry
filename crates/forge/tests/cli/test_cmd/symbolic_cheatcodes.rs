@@ -7968,6 +7968,10 @@ contract SymbolicLabel is Test {
         assertTrue(labelCall(account, 100 + (x & 32)));
     }
 
+    function checkLabelSelectorOnlyCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 4 + (x & 128)));
+    }
+
     function checkLabelSymbolicSizeCall(address account, uint256 x) public {
         assertTrue(labelCall(account, 101 + (x & 32)));
     }
@@ -7984,12 +7988,13 @@ contract SymbolicLabel is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicLabel.t.sol:SymbolicLabel
+Ran 5 tests for test/SymbolicLabel.t.sol:SymbolicLabel
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelSelectorOnlyCall(address,uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLabelSymbolicAddress(address,uint256) ([METRICS])
 [PASS] checkLabelSymbolicSizeCall(address,uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelTruncatedCall(address,uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
