@@ -1,7 +1,7 @@
 //! Support for compiling contracts.
 
 use crate::{
-    ArtifactFile, ArtifactOutput, Artifacts, ArtifactsMap, Graph, OutputContext, Project,
+    Artifact, ArtifactFile, ArtifactOutput, Artifacts, ArtifactsMap, Graph, OutputContext, Project,
     ProjectPaths, ProjectPathsConfig, SourceCompilationKind, SourceParser,
     compilers::{Compiler, CompilerSettings, Language},
     output::{AggregatedCompilerOutput, Builds},
@@ -588,7 +588,7 @@ pub struct CachedArtifact {
     pub path: PathBuf,
     /// Build id which produced the given artifact.
     pub build_id: String,
-    /// Hash of the serialized artifact, absent for legacy entries and partial outputs.
+    /// Hash of the serialized artifact, absent for legacy entries and incomplete outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
 }
@@ -1781,7 +1781,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Returns all the _cached_ artifacts.
     #[instrument(name = "ArtifactsCache::consume", skip_all)]
     #[allow(clippy::type_complexity)]
-    pub fn consume<A: Serialize>(
+    pub fn consume<A: Artifact + Serialize>(
         self,
         written_artifacts: &Artifacts<A>,
         written_output: &AggregatedCompilerOutput<C>,
@@ -1843,8 +1843,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         });
 
         if !written_artifacts.is_empty() {
-            // A narrower request can reuse a full profile, but its new artifacts cannot satisfy
-            // that profile. Keep their paths and build IDs without marking them reusable.
+            // A narrower request can reuse a full profile but write fewer outputs.
             let partial_profiles = project
                 .settings_profiles()
                 .filter_map(|(name, settings)| {
@@ -1856,8 +1855,19 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             // Hash our own output, since the file could already have been overwritten.
             let mut json = Vec::new();
             let mut content_hash = |artifact: &ArtifactFile<A>| {
-                if !write_to_disk || partial_profiles.contains(artifact.profile.as_str()) {
+                if !write_to_disk {
                     return Ok(None);
+                }
+                // Keep normal builds cacheable when they drop optional outputs like storage
+                // layouts, but never let an ABI-only refresh satisfy a full build.
+                if partial_profiles.contains(artifact.profile.as_str()) {
+                    let contract = artifact.artifact.get_contract_bytecode();
+                    if contract.abi.is_none()
+                        || contract.bytecode.is_none()
+                        || contract.deployed_bytecode.is_none()
+                    {
+                        return Ok(None);
+                    }
                 }
                 json.clear();
                 serde_json::to_writer(&mut json, &artifact.artifact)?;

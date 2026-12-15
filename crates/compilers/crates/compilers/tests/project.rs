@@ -2553,6 +2553,22 @@ fn cached_compile_rejects_overwritten_artifact() {
 }
 
 #[test]
+fn cached_compile_reuses_bytecode_after_narrowing_outputs() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    project.add_basic_source("A", "^0.8.0").unwrap();
+    let mut with_layout = project.project().clone();
+    with_layout.settings.solc.push_output_selection("storageLayout");
+    with_layout.compile().unwrap().assert_success();
+
+    project.add_source("A", "pragma solidity ^0.8.0; contract A { uint x; }").unwrap();
+    let rebuilt = project.compile().unwrap();
+    rebuilt.assert_success();
+    assert!(rebuilt.compiled_artifacts().find_first("A").unwrap().bytecode.is_some());
+    assert!(project.compile().unwrap().is_unchanged());
+}
+
+#[test]
 fn partial_compile_ignores_out_of_scope_artifacts() {
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
     let a = project.add_basic_source("A", "^0.8.10").unwrap();
