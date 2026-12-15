@@ -7933,6 +7933,72 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
 
+// Labeling a symbolic address changes nothing the test can observe, so it keeps running; a later
+// `vm.getLabel` that may read that label fails closed.
+#[forgetest_init]
+fn symbolic_vm_label_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLabel.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLabel is Test {
+    function checkLabelSymbolicAddress(address account, uint256 x) public {
+        vm.label(account, "account");
+        vm.label(address(0xBEEF), "beef");
+        vm.assume(account != address(0xBEEF));
+        assertEq(vm.getLabel(address(0xBEEF)), "beef");
+        assertTrue(x != 7);
+    }
+
+    function labelCall(address account, uint256 size) internal returns (bool ok) {
+        bytes4 selector = bytes4(keccak256("label(address,string)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), account)
+            mstore(add(p, 0x24), 0x40)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), shl(248, 0x61))
+            ok := call(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, 0, p, size, 0, 0)
+        }
+    }
+
+    function checkLabelTruncatedCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 100 + (x & 32)));
+    }
+
+    function checkLabelSelectorOnlyCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 4 + (x & 128)));
+    }
+
+    function checkLabelSymbolicSizeCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 101 + (x & 32)));
+    }
+
+    function checkGetLabelMayAlias(address account) public {
+        vm.label(account, "account");
+        assertEq(vm.getLabel(address(0xBEEF)), "unlabeled:0x000000000000000000000000000000000000bEEF");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLabel"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicLabel.t.sol:SymbolicLabel
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelSelectorOnlyCall(address,uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLabelSymbolicAddress(address,uint256) ([METRICS])
+[PASS] checkLabelSymbolicSizeCall(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelTruncatedCall(address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
     prj.add_test(

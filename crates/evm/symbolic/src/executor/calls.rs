@@ -1,6 +1,6 @@
 use super::*;
 use alloy_sol_types::{SolType, sol_data};
-use foundry_cheatcodes_spec::Vm::VmCalls;
+use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
 use foundry_common::ErrorExt;
 
 impl SymbolicExecutor {
@@ -1066,6 +1066,10 @@ impl SymbolicExecutor {
                 };
                 let full_word_array_assertion =
                     to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
+                // These handlers prove that a symbolic input size holds their arguments, so a
+                // shorter input, which Forge rejects, is not assumed away.
+                let proves_input_size = full_word_array_assertion
+                    || (to == CHEATCODE_ADDRESS && selector == labelCall::SELECTOR);
                 let min_size = if to == CHEATCODE_ADDRESS {
                     foundry_cheatcode_min_input_size(selector)
                 } else {
@@ -1079,7 +1083,7 @@ impl SymbolicExecutor {
                             "symbolic cheatcode CALL input size",
                         ));
                     }
-                    if !full_word_array_assertion
+                    if !proves_input_size
                         && state.lower_bound_usize(&in_size_word) < min_size
                         && !self.assume_expr_at_least(state, &in_size_word, min_size)?
                     {
