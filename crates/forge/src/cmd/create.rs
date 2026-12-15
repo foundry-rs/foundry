@@ -146,7 +146,7 @@ impl CreateArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
-        self.tx.tempo.ensure_browser_signable(self.browser.browser)?;
+        self.tx.tempo.ensure_browser_unsponsored(self.browser.browser)?;
         // Tempo rejects keychain transactions whose first call is a CREATE.
         eyre::ensure!(
             self.tx.tempo.configurable_access_key.is_none(),
@@ -728,6 +728,7 @@ impl CreateArgs {
         let tempo_sponsor = self.tx.tempo.sponsor_config().await?;
         if browser_signer.is_some() {
             // A browser wallet signs a standard EVM transaction, which pins no fee token.
+            foundry_common::tempo::ensure_browser_request::<N>(&deployer.tx)?;
         } else if let Some(sponsor) = &tempo_sponsor {
             sponsor
                 .resolve_and_set_fee_token(

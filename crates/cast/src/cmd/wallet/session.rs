@@ -559,7 +559,7 @@ async fn revoke(
     if tx.tempo.print_sponsor_hash {
         eyre::bail!(PRINT_SPONSOR_HASH_REVOKE_ERROR);
     }
-    tx.tempo.ensure_browser_signable(send_tx.browser.browser)?;
+    tx.tempo.ensure_browser_unsponsored(send_tx.browser.browser)?;
 
     let (_, provider) = tempo::tempo_provider(&send_tx.eth)?;
     let rpc_chain_id = provider.get_chain_id().await?;

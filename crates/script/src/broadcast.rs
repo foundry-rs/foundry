@@ -187,6 +187,7 @@ where
 
         // A browser wallet signs a standard EVM transaction, which pins no fee token.
         let fee_token = if browser {
+            foundry_common::tempo::ensure_browser_request::<N>(tx)?;
             None
         } else if let Some(sponsor) = tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider), tx).await?;

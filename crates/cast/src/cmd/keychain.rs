@@ -7,8 +7,8 @@ use crate::{
         tempo_policy_args::{parse_period, parse_scope, parse_selector_bytes},
     },
     tempo::{
-        apply_fee_payment, ensure_legacy_not_tempo, print_expires, require_hardfork,
-        resolve_configurable_account, sponsor_hash, tempo_provider,
+        apply_fee_payment, print_expires, require_hardfork, resolve_configurable_account,
+        sponsor_hash, tempo_provider,
     },
     tx::{CastTxBuilder, SendTxOpts, SenderKind, apply_poll_interval},
 };
@@ -3133,7 +3133,7 @@ pub(crate) async fn send_keychain_tx(
     let explicit = tx_opts.tempo.has_configurable_account_options();
     let root_signer = if send_tx.browser.browser {
         eyre::ensure!(!explicit, "browser wallets cannot approve as a configurable account owner");
-        tx_opts.tempo.ensure_browser_signable(true)?;
+        tx_opts.tempo.ensure_browser_unsponsored(true)?;
         resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
     } else {
         // Only the account's owners can manage its keys.
@@ -3317,7 +3317,7 @@ pub(crate) async fn send_precompile_tx_with_root_signer(
         return Ok(KeychainTxOutcome::Aborted);
     };
     if is_browser {
-        ensure_legacy_not_tempo::<TempoNetwork>(&tx)?;
+        foundry_common::tempo::ensure_browser_request::<TempoNetwork>(&tx)?;
     } else {
         apply_fee_payment::<TempoNetwork, _>(tempo_sponsor.as_ref(), fee_provider, &mut tx, from)
             .await?;

@@ -264,8 +264,9 @@ impl SendTxArgs {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --unlocked");
         }
         tempo::ensure_session_not_browser(&tx.tempo, send_tx.browser.browser)?;
-        tx.tempo
-            .ensure_browser_signable(send_tx.browser.browser || pre_resolved_browser.is_some())?;
+        tx.tempo.ensure_browser_unsponsored(
+            send_tx.browser.browser || pre_resolved_browser.is_some(),
+        )?;
 
         let print_sponsor_hash = tx.tempo.print_sponsor_hash;
         let sponsor_url = tx.tempo.sponsor_url.clone();
@@ -506,7 +507,7 @@ impl SendTxArgs {
             else {
                 return Ok(());
             };
-            tempo::ensure_legacy_not_tempo::<N>(&tx_request)?;
+            foundry_common::tempo::ensure_browser_request::<N>(&tx_request)?;
             if chain.id() != browser.chain_id() {
                 sh_warn!("Switching browser wallet to chain {}", chain)?;
                 browser.switch_chain(chain.id()).await?;
