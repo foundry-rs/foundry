@@ -375,21 +375,7 @@ impl<'a> Linter for SolidityLinter<'a> {
                     }
                     continue;
                 };
-                // A file gets the test or script policy when a directory it is named under
-                // resolves into the test or script directory, including through symlinks. A file
-                // alias keeps the policy of the directory that holds it.
-                let named = normalize_solidity_import_path(&self.path_config.root, &path)
-                    .unwrap_or_else(|_| path.clone());
-                let policy_path = named
-                    .ancestors()
-                    .skip(1)
-                    .find_map(|dir| {
-                        let canonical = canonicalize_path(dir).ok()?;
-                        let rest = named.strip_prefix(dir).ok()?;
-                        self.path_config.is_test_or_script(&canonical).then(|| canonical.join(rest))
-                    })
-                    .unwrap_or(named);
-                let active = suite.active_lints(Some(&policy_path));
+                let active = suite.active_lints(Some(&lint_policy_path(&self.path_config, &path)));
                 // Inputs that resolve to the same source share one target with their combined
                 // lints.
                 match seen_sources.entry(source.file.start_pos) {
@@ -633,6 +619,25 @@ impl FromStr for SolLint {
             .copied()
             .ok_or_else(|| SolLintError::InvalidId(value.to_string()))
     }
+}
+
+/// Returns the path that decides whether the test or script rules apply to the input `path`.
+///
+/// A file gets the test or script policy when a directory it is named under resolves into the test
+/// or script directory, including through symlinks. A file alias keeps the policy of the directory
+/// that holds it.
+pub fn lint_policy_path(path_config: &ProjectPathsConfig, path: &Path) -> PathBuf {
+    let path = path_config.root.join(path);
+    let named = normalize_solidity_import_path(&path_config.root, &path).unwrap_or(path);
+    named
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| {
+            let canonical = canonicalize_path(dir).ok()?;
+            let rest = named.strip_prefix(dir).ok()?;
+            path_config.is_test_or_script(&canonical).then(|| canonical.join(rest))
+        })
+        .unwrap_or(named)
 }
 
 #[cfg(test)]

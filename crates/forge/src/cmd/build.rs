@@ -5,7 +5,7 @@ use clap::Parser;
 use eyre::Result;
 use forge_lint::{
     linter::Linter,
-    sol::{DeniedLintDiagnostics, LintCapture, SolidityLinter},
+    sol::{DeniedLintDiagnostics, LintCapture, SolidityLinter, lint_policy_path},
 };
 use foundry_cli::{
     opts::{BuildOpts, configure_pcx_from_solc, get_solar_sources_from_compile_output},
@@ -40,6 +40,7 @@ use soldeer_core::install::DependencyStatus;
 use std::{
     collections::HashSet,
     fmt::Write,
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -497,6 +498,12 @@ impl LintCache {
         hash(&format!("{:?} {:?}", config.lint, config.deny));
         hash(&format!("{:?}", solar_sources.cli_settings));
         hash(&format!("{input_files:?}"));
+        // A retargeted directory symlink can change whether an input gets the test or script
+        // rules.
+        let path_config = config.project_paths();
+        for path in input_files {
+            hash(&format!("{:?}", lint_policy_path(&path_config, path)));
+        }
         let mut sources = HashSet::new();
         for (path, source) in &solar_sources.input.sources {
             hash(&path.to_string_lossy());
@@ -558,9 +565,12 @@ impl LintCache {
         else {
             return;
         };
-        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let Some(parent) = self.path.parent() else { return };
+        let _ = std::fs::create_dir_all(parent);
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent)
+            && tmp.write_all(&bytes).is_ok()
+        {
+            let _ = tmp.persist(&self.path);
         }
     }
 }

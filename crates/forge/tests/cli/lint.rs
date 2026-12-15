@@ -1568,6 +1568,8 @@ Context:
 // change invalidates it.
 #[forgetest]
 fn build_replays_lint_result_until_inputs_change(prj: _, cmd: _) {
+    // Denying notes disables the compiler cache, so the lint cache creates the cache directory.
+    prj.clear_cache_dir();
     prj.add_source("CounterAWithLints", COUNTER_A);
     prj.update_config(|config| {
         config.lint.severity = vec![LintSeverity::Info];
@@ -3055,6 +3057,35 @@ note[unsafe-cheatcode]: usage of unsafe cheatcodes that can perform dangerous op
   │
   ╰ help: https://getfoundry.sh/forge/linting/unsafe-cheatcode
 
+
+"#]]);
+}
+
+// Retargeting a directory symlink changes which rules apply, so it must not replay the old result.
+#[cfg(unix)]
+#[forgetest]
+fn build_lint_cache_follows_retargeted_directory_symlink(prj: _, cmd: _) {
+    let source = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n\ncontract A {\n    uint256 public value;\n}\n";
+    fs::write(prj.paths().tests.join("A.sol"), source).unwrap();
+    fs::write(prj.paths().sources.join("A.sol"), source).unwrap();
+    std::os::unix::fs::symlink("test", prj.root().join("suite")).unwrap();
+    cmd.args(["build", "suite/A.sol", "-D", "warnings"]).assert_success();
+
+    fs::remove_file(prj.root().join("suite")).unwrap();
+    std::os::unix::fs::symlink("src", prj.root().join("suite")).unwrap();
+    cmd.assert_failure().stderr_eq(str![[r#"
+warning[uninitialized-state]: state variable is read but never written
+  [FILE]:5:5
+  │
+5 │     uint256 public value;
+  │     ━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter warning(s)
 
 "#]]);
 }
