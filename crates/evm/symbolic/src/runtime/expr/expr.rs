@@ -1270,6 +1270,12 @@ impl SymExpr {
     }
 
     fn and_const(cx: &mut SymCx, expr: Self, mask: U256) -> Self {
+        Self::and_const_probing(cx, expr, mask, true)
+    }
+
+    /// Like [`Self::and_const`]. With `probe_shr` off, a shift inside `expr` is not probed for a
+    /// constant, which keeps a shift probe from probing every shift nested under it.
+    fn and_const_probing(cx: &mut SymCx, expr: Self, mask: U256, probe_shr: bool) -> Self {
         if mask.is_zero() {
             // `a & 0 => 0`.
             return Self::zero(cx);
@@ -1284,8 +1290,8 @@ impl SymExpr {
             SymExprKind::Const(value) => Self::constant(cx, *value & mask),
             SymExprKind::BinOp(SymBinOp::Or, left, right) => {
                 // `(a | b) & mask => (a & mask) | (b & mask)`.
-                let left = Self::and_const(cx, left.clone(), mask);
-                let right = Self::and_const(cx, right.clone(), mask);
+                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
+                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
                 Self::binop(cx, SymBinOp::Or, left, right)
             }
             SymExprKind::BinOp(SymBinOp::Shl, _, shift)
@@ -1298,6 +1304,19 @@ impl SymExpr {
             {
                 // `(a << n) & low_mask(n) => 0`.
                 Self::zero(cx)
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, value, shift)
+                if probe_shr
+                    && let Some(shift) =
+                        shift.as_const().and_then(|shift| usize::try_from(shift).ok())
+                    && shift < 256
+                    && let Some(bits) =
+                        Self::and_const_probing(cx, value.clone(), mask << shift, false)
+                            .as_const() =>
+            {
+                // `(a >> n) & mask => c >> n` when `a & (mask << n)` is the constant `c`, as when
+                // reading the length of a short `bytes` that shares its slot with symbolic data.
+                Self::constant(cx, bits >> shift)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 let inner = right.as_const();
@@ -1312,7 +1331,7 @@ impl SymExpr {
                     expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
-                    Self::and_const(cx, left.clone(), mask)
+                    Self::and_const_probing(cx, left.clone(), mask, probe_shr)
                 } else {
                     let mask = Self::constant(cx, mask);
                     Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::And, expr, mask))
