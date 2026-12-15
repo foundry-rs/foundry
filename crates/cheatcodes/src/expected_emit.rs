@@ -370,6 +370,8 @@ pub(crate) fn get_emit_mismatch_message(
 
     // Consume one pair per ABI input in declaration order, including unchecked inputs.
     if let (Some((event, expected)), Some((_, actual))) = (expected_decoded, actual_decoded) {
+        // `checks[1..4]` assumes topic 0 holds the event signature.
+        debug_assert!(!is_anonymous, "anonymous logs must not be decoded");
         let mut topics = izip!(&checks[1..4], &expected.indexed, &actual.indexed);
         let mut data = izip!(repeat(&checks[4]), &expected.body, &actual.body);
         let mut message = String::new();
@@ -408,49 +410,21 @@ pub(crate) fn get_emit_mismatch_message(
         }
     }
 
-    // expected and actual events are the same, so check individual parameters
+    // Without an ABI, topics and data words cannot be mapped to inputs, so report positions.
     let mut mismatches = Vec::new();
-
-    // Check topics (indexed parameters)
-    for (i, (expected_topic, actual_topic)) in
-        expected.topics().iter().zip(actual.topics().iter()).enumerate()
+    for (i, (check, want, got)) in
+        izip!(&checks[..4], expected.topics(), actual.topics()).enumerate()
     {
-        // Skip topic[0] for non-anonymous events (already checked above)
-        if i == 0 && !is_anonymous {
-            continue;
-        }
-
-        // Only check if the corresponding check flag is set
-        if i < checks.len() && checks[i] && expected_topic != actual_topic {
-            let param_idx = if is_anonymous {
-                i // For anonymous events, topic[0] is param 0
-            } else {
-                i - 1 // For regular events, topic[0] is event signature, so topic[1] is param 0
-            };
-            mismatches
-                .push(format!("param {param_idx}: expected={expected_topic}, got={actual_topic}"));
+        // Topic 0 of a non-anonymous log is the signature, compared above.
+        if (is_anonymous || i > 0) && *check && want != got {
+            mismatches.push(format!("topic {i}: expected={want}, got={got}"));
         }
     }
-
-    // Check data (non-indexed parameters)
-    if checks[4] && expected_data != actual_data {
-        let num_indexed_params = if is_anonymous {
-            expected.topics().len()
-        } else {
-            expected.topics().len().saturating_sub(1)
-        };
-
-        for (i, (expected_chunk, actual_chunk)) in
-            expected_data.chunks(32).zip(actual_data.chunks(32)).enumerate()
-        {
-            if expected_chunk != actual_chunk {
-                let param_idx = num_indexed_params + i;
-                mismatches.push(format!(
-                    "param {}: expected={}, got={}",
-                    param_idx,
-                    hex::encode_prefixed(expected_chunk),
-                    hex::encode_prefixed(actual_chunk)
-                ));
+    if checks[4] {
+        for (i, (want, got)) in expected_data.chunks(32).zip(actual_data.chunks(32)).enumerate() {
+            if want != got {
+                let (want, got) = (hex::encode_prefixed(want), hex::encode_prefixed(got));
+                mismatches.push(format!("data word {i}: expected={want}, got={got}"));
             }
         }
     }
@@ -846,6 +820,22 @@ mod tests {
             "log != expected log"
         );
         assert!(resolved, "non-anonymous log mismatches resolve signatures");
+
+        // Undecodable logs report raw positions, and never topic 0 of a non-anonymous log.
+        let expected = log(EMITTER, vec![TOPIC_A, TOPIC_A], b"");
+        let mismatch = EmitMismatch::Log { actual: log(EMITTER, vec![TOPIC_A, TOPIC_B], b"").data };
+        assert_eq!(
+            mismatch.to_error_msg(|| None, ALL, Some(&expected.data), false),
+            "log mismatch at topic 1: \
+             expected=0x000000000000000000000000000000000000000000000000000000000000000a, \
+             got=0x000000000000000000000000000000000000000000000000000000000000000b"
+        );
+        let mismatch = EmitMismatch::Log { actual: log(EMITTER, vec![TOPIC_B, TOPIC_A], b"").data };
+        let no_signature = [false, true, true, true, true];
+        assert_eq!(
+            mismatch.to_error_msg(|| None, no_signature, Some(&expected.data), false),
+            "log != expected log"
+        );
     }
 
     /// Signatures are only resolved for non-anonymous log mismatches.

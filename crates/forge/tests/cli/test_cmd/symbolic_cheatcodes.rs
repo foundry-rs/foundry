@@ -8094,6 +8094,72 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
 
+// Labeling a symbolic address changes nothing the test can observe, so it keeps running; a later
+// `vm.getLabel` that may read that label fails closed.
+#[forgetest_init]
+fn symbolic_vm_label_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLabel.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLabel is Test {
+    function checkLabelSymbolicAddress(address account, uint256 x) public {
+        vm.label(account, "account");
+        vm.label(address(0xBEEF), "beef");
+        vm.assume(account != address(0xBEEF));
+        assertEq(vm.getLabel(address(0xBEEF)), "beef");
+        assertTrue(x != 7);
+    }
+
+    function labelCall(address account, uint256 size) internal returns (bool ok) {
+        bytes4 selector = bytes4(keccak256("label(address,string)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), account)
+            mstore(add(p, 0x24), 0x40)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), shl(248, 0x61))
+            ok := call(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, 0, p, size, 0, 0)
+        }
+    }
+
+    function checkLabelTruncatedCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 100 + (x & 32)));
+    }
+
+    function checkLabelSelectorOnlyCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 4 + (x & 128)));
+    }
+
+    function checkLabelSymbolicSizeCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 101 + (x & 32)));
+    }
+
+    function checkGetLabelMayAlias(address account) public {
+        vm.label(account, "account");
+        assertEq(vm.getLabel(address(0xBEEF)), "unlabeled:0x000000000000000000000000000000000000bEEF");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLabel"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicLabel.t.sol:SymbolicLabel
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelSelectorOnlyCall(address,uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLabelSymbolicAddress(address,uint256) ([METRICS])
+[PASS] checkLabelSymbolicSizeCall(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelTruncatedCall(address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
     prj.add_test(
@@ -10297,9 +10363,9 @@ contract SymbolicRecordAndEmitCount {
         store.setA(value);
     }
 
-    // Forge queues expectations; a second pending one is reported as unsupported instead of
-    // replacing the first.
-    function checkQueuedExpectEmitFailsClosed(uint256 value) public {
+    // Like Forge, a second expectation queues behind the first, and the call that meets the
+    // queued one ends the count 0 one too.
+    function checkQueuedExpectEmitAfterExpectNoEmit(uint256 value) public {
         vm.expectEmit(address(store), 0);
         emit Set(value);
         vm.expectEmit();
@@ -10448,9 +10514,82 @@ Ran 22 tests for test/SymbolicRecordAndEmitCount.t.sol:SymbolicRecordAndEmitCoun
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectNoEmitKeptAcrossStaticCall(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit count 0 across a failed call] checkExpectNoEmitTemplateFromRevertedCall(uint256) ([METRICS])
 [PASS] checkExpectNoEmitUnderExpectRevert(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit with a pending expectation] checkQueuedExpectEmitFailsClosed(uint256) ([METRICS])
+[PASS] checkQueuedExpectEmitAfterExpectNoEmit(uint256) ([METRICS])
 [PASS] checkStopRecordKeepsAndPausesAccesses(uint256) ([METRICS])
-Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
+#[forgetest_init]
+fn symbolic_expect_emit_queues_expectations(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicExpectEmitQueue.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Emitter {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    function emitAB(uint256 x) external {
+        emit A(x);
+        emit B(x);
+    }
+
+    function emitBA(uint256 x) external {
+        emit B(x);
+        emit A(x);
+    }
+}
+
+contract SymbolicExpectEmitQueue is Test {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    Emitter emitter = new Emitter();
+
+    function checkQueuedInOrder(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        emitter.emitAB(x);
+    }
+
+    function checkMixedCountRevert(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter), 0);
+        emit B(x);
+        emitter.emitAB(x);
+    }
+
+    function checkQueuedOutOfOrder(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        if (x == 3) {
+            emitter.emitBA(x);
+        } else {
+            emitter.emitAB(x);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicExpectEmitQueue"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMixedCountRevert(uint256) ([METRICS])
+[PASS] checkQueuedInOrder(uint256) ([METRICS])
+[FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkQueuedOutOfOrder(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

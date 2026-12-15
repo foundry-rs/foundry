@@ -121,14 +121,27 @@ impl SymbolicExecutor {
         input_size: &SymExpr,
         maximum_input_size: usize,
     ) -> Result<CheatcodeOutcome, SymbolicError> {
-        const HEAD_SIZE: usize = 4 + 2 * 32;
-        if maximum_input_size < HEAD_SIZE {
+        let with_message = matches!(
+            selector,
+            assertEq_15Call::SELECTOR
+                | assertEq_17Call::SELECTOR
+                | assertEq_19Call::SELECTOR
+                | assertEq_21Call::SELECTOR
+                | assertEq_23Call::SELECTOR
+                | assertNotEq_15Call::SELECTOR
+                | assertNotEq_17Call::SELECTOR
+                | assertNotEq_19Call::SELECTOR
+                | assertNotEq_21Call::SELECTOR
+                | assertNotEq_23Call::SELECTOR
+        );
+        let head_size = 4 + if with_message { 3 } else { 2 } * 32;
+        if maximum_input_size < head_size {
             return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
         }
 
         let minimum_offset = state.lower_bound_usize(input_offset);
         let maximum_offset = state.upper_bound_usize(&mut self.cx, input_offset);
-        let mut required_size = HEAD_SIZE;
+        let mut required_size = head_size;
         let mut layouts = [(0usize, 0usize); 2];
 
         for (index, layout) in layouts.iter_mut().enumerate() {
@@ -178,6 +191,44 @@ impl SymbolicExecutor {
             *layout = (elements_offset, length);
         }
 
+        // Forge decodes the message even when the assertion passes, so it must fit the input.
+        if with_message {
+            let offset = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                4 + 2 * 32,
+                minimum_offset,
+                maximum_offset,
+            );
+            let length_offset = self
+                .constrained_word_with_solver(state, &offset)?
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| offset.checked_add(4))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            let data_offset = length_offset
+                .checked_add(32)
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if data_offset > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            let length = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                length_offset,
+                minimum_offset,
+                maximum_offset,
+            );
+            let end = self
+                .constrained_word_with_solver(state, &length)?
+                .and_then(|length| usize::try_from(length).ok())
+                .and_then(|length| length.checked_add(data_offset))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if end > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            required_size = required_size.max(end);
+        }
+
         if !self.proves_expr_at_least(state, input_size, required_size)? {
             return Err(SymbolicError::Unsupported("symbolic array assertion CALL input size"));
         }
@@ -207,18 +258,34 @@ impl SymbolicExecutor {
                     minimum_offset,
                     maximum_offset,
                 );
+                // Forge decodes a dirty `bool` as nonzero and a dirty `address` by its low bits.
+                let (left, right) = match selector {
+                    assertEq_14Call::SELECTOR
+                    | assertEq_15Call::SELECTOR
+                    | assertNotEq_14Call::SELECTOR
+                    | assertNotEq_15Call::SELECTOR => {
+                        let left = left.nonzero_bool(&mut self.cx);
+                        let right = right.nonzero_bool(&mut self.cx);
+                        (
+                            SymExpr::bool_word(&mut self.cx, left),
+                            SymExpr::bool_word(&mut self.cx, right),
+                        )
+                    }
+                    assertEq_20Call::SELECTOR
+                    | assertEq_21Call::SELECTOR
+                    | assertNotEq_20Call::SELECTOR
+                    | assertNotEq_21Call::SELECTOR => {
+                        (left.address_operand(&mut self.cx), right.address_operand(&mut self.cx))
+                    }
+                    _ => (left, right),
+                };
                 equal.push(SymBoolExpr::eq(&mut self.cx, left, right));
             }
             SymBoolExpr::and(&mut self.cx, equal)
         } else {
             SymBoolExpr::constant(&mut self.cx, false)
         };
-        if matches!(
-            selector,
-            assertNotEq_16Call::SELECTOR
-                | assertNotEq_18Call::SELECTOR
-                | assertNotEq_22Call::SELECTOR
-        ) {
+        if VmCalls::name_by_selector(selector) == Some("assertNotEq") {
             condition = condition.not(&mut self.cx);
         }
         self.handle_assertion(executor, state, condition, selector, None)
@@ -257,7 +324,7 @@ impl SymbolicExecutor {
         let emitter = emitter_arg
             .map(|index| read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index))
             .transpose()?;
-        let remaining = count_arg
+        let count = count_arg
             .map(|index| {
                 read_abi_u64_arg(
                     &mut self.cx,
@@ -269,14 +336,15 @@ impl SymbolicExecutor {
             })
             .transpose()?
             .unwrap_or(1);
-        // Forge queues expectations; replacing a pending one would silently drop it.
-        if state.expected_emit.is_some() {
-            return Err(SymbolicError::Unsupported(
-                "symbolic vm.expectEmit with a pending expectation",
-            ));
-        }
-        state.expected_emit =
-            Some(ExpectedEmit::new(checks, emitter, remaining, anonymous, state.call_depth));
+        // Like Forge, a new expectation goes before the found ones, which keep their order.
+        let index = state
+            .expected_emits
+            .iter()
+            .position(ExpectedEmit::found)
+            .unwrap_or(state.expected_emits.len());
+        state
+            .expected_emits
+            .insert(index, ExpectedEmit::new(checks, emitter, count, anonymous, state.call_depth));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 
@@ -2471,11 +2539,48 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![state.block.timestamp.clone()]))
             }
             labelCall::SELECTOR => {
-                let values =
-                    decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
-                let account = dyn_address(&values[0])?;
-                let label = dyn_string(&values[1])?;
-                state.labels.insert(account, label);
+                const REASON: &str = "symbolic vm.label";
+                if in_size < abi_static_input_size(2) {
+                    return Err(SymbolicError::Unsupported(REASON));
+                }
+                let account = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?
+                    .address_operand(&mut self.cx);
+                let account = state
+                    .constrained_word(&mut self.cx, &account)
+                    .map_or(account, |account| SymExpr::constant(&mut self.cx, account));
+                // Like Forge's decoder, never read the label past the input.
+                let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
+                let offset = state.expect_constrained_usize(&mut self.cx, offset, REASON)?;
+                let max_len = (in_size - 4 - 32)
+                    .checked_sub(offset)
+                    .ok_or(SymbolicError::Unsupported(REASON))?;
+                let label = read_abi_symbolic_dynamic_byte_exprs_arg(
+                    &mut self.cx,
+                    state,
+                    args_offset,
+                    1,
+                    max_len,
+                    REASON,
+                )?;
+                // `in_size` is only the largest input size, and Forge rejects an input that ends
+                // before the label, so every feasible size must hold it.
+                let required = (4 + offset + 32 + label.len()).max(abi_static_input_size(2));
+                if !self.proves_expr_at_least(state, input_size, required)? {
+                    return Err(SymbolicError::Unsupported("symbolic vm.label CALL input size"));
+                }
+                let label = label
+                    .iter()
+                    .map(|byte| byte.as_const().map(|byte| byte.to::<u8>()))
+                    .collect::<Option<Vec<_>>>();
+                // A symbolic label changes nothing but `vm.getLabel`, which fails closed on it.
+                if let (Some(word), Some(label)) = (account.as_const(), label) {
+                    state.symbolic_labels.retain(|labeled| *labeled != account);
+                    state
+                        .labels
+                        .insert(word_to_address(word), String::from_utf8_lossy(&label).into());
+                } else {
+                    state.symbolic_labels.push(account);
+                }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getLabelCall::SELECTOR => {
@@ -2486,6 +2591,14 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.getLabel",
                 )?;
+                for labeled in &state.symbolic_labels {
+                    let alias = labeled.address_match_condition(&mut self.cx, account);
+                    let mut constraints = state.constraints.clone();
+                    constraints.push(alias);
+                    if self.is_sat_with_state(state, &constraints)? {
+                        return Err(SymbolicError::Unsupported("symbolic vm.getLabel alias"));
+                    }
+                }
                 let label = state
                     .labels
                     .get(&account)

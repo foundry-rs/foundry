@@ -803,12 +803,26 @@ pub(crate) fn vm_params(selector: [u8; 4]) -> Vec<DynSolType> {
 pub(crate) const fn is_full_word_array_assertion(selector: [u8; 4]) -> bool {
     matches!(
         selector,
-        assertEq_16Call::SELECTOR
+        assertEq_14Call::SELECTOR
+            | assertEq_15Call::SELECTOR
+            | assertEq_16Call::SELECTOR
+            | assertEq_17Call::SELECTOR
             | assertEq_18Call::SELECTOR
+            | assertEq_19Call::SELECTOR
+            | assertEq_20Call::SELECTOR
+            | assertEq_21Call::SELECTOR
             | assertEq_22Call::SELECTOR
+            | assertEq_23Call::SELECTOR
+            | assertNotEq_14Call::SELECTOR
+            | assertNotEq_15Call::SELECTOR
             | assertNotEq_16Call::SELECTOR
+            | assertNotEq_17Call::SELECTOR
             | assertNotEq_18Call::SELECTOR
+            | assertNotEq_19Call::SELECTOR
+            | assertNotEq_20Call::SELECTOR
+            | assertNotEq_21Call::SELECTOR
             | assertNotEq_22Call::SELECTOR
+            | assertNotEq_23Call::SELECTOR
     )
 }
 
