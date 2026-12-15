@@ -205,6 +205,12 @@ impl SymbolicExecutor {
                 .and_then(|offset| usize::try_from(offset).ok())
                 .and_then(|offset| offset.checked_add(4))
                 .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            let data_offset = length_offset
+                .checked_add(32)
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if data_offset > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
             let length = state.memory.load_word_offset_with_bounds(
                 &mut self.cx,
                 input_offset,
@@ -212,12 +218,6 @@ impl SymbolicExecutor {
                 minimum_offset,
                 maximum_offset,
             );
-            let data_offset = length_offset
-                .checked_add(32)
-                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
-            if data_offset > maximum_input_size {
-                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
-            }
             let end = self
                 .constrained_word_with_solver(state, &length)?
                 .and_then(|length| usize::try_from(length).ok())
