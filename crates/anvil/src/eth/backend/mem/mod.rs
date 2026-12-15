@@ -1765,12 +1765,22 @@ impl<N: Network> Backend<N> {
             hardfork,
             deposit_contract_address: self.ethereum_deposit_contract_address(),
             parent_beacon_block_root,
-            // Scroll's l2geth applies EIP-2935 but has no beacon chain: its headers carry no
-            // beacon root and it never calls the EIP-4788 contract.
-            eip4788: !matches!(
-                NamedChain::try_from(self.protocol_chain_id_at(evm_env)),
-                Ok(NamedChain::Scroll | NamedChain::ScrollSepolia)
-            ),
+            // Chains without a beacon chain never call the EIP-4788 contract, and their headers
+            // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
+            // its Orbit chains, Polygon PoS, and Sonic.
+            eip4788: {
+                let chain_id = self.protocol_chain_id_at(evm_env);
+                !(is_arbitrum(chain_id)
+                    || matches!(
+                        NamedChain::try_from(chain_id),
+                        Ok(NamedChain::Scroll
+                            | NamedChain::ScrollSepolia
+                            | NamedChain::Polygon
+                            | NamedChain::PolygonAmoy
+                            | NamedChain::Sonic
+                            | NamedChain::SonicTestnet)
+                    ))
+            },
             execution_kind,
         })
     }
@@ -6619,19 +6629,6 @@ where
             timestamp,
             parent_beacon_block_root,
         } = prepared;
-        // Arbitrum, Polygon and Sonic have no beacon chain, so their headers omit the root. Use
-        // the zero root that mining uses, so replay, stored header, and later traces agree. Other
-        // chains still require the root.
-        let omits_beacon_root = is_arbitrum(source_chain_id)
-            || matches!(
-                NamedChain::try_from(source_chain_id),
-                Ok(NamedChain::Polygon
-                    | NamedChain::PolygonAmoy
-                    | NamedChain::Sonic
-                    | NamedChain::SonicTestnet)
-            );
-        let parent_beacon_block_root =
-            parent_beacon_block_root.or(omits_beacon_root.then_some(B256::ZERO));
         eyre::ensure!(!transactions.is_empty(), "fork transaction replay prefix is empty");
         let next_timestamp = timestamp.checked_add(1).ok_or_else(|| {
             eyre::eyre!("fork transaction replay timestamp cannot be incremented")
