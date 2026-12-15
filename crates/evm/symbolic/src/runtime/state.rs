@@ -324,6 +324,8 @@ pub(crate) struct PathState {
     /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
     /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
     pub(crate) state_snapshot_failure: bool,
+    /// Like Forge's `skip_payloads`, the revert data of each `vm.skip(true)` the root frame made.
+    pub(crate) skip_payloads: Vec<Vec<u8>>,
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
@@ -413,6 +415,7 @@ impl PathState {
             first_reverted_callee: None,
             assertion_failed: false,
             state_snapshot_failure: false,
+            skip_payloads: Vec::new(),
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
             expected_emit: None,
