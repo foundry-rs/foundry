@@ -5827,6 +5827,17 @@ Flattened file written at [..]flat.sol
     assert!(out.exists(), "flattened file should have been written");
 }
 
+#[forgetest]
+fn flatten_missing_file_names_path(cmd: _) {
+    cmd.args(["flatten", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..]
+
+"#]]);
+}
+
 // `forge init` writes its status prose to stderr and keeps stdout empty so agents
 // can pipe the command without diagnostics. Uses `--offline` + `--no-git` to skip
 // network and git side-effects that would otherwise add prose to stdout.

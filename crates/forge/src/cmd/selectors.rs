@@ -4,7 +4,7 @@ use comfy_table::{
     Table,
     presets::{ASCII_FULL, ASCII_MARKDOWN},
 };
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{BuildOpts, ProjectPathOpts},
     utils::{FoundryPathExt, LoadConfig, cache_local_signatures, cache_signatures_from_abis},
@@ -204,12 +204,14 @@ impl SelectorsSubcommands {
                 }
 
                 if let Some(contract_path) = &mut first_contract.path {
-                    let target_path = canonicalize_path(&*contract_path)?;
+                    let target_path = canonicalize_path(&*contract_path)
+                        .wrap_err_with(|| format!("could not resolve `{contract_path}`"))?;
                     *contract_path = target_path.to_string_lossy().to_string();
                     compiler = compiler.target_files([target_path]);
                 }
                 if let Some(contract_path) = &mut second_contract.path {
-                    let target_path = canonicalize_path(&*contract_path)?;
+                    let target_path = canonicalize_path(&*contract_path)
+                        .wrap_err_with(|| format!("could not resolve `{contract_path}`"))?;
                     *contract_path = target_path.to_string_lossy().to_string();
                     compiler = compiler.target_files([target_path]);
                 }
