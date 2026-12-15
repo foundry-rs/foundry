@@ -53,10 +53,29 @@ impl EquivalenceEnv {
             HARDHAT_CONSOLE_ADDRESS,
         ];
         excluded_callers.extend(active_precompile_addresses(input.executor.spec_id));
-        for excluded in excluded_callers {
+        for &excluded in &excluded_callers {
             let excluded = SymExpr::constant(cx, address_word(excluded));
             for word in [&caller, &origin] {
                 constraints.push(SymBoolExpr::eq(cx, excluded.clone(), word.clone()).not(cx));
+            }
+        }
+        // Pre-existing accounts with non-EIP-7702 deployed contract code (such as the EIP-2935
+        // history storage predeploy on Prague+) cannot originate transactions under EIP-3607.
+        for &account in &input.executor.account_addresses {
+            if excluded_callers.contains(&account) {
+                continue;
+            }
+            let invalid_origin = input
+                .executor
+                .backend
+                .basic(account)
+                .ok()
+                .flatten()
+                .and_then(|info| info.code)
+                .is_some_and(|code| !is_valid_origin_code(input.executor.spec_id, &code));
+            if invalid_origin {
+                let excluded = SymExpr::constant(cx, address_word(account));
+                constraints.push(SymBoolExpr::eq(cx, excluded, origin.clone()).not(cx));
             }
         }
         let timestamp = SymExpr::var(cx, "env_timestamp");

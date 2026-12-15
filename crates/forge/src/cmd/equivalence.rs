@@ -20,7 +20,7 @@ use foundry_evm::{
 };
 use foundry_evm_symbolic::{
     ExecutorView, SymbolicEquivalenceEnv, SymbolicEquivalenceInput, SymbolicEquivalenceResult,
-    SymbolicExecutor, SymbolicStats, SymbolicStorageAssignment,
+    SymbolicExecutor, SymbolicStats, SymbolicStorageAssignment, is_valid_origin_code,
 };
 use serde_json::json;
 use std::{
@@ -214,7 +214,7 @@ impl EquivalenceArgs {
             };
 
         let accounts = AccountMap { address: env.address, caller: env.caller };
-        prepare_replay(&mut executor, &env, &storage, &accounts)?;
+        prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
         let run_a = replay(&mut executor, &env, &code_a, &calldata)?;
         let run_b = replay(&mut executor, &env, &code_b, &calldata)?;
         let slots = run_a
@@ -452,6 +452,7 @@ fn prepare_replay(
     env: &SymbolicEquivalenceEnv,
     storage: &[SymbolicStorageAssignment],
     accounts: &AccountMap,
+    calldata: &Bytes,
 ) -> Result<()> {
     for (account, balance) in &env.balances {
         executor.set_balance(accounts.map(*account), *balance)?;
@@ -459,18 +460,30 @@ fn prepare_replay(
     for (account, nonce) in &env.nonces {
         executor.set_account_nonce(*account, *nonce)?;
     }
+    let spec_id = executor.spec_id();
     for (account, code) in &env.code {
-        if *account == env.origin && !code.is_empty() {
-            let valid_eip7702 = executor.evm_env().version.feature(EvmFeatures::EIP7702)
-                && Bytecode::new_eip7702_raw(code.clone()).is_ok();
-            if !valid_eip7702 {
-                bail!(
-                    "equivalence check incomplete (Error): counterexample assigns invalid \
-                     deployed code to tx.origin for the selected hardfork"
-                );
-            }
+        let bytecode = Bytecode::new_raw(code.clone());
+        if *account == env.origin && !is_valid_origin_code(spec_id, &bytecode) {
+            bail!(
+                "equivalence check incomplete (Error): the solver's counterexample {calldata} did \
+                 not replay concretely; tx.origin {} has deployed code invalid for the selected \
+                 hardfork",
+                env.origin
+            );
         }
-        executor.set_code(*account, Bytecode::new_raw(code.clone()))?;
+        executor.set_code(*account, bytecode)?;
+    }
+    if executor
+        .backend()
+        .basic(env.origin)?
+        .and_then(|info| info.code)
+        .is_some_and(|code| !is_valid_origin_code(spec_id, &code))
+    {
+        bail!(
+            "equivalence check incomplete (Error): the solver's counterexample {calldata} did not \
+             replay concretely; tx.origin {} has deployed code invalid for the selected hardfork",
+            env.origin
+        );
     }
     for assignment in storage {
         executor.set_storage_slot(
