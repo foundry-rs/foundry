@@ -1670,6 +1670,7 @@ impl SymbolicExecutor {
                     .filter(|expr| state.world.resolve_address(expr) == Some(to))
                     .cloned()
             })
+            .map(|word| word.address_operand(&mut self.cx))
             .unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
         let frame = match kind {
             CallKind::Call => {

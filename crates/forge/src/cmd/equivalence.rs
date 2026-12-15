@@ -23,7 +23,10 @@ use foundry_evm_symbolic::{
     SymbolicExecutor, SymbolicStats, SymbolicStorageAssignment,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// CLI arguments for `forge equivalence`.
 #[derive(Clone, Debug, Parser)]
@@ -173,29 +176,42 @@ impl EquivalenceArgs {
             ignore_out_of_gas: self.ignore_out_of_gas,
         });
 
-        let (calldata, args, storage, env, unknown_calls, reads_gas, stats) = match result {
-            SymbolicEquivalenceResult::Equivalent { stats } => {
-                if shell::is_json() {
-                    sh_println!("{}", json!({ "status": "equivalent", "stats": stats }))?;
-                } else {
-                    sh_println!("Equivalent: no explored input distinguishes the two contracts.")?;
-                    print_stats(&stats)?;
+        let (calldata, args, storage, env, unknown_calls, reads_gas, unknown_codehash, stats) =
+            match result {
+                SymbolicEquivalenceResult::Equivalent { stats } => {
+                    if shell::is_json() {
+                        sh_println!("{}", json!({ "status": "equivalent", "stats": stats }))?;
+                    } else {
+                        sh_println!(
+                            "Equivalent: no explored input distinguishes the two contracts."
+                        )?;
+                        print_stats(&stats)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            SymbolicEquivalenceResult::Incomplete { kind, reason, .. } => {
-                bail!("equivalence check incomplete ({kind:?}): {reason}")
-            }
-            SymbolicEquivalenceResult::Counterexample {
-                calldata,
-                args,
-                storage,
-                env,
-                unknown_calls,
-                reads_gas,
-                stats,
-            } => (calldata, args, storage, env, unknown_calls, reads_gas, stats),
-        };
+                SymbolicEquivalenceResult::Incomplete { kind, reason, .. } => {
+                    bail!("equivalence check incomplete ({kind:?}): {reason}")
+                }
+                SymbolicEquivalenceResult::Counterexample {
+                    calldata,
+                    args,
+                    storage,
+                    env,
+                    unknown_calls,
+                    reads_gas,
+                    unknown_codehash,
+                    stats,
+                } => (
+                    calldata,
+                    args,
+                    storage,
+                    env,
+                    unknown_calls,
+                    reads_gas,
+                    unknown_codehash,
+                    stats,
+                ),
+            };
 
         let accounts = AccountMap { address: env.address, caller: env.caller };
         prepare_replay(&mut executor, &env, &storage, &accounts)?;
@@ -279,6 +295,13 @@ impl EquivalenceArgs {
             if reads_gas {
                 reasons.push("depends on GAS".to_string());
             }
+            if unknown_codehash {
+                reasons.push(
+                    "constrains EXTCODEHASH of unknown non-empty code (replay installs \
+                     zero-filled placeholder bytecode)"
+                        .to_string(),
+                );
+            }
             if env.origin != env.caller {
                 reasons.push("needs tx.origin to differ from the sender".to_string());
             }
@@ -347,6 +370,12 @@ impl EquivalenceArgs {
                 env.number,
                 env.timestamp
             )?;
+            for (account, code) in &env.code {
+                sh_println!("  pre-state code of {account}: {} bytes", code.len())?;
+            }
+            for (account, nonce) in &env.nonces {
+                sh_println!("  pre-state nonce of {account}: {nonce}")?;
+            }
             if run_a.out_of_gas != run_b.out_of_gas {
                 sh_println!(
                     "  Only one contract runs out of gas here; pass --ignore-out-of-gas to \
@@ -426,6 +455,12 @@ fn prepare_replay(
 ) -> Result<()> {
     for (account, balance) in &env.balances {
         executor.set_balance(accounts.map(*account), *balance)?;
+    }
+    for (account, nonce) in &env.nonces {
+        executor.set_account_nonce(*account, *nonce)?;
+    }
+    for (account, code) in &env.code {
+        executor.set_code(*account, Bytecode::new_raw(code.clone()))?;
     }
     for assignment in storage {
         executor.set_storage_slot(
@@ -556,7 +591,7 @@ fn final_account(
 }
 
 fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
-    json!({
+    let mut out = json!({
         "address": env.address,
         "caller": env.caller,
         "origin": env.origin,
@@ -569,7 +604,19 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         "chain_id": env.chain_id,
         "coinbase": env.coinbase,
         "gas_price": env.gas_price,
-    })
+    });
+    if !env.code.is_empty() {
+        let code_sizes = env
+            .code
+            .iter()
+            .map(|(address, code)| (*address, code.len()))
+            .collect::<BTreeMap<_, _>>();
+        out["code_sizes"] = json!(code_sizes);
+    }
+    if !env.nonces.is_empty() {
+        out["nonces"] = json!(env.nonces);
+    }
+    out
 }
 
 fn log_json(log: &Log) -> serde_json::Value {

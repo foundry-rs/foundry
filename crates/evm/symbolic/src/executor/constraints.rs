@@ -204,6 +204,7 @@ impl SymbolicExecutor {
         state: &PathState,
         expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
+        let expr = expr.address_operand(&mut self.cx);
         if expr.as_const().is_some() || state.world.alias_holds_state(&expr) {
             return Ok(expr);
         }
