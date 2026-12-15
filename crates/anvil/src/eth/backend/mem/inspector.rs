@@ -16,10 +16,9 @@ use foundry_evm_core::{
     abi::console, constants::HARDHAT_CONSOLE_ADDRESS, decode::decode_console_logs,
 };
 use foundry_evm_traces::{
-    CallTraceDecoder, SparsedTraceArena, TransientStorageChange, TransientStorageTracer,
-    render_trace_arena_inner,
+    CallTraceDecoder, SparsedTraceArena, TransientStorageTracer, render_trace_arena_inner,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// The [`evm2::Inspector`] used when transacting in the evm.
 #[derive(Clone, Debug, Default)]
@@ -182,15 +181,9 @@ impl AnvilInspector {
         if config.print_traces
             && let Some(tracer) = self.tracer.clone()
         {
-            let changes = self
-                .transient_storage_tracer
-                .as_mut()
-                .map(std::mem::take)
-                .map(TransientStorageTracer::into_changes)
-                .unwrap_or_default();
             output.push(TxOutput::Traces(render_traces(
                 tracer,
-                changes,
+                self.transient_storage_tracer.as_mut().map(std::mem::take),
                 config.call_trace_decoder.clone(),
             )));
         }
@@ -249,12 +242,8 @@ impl AnvilInspector {
     /// Consumes the type and prints the traces.
     pub fn into_print_traces(mut self, decoder: Arc<CallTraceDecoder>) {
         if let Some(a) = self.tracer.take() {
-            let transient_storage = self
-                .transient_storage_tracer
-                .take()
-                .map(TransientStorageTracer::into_changes)
-                .unwrap_or_default();
-            TxOutput::Traces(render_traces(a, transient_storage, decoder)).print();
+            TxOutput::Traces(render_traces(a, self.transient_storage_tracer.take(), decoder))
+                .print();
         }
     }
 
@@ -262,12 +251,8 @@ impl AnvilInspector {
     /// This will log all traces
     pub fn print_traces(&self, decoder: Arc<CallTraceDecoder>) {
         if let Some(a) = self.tracer.clone() {
-            let transient_storage = self
-                .transient_storage_tracer
-                .as_ref()
-                .map(|t| t.changes().clone())
-                .unwrap_or_default();
-            TxOutput::Traces(render_traces(a, transient_storage, decoder)).print();
+            TxOutput::Traces(render_traces(a, self.transient_storage_tracer.clone(), decoder))
+                .print();
         }
     }
 
@@ -318,7 +303,7 @@ impl AnvilInspector {
 /// Renders a transaction's traces on the current Tokio runtime.
 fn render_traces(
     tracer: TracingInspector,
-    transient_storage: BTreeMap<usize, Vec<TransientStorageChange>>,
+    transient: Option<TransientStorageTracer>,
     decoder: Arc<CallTraceDecoder>,
 ) -> String {
     let arena = tokio::task::block_in_place(move || {
@@ -333,7 +318,7 @@ fn render_traces(
         arena,
         ignored: Default::default(),
         diagnostics: Default::default(),
-        transient_storage,
+        transient_storage: transient.map(|t| t.changes).unwrap_or_default(),
         debug_steps: None,
     };
     render_trace_arena_inner(&traces, false, true)

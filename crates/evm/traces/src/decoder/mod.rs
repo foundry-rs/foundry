@@ -1,6 +1,6 @@
 use crate::{
     CallTrace, CallTraceArena, CallTraceNode, DecodedCallData, DecodedCallLog, DecodedCallTrace,
-    DecodedTraceStep, TransientStorageChange,
+    DecodedTraceStep, TransientStorage,
     debug::DebugTraceIdentifier,
     erc8021,
     identifier::{IdentifiedAddress, LocalTraceIdentifier, SignaturesIdentifier, TraceIdentifier},
@@ -1042,55 +1042,39 @@ impl CallTraceDecoder {
     /// [CallTrace] in place. See [CallTraceDecoder::decode_function] and
     /// [CallTraceDecoder::decode_event] for more details.
     pub async fn populate_traces(&self, traces: &mut Vec<CallTraceNode>) {
-        self.populate_traces_inner(traces, None).await;
+        self.populate_traces_with_transient(traces, &TransientStorage::new()).await;
     }
 
-    /// Populates the traces with decoded data, using `transient_storage` to annotate `TLOAD` and
-    /// `TSTORE` opcode lines when requested via [`Self::opcodes`].
     pub(super) async fn populate_traces_with_transient(
         &self,
-        traces: &mut Vec<CallTraceNode>,
-        transient_storage: &BTreeMap<usize, Vec<TransientStorageChange>>,
-    ) {
-        self.populate_traces_inner(traces, Some(transient_storage)).await;
-    }
-
-    async fn populate_traces_inner(
-        &self,
-        traces: &mut Vec<CallTraceNode>,
-        transient_storage: Option<&BTreeMap<usize, Vec<TransientStorageChange>>>,
+        traces: &mut [CallTraceNode],
+        transient_storage: &TransientStorage,
     ) {
         for node in traces {
             if !self.opcodes.is_empty() {
-                let transient_changes =
-                    transient_storage.and_then(|map| map.get(&node.idx)).map(Vec::as_slice);
+                let mut accesses =
+                    transient_storage.get(&node.idx).into_iter().flatten().peekable();
                 for (step_idx, step) in node.trace.steps.iter_mut().enumerate() {
+                    let transient = accesses.next_if(|change| change.step_idx == step_idx);
                     if step.decoded().is_some() || !self.opcodes.contains(&step.op) {
                         continue;
                     }
-                    let res = if let Some(change) = &step.storage_change {
-                        format_storage_opcode_step(
-                            step.gas_cost,
-                            step.op,
-                            change.key,
-                            change.had_value,
-                            change.value,
-                        )
-                    } else if let Some(changes) = transient_changes
-                        && let Ok(idx) = changes.binary_search_by_key(&step_idx, |c| c.step_idx)
-                    {
-                        let change = &changes[idx];
-                        format_storage_opcode_step(
-                            step.gas_cost,
-                            step.op,
-                            change.key,
-                            change.had_value,
-                            change.value,
-                        )
-                    } else {
-                        format!("[{}] {}", step.gas_cost, step.op)
+                    let data = step
+                        .storage_change
+                        .as_ref()
+                        .map(|c| (c.key, c.had_value, c.value))
+                        .or_else(|| transient.map(|c| (c.key, c.had_value, c.value)));
+                    let op = step.op;
+                    let gas = step.gas_cost;
+                    let res = match data {
+                        Some((key, Some(before), value))
+                            if matches!(op, OpCode::SSTORE | OpCode::TSTORE) =>
+                        {
+                            format!("[{gas}] {op} {key:#x}: {before:#x} → {value:#x}")
+                        }
+                        Some((key, _, value)) => format!("[{gas}] {op} {key:#x} → ({value:#x})"),
+                        None => format!("[{gas}] {op}"),
                     };
-
                     *step.decoded_mut() = DecodedTraceStep::Line(res);
                 }
             }
@@ -2036,23 +2020,6 @@ fn redact_cheatcode_secret_output(func: &Function) -> Option<&'static str> {
         "promptSecret" | "promptSecretUint" => Some("<secret>"),
         "rpcUrl" | "rpcUrls" | "rpcUrlStructs" => Some("<rpc url>"),
         _ => None,
-    }
-}
-
-/// Formats a decoded storage or transient storage opcode step line for `--opcodes`.
-fn format_storage_opcode_step(
-    gas_cost: u64,
-    op: OpCode,
-    key: U256,
-    had_value: Option<U256>,
-    value: U256,
-) -> String {
-    if matches!(op, OpCode::SSTORE | OpCode::TSTORE)
-        && let Some(had_value) = had_value
-    {
-        format!("[{gas_cost}] {op} {key:#x}: {had_value:#x} → {value:#x}")
-    } else {
-        format!("[{gas_cost}] {op} {key:#x} → ({value:#x})")
     }
 }
 

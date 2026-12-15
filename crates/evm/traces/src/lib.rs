@@ -116,7 +116,9 @@ pub mod speedscope;
 pub mod erc8021;
 
 mod transient;
-pub use transient::{TransientStorageChange, TransientStorageChangeReason, TransientStorageTracer};
+pub use transient::{
+    TransientStorage, TransientStorageChange, TransientStorageChangeReason, TransientStorageTracer,
+};
 
 pub type Traces = Vec<(TraceKind, SparsedTraceArena)>;
 
@@ -156,10 +158,20 @@ pub struct SparsedTraceArena {
     pub diagnostics: HashMap<usize, RevertDiagnostic>,
     /// Transient storage accesses (`TLOAD` / `TSTORE`) recorded per trace node index.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub transient_storage: BTreeMap<usize, Vec<TransientStorageChange>>,
+    pub transient_storage: TransientStorage,
     /// The opcode steps recorded for the debugger, if a debug recorder ran.
     #[serde(skip)]
     pub debug_steps: Option<debug::DebugRecording>,
+}
+
+#[derive(Serialize)]
+struct ResolvedArena<'a> {
+    #[serde(flatten)]
+    arena: &'a CallTraceArena,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    ignored: &'a HashMap<(usize, usize), (usize, usize)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    transient_storage: &'a TransientStorage,
 }
 
 impl Serialize for SparsedTraceArena {
@@ -167,16 +179,6 @@ impl Serialize for SparsedTraceArena {
     where
         S: serde::Serializer,
     {
-        #[derive(Serialize)]
-        struct ResolvedArena<'a> {
-            #[serde(flatten)]
-            arena: &'a CallTraceArena,
-            #[serde(skip_serializing_if = "HashMap::is_empty")]
-            ignored: &'a HashMap<(usize, usize), (usize, usize)>,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            transient_storage: &'a BTreeMap<usize, Vec<TransientStorageChange>>,
-        }
-
         ResolvedArena {
             arena: &self.resolve_diagnostics(),
             ignored: &self.ignored,
@@ -405,10 +407,11 @@ pub fn prune_trace_depth(arena: &mut CallTraceArena, depth: usize) {
 
 /// Returns a serializable trace arena containing only nodes visible at `depth`.
 pub fn trace_arena_at_depth(arena: &SparsedTraceArena, depth: usize) -> SparsedTraceArena {
-    let has_ignored = !arena.ignored.is_empty();
     let mut resolved = arena.resolve_arena().into_owned();
-    let resolved_transient =
-        transient::filter_resolved_changes(&resolved, &arena.transient_storage, has_ignored);
+    let mut transient_storage = arena.transient_storage.clone();
+    if !arena.ignored.is_empty() {
+        transient::retain_visible(&resolved, &mut transient_storage);
+    }
     let nodes = resolved.nodes_mut();
     let mut reachable = vec![false; nodes.len()];
     let mut pending = vec![0];
@@ -463,7 +466,7 @@ pub fn trace_arena_at_depth(arena: &SparsedTraceArena, depth: usize) -> SparsedT
         }
     }
 
-    let transient_storage = resolved_transient
+    let transient_storage = transient_storage
         .into_iter()
         .filter_map(|(node_idx, changes)| Some((remapped.get(node_idx).copied()??, changes)))
         .collect();
@@ -484,35 +487,25 @@ pub fn render_trace_arena_inner(
     with_bytecodes: bool,
     with_storage_changes: bool,
 ) -> String {
-    let has_ignored = !arena.ignored.is_empty();
+    let mut resolved = arena.resolve_arena();
+    let mut changes = Cow::Borrowed(&arena.transient_storage);
+    if !arena.ignored.is_empty() && !changes.is_empty() {
+        transient::retain_visible(&resolved, changes.to_mut());
+    }
     if shell::is_json() {
-        let resolved = arena.resolve_arena();
-        if arena.transient_storage.is_empty() {
-            return serde_json::to_string(resolved.as_ref()).expect("Failed to serialize traces");
-        }
-        #[derive(Serialize)]
-        struct ResolvedJsonArena<'a> {
-            #[serde(flatten)]
-            arena: &'a CallTraceArena,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            transient_storage: BTreeMap<usize, Vec<TransientStorageChange>>,
-        }
-        let transient_storage = transient::filter_resolved_changes(
-            resolved.as_ref(),
-            &arena.transient_storage,
-            has_ignored,
-        );
-        return serde_json::to_string(&ResolvedJsonArena {
-            arena: resolved.as_ref(),
-            transient_storage,
+        return serde_json::to_string(&ResolvedArena {
+            arena: &resolved,
+            ignored: &HashMap::default(),
+            transient_storage: &changes,
         })
         .expect("Failed to serialize traces");
     }
 
-    let mut resolved = arena.resolve_arena();
-
     let mut tempo_changes = None;
     if with_storage_changes {
+        if !changes.is_empty() {
+            transient::annotate(resolved.to_mut(), &changes);
+        }
         tempo_changes = tempo_channel_storage_decodes(&resolved);
 
         let needs_dedup = resolved.as_ref().nodes().iter().any(|node| {
@@ -543,19 +536,6 @@ pub fn render_trace_arena_inner(
     w.write_arena(resolved.as_ref()).expect("Failed to write traces");
     let mut rendered =
         String::from_utf8(w.into_writer()).expect("trace writer wrote invalid UTF-8");
-
-    if with_storage_changes
-        && let Some(with_transient) = transient::inject_transient_storage_changes(
-            &rendered,
-            resolved.as_ref(),
-            &arena.transient_storage,
-            with_bytecodes,
-            has_ignored,
-        )
-    {
-        rendered = with_transient;
-    }
-
     if let Some(tempo_changes) = tempo_changes {
         if !rendered.ends_with('\n') {
             rendered.push('\n');
@@ -965,16 +945,15 @@ mod tests {
         let tx = TypesFor::<FEN>::tx_from_request(request).unwrap();
         assert!(evm.transact(&tx).unwrap().commit().status);
 
-        let arena = evm.clear_inspector_as::<TracingInspector>().unwrap().into_traces();
-        let mut traces = SparsedTraceArena {
+        let mut arena = evm.clear_inspector_as::<TracingInspector>().unwrap().into_traces();
+        decode_trace_arena(&mut arena, &CallTraceDecoder::new().clone()).await;
+        render_trace_arena(&SparsedTraceArena {
             arena,
             ignored: Default::default(),
             diagnostics: Default::default(),
             transient_storage: Default::default(),
             debug_steps: None,
-        };
-        decode_trace_arena(&mut traces, &CallTraceDecoder::new().clone()).await;
-        render_trace_arena(&traces)
+        })
     }
 
     async fn tracing_suite<FEN: FoundryEvmNetwork>()
@@ -1046,15 +1025,27 @@ mod tests {
         let root = &mut arena.nodes_mut()[0];
         root.children = vec![1, 3];
         root.ordering = vec![TraceMemberOrder::Call(0), TraceMemberOrder::Call(1)];
+        let write = TransientStorageChange {
+            step_idx: 0,
+            key: U256::ZERO,
+            value: U256::ONE,
+            had_value: Some(U256::ZERO),
+            reason: TransientStorageChangeReason::Tstore,
+        };
         let arena = SparsedTraceArena {
             arena,
             ignored: Default::default(),
             diagnostics: Default::default(),
-            transient_storage: Default::default(),
+            transient_storage: BTreeMap::from([(2, vec![]), (3, vec![write])]),
             debug_steps: None,
         };
 
+        let json = serde_json::to_value(&arena).unwrap();
+        assert_eq!(json["transient_storage"]["3"][0]["reason"], "TSTORE");
+        let encoded = ron::to_string(&arena).unwrap();
+        let arena = ron::from_str(&encoded).unwrap();
         let arena = trace_arena_at_depth(&arena, 1);
+        assert_eq!(arena.transient_storage, BTreeMap::from([(2, vec![write])]));
 
         assert_eq!(arena.nodes().len(), 3);
         assert_eq!(arena.nodes()[0].children, [1, 2]);

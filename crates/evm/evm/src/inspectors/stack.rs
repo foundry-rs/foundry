@@ -1036,46 +1036,40 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         self.revert_diag = config.is_some().then(RevertDiagnostic::default).map(Into::into);
 
         if let Some(config) = config {
-            if config.record_state_diff {
-                self.transient_storage_tracer.get_or_insert_with(Default::default);
-            } else {
-                self.transient_storage_tracer = None;
-            }
             match &mut self.tracer {
                 Some(tracer) => *tracer.config_mut() = config,
                 None => self.tracer = Some(Box::new(TracingInspector::new(config))),
             }
         } else {
             self.tracer = None;
-            self.transient_storage_tracer = None;
         }
         if requirements.debug_recording() {
             self.debug_recorder.get_or_insert_with(Default::default);
         } else {
             self.debug_recorder = None;
         }
-        self.refresh_static_opcode_dispatch();
+        self.refresh_tracing();
     }
 
     /// Replaces the tracer, such as with one taken before changing the trace requirements.
-    /// Revert diagnostics and transient storage tracing only annotate trace nodes, so they follow
-    /// the tracer.
+    /// Revert diagnostics only annotate trace nodes, so they follow the tracer.
     #[inline]
     pub fn set_tracer(&mut self, tracer: Option<Box<TracingInspector>>) {
-        if let Some(tracer) = tracer.as_deref() {
-            if self.revert_diag.is_none() {
-                self.revert_diag = Some(Default::default());
-            }
-            if tracer.config().record_state_diff {
-                self.transient_storage_tracer.get_or_insert_with(Default::default);
-            } else {
-                self.transient_storage_tracer = None;
-            }
-        } else {
+        if tracer.is_none() {
             self.revert_diag = None;
-            self.transient_storage_tracer = None;
+        } else if self.revert_diag.is_none() {
+            self.revert_diag = Some(Default::default());
         }
         self.tracer = tracer;
+        self.refresh_tracing();
+    }
+
+    fn refresh_tracing(&mut self) {
+        if self.tracer.as_ref().is_some_and(|t| t.config().record_state_diff) {
+            self.transient_storage_tracer.get_or_insert_with(Default::default);
+        } else {
+            self.transient_storage_tracer = None;
+        }
         self.refresh_static_opcode_dispatch();
     }
 
@@ -1126,7 +1120,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         let trace_diagnostics =
             revert_diag.map(|revert_diag| revert_diag.into_diagnostics()).unwrap_or_default();
         let transient_storage =
-            transient_storage_tracer.map(|transient| transient.into_changes()).unwrap_or_default();
+            transient_storage_tracer.map(|transient| transient.changes).unwrap_or_default();
 
         let traces = tracer.map(|tracer| tracer.into_traces()).map(|arena| {
             let ignored = cheatcodes
@@ -1256,18 +1250,17 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let backend = Some(&mut *self.backend);
         let cheats = self.cheatcodes.as_deref_mut();
         'inspectors: {
-            if let Some(tracer) = &mut self.inner.tracer {
-                let changed = changed!(
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
+            }
+            if let Some(tracer) = &mut self.inner.tracer
+                && changed!(
                     result,
                     stop,
                     Inspector::<TypesFor<FEN>>::call_end(&mut **tracer, interp, message, result)
-                );
-                if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
-                    transient.exit_node();
-                }
-                if changed {
-                    break 'inspectors;
-                }
+                )
+            {
+                break 'inspectors;
             }
             if let Some(recorder) = &mut self.inner.debug_recorder {
                 Inspector::<TypesFor<FEN>>::call_end(&mut **recorder, interp, message, result);
@@ -1325,18 +1318,17 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             {
                 break 'inspectors;
             }
-            if let Some(tracer) = &mut self.inner.tracer {
-                let changed = changed!(
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
+            }
+            if let Some(tracer) = &mut self.inner.tracer
+                && changed!(
                     result,
                     stop,
                     Inspector::<TypesFor<FEN>>::create_end(&mut **tracer, interp, message, result)
-                );
-                if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
-                    transient.exit_node();
-                }
-                if changed {
-                    break 'inspectors;
-                }
+                )
+            {
+                break 'inspectors;
             }
             if let Some(recorder) = &mut self.inner.debug_recorder {
                 Inspector::<TypesFor<FEN>>::create_end(&mut **recorder, interp, message, result);
@@ -2073,15 +2065,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         }
 
         // evm2 skips `step_end` if an inspector halted the frame in `step`. Only a stack with step
-        // inspectors can hold a recorder or transient storage tracer, so other stacks skip the
-        // check.
-        if static_end_stepped && interp.result().is_err() {
-            if let Some(recorder) = self.inner.debug_recorder.as_deref_mut() {
-                recorder.end_step_not_run();
-            }
-            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
-                transient.end_step_not_run();
-            }
+        // inspectors can hold a recorder, so other stacks skip the check.
+        if static_end_stepped
+            && let Some(recorder) = self.inner.debug_recorder.as_deref_mut()
+            && interp.result().is_err()
+        {
+            recorder.end_step_not_run();
         }
     }
 
