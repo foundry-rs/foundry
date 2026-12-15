@@ -4176,7 +4176,7 @@ async fn test_tempo_simulate_uses_default_response_signature_for_key_type_hints(
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
 
-    for key_type in ["p256", "webAuthn"] {
+    for key_type in ["p256", "webAuthn", "slhDsa128s", "mlDsa65"] {
         let payload = serde_json::json!({
             "blockStateCalls": [{
                 "calls": [{

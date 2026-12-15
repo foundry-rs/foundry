@@ -934,13 +934,12 @@ fn mock_tempo_signature(
     is_t1c: bool,
 ) -> Option<TempoSignature> {
     let key_type = match key_type {
-        // Post-quantum keys (TIP-1190, TIP-1193) are not modeled as access keys here.
-        SignatureType::ConfigurableAccount | SignatureType::SlhDsa128s | SignatureType::MlDsa65 => {
-            return None;
-        }
+        SignatureType::ConfigurableAccount => return None,
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
+        SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa65 => PrimitiveSignatureType::MlDsa65,
     };
     let signature = mock_primitive_signature(key_type, key_data, MAX_MOCK_WEBAUTHN_DATA_LEN);
     Some(if key_id.is_some() {
