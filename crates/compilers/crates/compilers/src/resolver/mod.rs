@@ -118,6 +118,8 @@ pub struct GraphEdges<P: SourceParser> {
     /// Combined with the `indices` this way we can determine if a file was original added to the
     /// graph as input or was added as resolved import, see [`Self::is_input_file()`]
     num_input_files: usize,
+    /// Input nodes grouped by language, compiler version and settings profile before imports.
+    input_groups: Vec<(Version, String, Vec<usize>)>,
     /// tracks all imports that we failed to resolve for a file
     unresolved_imports: HashSet<(PathBuf, PathBuf)>,
     /// tracks additional include paths resolved by scanning all imports of the graph
@@ -139,6 +141,7 @@ impl<P: SourceParser> Default for GraphEdges<P> {
             data: Default::default(),
             parser: Default::default(),
             num_input_files: Default::default(),
+            input_groups: Default::default(),
             unresolved_imports: Default::default(),
             resolved_solc_include_paths: Default::default(),
         }
@@ -169,6 +172,14 @@ impl<P: SourceParser> GraphEdges<P> {
     /// Returns an iterator over all source file indices
     pub fn source_files(&self) -> impl Iterator<Item = usize> + '_ {
         0..self.num_input_files
+    }
+
+    /// Returns the original inputs of each compiler job, excluding dependencies added to that job.
+    /// Empty until [`Graph::into_sources_by_version`] resolves the versions and profiles.
+    pub fn input_groups(&self) -> impl Iterator<Item = (&Version, &str, &[usize])> {
+        self.input_groups
+            .iter()
+            .map(|(version, profile, inputs)| (version, profile.as_str(), inputs.as_slice()))
     }
 
     /// Returns an iterator over all library files
@@ -497,6 +508,7 @@ impl<P: SourceParser> Graph<P> {
             rev_indices: index.iter().map(|(k, v)| (*v, k.clone())).collect(),
             indices: index,
             num_input_files,
+            input_groups: Default::default(),
             versions: nodes
                 .iter()
                 .enumerate()
@@ -562,7 +574,7 @@ impl<P: SourceParser> Graph<P> {
 
         let versioned_nodes = self.get_input_node_versions(project)?;
         let versioned_nodes = self.resolve_settings(project, versioned_nodes)?;
-        let (nodes, edges) = self.split();
+        let (nodes, mut edges) = self.split();
 
         let mut all_nodes = nodes.into_iter().enumerate().collect::<HashMap<_, _>>();
 
@@ -583,7 +595,7 @@ impl<P: SourceParser> Graph<P> {
                     let mut processed_sources = input_node_indexes.iter().copied().collect();
 
                     // we only process input nodes (from sources, tests for example)
-                    for idx in input_node_indexes {
+                    for &idx in &input_node_indexes {
                         // insert the input node in the sources set and remove it from the available
                         // set
                         let (path, source) =
@@ -599,6 +611,11 @@ impl<P: SourceParser> Graph<P> {
                             &mut processed_sources,
                         );
                     }
+                    edges.input_groups.push((
+                        version.clone(),
+                        profiles[profile_idx].0.to_owned(),
+                        input_node_indexes,
+                    ));
                     versioned_sources.push((version.clone(), sources, profiles[profile_idx]));
                 }
             }

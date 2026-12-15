@@ -47,7 +47,7 @@ use foundry_common::{
     sh_status, sh_warn, shell,
 };
 use foundry_compilers::{
-    Artifact, ArtifactId, Graph, ProjectCompileOutput,
+    Artifact, ArtifactId, Graph, Project, ProjectCompileOutput,
     artifacts::{
         BytecodeObject, ConfigurableContractArtifact, Source, ast::NodeType,
         output_selection::ContractOutputSelection,
@@ -56,6 +56,7 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
+    resolver::ResolvedSources,
     utils::source_files_iter,
 };
 use foundry_config::{
@@ -87,7 +88,7 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc::channel},
@@ -1612,6 +1613,7 @@ impl TestArgs {
     fn get_sources_to_compile(
         &self,
         config: &Config,
+        project: &Project,
         test_filter: &ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, Option<Arc<InlineConfig>>)> {
@@ -1629,7 +1631,7 @@ impl TestArgs {
         let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
-        let paths = config.project_paths::<MultiCompilerLanguage>();
+        let paths = &project.paths;
         let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
         let has_contract_or_test_filter = filter_args.test_pattern.is_some()
@@ -1641,6 +1643,7 @@ impl TestArgs {
         // identifiers it constructs are project-relative. Match that here for the filter check
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
+        let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
         let (mut files, scripts) = output
             .artifact_ids()
             .filter(|(id, _)| sources.contains(&id.source) || paths.is_script(&id.source))
@@ -1650,51 +1653,48 @@ impl TestArgs {
                     return true;
                 }
                 let stripped = id.clone().with_stripped_file_prefixes(&config.root);
-                if paths.is_script(&id.source) && !paths.is_test(&id.source) {
-                    return test_matcher.matches_contract(test_filter, &stripped, abi)
-                        && is_runnable_test_contract(&output, config, &stripped, artifact, abi);
+                let script = paths.is_script(&id.source) && !paths.is_test(&id.source);
+                if !script {
+                    // ABI discovery can omit tests with invalid bodies. Keep the existing path
+                    // filter for conventional tests, and preserve non-test fixtures.
+                    if stripped.source.is_sol_test() {
+                        if !has_contract_or_test_filter {
+                            return test_filter.matches_path(&stripped.source);
+                        }
+                    } else if !test_matcher.matches_contract(&empty_filter, &stripped, abi) {
+                        return true;
+                    }
                 }
-                // ABI-only compilation can omit test functions with invalid bodies, so preserve the
-                // existing filter behavior for conventional test files instead of treating them as
-                // fixtures.
-                if stripped.source.is_sol_test() {
-                    return if has_contract_or_test_filter {
-                        test_matcher.matches_contract(test_filter, &stripped, abi)
-                    } else {
-                        test_filter.matches_path(&stripped.source)
-                    };
+                let matched = test_matcher.matches_contract(test_filter, &stripped, abi)
+                    && (!script
+                        || is_runnable_test_contract(&output, config, &stripped, artifact, abi));
+                if matched && test_filter.rerun_failures().is_some() {
+                    targets.entry(id.source.clone()).or_default().insert(id.profile.clone());
                 }
-                !test_matcher.matches_contract(&empty_filter, &stripped, abi)
-                    || test_matcher.matches_contract(test_filter, &stripped, abi)
+                matched
             })
             .map(|(id, _)| id.source)
             .partition::<BTreeSet<_>, _>(|path| sources.contains(path));
 
-        let graph = output.graph();
-        let mut importers = Vec::new();
-        let mut visited = HashSet::new();
-        for script in scripts {
-            // Stop at the nearest non-skipped input. Exact reruns can need outer roots to
-            // reproduce artifact IDs qualified by compiler version or profile.
-            let stop_at_root = test_filter.rerun_failures().is_none()
-                || [output.cached_artifacts(), output.compiled_artifacts()]
-                    .into_iter()
-                    .filter_map(|artifacts| artifacts.get(&script))
-                    .flat_map(|contracts| contracts.values().flatten())
-                    .map(|artifact| (&artifact.version, &artifact.profile))
-                    .all_equal();
-            importers.extend(graph.importers(&script));
+        if !scripts.is_empty() && test_filter.rerun_failures().is_some() {
+            // An importer can itself have failed under a different profile. Preserve its
+            // qualified suite ID even if another root already covers the imported script.
+            retain_rerun_roots(project, &output, &sources, &mut files, &targets)?;
+        } else {
+            // Ordinary filters only need the nearest non-skipped inputs.
+            let graph = output.graph();
+            let mut importers =
+                scripts.iter().flat_map(|path| graph.importers(path)).collect::<Vec<_>>();
+            let mut visited = HashSet::new();
             while let Some(path) = importers.pop() {
-                if !visited.insert((path, stop_at_root)) {
+                if !visited.insert(path) {
                     continue;
                 }
                 if sources.contains(path) && graph.is_input_file(path) {
                     files.insert(path.to_path_buf());
-                    if stop_at_root {
-                        continue;
-                    }
+                } else {
+                    importers.extend(graph.importers(path));
                 }
-                importers.extend(graph.importers(path));
             }
         }
         Ok((files, Some(inline_config)))
@@ -1825,8 +1825,12 @@ impl TestArgs {
             let mut project = config.create_project(config.cache, true)?;
             (compile_abi_project_cached(&mut project, compiler)?, BTreeSet::new(), None)
         } else {
-            let (files, inline_config) =
-                self.get_sources_to_compile(&config, &filter, replay_symbolic_artifact.as_ref())?;
+            let (files, inline_config) = self.get_sources_to_compile(
+                &config,
+                &project,
+                &filter,
+                replay_symbolic_artifact.as_ref(),
+            )?;
             let compile = |files: &BTreeSet<PathBuf>| {
                 let compiler = if filter.is_empty() {
                     compiler()
@@ -3364,6 +3368,103 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
     if let Some(via_ir) = config.mutation.via_ir {
         config.via_ir = via_ir;
     }
+}
+
+/// Preserves the version- and profile-qualified suites of failing tests and imported scripts.
+fn retain_rerun_roots(
+    project: &Project,
+    output: &ProjectCompileOutput,
+    sources: &BTreeSet<PathBuf>,
+    files: &mut BTreeSet<PathBuf>,
+    targets: &BTreeMap<PathBuf, BTreeSet<String>>,
+) -> Result<()> {
+    let graph = output.graph();
+    let mut version_checks = Vec::new();
+    for (target, profiles) in targets {
+        let mut pending = VecDeque::from([(target.as_path(), 0)]);
+        let mut distances = BTreeMap::new();
+        while let Some((path, depth)) = pending.pop_front() {
+            if let Entry::Vacant(entry) = distances.entry(path) {
+                entry.insert(depth);
+                pending.extend(graph.importers(path).into_iter().map(|p| (p, depth + 1)));
+            }
+        }
+        if distances.len() == 1 {
+            continue;
+        }
+
+        // Only a job's original inputs can supply its profile. A dependency can appear in
+        // several jobs even though compiling it on its own would select just one profile.
+        let groups = graph
+            .input_groups()
+            .filter_map(|(version, profile, inputs)| {
+                let roots = inputs
+                    .iter()
+                    .map(|&id| graph.node_path(id))
+                    .filter(|path| distances.contains_key(path) && sources.contains(*path))
+                    .collect::<Vec<_>>();
+                (!roots.is_empty()).then_some((version, profile, roots))
+            })
+            .collect::<Vec<_>>();
+        let versioned = !groups.iter().map(|(version, ..)| version).all_equal();
+        let mut companion = None;
+        for (version, profile, roots) in groups {
+            let Some(root) =
+                roots.iter().copied().min_by_key(|path| (!files.contains(*path), distances[path]))
+            else {
+                continue;
+            };
+            if profiles.contains(profile) {
+                files.insert(root.to_path_buf());
+                if versioned && roots.len() > 1 {
+                    version_checks.push((target, version, profile, roots));
+                }
+            } else if !sources.contains(target) && profiles.len() == 1 {
+                // A lone failing script still needs a second profile to keep its qualified name.
+                let candidate = (!files.contains(root), distances[root], root);
+                companion =
+                    Some(companion.map_or(candidate, |other| std::cmp::min(other, candidate)));
+            }
+        }
+        if let Some((_, _, root)) = companion {
+            files.insert(root.to_path_buf());
+        }
+    }
+
+    // Dropping a pinned importer can make the remaining inputs compatible with a single solc.
+    // Check only ambiguous multi-version selections before generating bytecode.
+    if !version_checks.is_empty() {
+        let resolve = |inputs: &BTreeSet<PathBuf>| {
+            Graph::<MultiCompilerParser>::resolve_sources(
+                &project.paths,
+                Source::read_all(inputs)?,
+            )?
+            .into_sources_by_version(project)
+        };
+        let mut resolved = resolve(files)?;
+        for (target, version, profile, roots) in version_checks {
+            let covers = |resolved: &ResolvedSources<'_, MultiCompiler>| {
+                resolved.sources.values().flatten().any(|(v, sources, (p, _))| {
+                    v == version && *p == profile && sources.contains_key(target)
+                })
+            };
+            if covers(&resolved) {
+                continue;
+            }
+            // Only keep an additional root if its constraints bring the missing version back.
+            for root in roots {
+                if files.insert(root.to_path_buf()) {
+                    let candidate = resolve(files)?;
+                    if covers(&candidate) {
+                        resolved = candidate;
+                        break;
+                    }
+                    files.remove(root);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns whether an ABI-discovered contract could be included in the test runner.

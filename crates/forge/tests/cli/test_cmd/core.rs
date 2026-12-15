@@ -746,6 +746,8 @@ compilation_restrictions = [{ paths = "test/Outer.t.sol", via_ir = true }]
     );
     prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
     prj.add_test("Outer.t.sol", r#"import "./Base.sol"; contract Outer is Base {}"#);
+    // Only Outer contributes a missing profile. Its importer inherits the same restriction.
+    prj.add_test("Another.t.sol", r#"import "./Outer.t.sol"; contract Another is Outer {}"#);
 
     cmd.arg("test").assert_failure();
     // Rebuild both profiles instead of reusing the first run's artifacts.
@@ -759,6 +761,42 @@ Ran 1 test for script/Deploy.s.sol:Deploy.prod
 Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
 ...
 "#]]);
+    assert!(!prj.artifacts().join("Another.t.sol").exists());
+}
+
+#[forgetest]
+fn rerun_skips_redundant_script_importers(prj: _, cmd: _) {
+    prj.create_file(
+        "foundry.toml",
+        r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true, optimizer = true }]
+compilation_restrictions = [{ paths = "test/Prod.sol", via_ir = true }]
+"#,
+    );
+    prj.add_script(
+        "Deploy.s.sol",
+        "contract Deploy { function testDeploy() public pure { revert(); } }",
+    );
+    prj.add_test("Base.sol", r#"import "../script/Deploy.s.sol"; abstract contract Base {}"#);
+    prj.add_test("Prod.sol", r#"import "../script/Deploy.s.sol"; abstract contract Prod {}"#);
+    prj.add_test(
+        "Other.t.sol",
+        r#"import "./Base.sol"; contract Other is Base { function testOther() public pure {} }"#,
+    );
+
+    cmd.args(["test", "--match-test", "testDeploy"]).assert_failure();
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
+    prj.clear_artifacts();
+    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy.default
+...
+Ran 1 test for script/Deploy.s.sol:Deploy.prod
+...
+Ran 2 test suites [ELAPSED]: 0 tests passed, 2 failed, 0 skipped (2 total tests)
+...
+"#]]);
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
 }
 
 #[forgetest_init]
