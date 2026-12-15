@@ -725,23 +725,13 @@ impl CacheEntry {
     }
 
     #[instrument(skip_all)]
-    pub(crate) fn merge_artifacts<'a, A, I, T: Serialize + 'a>(
+    fn merge_artifacts<T>(
         &mut self,
-        artifacts: I,
-        partial_profiles: &HashSet<&str>,
-    ) -> Result<()>
-    where
-        I: IntoIterator<Item = (&'a String, A)>,
-        A: IntoIterator<Item = &'a ArtifactFile<T>>,
-    {
+        artifacts: &BTreeMap<String, Vec<ArtifactFile<T>>>,
+        mut hash: impl FnMut(&ArtifactFile<T>) -> Result<Option<String>>,
+    ) -> Result<()> {
         for (name, artifacts) in artifacts {
             for artifact in artifacts {
-                // Hash our own output, since the file could already have been overwritten.
-                let content_hash = if partial_profiles.contains(artifact.profile.as_str()) {
-                    None
-                } else {
-                    Some(utils::unique_hash(serde_json::to_vec(&artifact.artifact)?))
-                };
                 self.artifacts
                     .entry(name.clone())
                     .or_default()
@@ -752,7 +742,7 @@ impl CacheEntry {
                         CachedArtifact {
                             build_id: artifact.build_id.clone(),
                             path: artifact.file.clone(),
-                            content_hash,
+                            content_hash: hash(artifact)?,
                         },
                     );
             }
@@ -1841,11 +1831,8 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                         return false;
                     }
                     cache
-                        .files
-                        .get(file)
-                        .and_then(|entry| entry.artifacts.get(name))
-                        .and_then(|versions| versions.get(version))
-                        .and_then(|profiles| profiles.get(&artifact.profile))
+                        .entry(file)
+                        .and_then(|entry| entry.find_artifact(name, version, &artifact.profile))
                         .is_some_and(|CachedArtifact { path, build_id, .. }| {
                             path == &artifact.file && build_id == &artifact.build_id
                         })
@@ -1855,21 +1842,31 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             !artifacts.is_empty()
         });
 
-        // A narrower request can reuse a full profile, but its new artifacts cannot satisfy
-        // that profile. Keep their paths and build IDs without marking them reusable.
-        let partial_profiles = project
-            .settings_profiles()
-            .filter_map(|(name, settings)| {
-                let cached = cache.profiles.get(name)?;
-                (!cached.can_use_cached(settings)).then_some(name)
-            })
-            .collect();
-        for (file, artifacts) in written_artifacts.as_ref() {
-            let file_path = Path::new(file);
-            // Only update data for existing entries, we should have entries for all in-scope files
-            // by now.
-            if let Some(entry) = cache.files.get_mut(file_path) {
-                entry.merge_artifacts(artifacts, &partial_profiles)?;
+        if !written_artifacts.is_empty() {
+            // A narrower request can reuse a full profile, but its new artifacts cannot satisfy
+            // that profile. Keep their paths and build IDs without marking them reusable.
+            let partial_profiles = project
+                .settings_profiles()
+                .filter_map(|(name, settings)| {
+                    let cached = cache.profiles.get(name)?;
+                    (!cached.can_use_cached(settings)).then_some(name)
+                })
+                .collect::<HashSet<_>>();
+
+            // Hash our own output, since the file could already have been overwritten.
+            let mut json = Vec::new();
+            let mut content_hash = |artifact: &ArtifactFile<A>| {
+                if !write_to_disk || partial_profiles.contains(artifact.profile.as_str()) {
+                    return Ok(None);
+                }
+                json.clear();
+                serde_json::to_writer(&mut json, &artifact.artifact)?;
+                Ok(Some(utils::unique_hash(&json)))
+            };
+            for (file, artifacts) in written_artifacts {
+                if let Some(entry) = cache.entry_mut(file) {
+                    entry.merge_artifacts(artifacts, &mut content_hash)?;
+                }
             }
         }
 
