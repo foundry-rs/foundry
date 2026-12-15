@@ -2448,11 +2448,13 @@ latest block number: {latest_block}"
         });
         fees.set_blob_params(blob_params);
         // An Anvil endpoint's reported params can come from a custom genesis blob schedule, so
-        // execution takes their per-transaction limit too. Otherwise the spec's default applies.
+        // execution takes their per-transaction limit too, until Osaka fixes that limit.
+        // Otherwise the spec's default applies.
         evm_env.cfg_env.max_blobs_per_tx = source_blob_params
             .is_none()
             .then_some(fork_identity.blob_params)
             .flatten()
+            .filter(|_| effective_spec < SpecId::OSAKA)
             .map(|params| params.max_blobs_per_tx as usize);
         let blob_update_fraction = blob_params.update_fraction as u64;
         let blob_excess_gas = block.header.excess_blob_gas().or_else(|| {

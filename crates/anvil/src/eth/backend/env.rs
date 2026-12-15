@@ -84,6 +84,11 @@ impl CfgEnv {
         self.tx_gas_limit_cap.unwrap_or(evm2::Version::new(self.spec).tx_gas_limit_cap)
     }
 
+    /// Returns the effective per-transaction blob limit.
+    pub fn blobs_per_tx_limit(&self) -> usize {
+        self.max_blobs_per_tx.unwrap_or(evm2::Version::new(self.spec).max_blobs_per_tx)
+    }
+
     /// Returns the effective contract code size limit.
     pub fn max_code_size(&self) -> usize {
         self.limit_contract_code_size.unwrap_or(evm2::Version::new(self.spec).max_code_size)

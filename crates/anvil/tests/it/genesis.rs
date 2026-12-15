@@ -217,26 +217,18 @@ async fn follows_genesis_fork_schedule() {
     assert_eq!(node_info.other["blobParams"]["maxBlobCount"], 4);
 
     // Simulated blocks follow the schedule too, so five blobs exceed the max of four.
-    let from = handle.dev_wallets().next().unwrap().address();
-    let blob_call = |count: usize| {
-        json!({
-            "from": from,
-            "to": Address::ZERO,
-            "maxFeePerBlobGas": "0x1",
-            "blobVersionedHashes": vec![format!("0x01{}", "00".repeat(31)); count],
-        })
-    };
-    let payload = json!({"blockStateCalls": [{"calls": [blob_call(3), blob_call(2)]}]});
-    let error = handle
-        .http_provider()
-        .client()
-        .request::<_, Value>("eth_simulateV1", (payload, "latest"))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "server returned an error response: error code -32602: blob gas usage exceeds the limit of 524288 gas per block."
-    );
+    assert_eq!(simulate_five_blobs(&handle, None).await, FIVE_BLOBS_OVER_LIMIT);
+
+    // The custom schedule also wins over the public schedule of a known chain ID.
+    let mut osaka = with_max_blobs(4).genesis.unwrap();
+    osaka.config.chain_id = 1;
+    osaka.config.prague_time = Some(0);
+    osaka.config.osaka_time = Some(0);
+    let params = osaka.config.blob_schedule.remove("cancun").unwrap();
+    osaka.config.blob_schedule.insert("osaka".to_string(), params);
+    let (_api, handle) = spawn(NodeConfig::test().with_genesis(Some(osaka))).await;
+    // Shortly after mainnet's Osaka activation, where its public schedule allows more blobs.
+    assert_eq!(simulate_five_blobs(&handle, Some(1_764_798_563)).await, FIVE_BLOBS_OVER_LIMIT);
 
     // Execution allows the schedule's per-transaction limit above Cancun's default of six, also
     // after a reset and in a fork of this node.
@@ -247,6 +239,18 @@ async fn follows_genesis_fork_schedule() {
     let (_api, fork) =
         spawn(NodeConfig::test().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
     send_seven_blobs(&fork).await;
+    // Osaka fixes the per-transaction limit at six, whatever the endpoint reports.
+    let (_api, fork) = spawn(
+        NodeConfig::test()
+            .with_eth_rpc_url(Some(handle.http_endpoint()))
+            .with_hardfork(Some(EthereumHardfork::Osaka.into())),
+    )
+    .await;
+    let error = fork.http_provider().send_transaction(seven_blob_tx(&fork)).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "server returned an error response: error code -32003: too many blobs in one transaction, have: 7, max: 6"
+    );
 
     // The schedule describes the local chain, so a fork of an unknown chain keeps the default.
     let (_origin_api, origin) = spawn(NodeConfig::test().with_chain_id(Some(19763u64))).await;
@@ -266,19 +270,51 @@ async fn follows_genesis_fork_schedule() {
     handle.http_provider().call(push0()).await.unwrap();
 }
 
-/// Sends a seven-blob transaction and asserts it is mined.
-async fn send_seven_blobs(handle: &NodeHandle) {
+const FIVE_BLOBS_OVER_LIMIT: &str = "server returned an error response: error code -32602: blob gas usage exceeds the limit of 524288 gas per block.";
+
+/// Simulates a block with five blobs, optionally at `time`, and returns its error.
+async fn simulate_five_blobs(handle: &NodeHandle, time: Option<u64>) -> String {
+    let from = handle.dev_wallets().next().unwrap().address();
+    let blob_call = |count: usize| {
+        json!({
+            "from": from,
+            "to": Address::ZERO,
+            "maxFeePerBlobGas": "0x1",
+            "blobVersionedHashes": vec![format!("0x01{}", "00".repeat(31)); count],
+        })
+    };
+    let block_overrides = time.map(|time| json!({"time": format!("0x{time:x}")}));
+    let payload = json!({
+        "blockStateCalls": [{"blockOverrides": block_overrides, "calls": [blob_call(3), blob_call(2)]}]
+    });
+    handle
+        .http_provider()
+        .client()
+        .request::<_, Value>("eth_simulateV1", (payload, "latest"))
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+/// Returns a seven-blob transaction from the first dev account.
+fn seven_blob_tx(handle: &NodeHandle) -> WithOtherFields<TransactionRequest> {
     let sidecar: BlobTransactionSidecar =
         SidecarBuilder::<SimpleCoder>::from_slice(&vec![1u8; 6 * DATA_GAS_PER_BLOB as usize])
             .build()
             .unwrap();
     assert_eq!(sidecar.blobs.len(), 7);
-    let tx = TransactionRequest::default()
-        .with_from(handle.dev_wallets().next().unwrap().address())
-        .with_to(Address::ZERO)
-        .with_max_fee_per_blob_gas(1_000_000_000)
-        .with_blob_sidecar_4844(sidecar);
-    let pending = handle.http_provider().send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    WithOtherFields::new(
+        TransactionRequest::default()
+            .with_from(handle.dev_wallets().next().unwrap().address())
+            .with_to(Address::ZERO)
+            .with_max_fee_per_blob_gas(1_000_000_000)
+            .with_blob_sidecar_4844(sidecar),
+    )
+}
+
+/// Sends a seven-blob transaction and asserts it is mined.
+async fn send_seven_blobs(handle: &NodeHandle) {
+    let pending = handle.http_provider().send_transaction(seven_blob_tx(handle)).await.unwrap();
     let receipt = timeout(Duration::from_secs(10), pending.get_receipt()).await.unwrap().unwrap();
     assert!(receipt.status());
     assert_eq!(receipt.blob_gas_used, Some(7 * DATA_GAS_PER_BLOB));
