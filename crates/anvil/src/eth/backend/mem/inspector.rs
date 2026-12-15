@@ -16,7 +16,7 @@ use foundry_evm_core::{
     abi::console, constants::HARDHAT_CONSOLE_ADDRESS, decode::decode_console_logs,
 };
 use foundry_evm_traces::{
-    CallTraceDecoder, SparsedTraceArena, TransientStorageTracer, render_trace_arena_inner,
+    CallTraceDecoder, SparsedTraceArena, TransientStorageTracer, render_trace_arena_with_depth,
 };
 use std::sync::Arc;
 
@@ -314,14 +314,14 @@ fn render_traces(
         })
     });
 
-    let traces = SparsedTraceArena {
+    let mut traces = SparsedTraceArena {
         arena,
         ignored: Default::default(),
         diagnostics: Default::default(),
         transient_storage: transient.map(|t| t.changes).unwrap_or_default(),
         debug_steps: None,
     };
-    render_trace_arena_inner(&traces, false, true)
+    render_trace_arena_with_depth(&mut traces, false, true, None)
 }
 
 impl<T: EvmTypes> Inspector<T> for AnvilInspector {

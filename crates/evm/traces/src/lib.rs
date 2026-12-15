@@ -487,11 +487,32 @@ pub fn render_trace_arena_inner(
     with_bytecodes: bool,
     with_storage_changes: bool,
 ) -> String {
-    render_trace_arena_with_depth(arena, with_bytecodes, with_storage_changes, None)
+    render_projected(arena, with_bytecodes, with_storage_changes, None)
 }
 
-/// Resolve paused ranges before pruning, since they refer to the original ordering.
+/// Renders calls through the requested depth, borrowing the original steps when no projection is
+/// needed.
 pub fn render_trace_arena_with_depth(
+    arena: &mut SparsedTraceArena,
+    with_bytecodes: bool,
+    with_storage_changes: bool,
+    depth: Option<usize>,
+) -> String {
+    if with_storage_changes
+        && !arena.transient_storage.is_empty()
+        && depth.is_none()
+        && arena.ignored.is_empty()
+        && arena.diagnostics.is_empty()
+        && !shell::is_json()
+    {
+        return transient::with_annotations(&mut arena.arena, &arena.transient_storage, |trace| {
+            render_text(Cow::Borrowed(trace), with_bytecodes, true)
+        });
+    }
+    render_projected(arena, with_bytecodes, with_storage_changes, depth)
+}
+
+fn render_projected(
     arena: &SparsedTraceArena,
     with_bytecodes: bool,
     with_storage_changes: bool,
@@ -521,11 +542,19 @@ pub fn render_trace_arena_with_depth(
         prune_trace_depth(resolved.to_mut(), depth);
     }
 
+    if with_storage_changes && !changes.is_empty() {
+        transient::annotate(resolved.to_mut(), &changes, |_, _, _, _| {});
+    }
+    render_text(resolved, with_bytecodes, with_storage_changes)
+}
+
+fn render_text(
+    mut resolved: Cow<'_, CallTraceArena>,
+    with_bytecodes: bool,
+    with_storage_changes: bool,
+) -> String {
     let mut tempo_changes = None;
     if with_storage_changes {
-        if !changes.is_empty() {
-            transient::annotate(resolved.to_mut(), &changes);
-        }
         tempo_changes = tempo_channel_storage_decodes(&resolved);
 
         let needs_dedup = resolved.as_ref().nodes().iter().any(|node| {
@@ -1111,6 +1140,54 @@ mod tests {
         );
     }
 
+    fn storage_step(op: OpCode) -> CallTraceStep {
+        CallTraceStep {
+            pc: 0,
+            op,
+            op_naming: OpNaming::Table,
+            stack: None,
+            push_stack: None,
+            memory: None,
+            gas_remaining: 0,
+            gas_refund_counter: 0,
+            gas_cost: 0,
+            state_gas_reservoir: None,
+            storage_change: None,
+            status: Some(InstrStop::Stop),
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn transient_summary_does_not_change_subsequent_renders() {
+        let mut arena = CallTraceArena::default();
+        let root = &mut arena.nodes_mut()[0];
+        root.ordering.push(TraceMemberOrder::Step(0));
+        let mut step = storage_step(OpCode::TSTORE);
+        step.extra = CallTraceStepExtra { state_gas_cost: Some(1), ..Default::default() }.boxed();
+        root.trace.steps.push(step);
+        let write = TransientStorageChange {
+            step_idx: 0,
+            key: U256::ONE,
+            value: U256::from(2),
+            had_value: Some(U256::ZERO),
+            reason: TransientStorageChangeReason::Tstore,
+        };
+        let mut traces = SparsedTraceArena {
+            arena,
+            ignored: Default::default(),
+            diagnostics: Default::default(),
+            transient_storage: BTreeMap::from([(0, vec![write])]),
+            debug_steps: None,
+        };
+        let original = traces.arena.clone();
+        let plain = render_trace_arena(&traces);
+        let verbose = render_trace_arena_with_depth(&mut traces, false, true, None);
+        assert!(verbose.contains("transient @ 1: 0 → 2"));
+        assert_eq!(traces.arena.nodes(), original.nodes());
+        assert_eq!(render_trace_arena(&traces), plain);
+    }
+
     #[test]
     fn tempo_storage_decodes_do_not_insert_extra_blank_line() {
         let mut arena = CallTraceArena::default();
@@ -1120,24 +1197,13 @@ mod tests {
             address: TIP20_CHANNEL_RESERVE_ADDRESS,
             success: true,
             steps: vec![CallTraceStep {
-                pc: 0,
-                op: OpCode::SSTORE,
-                op_naming: OpNaming::Table,
-                stack: None,
-                push_stack: None,
-                memory: None,
-                gas_remaining: 0,
-                gas_refund_counter: 0,
-                gas_cost: 0,
-                state_gas_reservoir: None,
                 storage_change: Some(Box::new(StorageChange {
                     key: U256::ONE,
                     value: U256::from(2),
                     had_value: Some(U256::ONE),
                     reason: StorageChangeReason::SSTORE,
                 })),
-                status: Some(InstrStop::Stop),
-                extra: None,
+                ..storage_step(OpCode::SSTORE)
             }],
             ..Default::default()
         };

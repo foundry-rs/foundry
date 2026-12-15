@@ -1,7 +1,8 @@
 //! Transient storage accesses, keyed by call and opcode step.
 
 use crate::{
-    CallTraceArena, DecodedTraceStep, TraceMemberOrder, TracingInspector, format_storage_word,
+    CallTraceArena, CallTraceStep, DecodedTraceStep, TraceMemberOrder, TracingInspector,
+    format_storage_word,
 };
 use alloy_primitives::{StorageValue, U256, map::U256Map};
 use evm2::{
@@ -127,9 +128,34 @@ pub(super) fn retain_visible(arena: &CallTraceArena, changes: &mut TransientStor
     });
 }
 
+/// Keep presentation-only lines out of subsequent renders and serialized traces.
+pub(super) fn with_annotations(
+    arena: &mut CallTraceArena,
+    changes: &TransientStorage,
+    render: impl FnOnce(&CallTraceArena) -> String,
+) -> String {
+    let mut saved = Vec::new();
+    annotate(arena, changes, |idx, step_idx, step, pruned| {
+        saved.push((idx, step_idx, step.extra.take(), pruned));
+    });
+    let text = render(arena);
+    for (idx, step_idx, extra, pruned) in saved {
+        let node = &mut arena.nodes_mut()[idx];
+        node.trace.steps[step_idx].extra = extra;
+        if pruned {
+            node.ordering.clear();
+        }
+    }
+    text
+}
+
 /// Show each slot's net change at its last visible write. The trace writer handles nested
 /// calls, colors and indentation just as it does for explicitly requested opcode lines.
-pub(super) fn annotate(arena: &mut CallTraceArena, changes: &TransientStorage) {
+pub(super) fn annotate(
+    arena: &mut CallTraceArena,
+    changes: &TransientStorage,
+    mut save: impl FnMut(usize, usize, &mut CallTraceStep, bool),
+) {
     for (&idx, accesses) in changes {
         let Some(node) = arena.nodes_mut().get_mut(idx) else { continue };
         let pruned = node.ordering.is_empty();
@@ -153,7 +179,9 @@ pub(super) fn annotate(arena: &mut CallTraceArena, changes: &TransientStorage) {
         }
         for (key, (before, last)) in writes {
             if before != last.value {
-                *node.trace.steps[last.step_idx].decoded_mut() = DecodedTraceStep::Line(format!(
+                let step = &mut node.trace.steps[last.step_idx];
+                save(idx, last.step_idx, step, pruned);
+                *step.decoded_mut() = DecodedTraceStep::Line(format!(
                     "transient @ {}: {} → {}",
                     format_storage_word(key),
                     format_storage_word(before),

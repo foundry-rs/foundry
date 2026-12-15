@@ -576,7 +576,7 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                     sh_println!(
                         "{}",
                         render_trace_arena_with_depth(
-                            &trace,
+                            &mut trace,
                             false,
                             verbosity > 4,
                             tracing.trace_depth
