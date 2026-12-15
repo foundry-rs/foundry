@@ -5782,7 +5782,7 @@ impl EthApi<FoundryNetwork> {
 
         let from = *pending_transaction.sender();
         // Like Base, keep delegation out of validity transactions: reject one that delegates an
-        // account or comes from a sender with code.
+        // account or comes from a delegated sender.
         #[cfg(feature = "base")]
         if !validity.is_empty() {
             let transaction = pending_transaction.transaction.as_ref();
