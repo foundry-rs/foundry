@@ -1947,6 +1947,11 @@ impl<N: Network> Backend<N> {
     }
 
     fn simulation_blob_params_at_timestamp(&self, timestamp: u64) -> BlobParams {
+        // A custom genesis blob schedule defines the local chain, even on a known chain ID. Outside
+        // forks, only that schedule sets the per-transaction blob limit.
+        if self.get_fork().is_none() && self.evm_env.read().cfg_env.max_blobs_per_tx.is_some() {
+            return self.blob_params();
+        }
         let configured_hardfork = self.hardfork();
         if let FoundryHardfork::Ethereum(
             configured
@@ -1969,7 +1974,7 @@ impl<N: Network> Backend<N> {
             };
             return get_blob_params_by_hardfork(hardfork.into());
         }
-        get_blob_params_by_hardfork(configured_hardfork)
+        self.blob_params()
     }
 
     #[cfg(feature = "optimism")]
@@ -5972,6 +5977,8 @@ impl<N: Network> Backend<N> {
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
+        staged_cfg.max_blobs_per_tx =
+            staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
         staged_cfg.disable_eip3607 = true;
@@ -11824,7 +11831,9 @@ where
             }
 
             // Ensure the tx does not exceed the max blobs per transaction.
-            let max_blobs_per_tx = self.blob_params().max_blobs_per_tx as usize;
+            // Execution can cap it lower than the blob schedule, for example from Osaka on.
+            let max_blobs_per_tx = (self.blob_params().max_blobs_per_tx as usize)
+                .min(evm_env.cfg_env.blobs_per_tx_limit());
             if blob_count > max_blobs_per_tx {
                 return Err(InvalidTransactionError::TooManyBlobs(blob_count, max_blobs_per_tx));
             }
