@@ -837,3 +837,430 @@ Explored [..]
 
 "#]]);
 }
+
+#[forgetest]
+fn equivalence_masks_dirty_upper_bits_on_target_operands(prj: _, cmd: _) {
+    prj.add_source(
+        "Managed.sol",
+        r#"
+interface Authority {
+    function canCall(address user, address target, bytes4 sig) external view returns (bool);
+}
+
+contract ManagedMasked {
+    Authority public authority;
+
+    function restricted() external view returns (bool) {
+        Authority auth = authority;
+        if (address(auth).code.length == 0) return false;
+        return auth.canCall(msg.sender, address(this), msg.sig);
+    }
+}
+
+contract ManagedUnmasked {
+    uint256 authoritySlot;
+
+    function restricted() external view returns (bool allowed) {
+        bytes4 sig = msg.sig;
+        assembly {
+            let raw := sload(0)
+            if iszero(iszero(extcodesize(raw))) {
+                let ptr := mload(0x40)
+                mstore(ptr, 0xb700961300000000000000000000000000000000000000000000000000000000)
+                mstore(add(ptr, 0x04), caller())
+                mstore(add(ptr, 0x24), address())
+                mstore(add(ptr, 0x44), sig)
+                let ok := staticcall(gas(), raw, ptr, 0x64, 0x00, 0x20)
+                if iszero(ok) {
+                    returndatacopy(0x00, 0x00, returndatasize())
+                    revert(0x00, returndatasize())
+                }
+                if lt(returndatasize(), 0x20) { revert(0x00, 0x00) }
+                let value := mload(0x00)
+                if gt(value, 1) { revert(0x00, 0x00) }
+                allowed := value
+            }
+        }
+    }
+}
+"#,
+    );
+    let masked = deployed_bytecode(&mut cmd, "ManagedMasked");
+    let unmasked = deployed_bytecode(&mut cmd, "ManagedUnmasked");
+
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", &masked, "--code-b", &unmasked, "--sig", "restricted()"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    // Constrain `sload(0) & ADDRESS_MASK == 0x1234` while leaving bits 160..255 unconstrained,
+    // then compare `extcodesize(0x1234)` against `extcodesize(sload(0))`.
+    let fixed_concrete = "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b6112343b5f5260205ff3";
+    let fixed_unmasked = "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b5f543b5f5260205ff3";
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            fixed_concrete,
+            "--code-b",
+            fixed_unmasked,
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_replays_symbolic_external_code_size(prj: _, cmd: _) {
+    prj.add_source(
+        "InitializerTarget.sol",
+        r#"
+contract InitializerPreserveUpper {
+    address authority;
+
+    function init(address target) external {
+        require(target.code.length != 0);
+        authority = target;
+    }
+}
+
+contract InitializerOverwriteWord {
+    uint256 authoritySlot;
+
+    function init(address target) external {
+        require(target.code.length != 0);
+        assembly {
+            sstore(0, and(target, 0xffffffffffffffffffffffffffffffffffffffff))
+        }
+    }
+}
+
+contract InitializerOverwriteByCodehash {
+    uint256 authoritySlot;
+
+    function init(address target) external {
+        bytes32 hash = target.codehash;
+        require(hash != bytes32(0) && hash != keccak256(""));
+        assembly {
+            sstore(0, and(target, 0xffffffffffffffffffffffffffffffffffffffff))
+        }
+    }
+}
+"#,
+    );
+    let preserve = deployed_bytecode(&mut cmd, "InitializerPreserveUpper");
+    let overwrite = deployed_bytecode(&mut cmd, "InitializerOverwriteWord");
+    let by_codehash = deployed_bytecode(&mut cmd, "InitializerOverwriteByCodehash");
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &preserve,
+            "--code-b",
+            &overwrite,
+            "--sig",
+            "init(address)",
+            "--json",
+        ])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "status": "not_equivalent",
+  "out_of_gas": false,
+  "env": {
+    "code_sizes": {
+      "0x0000000000000000000000000000000000000000": 1
+    },
+    "...": "{...}"
+  },
+  "code_a": {
+    "logs": [],
+    "output": "0x",
+    "success": true
+  },
+  "code_b": {
+    "logs": [],
+    "output": "0x",
+    "success": true
+  },
+  "storage": [
+    {
+      "address": "0x7fa9385be102ac3eac297483dd6233d62b3e1496",
+      "slot": "0x0",
+      "...": "{...}"
+    }
+  ],
+  "...": "{...}"
+}
+"#]],
+        );
+
+    // Checking `code.length != 0` is equivalent to EIP-1052 `codehash != 0 && codehash !=
+    // keccak256("")`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &overwrite,
+            "--code-b",
+            &by_codehash,
+            "--sig",
+            "init(address)",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_replays_drained_eoa_and_codeless_known_accounts(prj: _, cmd: _) {
+    prj.add_source(
+        "Eip1052Accounts.sol",
+        r#"
+contract DrainedEoaCheck {
+    function check(address target) external view returns (bool) {
+        return target.codehash == keccak256("") && target.balance == 0;
+    }
+}
+
+contract AlwaysFalse {
+    function check(address) external pure returns (bool) {
+        return false;
+    }
+}
+
+contract AlwaysTrue {
+    function check(address) external pure returns (bool) {
+        return true;
+    }
+}
+
+contract CodehashZero {
+    function check(address target) external view returns (bool) {
+        return target.codehash == bytes32(0);
+    }
+}
+
+contract ZeroBalanceAndCode {
+    function check(address target) external view returns (bool) {
+        return target.balance == 0 && target.code.length == 0;
+    }
+}
+
+contract ConsoleCodehashZero {
+    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
+
+    function check(address) external view returns (bool) {
+        return CONSOLE.codehash == bytes32(0);
+    }
+}
+
+contract ConsoleBalanceZero {
+    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
+
+    function check(address) external view returns (bool) {
+        return CONSOLE.balance == 0;
+    }
+}
+"#,
+    );
+    let drained_eoa = deployed_bytecode(&mut cmd, "DrainedEoaCheck");
+    let always_false = deployed_bytecode(&mut cmd, "AlwaysFalse");
+    let always_true = deployed_bytecode(&mut cmd, "AlwaysTrue");
+    let codehash_zero = deployed_bytecode(&mut cmd, "CodehashZero");
+    let zero_bal_code = deployed_bytecode(&mut cmd, "ZeroBalanceAndCode");
+    let console_hash = deployed_bytecode(&mut cmd, "ConsoleCodehashZero");
+    let console_bal = deployed_bytecode(&mut cmd, "ConsoleBalanceZero");
+
+    // A drained EOA (`balance == 0 && codesize == 0 && nonce > 0`) has `codehash == keccak256("")`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &drained_eoa,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check(address)",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  pre-state nonce of [..]: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    let drained_json = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &drained_eoa,
+            "--code-b",
+            &always_false,
+            "--sig",
+            "check(address)",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let drained_json: serde_json::Value = serde_json::from_str(drained_json.trim()).unwrap();
+    assert_eq!(drained_json["status"], "not_equivalent");
+    assert!(
+        drained_json["env"]["nonces"].as_object().is_some_and(
+            |nonces| !nonces.is_empty() && nonces.values().all(|n| n.as_u64() > Some(0))
+        ),
+        "{drained_json}"
+    );
+
+    // `t.codehash == 0` differs from `t.balance == 0 && t.code.length == 0` on a drained EOA, and
+    // replays concretely without getting stuck on known codeless accounts such as Hardhat console.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &codehash_zero,
+            "--code-b",
+            &zero_bal_code,
+            "--sig",
+            "check(address)",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  pre-state nonce of [..]: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // On Hardhat console (known empty code, zero nonce), `codehash == 0` iff `balance == 0`, and a
+    // funded console counterexample replays concretely.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &console_hash,
+            "--code-b",
+            &console_bal,
+            "--sig",
+            "check(address)",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &console_hash,
+            "--code-b",
+            &always_true,
+            "--sig",
+            "check(address)",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // Specific non-empty unknown `EXTCODEHASH` equality explains why zero-filled placeholder code
+    // cannot replay the arbitrary preimage.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            "0x5f353f6005145f5260205ff3",
+            "--code-b",
+            "0x60205ff3",
+            "--calldata-lengths",
+            "32",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample [..] did not replay concretely; it constrains EXTCODEHASH of unknown non-empty code (replay installs zero-filled placeholder bytecode)[..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_keeps_active_precompile_codesize_zero(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    prj.add_source(
+        "PrecompileCodeSize.sol",
+        r#"
+contract PrecompileCheck {
+    function check(address target) external view returns (uint256) {
+        if (target.code.length != 0) {
+            if (target == address(0x01) || target == address(0x0a) || target == address(0x100)) {
+                return 1;
+            }
+        }
+        if (address(0x01).code.length != 0) {
+            return 2;
+        }
+        uint256 bal = target.balance;
+        bytes32 hash = target.codehash;
+        if (target == address(0x01)) {
+            if (bal == 0 && hash != bytes32(0)) {
+                return 3;
+            }
+            if (bal != 0 && hash != keccak256("")) {
+                return 4;
+            }
+        }
+        return 0;
+    }
+}
+
+contract AlwaysZero {
+    function check(address) external view returns (uint256) {
+        return 0;
+    }
+}
+"#,
+    );
+    let check = deployed_bytecode(&mut cmd, "PrecompileCheck");
+    let zero = deployed_bytecode(&mut cmd, "AlwaysZero");
+
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", &check, "--code-b", &zero, "--sig", "check(address)"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+}

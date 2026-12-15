@@ -1,7 +1,6 @@
 use super::{hashcons::HashCons, *};
 use alloy_primitives::map::DefaultHashBuilder;
 use inturn::unsync::Interner;
-use std::collections::BTreeMap;
 
 pub(crate) struct SymCx {
     words: HashCons<SymExprKind, SymExprMemo>,

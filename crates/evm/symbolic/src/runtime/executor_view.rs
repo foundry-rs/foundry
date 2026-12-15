@@ -278,4 +278,14 @@ impl<'a> ExecutorView<'a> {
     pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
         self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
     }
+
+    /// Largest runtime bytecode size modeled for an unknown external account.
+    pub(crate) const fn max_symbolic_code_size(&self) -> usize {
+        let spec_max = Version::new(self.spec_id).max_code_size;
+        if spec_max < usize::MAX {
+            spec_max
+        } else {
+            Version::new(SpecId::SPURIOUS_DRAGON).max_code_size
+        }
+    }
 }
