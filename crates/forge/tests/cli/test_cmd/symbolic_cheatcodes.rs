@@ -7933,6 +7933,44 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
 
+// Labeling a symbolic address changes nothing the test can observe, so it keeps running; a later
+// `vm.getLabel` that may read that label fails closed.
+#[forgetest_init]
+fn symbolic_vm_label_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLabel.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLabel is Test {
+    function checkLabelSymbolicAddress(address account, uint256 x) public {
+        vm.label(account, "account");
+        vm.label(address(0xBEEF), "beef");
+        vm.assume(account != address(0xBEEF));
+        assertEq(vm.getLabel(address(0xBEEF)), "beef");
+        assertTrue(x != 7);
+    }
+
+    function checkGetLabelMayAlias(address account) public {
+        vm.label(account, "account");
+        assertEq(vm.getLabel(address(0xBEEF)), "unlabeled:0x000000000000000000000000000000000000bEEF");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLabel"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLabel.t.sol:SymbolicLabel
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLabelSymbolicAddress(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
     prj.add_test(

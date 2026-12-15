@@ -335,6 +335,8 @@ pub(crate) struct PathState {
     pub(crate) persistent_accounts: HashSet<Address>,
     pub(crate) wallets: IndexSet<Address>,
     pub(crate) labels: HashMap<Address, String>,
+    /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
+    pub(crate) symbolic_labels: Vec<SymExpr>,
     pub(crate) storage_load_hooks: HashMap<Address, SymbolicStorageHook>,
     pub(crate) storage_store_hooks: HashMap<Address, SymbolicStorageHook>,
     pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), SymbolicStorageHook>,
@@ -423,6 +425,7 @@ impl PathState {
             persistent_accounts: HashSet::default(),
             wallets: IndexSet::default(),
             labels: HashMap::default(),
+            symbolic_labels: Vec::new(),
             storage_load_hooks: HashMap::default(),
             storage_store_hooks: HashMap::default(),
             mapping_storage_store_hooks: HashMap::default(),
@@ -909,6 +912,7 @@ impl PathState {
         self.gas_price = other.gas_price.clone();
         self.wallets = std::mem::take(&mut other.wallets);
         self.labels = std::mem::take(&mut other.labels);
+        self.symbolic_labels = std::mem::take(&mut other.symbolic_labels);
         self.persistent_accounts = std::mem::take(&mut other.persistent_accounts);
         self.expected_calls = std::mem::take(&mut other.expected_calls);
         self.expected_creates = std::mem::take(&mut other.expected_creates);

@@ -2470,11 +2470,41 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![state.block.timestamp.clone()]))
             }
             labelCall::SELECTOR => {
-                let values =
-                    decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
-                let account = dyn_address(&values[0])?;
-                let label = dyn_string(&values[1])?;
-                state.labels.insert(account, label);
+                const REASON: &str = "symbolic vm.label";
+                if in_size < abi_static_input_size(2) {
+                    return Err(SymbolicError::Unsupported(REASON));
+                }
+                let account = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?
+                    .address_operand(&mut self.cx);
+                let account = state
+                    .constrained_word(&mut self.cx, &account)
+                    .map_or(account, |account| SymExpr::constant(&mut self.cx, account));
+                // Like Forge's decoder, never read the label past the input.
+                let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
+                let offset = state.expect_constrained_usize(&mut self.cx, offset, REASON)?;
+                let max_len = (in_size - 4 - 32)
+                    .checked_sub(offset)
+                    .ok_or(SymbolicError::Unsupported(REASON))?;
+                let label = read_abi_symbolic_dynamic_byte_exprs_arg(
+                    &mut self.cx,
+                    state,
+                    args_offset,
+                    1,
+                    max_len,
+                    REASON,
+                )?
+                .iter()
+                .map(|byte| byte.as_const().map(|byte| byte.to::<u8>()))
+                .collect::<Option<Vec<_>>>();
+                // A symbolic label changes nothing but `vm.getLabel`, which fails closed on it.
+                if let (Some(word), Some(label)) = (account.as_const(), label) {
+                    state.symbolic_labels.retain(|labeled| *labeled != account);
+                    state
+                        .labels
+                        .insert(word_to_address(word), String::from_utf8_lossy(&label).into());
+                } else {
+                    state.symbolic_labels.push(account);
+                }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getLabelCall::SELECTOR => {
@@ -2485,6 +2515,14 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.getLabel",
                 )?;
+                for labeled in &state.symbolic_labels {
+                    let alias = labeled.address_match_condition(&mut self.cx, account);
+                    let mut constraints = state.constraints.clone();
+                    constraints.push(alias);
+                    if self.is_sat_with_state(state, &constraints)? {
+                        return Err(SymbolicError::Unsupported("symbolic vm.getLabel alias"));
+                    }
+                }
                 let label = state
                     .labels
                     .get(&account)
