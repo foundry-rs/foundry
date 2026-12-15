@@ -1299,6 +1299,40 @@ contract SymbolicApproxAssert is Test {
         assert(ok);
     }
 
+    // Forge rejects every odd `x`, whose message length wraps the end past the input.
+    function checkWrappingMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), sub(0, mul(and(x, 1), 0x84)))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 132-byte input, which misses the message byte.
+    function checkMessageBytesOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), 1)
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(0x84, and(x, 0x20)), 0, 0)
+        }
+        assert(ok);
+    }
+
     // Forge rejects the 68-byte input, which misses the message offset word.
     function checkMessageHeadOutsideInput(uint256 x) public view {
         bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
@@ -1341,13 +1375,14 @@ contract SymbolicApproxAssert is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 16 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
+Ran 18 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
 [PASS] checkAbs(uint128) ([METRICS])
 [FAIL: assertion failed: 0 !~= 1000 (max delta: 5, real delta: 1000); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFails(uint256) ([METRICS])
 [FAIL: assertion failed: -57896044618658097711785492504343953926634992332820282019728792003956564819968 !~= 57896044618658097711785492504343953926634992332820282019728792003956564819967 (max delta: 115792089237316195423570985008687907853269984665640564039457584007913129639934, real delta: 115792089237316195423570985008687907853269984665640564039457584007913129639935); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFullDelta() ([METRICS])
 [PASS] checkConcreteApprox() ([METRICS])
 [PASS] checkConcreteDecimalOrder() ([METRICS])
 [FAIL: too small: 0.000000000000000000 <= 0.000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkGtDecimalFails(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageBytesOutsideInput(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageHeadOutsideInput(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageOutsideInput(uint256) ([METRICS])
 [FAIL: assertion failed: 0 !~= 1000 (max delta: 10.0000000000000000%, real delta: 100.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelFails(uint256) ([METRICS])
@@ -1358,7 +1393,8 @@ Ran 16 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkShortSymbolicInput(uint256) ([METRICS])
 [FAIL: assertion failed: 0 !~= -3 (max delta: 1, real delta: 3); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSignedAbsFails(int256) ([METRICS])
 [PASS] checkSymbolicMessageLength(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 11 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkWrappingMessageLength(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 13 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
     .get_output()

@@ -3686,11 +3686,13 @@ impl SymbolicExecutor {
         in_size: usize,
     ) -> Result<(), SymbolicError> {
         const REASON: &str = "symbolic assertion message";
-        let params = vm_params(selector);
         if foundry_cheatcode_min_input_size(selector).is_none()
-            || params.last() != Some(&DynSolType::String)
             || !VmCalls::signature_by_selector(selector).is_some_and(|s| s.starts_with("assert"))
         {
+            return Ok(());
+        }
+        let params = vm_params(selector);
+        if params.last() != Some(&DynSolType::String) {
             return Ok(());
         }
         let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, params.len() - 1)?;
@@ -3702,14 +3704,13 @@ impl SymbolicExecutor {
             .ok_or(SymbolicError::Unsupported(REASON))?;
         let length = state.memory.load_word(&mut self.cx, args_offset + data_offset - 4 - 32)?;
         // Bounding the length keeps the end below from wrapping.
-        let mut long = state.constraints.clone();
-        long.push(SymBoolExpr::cmp_word_const(
+        let long = SymBoolExpr::cmp_word_const(
             &mut self.cx,
             SymCmpOp::Ugt,
             &length,
             U256::from(in_size - data_offset),
-        ));
-        if self.is_sat_with_state(state, &long)? {
+        );
+        if self.constraints_with_condition(state, long)?.1 {
             return Err(SymbolicError::Unsupported(REASON));
         }
         // Some older message overloads have a table minimum without the offset word.
@@ -3718,9 +3719,8 @@ impl SymbolicExecutor {
         }
         let data_offset = SymExpr::constant(&mut self.cx, U256::from(data_offset));
         let end = SymExpr::binop(&mut self.cx, SymBinOp::Add, data_offset, length);
-        let mut short = state.constraints.clone();
-        short.push(SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, input_size.clone(), end));
-        if self.is_sat_with_state(state, &short)? {
+        let short = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, input_size.clone(), end);
+        if self.constraints_with_condition(state, short)?.1 {
             return Err(SymbolicError::Unsupported(REASON));
         }
         Ok(())
