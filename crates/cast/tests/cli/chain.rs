@@ -134,6 +134,14 @@ fn block_raw_tempo(cmd: _) {
     );
 }
 
+#[casttest]
+async fn finds_genesis_on_empty_chain(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    cmd.args(["find-block", "1", "--rpc-url", &handle.http_endpoint()])
+        .assert_success()
+        .stdout_eq("0\n");
+}
+
 // tests that the `cast find-block` command works correctly
 #[casttest]
 fn finds_block(cmd: _) {
