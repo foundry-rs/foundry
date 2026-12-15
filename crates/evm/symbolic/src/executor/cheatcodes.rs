@@ -3701,15 +3701,26 @@ impl SymbolicExecutor {
             .filter(|end| *end <= in_size)
             .ok_or(SymbolicError::Unsupported(REASON))?;
         let length = state.memory.load_word(&mut self.cx, args_offset + data_offset - 4 - 32)?;
-        let required = self
-            .constrained_word_with_solver(state, &length)?
-            .and_then(|length| usize::try_from(length).ok())
-            .and_then(|length| length.checked_add(data_offset))
-            .filter(|end| *end <= in_size)
-            .ok_or(SymbolicError::Unsupported(REASON))?
-            // Some older message overloads have a table minimum without the offset word.
-            .max(4 + 32 * params.len());
-        if !self.proves_expr_at_least(state, input_size, required)? {
+        // Bounding the length keeps the end below from wrapping.
+        let mut long = state.constraints.clone();
+        long.push(SymBoolExpr::cmp_word_const(
+            &mut self.cx,
+            SymCmpOp::Ugt,
+            &length,
+            U256::from(in_size - data_offset),
+        ));
+        if self.is_sat_with_state(state, &long)? {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        // Some older message overloads have a table minimum without the offset word.
+        if !self.proves_expr_at_least(state, input_size, 4 + 32 * params.len())? {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        let data_offset = SymExpr::constant(&mut self.cx, U256::from(data_offset));
+        let end = SymExpr::binop(&mut self.cx, SymBinOp::Add, data_offset, length);
+        let mut short = state.constraints.clone();
+        short.push(SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, input_size.clone(), end));
+        if self.is_sat_with_state(state, &short)? {
             return Err(SymbolicError::Unsupported(REASON));
         }
         Ok(())

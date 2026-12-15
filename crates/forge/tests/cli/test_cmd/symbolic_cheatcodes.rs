@@ -1282,6 +1282,23 @@ contract SymbolicApproxAssert is Test {
         assert(ok);
     }
 
+    // Every message length the input allows fits it.
+    function checkSymbolicMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), and(x, 31))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
     // Forge rejects the 68-byte input, which misses the message offset word.
     function checkMessageHeadOutsideInput(uint256 x) public view {
         bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
@@ -1324,7 +1341,7 @@ contract SymbolicApproxAssert is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 15 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
+Ran 16 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
 [PASS] checkAbs(uint128) ([METRICS])
 [FAIL: assertion failed: 0 !~= 1000 (max delta: 5, real delta: 1000); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFails(uint256) ([METRICS])
 [FAIL: assertion failed: -57896044618658097711785492504343953926634992332820282019728792003956564819968 !~= 57896044618658097711785492504343953926634992332820282019728792003956564819967 (max delta: 115792089237316195423570985008687907853269984665640564039457584007913129639934, real delta: 115792089237316195423570985008687907853269984665640564039457584007913129639935); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFullDelta() ([METRICS])
@@ -1340,7 +1357,8 @@ Ran 15 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
 [FAIL: assertion failed: 1 !~= 0 (max delta: 11579208923731619542357098500868790785326998466564056403945758.4007913129639935%, real delta: undefined); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelZeroRight(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkShortSymbolicInput(uint256) ([METRICS])
 [FAIL: assertion failed: 0 !~= -3 (max delta: 1, real delta: 3); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSignedAbsFails(int256) ([METRICS])
-Suite result: FAILED. 4 passed; 11 failed; 0 skipped; [ELAPSED]
+[PASS] checkSymbolicMessageLength(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 11 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
     .get_output()
