@@ -1668,18 +1668,19 @@ impl TestArgs {
             .map(|(id, _)| id.source)
             .partition::<BTreeSet<_>, _>(|path| sources.contains(path));
 
-        // Compile matching scripts through their original roots to preserve compilation
-        // restrictions.
+        // A root can itself be imported by another root with different compiler settings.
         let graph = output.graph();
         let mut importers =
             scripts.iter().flat_map(|path| graph.importers(path)).collect::<Vec<_>>();
         let mut visited = HashSet::new();
         while let Some(path) = importers.pop() {
+            if !visited.insert(path) {
+                continue;
+            }
             if sources.contains(path) {
                 files.insert(path.to_path_buf());
-            } else if visited.insert(path) {
-                importers.extend(graph.importers(path));
             }
+            importers.extend(graph.importers(path));
         }
         Ok((files, Some(inline_config)))
     }

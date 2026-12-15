@@ -659,10 +659,13 @@ fn rerun_failure_in_imported_script(prj: _, cmd: _) {
         "Deploy.s.sol",
         r#"contract Deploy { function testDeploy() public pure { revert("broken"); } }"#,
     );
+    // Helper is skipped as a compilation root, so the rerun must reach Smoke.
+    prj.update_config(|config| config.skip.push("test/Helper.t.sol".parse().unwrap()));
+    prj.add_test("Helper.t.sol", r#"import "../script/Deploy.s.sol";"#);
     prj.add_test(
         "Smoke.t.sol",
         r#"
-import "../script/Deploy.s.sol";
+import "./Helper.t.sol";
 contract Smoke { function testDeploy() public pure {} }
 "#,
     );
