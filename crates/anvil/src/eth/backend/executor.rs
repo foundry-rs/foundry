@@ -18,7 +18,9 @@ use crate::{
     },
     mem::inspector::{AnvilInspector, InspectorTxConfig},
 };
-use alloy_consensus::{Eip658Value, Receipt, Transaction, TransactionEnvelope};
+use alloy_consensus::{
+    Eip658Value, Receipt, Transaction, TransactionEnvelope, conditional::BlockConditionalAttributes,
+};
 use alloy_eips::{
     eip2935::HISTORY_SERVE_WINDOW,
     eip6110::DEPOSIT_REQUEST_TYPE,
@@ -30,6 +32,7 @@ use alloy_eips::{
 };
 use alloy_hardforks::EthereumHardfork;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, map::HashSet};
+use alloy_rpc_types::erc4337::{AccountStorage, TransactionConditional};
 use alloy_sol_types::{SolEvent, sol};
 use anvil_core::eth::{
     transaction::{MaybeImpersonatedTransaction, TransactionInfo},
@@ -374,6 +377,33 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             };
             if !holds {
                 return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns the attributes of this block that a transaction condition is checked against.
+    fn conditional_attributes(&self) -> BlockConditionalAttributes {
+        let block = self.evm.block();
+        BlockConditionalAttributes::new(
+            block.number.saturating_to(),
+            block.timestamp.saturating_to(),
+        )
+    }
+
+    /// Returns whether the `knownAccounts` of `conditional` match the state the next transaction
+    /// of this block runs on.
+    fn known_accounts_match(
+        &mut self,
+        conditional: &TransactionConditional,
+    ) -> Result<bool, BlockchainError> {
+        for (&address, storage) in &conditional.known_accounts {
+            // Submission rejects storage-root conditions, so only slots reach the pool.
+            let AccountStorage::Slots(slots) = storage else { return Ok(false) };
+            for (&slot, &value) in slots {
+                if B256::from(self.storage(address, slot)?) != value {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -728,6 +758,9 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             if is_expired(transaction, timestamp)
                 || ValidityPredicate::last_block(&pool_tx.validity)
                     .is_some_and(|(_, last_block)| last_block < self.evm.block().number)
+                || pool_tx.conditional.as_ref().is_some_and(|conditional| {
+                    conditional.has_exceeded_block_attributes(&self.conditional_attributes())
+                })
             {
                 warn!(target: "backend", "Skipping expired tx [{:?}]", pool_tx.hash());
                 invalid.push(pool_tx.clone());
@@ -745,9 +778,16 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 continue;
             }
 
-            // A transaction whose predicates don't hold stays in the pool and is retried later,
-            // since later blocks or state changes may satisfy them.
-            match self.validity_holds(&pool_tx.validity) {
+            // A transaction whose predicates don't hold, or whose condition's minimum block number
+            // or timestamp isn't reached, stays in the pool and is retried later, since
+            // later blocks or state changes may satisfy them.
+            let holds = self.validity_holds(&pool_tx.validity).map(|holds| {
+                holds
+                    && pool_tx.conditional.as_ref().is_none_or(|conditional| {
+                        conditional.matches_block_attributes(&self.conditional_attributes())
+                    })
+            });
+            match holds {
                 Ok(true) => {}
                 Ok(false) => {
                     trace!(target: "backend", "[{:?}] validity predicates not satisfied, will retry later", pool_tx.hash());
@@ -764,6 +804,30 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     }
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
+                }
+            }
+
+            // Storage rarely changes back, so like a sequencer, drop a transaction whose
+            // `knownAccounts` don't match instead of retrying it in empty blocks.
+            if let Some(conditional) = &pool_tx.conditional {
+                match self.known_accounts_match(conditional) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(target: "backend", "Skipping tx with unmatched known accounts [{:?}]", pool_tx.hash());
+                        invalid.push(pool_tx.clone());
+                        unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(target: "backend", ?err, "[{:?}] failed to read known accounts, will retry later", pool_tx.hash());
+                        not_yet_valid.push(pool_tx.clone());
+                        if err.is_fork_transport_error() {
+                            deferred_senders.insert(sender);
+                            fork_error.get_or_insert(err);
+                        }
+                        unavailable_markers.extend(pool_tx.provides.iter().cloned());
+                        continue;
+                    }
                 }
             }
 

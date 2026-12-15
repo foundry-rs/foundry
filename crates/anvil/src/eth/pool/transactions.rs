@@ -10,6 +10,7 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use alloy_rlp::Encodable;
+use alloy_rpc_types::erc4337::TransactionConditional;
 use anvil_core::eth::{transaction::PendingTransaction, validity::ValidityPredicate};
 use parking_lot::RwLock;
 use std::{
@@ -107,6 +108,9 @@ pub struct PoolTransaction<T> {
     pub is_replay: bool,
     /// Predicates that must all hold where the transaction is included.
     pub validity: Vec<ValidityPredicate>,
+    /// The `eth_sendRawTransactionConditional` condition that must hold where the transaction is
+    /// included.
+    pub conditional: Option<TransactionConditional>,
 }
 
 // == impl PoolTransaction ==
@@ -120,6 +124,7 @@ impl<T> PoolTransaction<T> {
             priority: TransactionPriority { max_fee_per_gas: 0, max_priority_fee_per_gas: None },
             is_replay: false,
             validity: vec![],
+            conditional: None,
         }
     }
 
@@ -178,6 +183,7 @@ where
             priority: TransactionPriority::default(),
             is_replay: false,
             validity: vec![],
+            conditional: None,
         })
     }
 }
