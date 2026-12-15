@@ -494,6 +494,8 @@ pub struct TestRunnerConfig<FEN: FoundryEvmNetwork> {
     pub decode_internal: InternalTraceMode,
     /// Whether to record every opcode step without debugger snapshots.
     pub record_all_steps: bool,
+    /// Whether state diffs record every opcode step, for outputs that show all of them.
+    pub state_diff_all_steps: bool,
     /// Whether to enable call isolation.
     pub isolation: bool,
     /// Whether to exit early on test failure or if test run interrupted.
@@ -535,8 +537,8 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
         );
         self.spec_id = self.evm_env.spec;
         self.isolation = config.isolate;
-        // `line_coverage`, `debug`, `decode_internal` and `record_all_steps` are Forge-specific
-        // and not present in the config.
+        // `line_coverage`, `debug`, `decode_internal`, `record_all_steps` and
+        // `state_diff_all_steps` are Forge-specific and not present in the config.
         // TODO: `self.evm_opts` and `self.evm_env` are only partially reconfigured.
         self.evm_opts.always_use_create_2_factory = config.always_use_create_2_factory;
         self.evm_opts.no_fork_bal = config.no_fork_bal;
@@ -617,6 +619,7 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
             .with_decode_internal(self.decode_internal)
             .with_all_steps(self.record_all_steps)
             .with_verbosity(self.config.tracing.verbosity.max(self.evm_opts.verbosity))
+            .with_state_diff_all_steps(self.state_diff_all_steps)
     }
 }
 
@@ -641,6 +644,8 @@ pub struct MultiContractRunnerBuilder {
     pub decode_internal: InternalTraceMode,
     /// Whether to record every opcode step without debugger snapshots.
     pub record_all_steps: bool,
+    /// Whether state diffs record every opcode step, for outputs that show all of them.
+    pub state_diff_all_steps: bool,
     /// Whether to enable call isolation
     pub isolation: bool,
     /// Whether to exit early on test failure.
@@ -685,6 +690,7 @@ impl MultiContractRunnerBuilder {
             isolation: false,
             decode_internal: Default::default(),
             record_all_steps: false,
+            state_diff_all_steps: false,
             fail_fast: false,
             multi_network: Default::default(),
             showmap: None,
@@ -756,6 +762,11 @@ impl MultiContractRunnerBuilder {
 
     pub const fn set_record_all_steps(mut self, enable: bool) -> Self {
         self.record_all_steps = enable;
+        self
+    }
+
+    pub const fn set_state_diff_all_steps(mut self, enable: bool) -> Self {
+        self.state_diff_all_steps = enable;
         self
     }
 
@@ -996,6 +1007,7 @@ impl MultiContractRunnerBuilder {
                 debug: self.debug,
                 decode_internal: self.decode_internal,
                 record_all_steps: self.record_all_steps,
+                state_diff_all_steps: self.state_diff_all_steps,
                 inline_config,
                 isolation: self.isolation,
                 early_exit: EarlyExit::new(self.fail_fast),
