@@ -1137,11 +1137,12 @@ async fn test_fork_transaction_hash_replay_applies_source_beacon_root() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_transaction_hash_replay_without_beacon_root() {
     // Scroll's l2geth applies EIP-2935 but never EIP-4788, and its headers carry no beacon root.
-    // Other non-Ethereum chains, such as Polygon, also omit the root and replay with a zero root.
-    // Canonical Ethereum headers that lack the root must still fail the replay.
+    // Polygon also omits the root and replays with a zero root. Chains that implement EIP-4788,
+    // such as Ethereum and Gnosis, must still fail the replay when the root is missing.
     const HISTORY_BUFFER_LENGTH: u64 = 8191;
     let timestamp = EthereumHardfork::Prague.mainnet_activation_timestamp().unwrap() + 100;
-    for chain in [NamedChain::Scroll, NamedChain::Polygon, NamedChain::Mainnet] {
+    for chain in [NamedChain::Scroll, NamedChain::Polygon, NamedChain::Mainnet, NamedChain::Gnosis]
+    {
         let (origin_api, origin) = spawn(
             NodeConfig::test()
                 .with_chain_id(Some(chain as u64))
@@ -1198,9 +1199,9 @@ async fn test_fork_transaction_hash_replay_without_beacon_root() {
             .with_hardfork(Some(EthereumHardfork::Prague.into()))
             .with_no_storage_caching(true)
             .with_no_mining(true);
-        if chain == NamedChain::Mainnet {
+        if matches!(chain, NamedChain::Mainnet | NamedChain::Gnosis) {
             let Err(error) = try_spawn(config).await else {
-                panic!("expected missing beacon root to fail the Ethereum replay")
+                panic!("expected missing beacon root to fail the {chain:?} replay")
             };
             assert!(format!("{error:?}").contains("missing parent beacon block root"), "{error:?}");
             continue;
