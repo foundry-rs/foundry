@@ -343,7 +343,7 @@ pub(crate) fn mask_low_bits(mask: U256) -> Option<usize> {
     (mask == mask_bits(U256::MAX, bits)).then_some(bits)
 }
 
-fn power_of_two_shift(value: U256) -> Option<usize> {
+pub(crate) fn power_of_two_shift(value: U256) -> Option<usize> {
     if value <= U256::ONE || !value.is_power_of_two() {
         return None;
     }

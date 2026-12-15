@@ -1361,10 +1361,29 @@ impl PathState {
             } else {
                 SYMBOLIC_EXP_CONCRETE_EXPONENT_LIMIT
             };
-            let max_exponent = self
+            let Some(max_exponent) = self
                 .upper_bound_usize(cx, &exponent)
                 .filter(|exponent| *exponent <= exponent_limit as usize)
-                .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+            else {
+                // `(2**k)**e` is `1 << k*e` while `k*e < 256`, and wraps to zero after, which
+                // covers the `exp(256, offset)` solc emits for packed storage bytes.
+                let shift = base
+                    .as_const()
+                    .and_then(power_of_two_shift)
+                    .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+                let shift_word = SymExpr::constant(cx, U256::from(shift));
+                let bits = SymExpr::binop(cx, SymBinOp::Mul, exponent.clone(), shift_word);
+                let one = SymExpr::one(cx);
+                let power = SymExpr::binop(cx, SymBinOp::Shl, one, bits);
+                let fits = SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ult,
+                    &exponent,
+                    U256::from(256usize.div_ceil(shift)),
+                );
+                let zero = SymExpr::zero(cx);
+                return self.stack.push(SymExpr::ite(cx, fits, power, zero));
+            };
             // The exponent is at most `max_exponent`, so its power ends the chain without a
             // condition. An unreachable zero there would let `x / 10 ** decimals` divide by zero.
             let mut expr = exp_expr_for_concrete_exponent(cx, base.clone(), max_exponent);
