@@ -1428,7 +1428,7 @@ impl<N: Network> Backend<N> {
     ///
     /// Returns `true` if the account is already impersonated
     pub fn impersonate(&self, addr: Address) -> bool {
-        // Publish the override and the account together with respect to memory resets.
+        // Publish the override and the account together with respect to environment updates.
         let mut env = self.evm_env.write();
         env.cfg_env.disable_eip3607 = true;
         self.cheats.impersonate(addr)
@@ -1530,6 +1530,22 @@ impl<N: Network> Backend<N> {
     /// The EVM environment data of the blockchain
     pub const fn evm_env(&self) -> &Arc<RwLock<EvmEnv>> {
         &self.evm_env
+    }
+
+    /// Impersonation can change while a mined or replayed block is executing.
+    fn publish_block_env(&self, mut next: EvmEnv) {
+        next.block_env.difficulty = U256::ZERO;
+        let mut live = self.evm_env.write();
+        next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        *live = next;
+    }
+
+    /// Resets restore the configured check unless an explicit impersonation is still active.
+    fn publish_reset_env(&self, mut next: EvmEnv, config: &NodeConfig) {
+        let mut live = self.evm_env.write();
+        next.cfg_env.disable_eip3607 =
+            !config.enable_eip3607 || self.cheats.has_explicit_impersonation();
+        *live = next;
     }
 
     /// Returns the current best hash of the chain
@@ -5883,7 +5899,7 @@ impl<N: Network> Backend<N> {
         *node_config = staged_node_config;
         *db = staged_db;
         self.fees.replace_from(&fees);
-        *self.evm_env.write() = evm_env;
+        self.publish_reset_env(evm_env, &node_config);
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
         *self.fork.write() = Some(fork);
@@ -5990,7 +6006,6 @@ impl<N: Network> Backend<N> {
             staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
-        staged_cfg.disable_eip3607 = !staged_config.enable_eip3607;
         staged_cfg.disable_block_gas_limit = staged_config.disable_block_gas_limit;
         if let Some(memory_limit) = staged_config.memory_limit {
             staged_cfg.memory_limit = memory_limit;
@@ -6100,12 +6115,7 @@ impl<N: Network> Backend<N> {
         *live_config = node_config;
         *live_db = db;
         self.fees.replace_from(&fees);
-        {
-            // Explicitly impersonated accounts survive a memory reset.
-            let mut env = self.evm_env.write();
-            *env = evm_env;
-            env.cfg_env.disable_eip3607 |= self.cheats.has_explicit_impersonation();
-        }
+        self.publish_reset_env(evm_env, &live_config);
         *self.hardfork.write() = hardfork;
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
@@ -6844,8 +6854,7 @@ where
             self.finalize_monad_fork_replay(replay, &mut evm_env);
         }
 
-        evm_env.block_env.difficulty = U256::ZERO;
-        *self.evm_env.write() = evm_env;
+        self.publish_block_env(evm_env);
         self.fork_replayed_blocks
             .lock()
             .insert(block_hash, ForkReplayedBlock { local_gas_limit, hardfork: Some(hardfork) });
@@ -7479,8 +7488,7 @@ where
             // mined state. The database is always the outer lock, and no path holds a storage,
             // environment, or fee guard while waiting for it, so these acquisitions cannot form a
             // lock cycle.
-            evm_env.block_env.difficulty = U256::ZERO;
-            *self.evm_env.write() = evm_env;
+            self.publish_block_env(evm_env);
             self.fees.set_next_block_fees(next_block_base_fee, next_block_blob_fees);
             let finalization =
                 storage.tempo.as_ref().map_or(Ok(None), TempoChain::pending_finalization);
@@ -11835,7 +11843,7 @@ where
             && !evm_env.cfg_env.disable_eip3607
             && let Some(code) = &account.code
             && !code.is_empty()
-            && !(evm_env.cfg_env.spec >= SpecId::PRAGUE && code.is_eip7702())
+            && !code.is_eip7702()
         {
             return Err(InvalidTransactionError::SenderNoEOA);
         }
@@ -12680,7 +12688,9 @@ mod tests {
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
-    use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
+    use alloy_rpc_types::{
+        Block, BlockTransactions, TransactionRequest, anvil::Forking, state::EvmOverrides,
+    };
     use alloy_serde::WithOtherFields;
     use evm2::bytecode::Bytecode;
     use foundry_config::NamedChain;
@@ -12851,9 +12861,57 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eip3607_impersonation_during_mining() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, _handle) = spawn(config).await;
+        let sender = Address::random();
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+        api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
+
+        let hook =
+            MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
+        *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+        let mining_api = api.clone();
+        let mining = tokio::spawn(async move { mining_api.mine_one().await });
+        hook.reached.notified().await;
+        api.backend.impersonate(sender);
+        hook.resume.notify_one();
+        mining.await.unwrap().unwrap();
+        *api.backend.mining_commit_hook.lock() = None;
+
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eip3607_fork_reset_uses_current_impersonation() {
+        let (_, origin) = spawn(NodeConfig::test()).await;
+        let (api, _handle) = spawn(NodeConfig::test().with_eip3607(true)).await;
+        let sender = Address::random();
+        let fork = Forking { json_rpc_url: Some(origin.http_endpoint()), block_number: None };
+        let staged = api.backend.prepare_fork_reset(fork.clone(), api.instance_id()).await.unwrap();
+        api.backend.impersonate(sender);
+        {
+            let _mining = api.backend.lock_mining().await;
+            api.backend.commit_fork_reset(staged).await.unwrap();
+        }
+        assert!(api.backend.evm_env().read().cfg_env.disable_eip3607);
+
+        api.backend.stop_impersonating(sender);
+        api.anvil_reset(Some(fork)).await.unwrap();
+        assert!(!api.backend.evm_env().read().cfg_env.disable_eip3607);
+    }
+
     #[tokio::test]
     async fn eip3607_checks_sends_but_allows_contract_calls() {
-        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        // Existing delegations work even before Prague enables new authorizations.
+        let config = NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Cancun.into()))
+            .with_eip3607(true)
+            .with_no_mining(true);
         let (api, handle) = spawn(config).await;
         let sender = handle.dev_wallets().next().unwrap().address();
         let tx =
