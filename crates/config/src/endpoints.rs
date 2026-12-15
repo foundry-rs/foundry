@@ -46,12 +46,7 @@ impl RpcEndpoints {
 
     /// Returns the resolved entry whose primary URL resolves to `url`, if every such entry agrees.
     pub fn resolve_by_url(&self, url: &str) -> Option<ResolvedRpcEndpoint> {
-        self.endpoints
-            .values()
-            .map(|endpoint| endpoint.clone().resolve())
-            .filter(|endpoint| endpoint.endpoint.as_ref().is_ok_and(|resolved| resolved == url))
-            .all_equal_value()
-            .ok()
+        self.clone().resolved().resolve_by_url(url)
     }
 }
 
@@ -538,6 +533,19 @@ impl ResolvedRpcEndpoints {
     /// Returns true if there's an endpoint that couldn't be resolved
     pub fn has_unresolved(&self) -> bool {
         self.endpoints.values().any(|e| e.is_unresolved())
+    }
+
+    /// Returns the entry whose primary URL resolves to `url`, if every such entry agrees.
+    ///
+    /// Unresolved entries are resolved again, so an environment variable set since they were
+    /// resolved matches too.
+    pub fn resolve_by_url(&self, url: &str) -> Option<ResolvedRpcEndpoint> {
+        self.endpoints
+            .values()
+            .map(|endpoint| endpoint.clone().try_resolve())
+            .filter(|endpoint| endpoint.endpoint.as_ref().is_ok_and(|resolved| resolved == url))
+            .all_equal_value()
+            .ok()
     }
 }
 

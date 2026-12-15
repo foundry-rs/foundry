@@ -273,24 +273,21 @@ impl<N: Network> ProviderBuilder<N> {
             builder = builder.timeout(Duration::from_secs(rpc_timeout));
         }
 
-        if let Some(rpc_headers) = config.eth_rpc_headers.clone() {
-            builder = builder.headers(rpc_headers);
-        }
-
+        let mut headers = config.eth_rpc_headers.clone();
         // Matches how a cheatcode fork of the same `rpc_endpoints` entry connects, so a script
         // broadcasts with the credentials it simulated with.
         if let Some(endpoint) = config.rpc_endpoints.resolve_by_url(url) {
             builder = builder
                 .maybe_max_retry(endpoint.config.retries)
                 .maybe_initial_backoff(endpoint.config.retry_backoff);
-            if let Ok(Some(headers)) =
-                endpoint.headers_with_auth(config.eth_rpc_headers.as_deref().unwrap_or_default())
+            if let Ok(Some(with_auth)) =
+                endpoint.headers_with_auth(headers.as_deref().unwrap_or_default())
             {
-                builder = builder.headers(headers);
+                headers = Some(with_auth);
             }
         }
 
-        Ok(builder)
+        Ok(builder.maybe_headers(headers))
     }
 
     /// Enables a request timeout.
