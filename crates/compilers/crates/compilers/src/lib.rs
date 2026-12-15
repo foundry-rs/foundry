@@ -270,12 +270,13 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Pro
     /// Unlike source restrictions, each version applies only when the file is a compilation
     /// root. Other roots can still import the same file under a different compiler version.
     pub fn preserve_input_versions(&mut self, graph: &GraphEdges<C::Parser>) {
-        self.input_versions = graph
-            .input_groups()
-            .flat_map(|(version, _, inputs)| {
-                inputs.iter().map(move |&id| (graph.node_path(id).to_path_buf(), version.clone()))
-            })
-            .collect();
+        self.input_versions.clear();
+        self.input_versions.reserve(graph.num_source_files());
+        for (version, _, inputs) in graph.input_groups() {
+            self.input_versions.extend(
+                inputs.iter().map(|&id| (graph.node_path(id).to_path_buf(), version.clone())),
+            );
+        }
     }
 
     /// Returns all sources found under the project's configured sources path

@@ -202,6 +202,11 @@ impl<P: SourceParser> GraphEdges<P> {
         &self.edges[from]
     }
 
+    /// Returns the nodes that directly import the given node.
+    pub fn importer_nodes(&self, id: usize) -> &[usize] {
+        &self.rev_edges[id]
+    }
+
     /// Returns an iterator that yields all imports of a node and all their imports
     pub fn all_imported_nodes(&self, from: usize) -> impl Iterator<Item = usize> + '_ {
         NodesIter::new(from, self).skip(1)
