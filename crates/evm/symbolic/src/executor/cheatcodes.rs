@@ -1270,6 +1270,7 @@ impl SymbolicExecutor {
         }
         let in_offset = in_offset.as_usize_or("symbolic cheatcode CALL input offset")?;
         let args_offset = in_offset + 4;
+        self.prove_assertion_message_fits(state, selector, args_offset, input_size, in_size)?;
         match selector {
             assumeCall::SELECTOR => self.handle_assume(state, in_offset + 4),
             assumeNoRevert_0Call::SELECTOR
@@ -3110,28 +3111,21 @@ impl SymbolicExecutor {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let max_delta = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 2)?;
-                let signed = matches!(
-                    selector,
+                let (signed, relative) = match selector {
+                    assertApproxEqAbs_0Call::SELECTOR
+                    | assertApproxEqAbs_1Call::SELECTOR
+                    | assertApproxEqAbsDecimal_0Call::SELECTOR
+                    | assertApproxEqAbsDecimal_1Call::SELECTOR => (false, false),
                     assertApproxEqAbs_2Call::SELECTOR
-                        | assertApproxEqAbs_3Call::SELECTOR
-                        | assertApproxEqAbsDecimal_2Call::SELECTOR
-                        | assertApproxEqAbsDecimal_3Call::SELECTOR
-                        | assertApproxEqRel_2Call::SELECTOR
-                        | assertApproxEqRel_3Call::SELECTOR
-                        | assertApproxEqRelDecimal_2Call::SELECTOR
-                        | assertApproxEqRelDecimal_3Call::SELECTOR
-                );
-                let relative = matches!(
-                    selector,
+                    | assertApproxEqAbs_3Call::SELECTOR
+                    | assertApproxEqAbsDecimal_2Call::SELECTOR
+                    | assertApproxEqAbsDecimal_3Call::SELECTOR => (true, false),
                     assertApproxEqRel_0Call::SELECTOR
-                        | assertApproxEqRel_1Call::SELECTOR
-                        | assertApproxEqRel_2Call::SELECTOR
-                        | assertApproxEqRel_3Call::SELECTOR
-                        | assertApproxEqRelDecimal_0Call::SELECTOR
-                        | assertApproxEqRelDecimal_1Call::SELECTOR
-                        | assertApproxEqRelDecimal_2Call::SELECTOR
-                        | assertApproxEqRelDecimal_3Call::SELECTOR
-                );
+                    | assertApproxEqRel_1Call::SELECTOR
+                    | assertApproxEqRelDecimal_0Call::SELECTOR
+                    | assertApproxEqRelDecimal_1Call::SELECTOR => (false, true),
+                    _ => (true, true),
+                };
                 let condition =
                     approx_eq_condition(&mut self.cx, left, right, max_delta, signed, relative);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
@@ -3565,6 +3559,47 @@ impl SymbolicExecutor {
         let return_data = revert_data(self, state);
         revert_cheatcode_call(&mut self.cx, state, out_offset.clone(), out_size, return_data)?;
         Ok(true)
+    }
+
+    /// Forge decodes an assertion's trailing message even when the assertion passes, so it
+    /// reverts when the message does not fit the input. The word handlers never read the message,
+    /// so prove that it fits first.
+    fn prove_assertion_message_fits(
+        &mut self,
+        state: &PathState,
+        selector: [u8; 4],
+        args_offset: usize,
+        input_size: &SymExpr,
+        in_size: usize,
+    ) -> Result<(), SymbolicError> {
+        const REASON: &str = "symbolic assertion message";
+        let params = vm_params(selector);
+        if foundry_cheatcode_min_input_size(selector).is_none()
+            || params.last() != Some(&DynSolType::String)
+            || !VmCalls::signature_by_selector(selector).is_some_and(|s| s.starts_with("assert"))
+        {
+            return Ok(());
+        }
+        let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, params.len() - 1)?;
+        let data_offset = self
+            .constrained_word_with_solver(state, &offset)?
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| offset.checked_add(4 + 32))
+            .filter(|end| *end <= in_size)
+            .ok_or(SymbolicError::Unsupported(REASON))?;
+        let length = state.memory.load_word(&mut self.cx, args_offset + data_offset - 4 - 32)?;
+        let required = self
+            .constrained_word_with_solver(state, &length)?
+            .and_then(|length| usize::try_from(length).ok())
+            .and_then(|length| length.checked_add(data_offset))
+            .filter(|end| *end <= in_size)
+            .ok_or(SymbolicError::Unsupported(REASON))?
+            // Some older message overloads have a table minimum without the offset word.
+            .max(4 + 32 * params.len());
+        if !self.proves_expr_at_least(state, input_size, required)? {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        Ok(())
     }
 }
 
