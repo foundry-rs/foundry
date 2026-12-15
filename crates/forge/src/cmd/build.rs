@@ -259,7 +259,9 @@ impl BuildArgs {
                 opts.threads = opts.threads().get().min(input_files.len()).into();
             }
             let cache = LintCache::new(config, &input_files, &solar_sources, format_json);
-            if let Some(cache) = &cache
+            // `--force` relints even when cleaning failed to remove the stored result.
+            if !config.force
+                && let Some(cache) = &cache
                 && let Some(result) = cache.replay()
             {
                 return result;

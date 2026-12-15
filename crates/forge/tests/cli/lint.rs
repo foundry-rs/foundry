@@ -3090,6 +3090,51 @@ Context:
 "#]]);
 }
 
+// `forge clean` removes the cache directory along with the stored lint result.
+#[forgetest]
+fn clean_removes_cache_dir_with_lint_result(prj: _, cmd: _) {
+    prj.add_source("CounterAWithLints", COUNTER_A);
+    cmd.arg("build").assert_success();
+    assert!(prj.root().join("cache/lint-cache.json").exists());
+
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!prj.root().join("cache").exists());
+}
+
+// `--force` lints again even when cleaning cannot remove the stored result.
+#[cfg(unix)]
+#[forgetest]
+fn build_force_relints_when_cache_dir_is_readonly(prj: _, cmd: _) {
+    use std::os::unix::fs::PermissionsExt;
+
+    prj.add_source(
+        "A",
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n\ncontract A {\n    uint256 public value;\n}\n",
+    );
+    cmd.args(["build", "-D", "warnings"]).assert_failure();
+
+    mark_lint_cache(&prj);
+    let cache_dir = prj.root().join("cache");
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = cmd.forge_fuse().args(["build", "-D", "warnings", "--force"]).assert_failure();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    output.stderr_eq(str![[r#"
+warning[uninitialized-state]: state variable is read but never written
+  [FILE]:5:5
+  │
+5 │     uint256 public value;
+  │     ━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter warning(s)
+
+"#]]);
+}
+
 /// Replaces the stored lint output with a marker, so a test can tell a replay from a new lint run.
 fn mark_lint_cache(prj: &TestProject) {
     let cache = prj.root().join("cache/lint-cache.json");

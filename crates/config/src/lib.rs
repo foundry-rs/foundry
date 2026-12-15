@@ -2965,16 +2965,17 @@ impl Config {
             ));
         }
 
-        if let Err(err) = project.cleanup() {
-            warnings.push(format!("failed to clean project artifacts: {err}"));
-        }
-
-        // Remove the lint result cache.
+        // Remove the lint result cache first, so that the cleanup below can remove the then empty
+        // cache directory.
         let lint_cache = self.lint_cache_path();
         if let Err(err) = fs::remove_file(&lint_cache)
             && err.kind() != io::ErrorKind::NotFound
         {
             warnings.push(format!("failed to remove lint cache {}: {err}", lint_cache.display()));
+        }
+
+        if let Err(err) = project.cleanup() {
+            warnings.push(format!("failed to clean project artifacts: {err}"));
         }
 
         // Remove last test run failures file.
