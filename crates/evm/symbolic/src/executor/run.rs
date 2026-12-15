@@ -711,10 +711,7 @@ impl SymbolicExecutor {
                                         | opcode::CREATE
                                         | opcode::CREATE2
                                 )
-                            ) && !state
-                                .expected_emit
-                                .as_ref()
-                                .is_some_and(ExpectedEmit::failed),
+                            ) && !state.expected_emit_failed(),
                             stats: self.stats_with_paths(*completed_paths + 1),
                             fallback: None,
                         };
