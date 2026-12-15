@@ -13,7 +13,7 @@ use crate::{
             genesis::GenesisConfig,
             mem::fork_db::ForkedDatabase,
             tempo_consensus::TempoConsensus,
-            time::duration_since_unix_epoch,
+            time::{ClockSource, SystemClock},
         },
         fees::{INITIAL_BASE_FEE, INITIAL_GAS_PRICE},
         miner::INSTANT_COALESCE_WINDOW,
@@ -255,6 +255,8 @@ pub struct NodeConfig {
     pub genesis_accounts: Vec<PrivateKeySigner>,
     /// Native token balance of every genesis account in the genesis block
     pub genesis_balance: U256,
+    /// Wall clock for genesis and subsequent block timestamps.
+    pub clock: Arc<dyn ClockSource>,
     /// Genesis block timestamp
     pub genesis_timestamp: Option<u64>,
     /// Genesis block number
@@ -675,6 +677,7 @@ impl Default for NodeConfig {
             gas_price: None,
             hardfork: None,
             signer_accounts: genesis_accounts.clone(),
+            clock: Arc::new(SystemClock),
             genesis_timestamp: None,
             genesis_block_number: None,
             genesis_accounts,
@@ -1077,11 +1080,18 @@ impl NodeConfig {
         self
     }
 
+    /// Sets the wall clock for genesis and subsequent block timestamps.
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl ClockSource + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
     /// Returns the genesis timestamp to use
     pub fn get_genesis_timestamp(&self) -> u64 {
         self.genesis_timestamp
             .or_else(|| self.genesis.as_ref().map(|g| g.timestamp))
-            .unwrap_or_else(|| duration_since_unix_epoch().as_secs())
+            .unwrap_or_else(|| self.clock.duration_since_unix_epoch().as_secs())
     }
 
     /// Sets the genesis timestamp
