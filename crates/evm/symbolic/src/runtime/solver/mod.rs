@@ -12,12 +12,14 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+mod congruence;
 mod fallback;
 mod normalize;
 mod reasoning;
 mod smt;
 mod storage;
 
+use congruence::{coupled_hash_symbols, link_congruent_hash_groups, with_hash_congruence_axioms};
 use fallback::{checked_mul_guard_branch_model, hard_arith_fallback_first_vars};
 use normalize::{
     NormalizationCache, constraints_are_directly_unsat, normalize_constraints_for_solver_cached,
@@ -506,6 +508,21 @@ impl SmtLibSubprocessSolver {
             self.cache_model_result(cache_key, model.clone());
             return Ok(model);
         }
+        if eval_model_constraints(constraints, &SymbolicModel::default()) {
+            // Align model extraction with `is_sat_normalized`'s all-zero witness check before
+            // invoking external SMT on deep zero-satisfiable hash chains.
+            let mut vars = SymbolicVars::default();
+            for constraint in constraints {
+                constraint.collect_eval_vars(&mut vars);
+            }
+            let mut model =
+                vars.into_iter().map(|var| (var, U256::ZERO)).collect::<SymbolicModel>();
+            if plan.validate_or_repair_model(constraints, &mut model) {
+                self.cache_sat_result(cache_key.clone(), true);
+                self.cache_model_result(cache_key, model.clone());
+                return Ok(model);
+            }
+        }
         if !plan.has_unresolved_aliases() {
             let validation = (!plan.has_substitutions()).then_some(constraints);
             let output = self.query_normalized(cx, &working_smt, true, validation)?;
@@ -593,15 +610,17 @@ impl SmtLibSubprocessSolver {
         Err(SymbolicError::SolverUnknown)
     }
 
-    /// Decides the normalized groups of `constraints` that share no variable one at a time.
+    /// Decides the normalized groups of `constraints` that share no variable or congruent hash one
+    /// at a time.
     ///
     /// Normalization rewrites each conjunct with the facts of the others, so a branch condition
     /// that names many words can reduce to a comparison over a few, and the groups are taken
-    /// after it. The normalized conjunction is equivalent to `constraints`, and the solver sees
-    /// hashes as free symbols, so the conjunction is satisfiable exactly when each group is.
-    /// Each group then meets the caches, the local witnesses, and the solver on its own: a
-    /// branch reuses the cached result of the groups it leaves unchanged, and a witness for one
-    /// group no longer has to satisfy another group's conjuncts.
+    /// after it. Potentially congruent `Keccak` and `Hash` terms are linked into the same group,
+    /// and the solver sees hashes across distinct groups as independent uninterpreted symbols, so
+    /// the conjunction is satisfiable exactly when each group is. Each group then meets the
+    /// caches, the local witnesses, and the solver on its own: a branch reuses the cached result
+    /// of the groups it leaves unchanged, and a witness for one group no longer has to satisfy
+    /// another group's conjuncts.
     fn is_sat_inner(
         &mut self,
         cx: &mut SymCx,
@@ -1028,7 +1047,7 @@ impl SmtLibSubprocessSolver {
     /// Sends already-normalized constraints to the configured solver portfolio.
     pub(crate) fn query_normalized(
         &mut self,
-        cx: &SymCx,
+        cx: &mut SymCx,
         smt_constraints: &[SymBoolExpr],
         model: bool,
         validation_constraints: Option<&[SymBoolExpr]>,
@@ -1036,6 +1055,8 @@ impl SmtLibSubprocessSolver {
         let timeout = self.query_timeout()?;
         self.smt_queries += 1;
         let build_started = Instant::now();
+        let smt_constraints = with_hash_congruence_axioms(cx, smt_constraints);
+        let smt_constraints = smt_constraints.as_ref();
         let mut vars = SymbolicVars::default();
         for constraint in smt_constraints {
             constraint.collect_vars(&mut vars);
@@ -1298,8 +1319,8 @@ where
     }
 }
 
-/// Splits `constraints` into groups that share no variable, each in the given order. A group
-/// keeps each hash with its input variables.
+/// Splits `constraints` into groups that share no variable or potentially congruent hash, each in
+/// the given order. A group keeps each hash with its input variables.
 fn independent_constraint_groups(constraints: &[SymBoolExpr]) -> Vec<Vec<SymBoolExpr>> {
     build_constraint_groups(constraints, |_, _| {})
 }
@@ -1341,6 +1362,7 @@ fn build_constraint_groups(
             parent[left.max(right)] = left.min(right);
         }
     }
+    link_congruent_hash_groups(constraints, &first_with_var, &mut parent);
     link_extra(&first_with_var, &mut parent);
 
     let mut groups = Vec::<Vec<SymBoolExpr>>::new();
@@ -1368,11 +1390,13 @@ fn normalize_sat_constraints(
     remove_witnessed_isolated_hash_constraints(cx, constraints)
 }
 
-/// Removes independently satisfiable constraints over one opaque hash symbol.
+/// Removes independently satisfiable constraints over one uncoupled opaque hash symbol.
 ///
-/// SMT treats symbolic hashes as free bit-vector symbols. If a constraint's only SMT symbol is a
-/// hash unused by other constraints, a concrete witness proves that it cannot affect conjunction
-/// satisfiability. The witness is discarded because hash values are not replayable inputs.
+/// SMT treats symbolic hashes as uninterpreted bit-vector symbols coupled only by functional
+/// congruence axioms. If a constraint's only SMT symbol is a hash unused by other constraints and
+/// not coupled to another hash or recorded concrete preimage, a concrete witness proves that it
+/// cannot affect conjunction satisfiability. The witness is discarded because hash values are not
+/// replayable inputs.
 fn remove_witnessed_isolated_hash_constraints(
     cx: &mut SymCx,
     constraints: Vec<SymBoolExpr>,
@@ -1398,13 +1422,14 @@ fn remove_witnessed_isolated_hash_constraints(
         })
         .collect::<Vec<_>>();
 
+    let coupled = coupled_hash_symbols(cx, &constraints);
     constraints
         .into_iter()
         .zip(hash_candidates)
         .filter_map(|(constraint, candidate)| {
-            let Some(symbol) =
-                candidate.filter(|symbol| symbol_constraint_counts.get(symbol) == Some(&1))
-            else {
+            let Some(symbol) = candidate.filter(|symbol| {
+                symbol_constraint_counts.get(symbol) == Some(&1) && !coupled.contains(symbol)
+            }) else {
                 return Some(constraint);
             };
             let abstracted = constraint.fold_exprs(cx, &mut |cx, expr| match expr.kind() {
