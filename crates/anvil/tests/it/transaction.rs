@@ -23,7 +23,10 @@ use alloy_serde::WithOtherFields;
 use alloy_signer::Signer;
 use alloy_sol_types::SolValue;
 use anvil::{NodeConfig, eth::pool::transactions::TransactionOrder, spawn};
-use anvil_core::eth::block::Block;
+use anvil_core::{
+    eth::block::Block,
+    types::{ReorgOptions, TransactionData},
+};
 use eyre::Ok;
 use foundry_common::provider::RetryProvider;
 use foundry_evm_hardforks::EthereumHardfork;
@@ -378,6 +381,39 @@ async fn load_state_releases_successor_of_waiting_transaction() {
     api.anvil_set_mining_paused(false).await.unwrap();
 
     api.anvil_load_state(state).await.unwrap();
+
+    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
+    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+}
+
+// A waiting transaction that `anvil_reorg` made stale no longer holds back its successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn reorg_releases_successor_of_waiting_transaction() {
+    let gwei = 1_000_000_000u128;
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_wallets().next().unwrap().address();
+    api.mine_one().await.unwrap();
+    api.anvil_set_mining_paused(true).await.unwrap();
+
+    let send = async |nonce: u64, max_fee: u128| {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(Address::random())
+            .nonce(nonce)
+            .max_fee_per_gas(max_fee)
+            .max_priority_fee_per_gas(gwei);
+        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
+    };
+    send(0, 2 * gwei).await;
+    let successor = send(1, 100 * gwei).await;
+
+    // The replacement block spends nonce 0, so the pooled nonce 0 can never be mined.
+    let replay = TransactionRequest::default().from(from).to(Address::random());
+    let tx_block_pairs = vec![(TransactionData::JSON(WithOtherFields::new(replay)), 0)];
+    api.anvil_reorg(ReorgOptions { depth: 1, tx_block_pairs }).await.unwrap();
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
 
     let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
     timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
