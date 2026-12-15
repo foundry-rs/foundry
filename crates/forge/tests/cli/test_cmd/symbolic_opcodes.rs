@@ -877,8 +877,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // incomplete without hiding counterexamples that other paths find.
 #[forgetest_init]
 fn symbolic_keccak_invalid_model_keeps_other_counterexamples(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keccak_invalid_model_keeps_other_counterexamples");
-
     prj.add_test(
         "SymbolicKeccakInvalidModel.t.sol",
         r#"

@@ -4172,11 +4172,13 @@ async fn test_tempo_simulate_reverted_batch_discards_logs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_simulate_uses_default_response_signature_for_key_type_hints() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    // SLH-DSA and ML-DSA signatures are active from T15.
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
 
-    for key_type in ["p256", "webAuthn"] {
+    for key_type in ["p256", "webAuthn", "slhDsa128s", "mlDsa65"] {
         let payload = serde_json::json!({
             "blockStateCalls": [{
                 "calls": [{
