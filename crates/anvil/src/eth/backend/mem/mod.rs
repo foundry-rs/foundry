@@ -1969,7 +1969,7 @@ impl<N: Network> Backend<N> {
             };
             return get_blob_params_by_hardfork(hardfork.into());
         }
-        get_blob_params_by_hardfork(configured_hardfork)
+        self.blob_params()
     }
 
     #[cfg(feature = "optimism")]
@@ -5972,6 +5972,8 @@ impl<N: Network> Backend<N> {
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
+        staged_cfg.max_blobs_per_tx =
+            staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
         staged_cfg.disable_eip3607 = true;

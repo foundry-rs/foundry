@@ -829,22 +829,26 @@ impl NodeConfig {
 
     /// Returns the [`BlobParams`] that should be used.
     pub fn get_blob_params(&self) -> BlobParams {
-        if let Some(hardfork) = self.genesis_config_hardfork()
-            && let Some(genesis) = &self.genesis
-            && !genesis.config.blob_schedule.is_empty()
-            && hardfork >= EthereumHardfork::Cancun
-        {
-            let params = genesis.config.blob_schedule_blob_params();
-            return match hardfork {
-                EthereumHardfork::Cancun => params.cancun,
-                EthereumHardfork::Prague => params.prague,
-                _ => params
-                    .active_scheduled_params_at_timestamp(genesis.timestamp)
-                    .copied()
-                    .unwrap_or(params.osaka),
-            };
+        self.genesis_blob_params()
+            .unwrap_or_else(|| get_blob_params_by_hardfork(self.get_hardfork()))
+    }
+
+    /// Returns the `genesis.json` `blobSchedule` entry for the hardfork its schedule activates.
+    pub(crate) fn genesis_blob_params(&self) -> Option<BlobParams> {
+        let hardfork = self.genesis_config_hardfork()?;
+        let genesis = self.genesis.as_ref()?;
+        if genesis.config.blob_schedule.is_empty() || hardfork < EthereumHardfork::Cancun {
+            return None;
         }
-        get_blob_params_by_hardfork(self.get_hardfork())
+        let params = genesis.config.blob_schedule_blob_params();
+        Some(match hardfork {
+            EthereumHardfork::Cancun => params.cancun,
+            EthereumHardfork::Prague => params.prague,
+            _ => params
+                .active_scheduled_params_at_timestamp(genesis.timestamp)
+                .copied()
+                .unwrap_or(params.osaka),
+        })
     }
 
     /// Returns the hardfork to use
@@ -1621,6 +1625,8 @@ impl NodeConfig {
 
         let mut cfg = CfgEnv::default();
         self.set_cfg_spec(&mut cfg, self.get_hardfork());
+        cfg.max_blobs_per_tx =
+            self.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
 
         cfg.chain_id = self.get_chain_id();
         cfg.limit_contract_code_size = self.code_size_limit;
@@ -2434,16 +2440,20 @@ latest block number: {latest_block}"
         // chain's rules, so prefer its public schedule. For chains without one, use the blob params
         // an Anvil endpoint reports: it can be a fork that executes a different hardfork than the
         // blob schedule it inherited, so its hardfork is only a fallback for older versions.
-        let blob_params =
+        let source_blob_params =
             source_hardfork(effective_network, source_chain_id, block.header.timestamp())
-                .map(get_blob_params_by_hardfork)
-                .or(fork_identity.blob_params)
-                .unwrap_or_else(|| {
-                    get_blob_params_by_hardfork(
-                        fork_identity.hardfork.unwrap_or(effective_hardfork),
-                    )
-                });
+                .map(get_blob_params_by_hardfork);
+        let blob_params = source_blob_params.or(fork_identity.blob_params).unwrap_or_else(|| {
+            get_blob_params_by_hardfork(fork_identity.hardfork.unwrap_or(effective_hardfork))
+        });
         fees.set_blob_params(blob_params);
+        // An Anvil endpoint's reported params can come from a custom genesis blob schedule, so
+        // execution takes their per-transaction limit too. Otherwise the spec's default applies.
+        evm_env.cfg_env.max_blobs_per_tx = source_blob_params
+            .is_none()
+            .then_some(fork_identity.blob_params)
+            .flatten()
+            .map(|params| params.max_blobs_per_tx as usize);
         let blob_update_fraction = blob_params.update_fraction as u64;
         let blob_excess_gas = block.header.excess_blob_gas().or_else(|| {
             // Pre-Cancun headers, Polygon Bor headers, Arbitrum Nitro headers, and Scroll l2geth

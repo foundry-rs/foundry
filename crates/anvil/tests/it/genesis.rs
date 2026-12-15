@@ -1,16 +1,20 @@
 //! genesis.json tests
 
 use crate::fork::fork_config;
-use alloy_eips::eip7840::BlobParams;
+use alloy_consensus::{BlobTransactionSidecar, SidecarBuilder, SimpleCoder};
+use alloy_eips::eip4844::DATA_GAS_PER_BLOB;
 use alloy_genesis::Genesis;
-use alloy_network::TransactionBuilder;
+use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionBuilder4844};
 use alloy_primitives::{Address, U256, address, b256, bytes};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockNumberOrTag, TransactionRequest};
 use alloy_serde::WithOtherFields;
-use anvil::{NodeConfig, spawn};
+use anvil::{NodeConfig, NodeHandle, spawn};
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_test_utils::rpc::spawn_rpc_proxy_rejecting_method_after;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::timeout;
 
 const GENESIS: &str = r#"{
   "config": {
@@ -196,14 +200,53 @@ async fn follows_genesis_fork_schedule() {
     let mut cancun = genesis;
     cancun.config.shanghai_time = Some(0);
     cancun.config.cancun_time = Some(0);
-    cancun.config.blob_schedule.insert(
-        "cancun".to_string(),
-        BlobParams { target_blob_count: 2, max_blob_count: 4, ..BlobParams::cancun() },
-    );
-    let (api, _handle) = spawn(NodeConfig::test().with_genesis(Some(cancun))).await;
+    let with_max_blobs = |max: u64| {
+        let mut genesis = cancun.clone();
+        genesis.config.blob_schedule.insert(
+            "cancun".to_string(),
+            serde_json::from_value(
+                json!({"target": max / 2, "max": max, "baseFeeUpdateFraction": 3338477}),
+            )
+            .unwrap(),
+        );
+        NodeConfig::test().with_genesis(Some(genesis))
+    };
+    let (api, handle) = spawn(with_max_blobs(4)).await;
     let node_info = api.anvil_node_info().await.unwrap();
     assert_eq!(node_info.hard_fork, "Cancun");
     assert_eq!(node_info.other["blobParams"]["maxBlobCount"], 4);
+
+    // Simulated blocks follow the schedule too, so five blobs exceed the max of four.
+    let from = handle.dev_wallets().next().unwrap().address();
+    let blob_call = |count: usize| {
+        json!({
+            "from": from,
+            "to": Address::ZERO,
+            "maxFeePerBlobGas": "0x1",
+            "blobVersionedHashes": vec![format!("0x01{}", "00".repeat(31)); count],
+        })
+    };
+    let payload = json!({"blockStateCalls": [{"calls": [blob_call(3), blob_call(2)]}]});
+    let error = handle
+        .http_provider()
+        .client()
+        .request::<_, Value>("eth_simulateV1", (payload, "latest"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "server returned an error response: error code -32602: blob gas usage exceeds the limit of 524288 gas per block."
+    );
+
+    // Execution allows the schedule's per-transaction limit above Cancun's default of six, also
+    // after a reset and in a fork of this node.
+    let (api, handle) = spawn(with_max_blobs(8)).await;
+    send_seven_blobs(&handle).await;
+    api.anvil_reset(None).await.unwrap();
+    send_seven_blobs(&handle).await;
+    let (_api, fork) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    send_seven_blobs(&fork).await;
 
     // The schedule describes the local chain, so a fork of an unknown chain keeps the default.
     let (_origin_api, origin) = spawn(NodeConfig::test().with_chain_id(Some(19763u64))).await;
@@ -221,4 +264,22 @@ async fn follows_genesis_fork_schedule() {
     let genesis: Genesis = serde_json::from_str(GENESIS).unwrap();
     let (_api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis))).await;
     handle.http_provider().call(push0()).await.unwrap();
+}
+
+/// Sends a seven-blob transaction and asserts it is mined.
+async fn send_seven_blobs(handle: &NodeHandle) {
+    let sidecar: BlobTransactionSidecar =
+        SidecarBuilder::<SimpleCoder>::from_slice(&vec![1u8; 6 * DATA_GAS_PER_BLOB as usize])
+            .build()
+            .unwrap();
+    assert_eq!(sidecar.blobs.len(), 7);
+    let tx = TransactionRequest::default()
+        .with_from(handle.dev_wallets().next().unwrap().address())
+        .with_to(Address::ZERO)
+        .with_max_fee_per_blob_gas(1_000_000_000)
+        .with_blob_sidecar_4844(sidecar);
+    let pending = handle.http_provider().send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt = timeout(Duration::from_secs(10), pending.get_receipt()).await.unwrap().unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.blob_gas_used, Some(7 * DATA_GAS_PER_BLOB));
 }
