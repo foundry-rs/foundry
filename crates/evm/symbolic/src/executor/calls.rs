@@ -1142,11 +1142,14 @@ impl SymbolicExecutor {
                             "symbolic cheatcode CALL input size",
                         ));
                     }
+                    // Forge reverts a call too short to decode, so a shorter size is not assumed
+                    // away.
                     if !proves_input_size
-                        && state.lower_bound_usize(&in_size_word) < min_size
-                        && !self.assume_expr_at_least(state, &in_size_word, min_size)?
+                        && !self.proves_expr_at_least(state, &in_size_word, min_size)?
                     {
-                        return Ok(StepOutcome::AssumeRejected);
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic cheatcode CALL input size",
+                        ));
                     }
                 } else if concrete_input.is_none() && !full_word_array_assertion {
                     // The decoder needs concrete bytes at a concrete offset. Without it, never read

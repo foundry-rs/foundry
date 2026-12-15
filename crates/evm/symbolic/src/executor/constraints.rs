@@ -147,29 +147,6 @@ impl SymbolicExecutor {
         Ok(low)
     }
 
-    pub(super) fn assume_expr_at_least(
-        &mut self,
-        state: &mut PathState,
-        expr: &SymExpr,
-        min: usize,
-    ) -> Result<bool, SymbolicError> {
-        let condition =
-            SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Uge, expr, U256::from(min));
-        match condition.as_const() {
-            Some(value) => Ok(value),
-            None => {
-                let mut constraints = state.constraints.clone();
-                constraints.push(condition);
-                if self.is_sat_with_state(state, &constraints)? {
-                    state.constraints = constraints;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-        }
-    }
-
     /// Proves that every feasible value is at least `min` without restricting the path.
     pub(super) fn proves_expr_at_least(
         &mut self,
