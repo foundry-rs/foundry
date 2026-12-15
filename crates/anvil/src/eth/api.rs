@@ -154,6 +154,8 @@ use base_common_consensus::{
 };
 #[cfg(feature = "base")]
 use base_common_rpc_types::{BaseTransactionRequest, TxBaseNonce};
+#[cfg(feature = "base")]
+use foundry_evm_hardforks::BaseUpgrade;
 
 /// The client version: `anvil/v{major}.{minor}.{patch}`
 pub const CLIENT_VERSION: &str = concat!("anvil/v", env!("CARGO_PKG_VERSION"));
@@ -3567,8 +3569,10 @@ impl EthApi<FoundryNetwork> {
     /// the state the transaction would execute on, in the block being built.
     ///
     /// A transaction whose predicates don't hold stays in the pool until the block-number bound
-    /// they must carry has passed. The window that bound must fall in on Base and the predicate
-    /// signature are not checked.
+    /// they must carry has passed, which can lie at most [`MAX_VALIDITY_EXPIRY_SECS`] of Base block
+    /// time ahead. The predicate signature is not checked.
+    ///
+    /// [`MAX_VALIDITY_EXPIRY_SECS`]: anvil_core::eth::validity::MAX_VALIDITY_EXPIRY_SECS
     ///
     /// Handler for RPC call: `base_sendRawTransactionValidity`
     #[cfg(feature = "base")]
@@ -3585,7 +3589,16 @@ impl EthApi<FoundryNetwork> {
             .into());
         }
         let next_block = self.backend.best_number().saturating_add(1);
-        ValidityPredicate::validate_batch(&options.validity, next_block)
+        // Base measures the expiry window at its own block time, which drops from 2 seconds to
+        // 200 milliseconds with Denim, including for the block that activates it.
+        let next_timestamp = self.backend.eip8130_pool_timestamp().saturating_add(2);
+        let block_interval_millis =
+            if self.backend.base_upgrade_at_timestamp(next_timestamp) >= BaseUpgrade::Denim {
+                200
+            } else {
+                2_000
+            };
+        ValidityPredicate::validate_batch(&options.validity, next_block, block_interval_millis)
             .map_err(|err| RpcError::invalid_params(err.to_string()))?;
         self.send_raw_transaction_with_validity(tx, options.validity).await
     }

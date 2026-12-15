@@ -6,6 +6,9 @@ use serde::Deserialize;
 /// Maximum number of predicates a transaction can carry.
 pub const MAX_VALIDITY_PREDICATES: usize = 64;
 
+/// How far ahead, in seconds of Base block time, the block-number bound of a transaction can lie.
+pub const MAX_VALIDITY_EXPIRY_SECS: u64 = 60;
+
 /// Options of `base_sendRawTransactionValidity`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,10 +45,12 @@ impl ValidityPredicate {
     /// Checks the predicates submitted for a transaction that `next_block` can include first.
     ///
     /// They must bound the last block the transaction can be included in, so that it leaves the
-    /// pool when they never hold.
+    /// pool when they never hold, and that block must fall within [`MAX_VALIDITY_EXPIRY_SECS`] of
+    /// blocks built every `block_interval_millis`.
     pub fn validate_batch(
         predicates: &[Self],
         next_block: u64,
+        block_interval_millis: u64,
     ) -> Result<(), ValidityPredicateError> {
         if predicates.is_empty() {
             return Err(ValidityPredicateError::Empty);
@@ -65,6 +70,10 @@ impl ValidityPredicate {
         };
         if last_block < U256::from(next_block) {
             return Err(ValidityPredicateError::ExpiredBlockBound(index, last_block));
+        }
+        let max_blocks = (MAX_VALIDITY_EXPIRY_SECS * 1_000).div_ceil(block_interval_millis);
+        if last_block > U256::from(next_block.saturating_add(max_blocks)) {
+            return Err(ValidityPredicateError::ExpiryWindowExceeded(index, last_block));
         }
         Ok(())
     }
@@ -135,6 +144,10 @@ pub enum ValidityPredicateError {
         "block-number predicate at index {0} already expired: last satisfiable block {1} has already been built"
     )]
     ExpiredBlockBound(usize, U256),
+    #[error(
+        "block-number predicate at index {0} expires too far in the future: last satisfiable block {1} exceeds the maximum validity window of {MAX_VALIDITY_EXPIRY_SECS} seconds"
+    )]
+    ExpiryWindowExceeded(usize, U256),
 }
 
 const fn full_mask() -> U256 {
@@ -154,11 +167,32 @@ mod tests {
             block(ValidityOperator::LessThanOrEqual, 10),
             block(ValidityOperator::LessThan, 2),
         ];
-        let err = ValidityPredicate::validate_batch(&predicates, 3).unwrap_err();
+        let err = ValidityPredicate::validate_batch(&predicates, 3, 2_000).unwrap_err();
         assert_eq!(
             err.to_string(),
             "block-number predicate at index 2 already expired: last satisfiable block 1 has already been built"
         );
-        assert_eq!(ValidityPredicate::validate_batch(&predicates, 1), Ok(()));
+        assert_eq!(ValidityPredicate::validate_batch(&predicates, 1, 2_000), Ok(()));
+    }
+
+    #[test]
+    fn block_bound_must_fall_within_expiry_window() {
+        let until = |value: u64| {
+            [ValidityPredicate::BlockNumber {
+                op: ValidityOperator::LessThanOrEqual,
+                value: U256::from(value),
+            }]
+        };
+        // 60 seconds are 30 blocks of 2 seconds and 300 blocks of 200 milliseconds.
+        assert_eq!(ValidityPredicate::validate_batch(&until(40), 10, 2_000), Ok(()));
+        assert_eq!(
+            ValidityPredicate::validate_batch(&until(41), 10, 2_000),
+            Err(ValidityPredicateError::ExpiryWindowExceeded(0, U256::from(41)))
+        );
+        assert_eq!(ValidityPredicate::validate_batch(&until(310), 10, 200), Ok(()));
+        assert_eq!(
+            ValidityPredicate::validate_batch(&until(311), 10, 200),
+            Err(ValidityPredicateError::ExpiryWindowExceeded(0, U256::from(311)))
+        );
     }
 }

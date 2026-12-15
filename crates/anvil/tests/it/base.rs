@@ -2170,6 +2170,13 @@ async fn base_validity_transaction_waits_for_its_predicates() {
         unbounded.to_string(),
         "server returned an error response: error code -32602: validity transactions require a block-number predicate with an upper bound"
     );
+    let too_late = send(transfer(0), serde_json::json!([low_byte_is(1), until_block(1000)]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        too_late.to_string(),
+        "server returned an error response: error code -32602: block-number predicate at index 1 expires too far in the future: last satisfiable block 1000 exceeds the maximum validity window of 60 seconds"
+    );
 
     let hash =
         send(transfer(0), serde_json::json!([low_byte_is(1), until_block(2)])).await.unwrap();
@@ -2217,7 +2224,7 @@ async fn base_validity_transaction_automines_once_predicates_hold() {
     };
     let validity = serde_json::json!({ "validity": [
         { "type": "storage", "params": { "address": target, "slot": "0x7", "op": "=", "value": "0x1" } },
-        { "type": "block_number", "params": { "op": "<=", "value": "0x3e8" } },
+        { "type": "block_number", "params": { "op": "<=", "value": "0x14" } },
     ]});
     let send = |raw: Bytes| {
         provider.raw_request::<_, B256>(
@@ -2240,9 +2247,13 @@ async fn base_validity_transaction_automines_once_predicates_hold() {
     send(transfer(&smart_account)).await.unwrap();
 
     // Auto mining retries the parked transaction, so it is mined once the storage is set.
+    let before = provider.get_block_number().await.unwrap();
     let hash = send(transfer(&signer)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(provider.get_transaction_receipt(hash).await.unwrap().is_none());
+    // While parked, it is retried once a second rather than in a tight loop.
+    let parked_blocks = provider.get_block_number().await.unwrap() - before;
+    assert!((1..=3).contains(&parked_blocks), "sealed {parked_blocks} blocks while parked");
     api.anvil_set_storage_at(target, U256::from(7), B256::with_last_byte(1)).await.unwrap();
     let receipt = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
