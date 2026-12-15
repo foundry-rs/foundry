@@ -73,6 +73,12 @@ impl VanityArgs {
             left: starts_with.as_deref().map(|p| parse_pattern(p, true)).transpose()?,
             right: ends_with.as_deref().map(|p| parse_pattern(p, false)).transpose()?,
         };
+        // Generation never stops for patterns that no address satisfies, so reject them up front.
+        if let (Some(start), Some(end)) = (&starts_with, &ends_with)
+            && hex_patterns_conflict(start, end)
+        {
+            eyre::bail!("no address can start with {start} and end with {end}");
+        }
 
         sh_status!("Starting to generate vanity address...")?;
         let timer = Instant::now();
@@ -190,6 +196,19 @@ fn parse_pattern(pattern: &str, is_start: bool) -> Result<Pattern> {
     Ok(Pattern::Re(Regex::new(&format!("{prefix}{pattern}{suffix}"))?))
 }
 
+/// Returns whether hex `start` and `end` patterns, each at most 40 digits, overlap on different
+/// digits, so that no address matches both.
+fn hex_patterns_conflict(start: &str, end: &str) -> bool {
+    let [start, end] =
+        [start, end].map(|p| p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")).unwrap_or(p));
+    let is_hex = |p: &str| p.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let overlap = (start.len() + end.len()).saturating_sub(2 * Address::len_bytes());
+    is_hex(start)
+        && is_hex(end)
+        && overlap > 0
+        && !start[start.len() - overlap..].eq_ignore_ascii_case(&end[..overlap])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +313,39 @@ mod tests {
         ] {
             assert_eq!(parse_pattern(pattern, true).unwrap_err().to_string(), err);
         }
+    }
+
+    #[test]
+    fn hex_patterns_conflict_on_overlap() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        // Patterns that fit side by side, or agree where they overlap, can match together.
+        for (start, end) in [
+            ("00", "ff"),
+            (&full[..20], &full[20..]),
+            (&full[..21], &full[19..]),
+            (full, full),
+            ("0x0123456789ABCDEF0123", "0X3456789abcdef01234567"),
+            // Regex patterns are left to the regex engine.
+            (&*"0".repeat(21), &*format!("f{}", ".".repeat(19))),
+        ] {
+            assert!(!hex_patterns_conflict(start, end), "{start} {end}");
+        }
+        for (start, end) in [(&*"0".repeat(21), &*"f".repeat(20)), (full, "0")] {
+            assert!(hex_patterns_conflict(start, end), "{start} {end}");
+        }
+    }
+
+    #[test]
+    fn reject_conflicting_prefix_and_suffix() {
+        let start = "0".repeat(22);
+        let end = "f".repeat(20);
+        let err =
+            VanityArgs::parse_from(["foundry-cli", "--starts-with", &start, "--ends-with", &end])
+                .run()
+                .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("no address can start with {start} and end with {end}")
+        );
     }
 }
