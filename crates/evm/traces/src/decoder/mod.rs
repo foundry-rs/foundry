@@ -1041,7 +1041,7 @@ impl CallTraceDecoder {
     /// Populates the traces with decoded data by mutating the
     /// [CallTrace] in place. See [CallTraceDecoder::decode_function] and
     /// [CallTraceDecoder::decode_event] for more details.
-    pub async fn populate_traces(&self, traces: &mut Vec<CallTraceNode>) {
+    pub async fn populate_traces(&self, traces: &mut [CallTraceNode]) {
         self.populate_traces_with_transient(traces, &TransientStorage::new()).await;
     }
 
