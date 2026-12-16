@@ -1003,6 +1003,12 @@ contract SymbolicNestedSha256 {
     function checkNestedSha256EqualOnEqualInputs(bytes32 a, bytes32 b) public pure {
         assert(nested(a) != nested(b));
     }
+
+    function checkSha256OverKeccakInjective(bytes32 a, bytes32 b) public pure {
+        bytes32 left = sha256(abi.encode(keccak256(abi.encode(a))));
+        bytes32 right = sha256(abi.encode(keccak256(abi.encode(b))));
+        if (left == right) assert(a == b);
+    }
 }
 "#,
     );
@@ -1016,9 +1022,10 @@ contract SymbolicNestedSha256 {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicNestedSha256.t.sol:SymbolicNestedSha256
+Ran 3 tests for test/SymbolicNestedSha256.t.sol:SymbolicNestedSha256
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedSha256EqualOnEqualInputs(bytes32,bytes32) ([METRICS])
 [PASS] checkNestedSha256Injective(bytes32,bytes32) ([METRICS])
+[PASS] checkSha256OverKeccakInjective(bytes32,bytes32) ([METRICS])
 ...
 "#]]);
 }
