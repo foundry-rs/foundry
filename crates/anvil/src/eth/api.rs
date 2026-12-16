@@ -3981,6 +3981,12 @@ impl EthApi<FoundryNetwork> {
             }
             return Ok(fork.create_access_list_raw(&request, Some(number.into())).await?);
         }
+        let fees = FeeDetails::new(
+            request.gas_price,
+            request.max_fee_per_gas,
+            request.max_priority_fee_per_gas,
+            request.max_fee_per_blob_gas,
+        )?;
         let typed_request = self.parse_transaction_request(request.clone())?;
 
         #[cfg(feature = "base")]
@@ -4008,6 +4014,7 @@ impl EthApi<FoundryNetwork> {
                     self.backend.build_access_list_with_state_and_context(
                         &cache_db,
                         typed_request,
+                        fees,
                         block_env,
                         monad_context,
                         deadline,
@@ -6766,6 +6773,7 @@ mod tests {
                     api.backend.build_access_list_with_state_and_context(
                         &*state,
                         TransactionRequest::default().to(target).gas_limit(100_000).into(),
+                        FeeDetails::default(),
                         block,
                         context,
                         Instant::now(),
