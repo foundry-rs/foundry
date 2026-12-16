@@ -990,7 +990,6 @@ impl<'a> InputCandidates<'a> {
             return Some(first);
         }
 
-        // The greedy fallback also uses this order. Keep the roots themselves in input order.
         for input in &mut *inputs {
             input.versions.sort_unstable();
         }
@@ -1010,6 +1009,12 @@ impl<'a> InputCandidates<'a> {
             let nodes = inputs.into_iter().map(|input| input.idx).collect();
             return HashMap::from([(version.as_ref().clone(), nodes)]);
         }
+
+        // Let inputs with fewer choices establish the jobs that flexible inputs can reuse.
+        // Break ties by the sorted candidates so file names cannot affect the choice.
+        inputs.sort_unstable_by(|a, b| {
+            a.versions.len().cmp(&b.versions.len()).then_with(|| a.versions.cmp(&b.versions))
+        });
 
         let mut groups = HashMap::<_, Vec<_>>::new();
         for input in inputs {
@@ -1272,7 +1277,7 @@ mod tests {
         let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity <=0.8.25;")),
-            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (b.clone(), Source::new("pragma solidity <=0.8.25;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
         ]);
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
@@ -1291,6 +1296,41 @@ mod tests {
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+    }
+
+    #[test]
+    fn input_versions_are_independent_of_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let [b, c, d] = ["B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
+        let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(old.clone()),
+            CompilerVersion::Installed(middle.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 26)),
+            CompilerVersion::Installed(latest.clone()),
+        ]);
+        let project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+
+        // D can reuse a required version or share 0.8.25 with an equally narrow range.
+        for (pragma, expected) in [("=0.8.20", &old), (">=0.8.25 <0.8.30", &middle)] {
+            for name in ["A.sol", "Z.sol"] {
+                let renamed = project.paths.sources.join(name);
+                let sources = Sources::from([
+                    (renamed.clone(), Source::new(format!("pragma solidity {pragma};"))),
+                    (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+                    (c.clone(), Source::new("pragma solidity =0.8.30;")),
+                    (d.clone(), Source::new("pragma solidity <=0.8.25;")),
+                ]);
+                let graph =
+                    Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+                let edges = graph.into_sources_by_version(&project).unwrap().edges;
+                assert_eq!(edges.input_job(edges.node_id(&b)), Some((&latest, "default")));
+                assert_eq!(edges.input_job(edges.node_id(&d)), Some((expected, "default")));
+                assert_eq!(edges.input_job(edges.node_id(&renamed)), Some((expected, "default")));
+            }
+        }
     }
 
     #[test]
