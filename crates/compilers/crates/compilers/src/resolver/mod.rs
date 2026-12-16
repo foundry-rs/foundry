@@ -24,9 +24,8 @@
 //! try to find a single Solc version that is compatible with all the files. This is effectively the
 //! intersection of all version sets.
 //!
-//! We always try to activate the highest (installed) solc version first. Uninstalled solc is only
-//! used if this version is the only compatible version for a single file or in the intersection of
-//! all version sets.
+//! By default, we prefer the highest installed solc version. An explicit input preference
+//! narrows that input's compatible versions before grouping and may require a download.
 //!
 //! This leads to finding the optimal version, if there is one. If there is no single Solc version
 //! that is compatible with all sources and their imports, then suddenly this becomes a very
@@ -59,7 +58,7 @@ use foundry_compilers_core::{
 };
 use semver::{Version, VersionReq};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
 };
@@ -548,9 +547,12 @@ impl<P: SourceParser> Graph<P> {
         self.into_sources_with_versions(project, &HashMap::new())
     }
 
-    /// Prefer the given compiler versions for individual input paths in this resolution.
-    /// Incompatible preferences are ignored. Compiling an input as a dependency of another
-    /// file still uses that file's version.
+    /// Prefer compiler versions for this resolution, keyed by absolute input paths.
+    ///
+    /// A compatible preference narrows the input's candidates before grouping, so other inputs
+    /// can share that compiler. It can select a downloadable version over an installed one.
+    /// Offline mode only considers installed versions. Relative paths, dependency-only paths
+    /// and incompatible preferences are ignored.
     pub fn into_sources_with_versions<'a, C, T>(
         self,
         project: &'a Project<C, T>,
@@ -929,7 +931,6 @@ impl<P: SourceParser> Graph<P> {
 
             // stores all versions and their nodes that can be compiled
             let mut versioned_nodes = HashMap::new();
-            let mut preferred = BTreeMap::new();
 
             // stores all files and the versions they're compatible with
             let mut all_candidates = Vec::with_capacity(nodes.len());
@@ -961,12 +962,13 @@ impl<P: SourceParser> Graph<P> {
                     continue;
                 }
 
+                // Let compatible inputs share the preferred compiler during version resolution.
                 if !input_versions.is_empty()
                     && let Some(version) = input_versions.get(self.node(idx).path())
-                    && let Some(candidate) =
-                        candidates.iter().copied().find(|v| v.as_ref() == version)
+                    && let Some(pos) = candidates.iter().position(|v| v.as_ref() == version)
                 {
-                    preferred.insert(idx, candidate.clone());
+                    candidates.swap(0, pos);
+                    candidates.truncate(1);
                 }
 
                 // found viable candidates, pick the most recent version that's already
@@ -994,17 +996,6 @@ impl<P: SourceParser> Graph<P> {
             // satisfies all sources
             if versioned_nodes.len() > 1 {
                 versioned_nodes = Self::resolve_multiple_versions(all_candidates);
-            }
-
-            // Apply preferences after normal resolution so they cannot affect unrelated inputs.
-            if !preferred.is_empty() {
-                versioned_nodes.retain(|_, nodes| {
-                    nodes.retain(|idx| !preferred.contains_key(idx));
-                    !nodes.is_empty()
-                });
-                for (idx, version) in preferred {
-                    versioned_nodes.entry(version).or_default().push(idx);
-                }
             }
 
             if versioned_nodes.len() == 1 {
@@ -1320,6 +1311,34 @@ mod tests {
     }
 
     #[test]
+    fn input_versions_share_a_job_with_compatible_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let root = paths.sources.join("Root.sol");
+        let lib = paths.sources.join("Lib.sol");
+        std::fs::create_dir_all(&paths.sources).unwrap();
+        std::fs::write(&root, r#"pragma solidity ^0.8.0; import "./Lib.sol";"#).unwrap();
+        std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
+        let old = Version::new(0, 8, 20);
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(old.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 25)),
+        ]);
+        let project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let graph = Graph::<MultiCompilerParser>::resolve(&project.paths).unwrap();
+        let versions = HashMap::from([(root.clone(), old.clone())]);
+        let resolved = graph.into_sources_with_versions(&project, &versions).unwrap();
+
+        let mut jobs = resolved.sources.into_values().flatten();
+        let (version, sources, _) = jobs.next().unwrap();
+        assert_eq!(version, old);
+        assert!(sources.contains_key(&root));
+        assert!(sources.contains_key(&lib));
+        assert!(jobs.next().is_none());
+    }
+
+    #[test]
     fn input_versions_are_scoped_to_one_resolution_and_its_roots() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
@@ -1354,7 +1373,7 @@ mod tests {
         assert!(jobs[&new].contains_key(&flexible));
         assert_eq!(edges.input_job(edges.node_id(&flexible)), Some((&new, "default")));
         assert_eq!(edges.input_job(edges.node_id(&pinned)), Some((&old, "default")));
-        assert_eq!(edges.input_job(edges.node_id(&other)), Some((&old, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&other)), Some((&new, "default")));
 
         let edges = graph().into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&flexible)), Some((&old, "default")));
@@ -1373,7 +1392,7 @@ mod tests {
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let compiler = VersionsOnly(vec![
             CompilerVersion::Installed(old.clone()),
-            CompilerVersion::Installed(middle.clone()),
+            CompilerVersion::Installed(middle),
             CompilerVersion::Installed(latest.clone()),
         ]);
         let project =
@@ -1382,9 +1401,9 @@ mod tests {
         let versions = HashMap::from([(a.clone(), old.clone())]);
         let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
 
-        // B reuses A's normal choice, even though A itself will build with the older version.
+        // B can reuse A's preferred compiler even though C needs a separate job.
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
-        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&middle, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
     }
 
