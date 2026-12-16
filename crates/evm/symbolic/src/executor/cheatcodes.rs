@@ -112,26 +112,46 @@ impl SymbolicExecutor {
         Ok(sat)
     }
 
-    /// Returns whether the path can end with the test contract's `failed` flag set, which Forge
-    /// also reads through `failed()` under `legacy_assertions`, and constrains the path to it.
-    pub(super) fn legacy_failed_flag_set(
+    /// Returns whether the test contract's `failed()`, which Forge also calls under
+    /// `legacy_assertions`, can report a failure at the end of the path, and if so moves the path
+    /// to where it does.
+    pub(super) fn legacy_failed_call_set(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<bool, SymbolicError> {
-        let Some((address, slot, offset)) = executor.legacy_failed_flag else { return Ok(false) };
-        let key = SymExpr::constant(&mut self.cx, slot);
-        let word = state.world.sload(&mut self.cx, executor, address, key, Some(slot))?;
-        let shift = SymExpr::constant(&mut self.cx, U256::from(offset * 8));
-        let word = SymExpr::binop(&mut self.cx, SymBinOp::Shr, word, shift);
-        let mask = SymExpr::constant(&mut self.cx, U256::from(0xff));
-        let failed = SymExpr::binop(&mut self.cx, SymBinOp::And, word, mask);
-        let failed = failed.nonzero_bool(&mut self.cx);
-        let (constraints, sat) = self.constraints_with_condition(state, failed)?;
-        if sat {
-            state.constraints = constraints;
+        let Some(target) = executor.legacy_failed_target else { return Ok(false) };
+        // `failed()`.
+        let calldata = SymBytes::concrete(&mut self.cx, vec![0xba, 0x41, 0x4f, 0xa6]);
+        let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
+        let mut call =
+            self.prepare_sequence_call(executor, state.clone(), target, CALLER, calldata, vec![])?;
+        // The call is part of the test's own check, not a path of its own.
+        let mut call_paths = 0;
+        while let Some(outcome) =
+            self.execute_sequence_call_next(executor, &mut call, &mut call_paths)?
+        {
+            // Like Forge, a call that reverts or returns too little to decode does not fail. Forge
+            // decodes a return that fails its own assertions too.
+            if matches!(outcome.status, CallStatus::Revert | CallStatus::ExceptionalHalt) {
+                continue;
+            }
+            let Some(len) = outcome.state.return_data.len_word.as_const() else {
+                return Err(SymbolicError::Unsupported("symbolic failed() return data length"));
+            };
+            if len < U256::from(32) {
+                continue;
+            }
+            let word = outcome.state.return_data.bytes.word_at(&mut self.cx, 0);
+            let failed = word.nonzero_bool(&mut self.cx);
+            let (constraints, sat) = self.constraints_with_condition(&outcome.state, failed)?;
+            if sat {
+                *state = outcome.state;
+                state.constraints = constraints;
+                return Ok(true);
+            }
         }
-        Ok(sat)
+        Ok(false)
     }
 
     pub(super) fn handle_full_word_array_assertion(

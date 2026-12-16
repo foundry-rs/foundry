@@ -545,9 +545,8 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
     }
 }
 
-// Under `legacy_assertions`, Forge also calls the test contract's `failed()`. A `failed` state
-// variable and forge-std's `failed()` are modeled, a contract with neither `failed()` nor a
-// fallback cannot fail through it, and other `failed()` code must not pass.
+// Under `legacy_assertions`, Forge also calls the test contract's `failed()`, so a path where it
+// returns true fails, whatever code answers the call.
 #[forgetest_init]
 fn symbolic_legacy_assertions_check_failed(prj: _, cmd: _) {
     prj.add_test(
@@ -594,6 +593,53 @@ contract SymbolicLegacyFailedFunction {
     }
 }
 
+contract SymbolicLegacyPrivateFailedBase {
+    bool private failed;
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyPrivateFailed is SymbolicLegacyPrivateFailedBase {
+    bool other;
+
+    function failed() public view returns (bool) {
+        return other;
+    }
+
+    function checkPrivateFailed(uint256 x) public {
+        if (x == 7) other = true;
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyUnderscoreFailed {
+    bool _failed;
+    bool other;
+
+    function failed() public view returns (bool) {
+        return other;
+    }
+
+    function checkUnderscoreFailed(uint256 x) public {
+        if (x == 7) other = true;
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyFallback {
+    uint256 flag;
+
+    function checkFallback(uint256 x) public {
+        if (x == 7) flag = 1;
+    }
+
+    fallback() external {
+        assembly {
+            mstore(0, sload(flag.slot))
+            return(0, 32)
+        }
+    }
+}
+
 /// forge-config: default.legacy_assertions = true
 contract SymbolicLegacyAssertionsInvariant is Test {
     uint256 public count;
@@ -612,6 +658,27 @@ contract SymbolicLegacyAssertionsInvariant is Test {
     /// forge-config: default.invariant.depth = 1
     function invariant_countBelowTwo() public view {
         assertLt(count, 2);
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyRevertingFailed {
+    function failed() public pure returns (bool) {
+        revert();
+    }
+
+    function checkRevertingFailed(uint256 x) public pure {}
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyShortFailed {
+    function checkShortFailed(uint256 x) public pure {}
+
+    fallback() external {
+        assembly {
+            mstore(0, 1)
+            return(0, 31)
+        }
     }
 }
 
@@ -658,7 +725,52 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): symbolic execution does not model the legacy_assertions failed() call] checkFailedFunction(uint256) ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailedFunction(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyPrivateFailed",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrivateFailed(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyUnderscoreFailed",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnderscoreFailed(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyFallback",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFallback(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyRevertingFailed",
+            true,
+            str![[r#"
+...
+[PASS] checkRevertingFailed(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyShortFailed",
+            true,
+            str![[r#"
+...
+[PASS] checkShortFailed(uint256) ([METRICS])
 ...
 "#]],
         ),

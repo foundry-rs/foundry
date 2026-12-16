@@ -570,10 +570,10 @@ impl SymbolicExecutor {
                 }
                 let outcome = match outcome {
                     // Like Forge, a test that ends with the global fail slot set has failed, and
-                    // so has one whose `failed` flag is set under `legacy_assertions`.
+                    // so has one whose `failed()` reports a failure under `legacy_assertions`.
                     StepOutcome::Halt
                         if self.global_fail_slot_set(&input.executor, &mut state)?
-                            || self.legacy_failed_flag_set(&input.executor, &mut state)? =>
+                            || self.legacy_failed_call_set(&input.executor, &mut state)? =>
                     {
                         StepOutcome::Failure
                     }

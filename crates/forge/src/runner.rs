@@ -106,20 +106,9 @@ use tracing::Span;
 const FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v1";
 const STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v2";
 const FUZZ_BRANCH_FRONTIER_FILE: &str = "branch-frontiers.json";
-/// Why a symbolic run under `legacy_assertions` is incomplete instead of a proof.
+/// Why a symbolic invariant run under `legacy_assertions` is incomplete instead of a proof.
 const LEGACY_ASSERTIONS_UNSUPPORTED: &str =
     "symbolic execution does not model the legacy_assertions failed() call";
-
-/// How symbolic execution models the `failed()` call Forge makes on the test contract under
-/// `legacy_assertions`.
-enum LegacyFailed {
-    /// Forge makes no call, or the call reverts, which does not fail the test.
-    NotChecked,
-    /// `failed()` returns the `failed` state variable at this slot and byte offset.
-    Flag(U256, usize),
-    /// `failed()` runs code that symbolic execution does not model.
-    Unmodeled,
-}
 
 #[derive(Deserialize)]
 struct FuzzBranchFrontierArtifact {
@@ -2316,50 +2305,6 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
     }
 
-    /// Returns how symbolic execution models the `failed()` call Forge makes on the test contract
-    /// under `legacy_assertions`.
-    fn legacy_failed(&self) -> LegacyFailed {
-        if !self.executor.legacy_assertions() {
-            return LegacyFailed::NotChecked;
-        }
-        let abi = &self.cr.contract.abi;
-        if !abi.function("failed").is_some_and(|f| f.iter().any(|f| f.inputs.is_empty())) {
-            return if abi.fallback.is_some() {
-                LegacyFailed::Unmodeled
-            } else {
-                LegacyFailed::NotChecked
-            };
-        }
-        // A `failed` state variable is then the only `failed()` the test contract can have, and
-        // forge-std's `failed()`, which tests cannot override, returns its private `_failed` or
-        // the global fail slot. Solidity forbids shadowing state variables, so a `_failed` next to
-        // forge-std is its flag.
-        let known = &self.cr.mcr.known_contracts;
-        let Ok(Some((_, contract))) = known.find_by_name_or_identifier(self.cr.name) else {
-            return LegacyFailed::Unmodeled;
-        };
-        let has_std_failed = known
-            .find_by_name_or_identifier("StdAssertions")
-            .ok()
-            .flatten()
-            .and_then(|(_, std)| std.storage_layout.as_ref())
-            .is_some_and(|layout| layout.storage.iter().any(|entry| entry.label == "_failed"));
-        let mut flags =
-            contract.storage_layout.iter().flat_map(|layout| &layout.storage).filter(|entry| {
-                entry.storage_type.starts_with("t_bool")
-                    && (entry.label == "failed" || (has_std_failed && entry.label == "_failed"))
-            });
-        match (flags.next(), flags.next()) {
-            (Some(entry), None) => entry
-                .slot
-                .parse()
-                .ok()
-                .zip(entry.offset.try_into().ok())
-                .map_or(LegacyFailed::Unmodeled, |(slot, offset)| LegacyFailed::Flag(slot, offset)),
-            _ => LegacyFailed::Unmodeled,
-        }
-    }
-
     /// Builds the symbolic executor input for one run of `func`.
     fn symbolic_run_input<'f>(
         &'f self,
@@ -2372,10 +2317,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         SymbolicRunInput {
             executor: ExecutorView::new(self.executor.as_ref())
                 .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals)
-                .with_legacy_failed_flag(match self.legacy_failed() {
-                    LegacyFailed::Flag(slot, offset) => Some((self.address, slot, offset)),
-                    LegacyFailed::NotChecked | LegacyFailed::Unmodeled => None,
-                }),
+                .with_legacy_failed_target(
+                    self.executor.legacy_assertions().then_some(self.address),
+                ),
             target: self.address,
             sender,
             function: func,
@@ -2825,29 +2769,6 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             symbolic.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
 
         let (status, reason, counterexample, symbolic_result) = match result {
-            // Forge also fails a legacy-assertions test whose contract reports `failed()`, which
-            // the engine does not model.
-            SymbolicRunResult::Safe { stats, .. }
-                if matches!(self.legacy_failed(), LegacyFailed::Unmodeled) =>
-            {
-                (
-                    TestStatus::Failure,
-                    Some(format!(
-                        "incomplete symbolic execution ({:?}): {LEGACY_ASSERTIONS_UNSUPPORTED}",
-                        SymbolicStopReason::Stuck
-                    )),
-                    None,
-                    SymbolicResult::incomplete(
-                        &symbolic_config,
-                        SymbolicStopReason::Stuck,
-                        LEGACY_ASSERTIONS_UNSUPPORTED,
-                        stats,
-                        SymbolicReplayMetadata::not_required(),
-                        SymbolicCallTrace::none(),
-                        None,
-                    ),
-                )
-            }
             SymbolicRunResult::Safe { stats, .. } => {
                 (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
             }
