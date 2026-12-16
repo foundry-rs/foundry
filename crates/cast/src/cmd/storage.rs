@@ -1,5 +1,5 @@
 use crate::opts::parse_slot;
-use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_dyn_abi::DynSolType;
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -498,11 +498,10 @@ fn format_layout_value(
         keys: None,
     };
     match info.decode(word) {
-        Some(DynSolValue::String(s)) => {
-            let s = s.escape_debug().to_string();
+        Some(value) => {
+            let s = format_token_raw(&value);
             if markdown { s.replace('|', "\\|") } else { s }
         }
-        Some(value) => format_token_raw(&value),
         None => raw(),
     }
 }
