@@ -12691,8 +12691,7 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
     use alloy_rpc_types::{
-        Block, BlockId, BlockTransactions, TransactionRequest, anvil::Forking,
-        state::EvmOverrides,
+        Block, BlockId, BlockTransactions, TransactionRequest, anvil::Forking, state::EvmOverrides,
     };
     use alloy_serde::WithOtherFields;
     use evm2::bytecode::Bytecode;
