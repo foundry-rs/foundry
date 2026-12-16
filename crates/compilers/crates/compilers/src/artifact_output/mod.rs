@@ -632,7 +632,10 @@ pub trait ArtifactOutput {
     /// Handle the aggregated set of compiled contracts from the solc [`crate::CompilerOutput`].
     ///
     /// This will be invoked with all aggregated contracts from (multiple) solc `CompilerOutput`.
-    /// See [`crate::AggregatedCompilerOutput`]
+    /// See [`crate::AggregatedCompilerOutput`].
+    ///
+    /// The cache hashes the compact JSON serialization of each returned artifact. Custom
+    /// implementations must write the same bytes as [`serde_json::to_writer`] for cache hits.
     fn on_output<L>(
         &self,
         contracts: &VersionedContracts<Self::CompilerContract>,
