@@ -5727,6 +5727,10 @@ contract FooBarTest is DSTest {
         assertTrue(targetContract.count() <= 3);
     }
 
+    function invariant_max() public view returns (int256) {
+        return int256(targetContract.count());
+    }
+
     function testFuzz_bar(uint256 _val) public {
         (new Bar()).bar();
     }
@@ -5734,8 +5738,8 @@ contract FooBarTest is DSTest {
     "#,
     );
 
-    // Count all three handler calls, including the unchecked one, and the final invariant read.
-    cmd.args(["test", "--gas-report", "--json"]).assert_json_stdout(str![[r#"
+    // Each mode reports all three handler calls and only the final invariant read.
+    let expected = str![[r#"
 [
   {
     "contract": "src/Contracts.sol:Foo",
@@ -5747,7 +5751,15 @@ contract FooBarTest is DSTest {
   },
   { "contract": "src/Contracts.sol:Bar", "...": "{...}" }
 ]
-"#]]);
+"#]];
+    for (invariant, samples) in [("invariant_dummy", 1), ("invariant_max", 1), ("invariant_max", 0)]
+    {
+        prj.update_config(|config| config.invariant.gas_report_samples = samples);
+        cmd.forge_fuse()
+            .args(["test", "--gas-report", "--json", "--match-test"])
+            .arg(format!("testFuzz_bar|{invariant}"))
+            .assert_json_stdout(expected.clone());
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/5847>
