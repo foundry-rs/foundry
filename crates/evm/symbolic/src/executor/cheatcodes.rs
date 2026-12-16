@@ -887,7 +887,7 @@ impl SymbolicExecutor {
                     kind,
                     state.stack.peek(2).ok(),
                 );
-                let writes_origin = self.call_writes_pranked_origin(kind);
+                let writes_origin = self.call_writes_pranked_origin(state, kind);
                 return Ok(self.pranked_words(
                     executor,
                     state,
@@ -1075,7 +1075,7 @@ impl SymbolicExecutor {
         words
     }
 
-    /// Returns whether a non-cheatcode call may write the pranked caller's account state.
+    /// Returns whether a non-cheatcode call needs an aliased pranked caller account.
     pub(super) fn call_writes_pranked_caller(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -1083,9 +1083,11 @@ impl SymbolicExecutor {
         kind: CallKind,
         value: Option<&SymExpr>,
     ) -> bool {
+        let has_call_hooks = !state.expected_calls.is_empty() || !state.function_mocks.is_empty();
         match kind {
             CallKind::Call | CallKind::CallCode => {
                 self.equivalence.is_some()
+                    || has_call_hooks
                     || (matches!(kind, CallKind::Call)
                         && state.starts_isolated_transaction(executor))
                     || value.is_some_and(|value| {
@@ -1094,14 +1096,21 @@ impl SymbolicExecutor {
                             .is_none_or(|word| !word.is_zero())
                     })
             }
-            CallKind::StaticCall => self.equivalence.is_some(),
+            CallKind::StaticCall => self.equivalence.is_some() || has_call_hooks,
             CallKind::DelegateCall => false,
         }
     }
 
     /// Returns whether a non-cheatcode call needs an aliased pranked origin account.
-    pub(super) const fn call_writes_pranked_origin(&self, kind: CallKind) -> bool {
-        !matches!(kind, CallKind::DelegateCall) && self.equivalence.is_some()
+    pub(super) const fn call_writes_pranked_origin(
+        &self,
+        state: &PathState,
+        kind: CallKind,
+    ) -> bool {
+        !matches!(kind, CallKind::DelegateCall)
+            && (self.equivalence.is_some()
+                || !state.expected_calls.is_empty()
+                || !state.function_mocks.is_empty())
     }
 
     /// Settles guarded prank words and forks the pranked creator before a CREATE or
