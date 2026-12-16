@@ -28,9 +28,9 @@
 //! enclosing call reverts.
 
 use super::{
-    AcceptedView, BackingDb, EvmEnv, ForkInfo, ForkPosition, ForkRegistry, FoundryDatabase,
-    FoundryEvmExt, FoundryEvmFactory, FoundryExecutionHooks, LifecycleSnapshot, Parked, StoredExt,
-    evm_env,
+    AcceptedView, BackingDb, EvmEnv, ForkEntry, ForkInfo, ForkPosition, ForkRegistry,
+    FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryExecutionHooks, LifecycleSnapshot,
+    Parked, StoredExt, evm_env,
 };
 use crate::{
     backend::{RevertStateSnapshotAction, transaction_error},
@@ -942,7 +942,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         self.apply_env(&factory, evm, env, phase)
     }
 
-    /// Captures the running context and every fork, and returns the snapshot ID.
+    /// Captures the running context and returns the snapshot ID.
     pub fn snapshot(&mut self, evm: &mut Evm<'_, F::Types>) -> U256 {
         self.materialize(evm);
         // A deferred spec or chain ID change, such as `vm.chainId`, is part of the environment.
@@ -953,9 +953,17 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
                 env
             },
         );
+        let (context, fork) = match self.forks.active {
+            Some(id) => {
+                let ForkEntry { context, info } = self.forks.forks[&id].clone();
+                (context, Some((id, info)))
+            }
+            None => (self.forks.local.clone(), None),
+        };
         self.snapshots.insert(LifecycleSnapshot {
             state: evm.state().snapshot(),
-            forks: self.forks.clone(),
+            context,
+            fork,
             env,
             ext: StoredExt::new(evm.ext()),
             transaction: self.transactions,
@@ -983,18 +991,17 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             self.snapshots.remove_at(id)
         }?;
         self.materialize(evm);
-        let LifecycleSnapshot { state, mut forks, env, ext, transaction } = snapshot;
+        let LifecycleSnapshot { state, mut context, fork, env, ext, transaction } = snapshot;
         // A snapshot an earlier transaction took holds that transaction in flight, which ended
         // since. Its changes are accepted, and the accounts it created are no longer created ones,
         // which EIP-6780 SELFDESTRUCT would delete, here or when the running transaction resumes
         // their fork. Its warmth stays.
         let earlier = transaction != self.transactions;
-        // Only the snapshot's active context is installed, and it carries the creations it
-        // recorded when that transaction last resumed it.
-        if earlier && let Some(context) = forks.context_mut(forks.active) {
+        if earlier {
             context.created.values_mut().for_each(|in_tx| *in_tx = false);
         }
-        let (replaced, logs) = if forks.active == self.forks.active {
+        let active = fork.as_ref().map(|(id, _)| *id);
+        let (replaced, logs) = if active == self.forks.active {
             (None, evm.state().logs().to_vec())
         } else {
             // Other contexts are not part of the snapshot. The running context keeps what reached
@@ -1012,14 +1019,12 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             self.active_mut().cache = Some(Arc::new(cache));
             (Some(replaced), logs)
         };
-        match forks.active {
-            None => self.forks.local = forks.local,
-            Some(id) => {
-                let entry = forks.forks.remove(&id).expect("snapshot's active fork exists");
-                self.forks.forks.insert(id, entry);
-            }
+        if let Some((id, info)) = fork {
+            self.forks.forks.insert(id, ForkEntry { info, context });
+        } else {
+            self.forks.local = context;
         }
-        self.forks.active = forks.active;
+        self.forks.active = active;
         let db = self.forks.active_db();
         let mut state = state.into_state(db.clone_backing());
         if earlier {
