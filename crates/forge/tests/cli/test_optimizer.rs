@@ -6,6 +6,7 @@ use foundry_compilers::artifacts::{
     ConfigurableContractArtifact, EvmVersion, remappings::Remapping,
 };
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
+use foundry_test_utils::util::OutputExt;
 use std::fs;
 
 #[cfg(unix)]
@@ -1294,6 +1295,12 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     cmd.forge_fuse().args(["selectors", "list"]).assert_success();
     assert!(!invoked.exists(), "selector compilation did not reuse the preprocessed cache");
 
+    cmd.forge_fuse().args(["inspect", "Counter", "bytecode"]).assert_success();
+    assert!(!invoked.exists(), "inspect did not reuse the preprocessed cache");
+
+    cmd.forge_fuse().args(["eip712", "src/Counter.sol"]).assert_success();
+    assert!(!invoked.exists(), "eip712 did not reuse the preprocessed cache");
+
     // A new, unselected test is available only through discovery's secondary cache.
     prj.update_config(|config| {
         config.solc = Some(foundry_config::SolcReq::Version(
@@ -1359,6 +1366,48 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     }
     cmd.forge_fuse().arg("clean").assert_success();
     assert!(!abi_cache.exists());
+}
+
+// Dynamic linking rewrites test contracts, so inspecting one still reports its native bytecode.
+#[forgetest_init]
+fn inspect_test_contract_reports_native_bytecode(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.dynamic_test_linking = true);
+    prj.add_test(
+        "Factory.t.sol",
+        r#"
+import {Counter} from "../src/Counter.sol";
+
+contract Factory {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
+    cmd.arg("build").assert_success();
+
+    let dynamic = cmd
+        .forge_fuse()
+        .args(["inspect", "Factory", "bytecode"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let native = cmd
+        .forge_fuse()
+        .args(["inspect", "Factory", "bytecode", "--no-dynamic-test-linking"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(dynamic, native);
+    // Without a contract name, the file must not also yield the generated linking helper.
+    let by_path = cmd
+        .forge_fuse()
+        .args(["inspect", "test/Factory.t.sol", "bytecode"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(by_path, native);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/8842>

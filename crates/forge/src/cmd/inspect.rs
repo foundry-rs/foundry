@@ -108,6 +108,10 @@ impl InspectArgs {
             .external_compilers(&config)
             .external_artifacts(false)
             .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                // Dynamic linking rewrites test contracts, so only reuse its cache for others.
+                config.dynamic_test_linking && !project.paths.is_test(&target_path),
+            )
             .quiet(true);
         if project.no_artifacts
             && project.cached
