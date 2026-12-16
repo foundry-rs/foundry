@@ -915,6 +915,24 @@ contract SymbolicLegacyCall {
     function checkCall(uint256 x) public pure {}
 }
 
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyConsoleCall {
+    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
+
+    bool ready;
+
+    function failed() public returns (bool) {
+        if (!ready) return false;
+        (bool ok,) =
+            CONSOLE.call{value: address(this).balance + 1}(abi.encodeWithSignature("log()"));
+        return !ok;
+    }
+
+    function checkConsoleCall(uint256 x) public {
+        ready = true;
+    }
+}
+
 contract SymbolicNoLegacyAssertions {
     bool public failed;
 
@@ -1139,6 +1157,15 @@ contract SymbolicNoLegacyAssertions {
             str![[r#"
 ...
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkCall(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyConsoleCall",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkConsoleCall(uint256) ([METRICS])
 ...
 "#]],
         ),

@@ -1388,6 +1388,12 @@ impl SymbolicExecutor {
             return result;
         }
 
+        // A call from Forge's `failed()` would see the cheatcode state `setUp` and the test left,
+        // such as pranks, broadcasts, mocks, and expectations, which is not modeled here.
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
+        }
+
         if to == HARDHAT_CONSOLE_ADDRESS {
             // Forge's console inspector reverts a call it cannot decode. It only sees calls whose
             // destination is the console address, so DELEGATECALL and CALLCODE run the console's
@@ -1416,11 +1422,6 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        // A call from Forge's `failed()` would see the cheatcode state `setUp` and the test left,
-        // such as pranks, broadcasts, mocks, and expectations, which is not modeled here.
-        if state.world.in_legacy_failed_call() {
-            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
-        }
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
@@ -2134,6 +2135,9 @@ impl SymbolicExecutor {
         out_offset: SymExpr,
         out_size: BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
+        }
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
         candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
         if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
