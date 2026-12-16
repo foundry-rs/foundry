@@ -14,7 +14,7 @@ use alloy_provider::RootProvider;
 use eyre::Result;
 use forge_script_sequence::ScriptSequence;
 use foundry_cli::utils::init_progress;
-use foundry_common::shell;
+use foundry_common::{FoundryReceiptResponse, shell};
 use futures::StreamExt;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use parking_lot::Mutex;
@@ -215,7 +215,10 @@ impl ScriptProgress {
         deployment_sequence: &mut ScriptSequence<N>,
         provider: &RootProvider<N>,
         hashes: PendingHashes,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        N::ReceiptResponse: FoundryReceiptResponse,
+    {
         if deployment_sequence.pending.is_empty() {
             return Ok(());
         }

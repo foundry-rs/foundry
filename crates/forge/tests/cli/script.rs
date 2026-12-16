@@ -7317,6 +7317,34 @@ async fn tempo_batch_resume_reuses_signed_payload(prj: _, cmd: _) {
     assert_eq!(provider.get_storage_at(deployed[2], U256::ZERO).await.unwrap(), U256::from(0x1234));
 }
 
+// Tempo batch fees are reported in the fee token named by the receipt, not the chain's native
+// currency.
+#[forgetest_init]
+async fn tempo_batch_reports_fee_token(prj: _, cmd: _) {
+    let script = prj.add_source("MultiDeploy", MULTI_DEPLOY_SCRIPT);
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let args = [
+        "--tc",
+        "MultiDeploy",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--network",
+        "tempo",
+        "--broadcast",
+    ];
+
+    cmd.arg("script").arg(&script).args(args).arg("--batch").assert_success().stdout_eq(str![[
+        r#"
+...
+Total Paid: [..] AlphaUSD ([..] gas)
+...
+"#
+    ]]);
+}
+
 // A reverted batch is recorded outside `receipts`, and resume warns about it without resubmitting.
 #[forgetest_init]
 async fn tempo_batch_resume_skips_recorded_revert(prj: _, cmd: _) {
