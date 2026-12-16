@@ -544,3 +544,101 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
         }
     }
 }
+
+// Under `legacy_assertions`, Forge also fails a test whose contract reports `failed()`, which the
+// engine does not model, so a run without a counterexample must not pass.
+#[forgetest_init]
+fn symbolic_legacy_assertions_do_not_pass(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLegacyAssertions.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyAssertions {
+    bool public failed;
+
+    function checkFailedFlag(uint256 x) public {
+        if (x == 7) failed = true;
+    }
+
+    function checkAssertion(uint256 x) public pure {
+        assert(x != 7);
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyAssertionsInvariant is Test {
+    uint256 public count;
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(this));
+    }
+
+    function step() external {
+        count++;
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_countBelowTwo() public view {
+        assertLt(count, 2);
+    }
+}
+
+contract SymbolicNoLegacyAssertions {
+    bool public failed;
+
+    function checkFailedFlag(uint256 x) public {
+        if (x == 7) failed = true;
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "^SymbolicLegacyAssertions$",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLegacyAssertions.t.sol:SymbolicLegacyAssertions
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertion(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic execution does not model the legacy_assertions failed() call] checkFailedFlag(uint256) ([METRICS])
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicNoLegacyAssertions",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+[PASS] checkFailedFlag(uint256) ([METRICS])
+...
+"#]]);
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicLegacyAssertionsInvariant",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_countBelowTwo()");
+    assert_eq!(result["symbolic"]["status"], "incomplete");
+}

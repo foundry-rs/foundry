@@ -106,6 +106,9 @@ use tracing::Span;
 const FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v1";
 const STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v2";
 const FUZZ_BRANCH_FRONTIER_FILE: &str = "branch-frontiers.json";
+/// Why a symbolic run under `legacy_assertions` is incomplete instead of a proof.
+const LEGACY_ASSERTIONS_UNSUPPORTED: &str =
+    "symbolic execution does not model the legacy_assertions failed() call";
 
 #[derive(Deserialize)]
 struct FuzzBranchFrontierArtifact {
@@ -2763,6 +2766,25 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             symbolic.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
 
         let (status, reason, counterexample, symbolic_result) = match result {
+            // Forge also fails a legacy-assertions test whose contract reports `failed()`, which
+            // the engine does not model.
+            SymbolicRunResult::Safe { stats, .. } if self.executor.legacy_assertions() => (
+                TestStatus::Failure,
+                Some(format!(
+                    "incomplete symbolic execution ({:?}): {LEGACY_ASSERTIONS_UNSUPPORTED}",
+                    SymbolicStopReason::Stuck
+                )),
+                None,
+                SymbolicResult::incomplete(
+                    &symbolic_config,
+                    SymbolicStopReason::Stuck,
+                    LEGACY_ASSERTIONS_UNSUPPORTED,
+                    stats,
+                    SymbolicReplayMetadata::not_required(),
+                    SymbolicCallTrace::none(),
+                    None,
+                ),
+            ),
             SymbolicRunResult::Safe { stats, .. } => {
                 (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
             }
@@ -4842,12 +4864,17 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     })
                 })
                 .collect::<Vec<_>>();
-            let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
-                invariant_config,
-                &sender_filters,
-                &targeted,
-                &symbolic_targets,
-            );
+            let unsupported_domain_reason =
+                evm.executor.legacy_assertions().then_some(LEGACY_ASSERTIONS_UNSUPPORTED).or_else(
+                    || {
+                        symbolic_invariant_unsupported_domain_reason(
+                            invariant_config,
+                            &sender_filters,
+                            &targeted,
+                            &symbolic_targets,
+                        )
+                    },
+                );
 
             let mut symbolic_invariant_config = invariant_config.clone();
             symbolic_invariant_config.fail_on_revert = anchor_fail_on_revert;

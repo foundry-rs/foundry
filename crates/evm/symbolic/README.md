@@ -561,7 +561,9 @@ In this style:
 - `vm.skip(true)` prunes the path too. If no path succeeds or reverts and a
   feasible path skips, Forge reports the test as skipped, which is not a proof.
 - `assert`, forge-std assertions, and DSTest failure signals are treated as
-  properties to disprove.
+  properties to disprove. With `legacy_assertions = true`, Forge also calls the
+  test contract's `failed()`, which the engine does not model, so a check or
+  invariant that would otherwise pass reports incomplete.
 - User reverts terminate the current path. If every path reverts, Forge reports
   a revert-all result instead of a proof.
 - Exceptional halts, such as `INVALID`, memory accesses beyond `memory_limit`,
