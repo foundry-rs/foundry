@@ -6538,7 +6538,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn memory_reset_ignores_live_fees_after_active_mining() {
+    async fn memory_reset_waits_for_active_mining() {
         let (api, _handle) = spawn(NodeConfig::test()).await;
         api.backend.set_base_fee(123);
 
@@ -6546,7 +6546,7 @@ mod tests {
         // must wait until mining finishes, and the published fee must not leak into the reset.
         let mining = api.backend.lock_mining().await;
         let mut reset = std::pin::pin!(api.anvil_reset(None));
-        assert!(futures::poll!(reset.as_mut()).is_pending());
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut reset).await.is_err());
 
         api.backend.set_base_fee(456);
         drop(mining);
