@@ -217,8 +217,9 @@ where
                     let result = backend
                         .mine_block_locked(transactions, false, !block_time)
                         .await
-                        .map(|outcome| {
+                        .map(|mut outcome| {
                             let block_number = outcome.block_number;
+                            pool.add_expired_transactions(&mut outcome);
                             if let Some(delay) = pool.on_mined_block(outcome) {
                                 miner.retry_ready_transactions(delay);
                             }

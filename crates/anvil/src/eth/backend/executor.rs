@@ -847,7 +847,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
 }
 
 /// Returns whether the validity window of `transaction` closed before a block at `timestamp`.
-fn is_expired(transaction: &FoundryTxEnvelope, timestamp: U256) -> bool {
+pub(crate) fn is_expired(transaction: &FoundryTxEnvelope, timestamp: U256) -> bool {
     match transaction {
         FoundryTxEnvelope::Tempo(tx) => tx
             .tx()

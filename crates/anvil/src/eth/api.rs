@@ -5517,13 +5517,14 @@ impl EthApi<FoundryNetwork> {
     /// Mines exactly one block while the caller holds the mining lock.
     async fn mine_one_locked(&self, pin_timestamp: bool) -> Result<()> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
-        let outcome = self
+        let mut outcome = self
             .backend
             .mine_block_locked(transactions, pin_timestamp, false)
             .await
             .map_err(BlockchainError::redact_fork_request)?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
+        self.pool.add_expired_transactions(&mut outcome);
         if let Some(delay) = self.pool.on_mined_block(outcome) {
             self.miner.retry_ready_transactions(delay);
         }

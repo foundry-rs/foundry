@@ -643,6 +643,8 @@ pub struct MinedBlockOutcome<T> {
     pub not_yet_valid: Vec<Arc<PoolTransaction<T>>>,
     /// Nonces of the accounts that the block changed.
     pub account_nonces: AddressMap<u64>,
+    /// The block's timestamp.
+    pub timestamp: u64,
     /// The block's base fee, or zero before London.
     pub base_fee: u64,
     /// The block's blob base fee, or zero before Cancun.
@@ -658,6 +660,7 @@ impl<T> Clone for MinedBlockOutcome<T> {
             invalid: self.invalid.clone(),
             not_yet_valid: self.not_yet_valid.clone(),
             account_nonces: self.account_nonces.clone(),
+            timestamp: self.timestamp,
             base_fee: self.base_fee,
             blob_base_fee: self.blob_base_fee,
         }
@@ -673,6 +676,7 @@ impl<T> fmt::Debug for MinedBlockOutcome<T> {
             .field("invalid", &self.invalid.len())
             .field("not_yet_valid", &self.not_yet_valid.len())
             .field("account_nonces", &self.account_nonces.len())
+            .field("timestamp", &self.timestamp)
             .field("base_fee", &self.base_fee)
             .field("blob_base_fee", &self.blob_base_fee)
             .finish()

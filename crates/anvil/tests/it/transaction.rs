@@ -419,6 +419,41 @@ async fn reorg_releases_successor_of_waiting_transaction() {
     timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
 }
 
+// A rollback that undoes a later nonce change drops a pooled transaction it made stale, so the
+// stale transaction no longer holds back its sender's next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_releases_successor_of_waiting_transaction() {
+    let gwei = 1_000_000_000u128;
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_wallets().next().unwrap().address();
+    let tx = TransactionRequest::default().from(from).to(Address::random());
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    api.mine_one().await.unwrap();
+    api.anvil_set_nonce(from, U256::ZERO).await.unwrap();
+    api.anvil_set_mining_paused(true).await.unwrap();
+
+    let send = async |nonce: u64, max_fee: u128| {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(Address::random())
+            .nonce(nonce)
+            .max_fee_per_gas(max_fee)
+            .max_priority_fee_per_gas(gwei);
+        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
+    };
+    send(0, 2 * gwei).await;
+    let successor = send(1, 100 * gwei).await;
+
+    // Rolling back to block 1 restores nonce 1, so the pooled nonce 0 can never be mined.
+    api.anvil_rollback(Some(1)).await.unwrap();
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+
+    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
+    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+}
+
 // An empty block that lowers the base fee mines the transactions it made affordable.
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_block_lowering_base_fee_mines_waiting_transaction() {

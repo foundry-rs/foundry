@@ -28,6 +28,7 @@
 
 use crate::{
     eth::{
+        backend::executor::is_expired,
         error::PoolError,
         fees::FeeManager,
         pool::transactions::{
@@ -39,11 +40,12 @@ use crate::{
 };
 use alloy_consensus::Transaction;
 use alloy_primitives::{
-    Address, TxHash,
+    Address, TxHash, U256,
     map::{AddressMap, HashSet},
 };
 use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
+use foundry_primitives::FoundryTxEnvelope;
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use parking_lot::{Mutex, RwLock};
 use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc, time::Duration};
@@ -332,6 +334,7 @@ impl<T: Transaction + Clone> Pool<T> {
             account_nonces,
             base_fee,
             blob_base_fee,
+            ..
         } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
         // can never be included. Not-yet-valid txs and their dependents are retried after a delay
@@ -443,6 +446,22 @@ impl<T: Transaction + Clone> Pool<T> {
                 .collect()
         };
         self.remove_invalid(hashes)
+    }
+}
+
+impl Pool<FoundryTxEnvelope> {
+    /// Adds the ready transactions that expired by the mined block to its invalid ones. A block
+    /// skips a transaction priced out of it without executing it, so it would never drop it.
+    pub fn add_expired_transactions(&self, outcome: &mut MinedBlockOutcome<FoundryTxEnvelope>) {
+        let timestamp = U256::from(outcome.timestamp);
+        let expired = self
+            .ready_transactions()
+            .filter(|tx| {
+                is_expired(&tx.pending_transaction.transaction, timestamp)
+                    && !outcome.invalid.iter().any(|invalid| invalid.hash() == tx.hash())
+            })
+            .collect::<Vec<_>>();
+        outcome.invalid.extend(expired);
     }
 }
 
@@ -886,7 +905,7 @@ impl<T> AddedTransaction<T> {
 mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
-    use alloy_primitives::{Signature, U256};
+    use alloy_primitives::Signature;
     use futures::StreamExt;
     use std::task::{Context, Poll, Waker};
 
@@ -974,6 +993,7 @@ mod tests {
             invalid: Vec::new(),
             not_yet_valid: vec![tx],
             account_nonces: Default::default(),
+            timestamp: 0,
             base_fee: 0,
             blob_base_fee: 0,
         });
