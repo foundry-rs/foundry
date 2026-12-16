@@ -239,6 +239,27 @@ pub fn lower_sources(output: &mut ProjectCompileOutput) {
     });
 }
 
+/// Warns about the build sources of `output` that no longer exist on disk, whose artifacts are
+/// stale until the next `forge clean`.
+pub fn warn_removed_sources(output: &ProjectCompileOutput) -> Result<()> {
+    let removed_files = output
+        .builds()
+        .flat_map(|(_, build)| build.source_id_to_path.values())
+        // Preprocessor deploy helpers are compiled from memory and never exist on disk.
+        .filter(|path| !path.exists() && !is_deploy_helper_path(path))
+        .collect::<HashSet<_>>();
+    if !removed_files.is_empty() {
+        let mut warning = "Detected artifacts built from source files that no longer exist. \
+            Run `forge clean` to make sure builds are in sync with project files."
+            .to_string();
+        for file in removed_files {
+            write!(warning, "\n - {}", file.display())?;
+        }
+        let _ = sh_warn!("{}", warning);
+    }
+    Ok(())
+}
+
 /// A function of the sources that has a body, for finding the functions that have the same code.
 #[derive(Clone, Debug)]
 pub struct BodyFunction {
@@ -327,14 +348,9 @@ impl ContractSources {
         // Not all source files produce artifacts, so we are populating sources by using build
         // infos.
         let mut files: BTreeMap<PathBuf, Vec<Arc<SourceData>>> = BTreeMap::new();
-        let mut removed_files = HashSet::new();
         for (build_id, build) in output.builds() {
             for (source_id, path) in &build.source_id_to_path {
                 if !path.exists() {
-                    // Preprocessor deploy helpers are compiled from memory and never exist on disk.
-                    if !is_deploy_helper_path(path) {
-                        removed_files.insert(path);
-                    }
                     continue;
                 }
 
@@ -391,17 +407,7 @@ impl ContractSources {
             }
         }
 
-        if !removed_files.is_empty() {
-            let mut warning = "Detected artifacts built from source files that no longer exist. \
-                Run `forge clean` to make sure builds are in sync with project files."
-                .to_string();
-            for file in removed_files {
-                write!(warning, "\n - {}", file.display())?;
-            }
-            let _ = sh_warn!("{}", warning);
-        }
-
-        Ok(())
+        warn_removed_sources(output)
     }
 
     /// Replaces each source that the compiler saw with different text than the file on disk, such
