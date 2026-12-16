@@ -3,7 +3,7 @@
 use crate::{
     ArtifactFile, ArtifactOutput, Artifacts, ArtifactsMap, Graph, OutputContext, Project,
     ProjectPaths, ProjectPathsConfig, SourceCompilationKind, SourceParser,
-    compilers::{Compiler, CompilerSettings, Language},
+    compilers::{Compiler, CompilerSettings, Language, ParsedSource},
     output::{AggregatedCompilerOutput, Builds},
     project::{
         NativeDependencyContexts, NativeDependencyState, NativeDependencyUpdates, Preprocessor,
@@ -53,9 +53,6 @@ pub struct CompilerCache<S = Settings> {
     pub files: BTreeMap<PathBuf, CacheEntry>,
     pub builds: BTreeSet<String>,
     pub profiles: BTreeMap<String, S>,
-    /// Actual settings for builds that requested fewer outputs than their shared profile.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub narrowed_builds: BTreeMap<String, S>,
     pub preprocessed: bool,
     /// Version of the preprocessor policy used to produce this cache.
     #[serde(default)]
@@ -81,7 +78,6 @@ impl<S> CompilerCache<S> {
             files: Default::default(),
             builds: Default::default(),
             profiles: Default::default(),
-            narrowed_builds: Default::default(),
             preprocessed,
             preprocessor_version: 0,
             preprocessor_source_units: Default::default(),
@@ -305,7 +301,6 @@ impl<S: CompilerSettings> CompilerCache<S> {
             self.builds.iter().filter(|id| !self.references_build(id)).cloned().collect::<Vec<_>>();
         for build_id in outdated {
             self.builds.remove(&build_id);
-            self.narrowed_builds.remove(&build_id);
             let path = build_infos.join(build_id).with_extension("json");
             let _ = std::fs::remove_file(path);
         }
@@ -474,10 +469,10 @@ impl<S: CompilerSettings> CompilerCache<S> {
     ) -> Result<Artifact> {
         self.entry(contract_file)
             .and_then(|entry| entry.first_artifact(contract_name))
-            .map_or(Ok(None), CachedArtifact::read)?
             .ok_or_else(|| {
                 SolcError::ArtifactNotFound(contract_file.to_path_buf(), contract_name.to_string())
-            })
+            })?
+            .read(contract_file, contract_name)
     }
 
     /// Reads all cached artifacts from disk using the given ArtifactOutput handler
@@ -512,7 +507,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
             .files
             .par_iter()
             .filter(|(file, _)| filter(file))
-            .map(|(file, entry)| entry.read_artifact_files().map(|files| (file.clone(), files)))
+            .map(|(file, entry)| entry.read_artifact_files(file).map(|files| (file.clone(), files)))
             .collect::<Result<ArtifactsMap<_>>>()?;
         Ok(Artifacts(artifacts))
     }
@@ -569,7 +564,6 @@ impl<S> Default for CompilerCache<S> {
             files: Default::default(),
             paths: Default::default(),
             profiles: Default::default(),
-            narrowed_builds: Default::default(),
             preprocessed: false,
             preprocessor_version: 0,
             preprocessor_source_units: Default::default(),
@@ -600,15 +594,14 @@ pub struct CachedArtifact {
 }
 
 impl CachedArtifact {
-    fn read<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        let Some(hash) = &self.content_hash else { return Ok(None) };
+    fn read<T: DeserializeOwned>(&self, file: &Path, name: &str) -> Result<T> {
+        let missing = || SolcError::ArtifactNotFound(file.to_owned(), name.to_owned());
+        let hash = self.content_hash.as_ref().ok_or_else(missing)?;
+        // Another build can share the output directory without updating this cache.
         utils::read_json_file_with(&self.path, |json| {
-            // Another build can share the output directory without updating this cache.
-            if utils::unique_hash(json) != *hash {
-                return Ok(None);
-            }
-            serde_json::from_str(json).map(Some)
-        })
+            (utils::unique_hash(json) == *hash).then(|| serde_json::from_str(json)).transpose()
+        })?
+        .ok_or_else(missing)
     }
 }
 
@@ -708,24 +701,31 @@ impl CacheEntry {
     #[instrument(skip_all)]
     fn read_artifact_files<Artifact: DeserializeOwned>(
         &self,
+        file: &Path,
     ) -> Result<BTreeMap<String, Vec<ArtifactFile<Artifact>>>> {
         let mut artifacts = BTreeMap::new();
         for (artifact_name, versioned_files) in &self.artifacts {
             let mut files = Vec::with_capacity(versioned_files.len());
             for (version, cached_artifact) in versioned_files {
                 for (profile, cached_artifact) in cached_artifact {
-                    if let Some(artifact) = cached_artifact.read()? {
-                        files.push(ArtifactFile {
-                            artifact,
-                            file: cached_artifact.path.clone(),
-                            version: version.clone(),
-                            build_id: cached_artifact.build_id.clone(),
-                            profile: profile.clone(),
-                        });
-                    }
+                    // One stale artifact must not evict unrelated files or profiles.
+                    let artifact = match cached_artifact.read(file, artifact_name) {
+                        Ok(artifact) => artifact,
+                        Err(SolcError::ArtifactNotFound(..)) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    files.push(ArtifactFile {
+                        artifact,
+                        file: cached_artifact.path.clone(),
+                        version: version.clone(),
+                        build_id: cached_artifact.build_id.clone(),
+                        profile: profile.clone(),
+                    });
                 }
             }
-            artifacts.insert(artifact_name.clone(), files);
+            if !files.is_empty() {
+                artifacts.insert(artifact_name.clone(), files);
+            }
         }
         Ok(artifacts)
     }
@@ -1002,6 +1002,18 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             }
         }
 
+        // A cache miss can replace an existing artifact with fewer outputs (e.g. ABI only).
+        // Only promise the outputs of the repair when the profile is next reused.
+        let settings =
+            self.project.additional_settings.get(profile).unwrap_or(&self.project.settings);
+        if !compile_complete.is_empty()
+            && let Some(cached) = self.cache.profiles.get_mut(profile)
+            && !cached.can_use_cached(settings)
+            && compile_complete.iter().any(|file| self.cache.files[file].contains(version, profile))
+        {
+            *cached = settings.clone();
+        }
+
         // Prepare optimization by collecting sources which are imported by files requiring complete
         // compilation.
         for source in &compile_complete {
@@ -1061,10 +1073,15 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing coverage map");
         }
 
-        // only check artifact's existence if the file generated artifacts.
-        // e.g. a solidity file consisting only of import statements (like interfaces that
-        // re-export) do not create artifacts
-        if entry.seen_by_compiler && entry.artifacts.is_empty() {
+        // Files containing only imports can legitimately have no artifacts. A contract
+        // can also have none after an AST-only repair, but still needs its bytecode rebuilt.
+        if entry.seen_by_compiler
+            && entry.artifacts.is_empty()
+            && self
+                .edges
+                .get_parsed_source(file)
+                .is_some_and(|source| source.contract_names().is_empty())
+        {
             return Ok(());
         }
 
@@ -1072,22 +1089,14 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing linked artifacts");
         }
 
-        let settings =
-            self.project.additional_settings.get(profile).unwrap_or(&self.project.settings);
-        for name in entry.artifacts.keys() {
-            let Some(artifact) = entry.find_artifact(name, version, profile) else { continue };
-            if self
-                .cached_artifacts
-                .find_artifact_with_profile(file, name, version, profile)
-                .is_none()
-            {
-                return Err("missing artifact");
-            }
-            if let Some(actual) = self.cache.narrowed_builds.get(&artifact.build_id)
-                && !settings.can_use_cached(actual)
-            {
-                return Err("missing requested outputs");
-            }
+        if entry.artifacts.keys().any(|name| {
+            entry.find_artifact(name, version, profile).is_some()
+                && self
+                    .cached_artifacts
+                    .find_artifact_with_profile(file, name, version, profile)
+                    .is_none()
+        }) {
+            return Err("missing artifact");
         }
 
         // If any requested extra files are missing for any artifact, mark source as dirty to
@@ -1903,31 +1912,18 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 entry.coverage_builds.retain(|_, id| cached_builds.contains_key(id));
             }
         }
-        // Yul builds can emit artifacts without source entries.
+        // Every build compiles at least one source, which records the build's profile.
         let profiles = written_output
             .sources
             .0
             .values()
             .flatten()
             .map(|source| (source.build_id.as_str(), source.profile.as_str()))
-            .chain(
-                written_artifacts
-                    .artifact_files()
-                    .map(|a| (a.build_id.as_str(), a.profile.as_str())),
-            )
             .collect::<HashMap<_, _>>();
         for build_info in written_build_infos {
             cache.builds.insert(build_info.id.clone());
             let context = &build_info.build_context;
             let Some(&profile) = profiles.get(build_info.id.as_str()) else { continue };
-            // A narrower request can reuse a shared profile but write fewer outputs.
-            // Keep other builds reusable for the full profile.
-            let settings = project.additional_settings.get(profile).unwrap_or(&project.settings);
-            if cache.profiles.get(profile).is_some_and(|cached| !cached.can_use_cached(settings)) {
-                cache.narrowed_builds.insert(build_info.id.clone(), settings.clone());
-            } else {
-                cache.narrowed_builds.remove(&build_info.id);
-            }
             for source_id in context.coverage.keys() {
                 if let Some(path) = context.source_id_to_path.get(source_id)
                     && let Some(entry) = cache.files.get_mut(&project.root().join(path))

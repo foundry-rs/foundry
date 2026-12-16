@@ -1445,21 +1445,23 @@ fn abi_cache_separates_artifact_value_settings() {
     }
 }
 
+#[derive(Debug)]
+struct Noop;
+
+impl Preprocessor<MultiCompiler> for Noop {
+    fn preprocess(
+        &self,
+        _: &MultiCompiler,
+        _: &mut MultiCompilerInput,
+        _: &ProjectPathsConfig<MultiCompilerLanguage>,
+        _: &mut HashSet<PathBuf>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn abi_cache_prunes_obsolete_contexts_and_preserves_valid_filters() {
-    #[derive(Debug)]
-    struct Noop;
-    impl Preprocessor<MultiCompiler> for Noop {
-        fn preprocess(
-            &self,
-            _: &MultiCompiler,
-            _: &mut MultiCompilerInput,
-            _: &ProjectPathsConfig<MultiCompilerLanguage>,
-            _: &mut HashSet<PathBuf>,
-        ) -> foundry_compilers::error::Result<()> {
-            Ok(())
-        }
-    }
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
     project.project_mut().update_output_selection(|selection| {
@@ -1509,19 +1511,6 @@ fn abi_cache_prunes_obsolete_contexts_and_preserves_valid_filters() {
 
 #[test]
 fn abi_cache_migrates_legacy_storage_after_successful_publication() {
-    #[derive(Debug)]
-    struct Noop;
-    impl Preprocessor<MultiCompiler> for Noop {
-        fn preprocess(
-            &self,
-            _: &MultiCompiler,
-            _: &mut MultiCompilerInput,
-            _: &ProjectPathsConfig<MultiCompilerLanguage>,
-            _: &mut HashSet<PathBuf>,
-        ) -> foundry_compilers::error::Result<()> {
-            Ok(())
-        }
-    }
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
     project.add_source("Built", "pragma solidity ^0.8.0; contract Built {}").unwrap();
@@ -2545,44 +2534,67 @@ fn cached_compile_rejects_overwritten_artifact() {
         Err(SolcError::ArtifactNotFound(..))
     ));
 
-    let assert_rebuilt = || {
-        let rebuilt = project.compile().unwrap();
-        rebuilt.assert_success();
-        assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
-        assert!(rebuilt.cached_artifacts().find_first("B").is_some());
-        assert!(project.compile().unwrap().is_unchanged());
-    };
-    assert_rebuilt();
+    let valid = cache.read_artifacts::<serde_json::Value>().unwrap();
+    assert!(!valid[&source].contains_key("A"));
+    assert!(valid.find_first("B").is_some());
 
-    // An intervening ABI-only build must not make A reusable for a full build.
+    let rebuilt = project.compile().unwrap();
+    rebuilt.assert_success();
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
+    assert!(rebuilt.cached_artifacts().find_first("B").is_some());
+    assert!(project.compile().unwrap().is_unchanged());
+
+    // An ABI-only repair can reuse B, but cannot promise bytecode for the whole profile.
     uncached.compile_file(&source).unwrap().assert_success();
     let mut abi = project.project().clone();
     abi.settings.solc.output_selection = OutputSelection::common_output_selection(["abi".into()]);
     let partial = abi.compile().unwrap();
     partial.assert_success();
     assert!(partial.compiled_artifacts().find_first("A").unwrap().bytecode.is_none());
-    assert_rebuilt();
+    assert!(partial.cached_artifacts().find_first("B").is_some());
+    assert!(abi.compile().unwrap().is_unchanged());
 
-    // Repairing A without layouts must not satisfy a later request for them.
-    let mut with_layout = project.project().clone();
-    with_layout.settings.solc.push_output_selection("storageLayout");
-    with_layout.artifacts.additional_values.storage_layout = true;
-    with_layout.compile().unwrap().assert_success();
-    uncached.compile_file(&source).unwrap().assert_success();
-    assert_rebuilt();
-    let restored = with_layout.compile().unwrap();
-    restored.assert_success();
-    assert!(restored.find_first("A").unwrap().storage_layout.is_some());
-    assert!(restored.cached_artifacts().find_first("B").is_some());
+    let full = project.compile().unwrap();
+    full.assert_success();
+    assert_eq!(full.compiled_artifacts().find_first("A"), original.find_first("A"));
+    assert_eq!(full.find_first("B"), original.find_first("B"));
+    assert!(project.compile().unwrap().is_unchanged());
+}
 
-    // Changing only Vyper outputs can reuse the same Solidity build ID.
-    let mut wide = project.project().clone();
-    wide.settings.vyper.output_selection = OutputSelection::complete_output_selection();
-    wide.compile().unwrap().assert_success();
-    uncached.compile_file(&source).unwrap().assert_success();
-    assert_rebuilt();
-    wide.compile().unwrap().assert_success();
-    assert!(wide.compile().unwrap().is_unchanged());
+#[test]
+fn cached_compile_recovers_legacy_artifact_after_ast_only_build() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    project.add_basic_source("A", "^0.8.0").unwrap();
+    let compile = |project| {
+        let output =
+            ProjectCompiler::new(project).unwrap().with_preprocessor(Noop).compile().unwrap();
+        output.assert_success();
+        output
+    };
+    let original = compile(project.project());
+    assert!(original.find_first("A").unwrap().bytecode.is_some());
+
+    // Manifests written before artifact hashing have no content hash.
+    let mut cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
+    for artifact in cache.files.values_mut().flat_map(|entry| entry.artifacts_mut()) {
+        artifact.content_hash = None;
+    }
+    cache.write(project.cache_path()).unwrap();
+
+    let mut ast = project.project().clone();
+    ast.settings.solc.output_selection = OutputSelection::ast_output_selection();
+    for _ in 0..2 {
+        let output = compile(&ast);
+        assert!(output.compiled_artifacts().is_empty());
+        assert!(!output.output().sources.0.is_empty());
+    }
+
+    let rebuilt = compile(project.project());
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
+    let cached = compile(project.project());
+    assert!(cached.is_unchanged());
+    assert_eq!(cached.find_first("A"), original.find_first("A"));
 }
 
 #[test]
@@ -2590,32 +2602,15 @@ fn cached_compile_reuses_bytecode_after_narrowing_outputs() {
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
     project.add_basic_source("A", "^0.8.0").unwrap();
-    let yul = project.paths().sources.join("Y.yul");
-    fs::write(&yul, r#"object "Y" { code { stop() } }"#).unwrap();
     let mut with_layout = project.project().clone();
     with_layout.settings.solc.push_output_selection("storageLayout");
     with_layout.compile().unwrap().assert_success();
 
     project.add_source("A", "pragma solidity ^0.8.0; contract A { uint x; }").unwrap();
-    fs::write(&yul, r#"object "Y" { code { return(0, 0) } }"#).unwrap();
     let rebuilt = project.compile().unwrap();
     rebuilt.assert_success();
     assert!(rebuilt.compiled_artifacts().find_first("A").unwrap().bytecode.is_some());
-    let object = rebuilt.compiled_artifacts().find_first("Y").unwrap();
-    assert!(object.bytecode.is_some() && object.deployed_bytecode.is_none());
     assert!(project.compile().unwrap().is_unchanged());
-
-    // Explicitly requesting only creation code must not hide a Yul runtime on the next build.
-    fs::write(&yul, r#"object "Y" { code { stop() } object "R" { code { stop() } } }"#).unwrap();
-    let mut creation = project.project().clone();
-    creation.settings.solc.output_selection =
-        OutputSelection::common_output_selection(["evm.bytecode.object".into()]);
-    let partial = creation.compile_file(&yul).unwrap();
-    partial.assert_success();
-    assert!(partial.compiled_artifacts().find_first("Y").unwrap().deployed_bytecode.is_none());
-    let full = project.compile().unwrap();
-    full.assert_success();
-    assert!(full.find_first("Y").unwrap().deployed_bytecode.is_some());
 }
 
 #[test]

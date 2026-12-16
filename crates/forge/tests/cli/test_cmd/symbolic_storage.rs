@@ -1,6 +1,4 @@
-use foundry_compilers::{
-    artifacts::EvmVersion, cache::CompilerCache, multi::MultiCompilerSettings,
-};
+use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::{
     forgetest_init, str,
@@ -3141,11 +3139,6 @@ contract CancunProfile {
 
     prj.add_source("FoldedStore.sol", &format!("{source}// Edited.\n"));
     cmd.forge_fuse().arg("build").assert_success();
-
-    // Exercise Forge's fallback for manifests that only recorded the shared profile.
-    let mut cache = CompilerCache::<MultiCompilerSettings>::read(prj.cache()).unwrap();
-    cache.narrowed_builds.clear();
-    cache.write(prj.cache()).unwrap();
 
     let args = ["test", "--symbolic", "--match-path", "test/Default.t.sol"];
     assert_symbolic_witness(cmd.forge_fuse().args(args)).failure().stdout_eq(failure).stderr_eq(
