@@ -532,26 +532,23 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
     }
 
     /// Credits withdrawals at the post-block access index, before system calls.
+    ///
+    /// Mirrors evm2's private `apply_balance_increments`.
     fn credit_withdrawals(&mut self) -> Result<(), BlockchainError> {
         let Some(transitions) = self.ethereum_transitions else { return Ok(()) };
         if transitions.hardfork < EthereumHardfork::Shanghai || self.withdrawals.is_empty() {
             return Ok(());
         }
-        let amsterdam = transitions.hardfork >= EthereumHardfork::Amsterdam;
         let mut increments: AddressMap<U256> = AddressMap::default();
         for withdrawal in &self.withdrawals {
-            let credit = withdrawal.amount_wei();
-            if credit.is_zero() && !amsterdam {
-                continue;
-            }
             let balance = increments.entry(withdrawal.address).or_default();
-            *balance = balance.saturating_add(credit);
+            *balance = balance.saturating_add(withdrawal.amount_wei());
         }
 
         let mut changes = Vec::with_capacity(increments.len());
         for (address, increment) in increments {
             let original = self.evm.read_account_info(&address)?;
-            // A zero credit only touches the account.
+            // A zero credit only touches the account, which EIP-161 removes when empty.
             let current =
                 if increment.is_zero() && original.as_ref().is_none_or(AccountInfo::is_empty) {
                     None
@@ -561,24 +558,13 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     Some(info)
                 };
             if original == current {
-                if amsterdam {
-                    let _ = self.evm.overlay_db_mut().account_read(address, original.as_ref());
-                }
+                // Zero-value withdrawals still count as account accesses in the BAL.
+                let _ = self.evm.overlay_db_mut().account_read(address, original.as_ref());
                 continue;
             }
             changes.push((address, original, current));
         }
 
-        for (address, original, current) in &changes {
-            let change = AccountChangeRef {
-                address: *address,
-                original: original.as_ref(),
-                current: current.as_ref(),
-                created: false,
-                selfdestructed: false,
-            };
-            let _ = self.evm.overlay_db_mut().account(change);
-        }
         let mut recorded = BlockChanges::new(&mut self.state);
         for (address, original, current) in &changes {
             let change = AccountChangeRef {
@@ -588,6 +574,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 created: false,
                 selfdestructed: false,
             };
+            let _ = self.evm.overlay_db_mut().account(change);
             let _ = recorded.account(change);
         }
         Ok(())

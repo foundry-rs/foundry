@@ -1182,15 +1182,17 @@ async fn test_simulate_scopes_block_overrides_and_derives_base_fee_rpc() {
     assert_eq!(response["result"][0]["baseFeePerGas"], "0x3e8");
     assert_eq!(response["result"][1]["baseFeePerGas"], "0x36b");
 
-    // BALANCE in the withdrawal block sees the pre-balance. The next block sees the credit.
+    // BALANCE in the withdrawal block sees the pre-balance. The next block sees both credits.
     let recipient = address!("0x1111111111111111111111111111111111111111");
     let pre_balance: u128 = 7;
     let amount_gwei: u64 = 1_000_000_000;
-    let credit = u128::from(amount_gwei) * 1_000_000_000;
+    let credit = 3 * u128::from(amount_gwei) * 1_000_000_000;
     let withdrawal =
         Withdrawal { index: 0, validator_index: 0, address: recipient, amount: amount_gwei };
-    let withdrawals_root = calculate_withdrawals_root(std::slice::from_ref(&withdrawal));
-    let withdrawals = serde_json::to_value(Withdrawals::new(vec![withdrawal])).unwrap();
+    let withdrawal_list =
+        vec![withdrawal, Withdrawal { index: 1, amount: 2 * amount_gwei, ..withdrawal }];
+    let withdrawals_root = calculate_withdrawals_root(&withdrawal_list);
+    let withdrawals = serde_json::to_value(Withdrawals::new(withdrawal_list)).unwrap();
     let call_data = "0x0000000000000000000000001111111111111111111111111111111111111111";
     let response = rpc_request(
         &endpoint,

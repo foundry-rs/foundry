@@ -72,6 +72,7 @@ use alloy_consensus::{
 use alloy_eips::{
     BlockNumHash, eip2935, eip4788,
     eip4844::{DATA_GAS_PER_BLOB, kzg_to_versioned_hash},
+    eip4895::Withdrawal,
     eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS,
     eip7002, eip7251,
     eip7685::EMPTY_REQUESTS_HASH,
@@ -3483,7 +3484,7 @@ impl<N: Network> Backend<N> {
         transitions: EthereumBlockTransitions,
         receipts: &[FoundryReceiptEnvelope],
         bal: BalContext,
-        withdrawals: &[alloy_eips::eip4895::Withdrawal],
+        withdrawals: &[Withdrawal],
     ) -> Result<(alloy_eips::eip7685::Requests, Option<BlockAccessList>), BlockchainError> {
         let mut opts = self.evm_options(evm_env);
         opts.precompile_overrides = precompile_overrides.clone();
