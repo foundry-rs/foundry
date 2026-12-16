@@ -591,7 +591,6 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         let mut result = FuzzTestResult {
             success,
             labels: call.labels.clone(),
-            traces: call.traces.clone(),
             debug_bytecodes: call.debug_bytecodes.clone(),
             breakpoints: Some(breakpoints),
             deprecated_cheatcodes,
@@ -603,6 +602,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             result.first_case = FuzzCase { gas: call.gas_used, stipend: call.stipend };
             result.gas_by_case.push((call.gas_used, call.stipend));
             result.line_coverage = call.line_coverage;
+            result.traces = call.traces;
         } else {
             let reason = call
                 .skip_reason()
@@ -614,6 +614,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 .calldata
                 .get(4..)
                 .map_or_else(Vec::new, |data| func.abi_decode_input(data).unwrap_or_default());
+            result.traces.clone_from(&call.traces);
             result.counterexample = Some(CounterExample::Single(
                 BaseCounterExample::from_fuzz_tx(&tx, args, call.traces).with_fuzz_metadata(
                     FuzzRunMetadata::new(
