@@ -19,6 +19,10 @@ mod run;
 
 pub(crate) use loop_merge::LoopMerge;
 
+/// Why a `failed()` call under `legacy_assertions` is not modeled as Forge makes it.
+const LEGACY_FAILED_UNMODELED: &str =
+    "legacy_assertions failed() touches state Forge does not give it";
+
 #[derive(Debug)]
 struct CallOutcome {
     status: CallStatus,
@@ -632,6 +636,10 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        // A `failed()` path dropped here may have read what Forge does not give it.
+                        if state.world.legacy_failed_unmodeled() {
+                            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                        }
                         break;
                     }
                 }

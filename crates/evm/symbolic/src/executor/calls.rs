@@ -1123,6 +1123,19 @@ impl SymbolicExecutor {
                         .try_into()
                         .map_err(|_| SymbolicError::Unsupported("symbolic cheatcode selector"))?
                 };
+                // Forge calls `failed()` with the cheatcode state from before the test, so only
+                // cheatcodes that read none of it answer there as they do on this path.
+                if state.world.in_legacy_failed_call()
+                    && (to == SYMBOLIC_VM_COMPAT_ADDRESS
+                        || (to == CHEATCODE_ADDRESS
+                            && selector != loadCall::SELECTOR
+                            && !VmCalls::name_by_selector(selector).is_some_and(|name| {
+                                matches!(name, "assume" | "skip" | "bound")
+                                    || name.starts_with("assert")
+                            })))
+                {
+                    return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                }
                 let full_word_array_assertion =
                     to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
                 // These handlers prove that a symbolic input size holds their arguments, so a
@@ -1259,17 +1272,6 @@ impl SymbolicExecutor {
                 } else {
                     (in_offset, concrete_in_offset)
                 };
-                // Forge calls `failed()` with the cheatcode state from before the test, so only a
-                // `vm.load` or an assertion answers there as it does on this path.
-                if state.world.in_legacy_failed_call()
-                    && (to == SYMBOLIC_VM_COMPAT_ADDRESS
-                        || (to == CHEATCODE_ADDRESS
-                            && selector != loadCall::SELECTOR
-                            && !VmCalls::name_by_selector(selector)
-                                .is_some_and(|name| name.starts_with("assert"))))
-                {
-                    state.world.mark_legacy_failed_unmodeled();
-                }
                 let outcome = if to == CHEATCODE_ADDRESS {
                     self.handle_foundry_cheatcode(
                         executor,
@@ -1414,6 +1416,13 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
+        // Forge calls `failed()` with the cheatcode state from before the test, which a call
+        // there would see through the test's pranks, mocks, and expectations.
+        if state.world.in_legacy_failed_call() && state.has_test_call_cheatcodes() {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() call with active cheatcode state",
+            ));
+        }
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.

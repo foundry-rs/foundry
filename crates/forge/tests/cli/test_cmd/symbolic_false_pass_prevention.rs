@@ -840,6 +840,68 @@ contract SymbolicLegacyRecordedLogs {
     }
 }
 
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyAssumedLogs {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    event E();
+
+    function failed() public returns (bool) {
+        vm.assume(vm.getRecordedLogs().length == 0);
+        return true;
+    }
+
+    function checkAssumedLogs(uint256 x) public {
+        vm.recordLogs();
+        emit E();
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyAssumedCode {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function setUp() public {
+        vm.etch(address(0xBEEF), hex"00");
+    }
+
+    function failed() public view returns (bool) {
+        vm.assume(address(0xBEEF).code.length == 0);
+        return true;
+    }
+
+    function checkAssumedCode(uint256 x) public pure {}
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyAccesses {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    address t;
+
+    function failed() public returns (bool) {
+        (bytes32[] memory reads,) = vm.accesses(t);
+        return reads.length == 0;
+    }
+
+    function checkAccesses(uint256 a) public {
+        vm.assume(a == uint160(address(this)));
+        vm.record();
+        t = address(uint160(a));
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacySetUpPrank is Test {
+    function setUp() public {
+        vm.startPrank(address(0xA11CE));
+    }
+
+    function checkSetUpPrank(uint256 x) public pure {
+        assertTrue(x == x);
+    }
+}
+
 contract SymbolicNoLegacyAssertions {
     bool public failed;
 
@@ -991,7 +1053,7 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() with active cheatcode state] checkPrank(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkPrank(uint256) ([METRICS])
 ...
 "#]],
         ),
@@ -1000,7 +1062,7 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() with active cheatcode state] checkMockCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkMockCall(uint256) ([METRICS])
 ...
 "#]],
         ),
@@ -1009,7 +1071,7 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() with active cheatcode state] checkExpectCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkExpectCall(uint256) ([METRICS])
 ...
 "#]],
         ),
@@ -1019,6 +1081,42 @@ contract SymbolicNoLegacyAssertions {
             str![[r#"
 ...
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkRecordedLogs(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyAssumedLogs",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkAssumedLogs(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyAssumedCode",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkAssumedCode(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyAccesses",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkAccesses(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacySetUpPrank",
+            true,
+            str![[r#"
+...
+[PASS] checkSetUpPrank(uint256) ([METRICS])
 ...
 "#]],
         ),

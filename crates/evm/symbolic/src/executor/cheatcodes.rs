@@ -127,20 +127,14 @@ impl SymbolicExecutor {
             ));
         }
         // Forge calls `failed()` with the cheatcode state from before the test, which the path
-        // does not keep apart from what the test set.
-        if state.prank.has_active()
-            || !state.root_pranks.is_empty()
-            || !state.call_mocks.is_empty()
-            || !state.function_mocks.is_empty()
-            || !state.expected_calls.is_empty()
-            || !state.expected_creates.is_empty()
-            || !state.storage_load_hooks.is_empty()
+        // does not keep apart from what the test set. Calls check the rest as `failed()` makes
+        // them.
+        if !state.storage_load_hooks.is_empty()
             || !state.storage_store_hooks.is_empty()
             || !state.mapping_storage_store_hooks.is_empty()
-            || state.assume_no_revert_next_call.is_some()
         {
             return Err(SymbolicError::Unsupported(
-                "legacy_assertions failed() with active cheatcode state",
+                "legacy_assertions failed() with active storage hooks",
             ));
         }
         // Forge calls `failed()` with the block environment the test started with, on a state that
@@ -161,9 +155,7 @@ impl SymbolicExecutor {
             self.execute_sequence_call_next(executor, &mut call, &mut call_paths)?
         {
             if outcome.state.world.legacy_failed_unmodeled() {
-                return Err(SymbolicError::Unsupported(
-                    "legacy_assertions failed() touches state Forge does not give it",
-                ));
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
             // Like Forge, a call that reverts or returns too little to decode does not fail. Forge
             // decodes a return that fails its own assertions too.
