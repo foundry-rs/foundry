@@ -14,7 +14,7 @@ use alloy_signer_local::coins_bip39::{English, Entropy, Mnemonic, WordCount};
 use anvil_server::ServerConfig;
 use clap::Parser;
 use core::fmt;
-use foundry_common::{sh_err, sh_warn, shell};
+use foundry_common::{errors::FsPathError, sh_err, sh_warn, shell};
 use foundry_config::{Chain, Config, FigmentProviders};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::NetworkConfigs;
@@ -22,6 +22,7 @@ use foundry_primitives::FoundryReceiptEnvelope;
 use futures::FutureExt;
 use rand_08::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use std::{
+    io,
     net::IpAddr,
     num::NonZeroU64,
     path::{Path, PathBuf, is_separator},
@@ -889,7 +890,21 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
         let target = foundry_common::fs::canonicalize_path(&dump_state)
             .unwrap_or_else(|_| dump_state.clone());
         let tmp = target.with_added_extension("tmp");
-        if target.is_symlink() || std::fs::File::create(&tmp).is_err() {
+        let replace = !target.is_symlink()
+            && match std::fs::File::create(&tmp) {
+                Ok(_) => true,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    false
+                }
+                // Overwriting the state file on a full disk could lose it.
+                Err(err) => return Err(FsPathError::create_file(err, &tmp).into()),
+            };
+        if !replace {
             // A dangling symlink has no file to lose, and a read-only directory cannot hold the
             // temporary file, so overwrite in place.
             foundry_common::fs::write_json_file(&target, &state)?;
@@ -897,10 +912,17 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
             // Overwriting the state file after a failed write could lose it as well.
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
-        } else if std::fs::rename(&tmp, &target).is_err() {
-            // A bind-mounted or locked state file cannot be replaced, so overwrite it in place.
-            let _ = std::fs::remove_file(&tmp);
-            foundry_common::fs::write_json_file(&target, &state)?;
+        } else {
+            // Keep the state file's permissions, such as `0600`, across the rename.
+            if let Ok(metadata) = std::fs::metadata(&target) {
+                let _ = std::fs::set_permissions(&tmp, metadata.permissions());
+            }
+            if std::fs::rename(&tmp, &target).is_err() {
+                // A bind-mounted or locked state file cannot be replaced, so overwrite it in
+                // place.
+                let _ = std::fs::remove_file(&tmp);
+                foundry_common::fs::write_json_file(&target, &state)?;
+            }
         }
         trace!(path=?dump_state, "Dumped state");
         Ok(())
@@ -1122,9 +1144,20 @@ mod tests {
         // writes into that file.
         let alias = dir.path().join("alias");
         std::fs::hard_link(&path, &alias).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
 
         PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap();
 
+        // The replaced file keeps the previous file's permissions.
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
         assert_eq!(std::fs::read_to_string(&alias).unwrap(), "old");
         let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
         assert_eq!(state.best_block_number, Some(0));
