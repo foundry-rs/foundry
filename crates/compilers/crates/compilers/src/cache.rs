@@ -499,14 +499,16 @@ impl<S: CompilerSettings> CompilerCache<S> {
     fn read_artifacts_filtered<Artifact, F>(&self, filter: F) -> Result<Artifacts<Artifact>>
     where
         Artifact: DeserializeOwned + Send + Sync,
-        F: Fn(&Path) -> bool + Send + Sync,
+        F: Fn(&Path) -> bool,
     {
         use rayon::prelude::*;
 
         let artifacts = self
             .files
-            .par_iter()
+            .iter()
             .filter(|(file, _)| filter(file))
+            .collect::<Vec<_>>()
+            .into_par_iter()
             .map(|(file, entry)| entry.read_artifact_files(file).map(|files| (file.clone(), files)))
             .collect::<Result<ArtifactsMap<_>>>()?;
         Ok(Artifacts(artifacts))
@@ -731,13 +733,21 @@ impl CacheEntry {
     }
 
     #[instrument(skip_all)]
-    fn merge_artifacts<T>(
+    fn merge_artifacts<T: Serialize>(
         &mut self,
         artifacts: &BTreeMap<String, Vec<ArtifactFile<T>>>,
-        mut hash: impl FnMut(&ArtifactFile<T>) -> Result<Option<String>>,
+        mut json: Option<&mut Vec<u8>>,
     ) -> Result<()> {
         for (name, artifacts) in artifacts {
             for artifact in artifacts {
+                // Hash our own output, since the file could already have been overwritten.
+                let content_hash = if let Some(buf) = json.as_deref_mut() {
+                    buf.clear();
+                    serde_json::to_writer(&mut *buf, &artifact.artifact)?;
+                    Some(utils::unique_hash(buf))
+                } else {
+                    None
+                };
                 self.artifacts
                     .entry(name.clone())
                     .or_default()
@@ -748,7 +758,7 @@ impl CacheEntry {
                         CachedArtifact {
                             build_id: artifact.build_id.clone(),
                             path: artifact.file.clone(),
-                            content_hash: hash(artifact)?,
+                            content_hash,
                         },
                     );
             }
@@ -1553,14 +1563,10 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 // if we failed to read the whole set of artifacts we use an empty set
                 // Only artifacts in the current source graph can be returned by this compilation.
                 // Avoid deserializing cached artifacts from unrelated partial compilations.
-                let in_scope = cache
-                    .files
-                    .keys()
-                    .filter(|file| edges.get_parsed_source(file).is_some())
-                    .cloned()
-                    .collect::<HashSet<_>>();
                 let artifacts = cache
-                    .read_artifacts_filtered::<T::Artifact, _>(|file| in_scope.contains(file))
+                    .read_artifacts_filtered::<T::Artifact, _>(|file| {
+                        edges.get_parsed_source(file).is_some()
+                    })
                     .unwrap_or_default();
                 trace!("read {} artifacts from cache", artifacts.artifact_files().count());
                 artifacts
@@ -1884,21 +1890,10 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             !artifacts.is_empty()
         });
 
-        if !written_artifacts.is_empty() {
-            // Hash our own output, since the file could already have been overwritten.
-            let mut json = Vec::new();
-            let mut content_hash = |artifact: &ArtifactFile<A>| {
-                if !write_to_disk {
-                    return Ok(None);
-                }
-                json.clear();
-                serde_json::to_writer(&mut json, &artifact.artifact)?;
-                Ok(Some(utils::unique_hash(&json)))
-            };
-            for (file, artifacts) in written_artifacts {
-                if let Some(entry) = cache.entry_mut(file) {
-                    entry.merge_artifacts(artifacts, &mut content_hash)?;
-                }
+        let mut json = write_to_disk.then(Vec::new);
+        for (file, artifacts) in written_artifacts {
+            if let Some(entry) = cache.entry_mut(file) {
+                entry.merge_artifacts(artifacts, json.as_mut())?;
             }
         }
 
