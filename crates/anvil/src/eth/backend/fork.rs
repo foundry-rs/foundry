@@ -16,7 +16,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{eip2930::AccessListResult, eip7840::BlobParams};
 use alloy_network::{
-    AnyNetwork, AnyReceiptEnvelope, AnyRpcBlock, BlockResponse, Network, TransactionResponse,
+    AnyNetwork, AnyRpcBlock, BlockResponse, Network, TransactionResponse,
     primitives::HeaderResponse,
 };
 use alloy_primitives::{
@@ -29,7 +29,7 @@ use alloy_provider::{
 };
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions, EIP1186AccountProofResponse,
-    FeeHistory, Filter, Index, Log, TransactionReceipt,
+    FeeHistory, Filter, Index, Log,
     request::TransactionRequest,
     simulate::{SimulatePayload, SimulatedBlock},
     state::StateOverride,
@@ -57,7 +57,7 @@ use foundry_evm_core::{
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::AccountFetchPolicy;
-use foundry_primitives::{FoundryHeader, FoundryTxReceipt};
+use foundry_primitives::{FoundryHeader, FoundryTxReceipt, RpcReceipt};
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::{
     RawRwLock, RwLock,
@@ -66,9 +66,6 @@ use parking_lot::{
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
-
-/// Receipt whose logs keep fields [`Log`] does not model, such as Base `blockTimestampMs`.
-type RpcReceipt = WithOtherFields<TransactionReceipt<AnyReceiptEnvelope<WithOtherFields<Log>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ForkEndpointIdentity {

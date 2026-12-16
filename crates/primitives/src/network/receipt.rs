@@ -23,6 +23,9 @@ use base_common_consensus::TxBaseReceipt;
 /// RPC log that retains object fields [`Log`] does not model, such as Base `blockTimestampMs`.
 type RpcLog = WithOtherFields<Log>;
 
+/// RPC receipt whose logs keep fields [`Log`] does not model.
+pub type RpcReceipt = WithOtherFields<TransactionReceipt<AnyReceiptEnvelope<RpcLog>>>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, AsRef)]
 pub struct FoundryTxReceipt(
     pub WithOtherFields<TransactionReceipt<FoundryReceiptEnvelope<RpcLog>>>,
@@ -106,9 +109,7 @@ impl ReceiptResponse for FoundryTxReceipt {
 
 impl FoundryTxReceipt {
     /// Converts an RPC receipt, keeping log fields [`Log`] does not model.
-    pub fn from_preserving_receipt(
-        receipt: WithOtherFields<TransactionReceipt<AnyReceiptEnvelope<RpcLog>>>,
-    ) -> Result<Self, ConversionError> {
+    pub fn from_preserving_receipt(receipt: RpcReceipt) -> Result<Self, ConversionError> {
         let WithOtherFields {
             inner:
                 TransactionReceipt {
