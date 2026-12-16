@@ -1449,9 +1449,10 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// Decoding a returned `bytes` of symbolic length builds memory offsets of the form
-// `((p >> 8) << 8) | p`, which is `p`. Folding them lets reads resolve against writes at `p`;
-// without the fold this check issues 35 SMT queries and spends minutes in the solver.
+// Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
+// solver normalizer applies `n <= 1`, those bytes collapse to `((p >> 8) << 8) | p`, which is `p`.
+// Folding it lets reads resolve against writes at `p`; without the fold this check issues 35 SMT
+// queries and spends minutes in the solver.
 #[forgetest_init]
 fn symbolic_memory_returned_bytes_decode_resolves_locally(prj: _, cmd: _) {
     prj.add_test(
