@@ -353,6 +353,12 @@ fn parse_halmos_array_lengths(value: &str) -> Result<HalmosArrayLengths, String>
             if name.is_empty() {
                 return Err(format!("missing name in --array-lengths `{value}`"));
             }
+            // Halmos names struct members `name.member`, which symbolic inputs cannot match yet.
+            if name.contains('.') {
+                return Err(format!(
+                    "struct member `{name}` in --array-lengths `{value}` is not supported"
+                ));
+            }
             named
                 .insert(name.to_string(), parse_halmos_lengths(lengths.trim(), "--array-lengths")?);
         }
@@ -1091,6 +1097,21 @@ contract FuzzInlineConf is DSTest {
 
         assert!(err.to_string().contains("invalid @custom:halmos annotation"));
         assert!(err.to_string().contains("invalid length `nope`"));
+    }
+
+    #[test]
+    fn rejects_halmos_struct_member_array_lengths() {
+        let natspec = NatSpec {
+            contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
+            function: Some("checkBytes".to_string()),
+            line: "10:1".to_string(),
+            docs: "@custom:halmos --array-lengths s.c=5".to_string(),
+        };
+
+        let err = natspec.halmos_config_values().unwrap_err();
+
+        assert!(err.to_string().contains("invalid @custom:halmos annotation"));
+        assert!(err.to_string().contains("struct member `s.c` in --array-lengths `s.c=5`"));
     }
 
     #[test]

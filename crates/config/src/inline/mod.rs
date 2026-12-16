@@ -326,7 +326,7 @@ mod tests {
         let mut inline = InlineConfig::new();
         inline
             .insert(&natspec(
-                "@custom:halmos --array-lengths values={2,4},data=8,data[1]=3,s.c=5 --default-array-lengths 0,1 --default-bytes-lengths 0,65",
+                "@custom:halmos --array-lengths values={2,4},data=8,data[1]=3 --default-array-lengths 0,1 --default-bytes-lengths 0,65",
             ))
             .unwrap();
 
@@ -339,7 +339,6 @@ mod tests {
             std::collections::BTreeMap::from([
                 ("data".to_string(), vec![8]),
                 ("data[1]".to_string(), vec![3]),
-                ("s.c".to_string(), vec![5]),
                 ("values".to_string(), vec![2, 4]),
             ])
         );
