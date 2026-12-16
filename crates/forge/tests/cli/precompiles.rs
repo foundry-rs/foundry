@@ -1168,3 +1168,105 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 
 "#]]);
 }
+
+#[forgetest_init]
+fn tempo_precompile_storage_accesses(prj: _, cmd: _) {
+    prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());
+    prj.add_test(
+        "TempoPrecompileStorage.t.sol",
+        r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+interface ITIP20 {
+    function balanceOf(address account) external view returns (uint256);
+    function totalSupply() external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+contract TempoPrecompileStorageTest is Test {
+    ITIP20 constant PATH_USD = ITIP20(address(bytes20(hex"20C0000000000000000000000000000000000000")));
+    address constant FEE_MANAGER = address(bytes20(hex"feec000000000000000000000000000000000000"));
+    uint256 constant TOTAL_SUPPLY_SLOT = 8;
+    uint256 constant BALANCES_SLOT = 9;
+
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+
+    function balanceSlot(address account) internal pure returns (bytes32) {
+        return keccak256(abi.encode(account, BALANCES_SLOT));
+    }
+
+    function test_accesses_records_precompile_reads() public {
+        // Fee handling reads fee manager storage before the test call, while not recording.
+        vm.record();
+        PATH_USD.balanceOf(alice);
+        vm.stopRecord();
+        PATH_USD.balanceOf(bob);
+        (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(PATH_USD));
+        assertEq(reads.length, 1);
+        assertEq(reads[0], balanceSlot(alice));
+        assertEq(writes.length, 0);
+        (bytes32[] memory feeReads,) = vm.accesses(FEE_MANAGER);
+        assertEq(feeReads.length, 0);
+    }
+
+    function test_accesses_records_precompile_writes() public {
+        deal(address(PATH_USD), alice, 10e6);
+        vm.record();
+        vm.prank(alice);
+        PATH_USD.transfer(bob, 1e6);
+        (, bytes32[] memory writes) = vm.accesses(address(PATH_USD));
+        bool aliceWritten;
+        bool bobWritten;
+        for (uint256 i; i < writes.length; i++) {
+            aliceWritten = aliceWritten || writes[i] == balanceSlot(alice);
+            bobWritten = bobWritten || writes[i] == balanceSlot(bob);
+        }
+        assertTrue(aliceWritten);
+        assertTrue(bobWritten);
+    }
+
+    function test_deal_tip20() public {
+        uint256 supply = PATH_USD.totalSupply();
+        deal(address(PATH_USD), alice, 1234e6);
+        assertEq(PATH_USD.balanceOf(alice), 1234e6);
+        assertEq(PATH_USD.totalSupply(), supply);
+        assertEq(vm.load(address(PATH_USD), balanceSlot(alice)), bytes32(uint256(1234e6)));
+
+        deal(address(PATH_USD), bob, 1e6, true);
+        assertEq(PATH_USD.totalSupply(), supply + 1e6);
+        assertEq(vm.load(address(PATH_USD), bytes32(TOTAL_SUPPLY_SLOT)), bytes32(supply + 1e6));
+
+        vm.prank(alice);
+        PATH_USD.transfer(bob, 1e6);
+        assertEq(PATH_USD.balanceOf(alice), 1233e6);
+        assertEq(PATH_USD.balanceOf(bob), 2e6);
+    }
+
+    function test_deal_tip20_after_revert_to_state() public {
+        uint256 snapshot = vm.snapshotState();
+        deal(address(PATH_USD), alice, 1e6);
+        vm.revertToState(snapshot);
+        deal(address(PATH_USD), alice, 7e6);
+        assertEq(PATH_USD.balanceOf(alice), 7e6);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "TempoPrecompileStorageTest"]).assert_success().stdout_eq(str![[
+        r#"
+...
+Ran 4 tests for test/TempoPrecompileStorage.t.sol:TempoPrecompileStorageTest
+[PASS] test_accesses_records_precompile_reads() ([GAS])
+[PASS] test_accesses_records_precompile_writes() ([GAS])
+[PASS] test_deal_tip20() ([GAS])
+[PASS] test_deal_tip20_after_revert_to_state() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
+}
