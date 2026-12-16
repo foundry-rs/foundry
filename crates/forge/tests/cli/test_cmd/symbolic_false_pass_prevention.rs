@@ -903,74 +903,16 @@ contract SymbolicLegacySetUpPrank is Test {
 }
 
 /// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyClearedPrank {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    bool ready;
-
-    function setUp() public {
-        vm.startPrank(address(0xA11CE));
-    }
-
-    function who() external view returns (address) {
-        return msg.sender;
-    }
-
-    function failed() public view returns (bool) {
-        return ready && this.who() == address(0xA11CE);
-    }
-
-    function checkClearedPrank(uint256 x) public {
-        ready = true;
-        vm.stopPrank();
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyClearedMock {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    bool ready;
-
-    function setUp() public {
-        vm.mockCall(address(this), abi.encodeCall(this.flag, ()), abi.encode(true));
-    }
-
+contract SymbolicLegacyCall {
     function flag() external pure returns (bool) {
         return false;
     }
 
     function failed() public view returns (bool) {
-        return ready && this.flag();
+        return this.flag();
     }
 
-    function checkClearedMock(uint256 x) public {
-        ready = true;
-        vm.clearMockedCalls();
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacySetUpBroadcast {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    bool ready;
-
-    function setUp() public {
-        vm.startBroadcast(address(0xA11CE));
-    }
-
-    function who() external view returns (address) {
-        return msg.sender;
-    }
-
-    function failed() public view returns (bool) {
-        return ready && this.who() == address(0xA11CE);
-    }
-
-    function checkSetUpBroadcast(uint256 x) public {
-        ready = true;
-    }
+    function checkCall(uint256 x) public pure {}
 }
 
 contract SymbolicNoLegacyAssertions {
@@ -1124,7 +1066,7 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkPrank(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkPrank(uint256) ([METRICS])
 ...
 "#]],
         ),
@@ -1133,7 +1075,7 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkMockCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkMockCall(uint256) ([METRICS])
 ...
 "#]],
         ),
@@ -1142,7 +1084,7 @@ contract SymbolicNoLegacyAssertions {
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkExpectCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkExpectCall(uint256) ([METRICS])
 ...
 "#]],
         ),
@@ -1192,29 +1134,11 @@ contract SymbolicNoLegacyAssertions {
 "#]],
         ),
         (
-            "SymbolicLegacyClearedPrank",
+            "SymbolicLegacyCall",
             false,
             str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkClearedPrank(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyClearedMock",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkClearedMock(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacySetUpBroadcast",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkSetUpBroadcast(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkCall(uint256) ([METRICS])
 ...
 "#]],
         ),

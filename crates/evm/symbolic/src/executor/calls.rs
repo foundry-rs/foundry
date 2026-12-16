@@ -1416,15 +1416,10 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        // Forge calls `failed()` with the cheatcode state from before the test, which a call
-        // there would see through the pranks and mocks `setUp` left or the test's pranks, mocks,
-        // and expectations.
-        if state.world.in_legacy_failed_call()
-            && (state.has_test_call_cheatcodes() || executor.has_setup_call_cheatcodes())
-        {
-            return Err(SymbolicError::Unsupported(
-                "legacy_assertions failed() call with active cheatcode state",
-            ));
+        // A call from Forge's `failed()` would see the cheatcode state `setUp` and the test left,
+        // such as pranks, broadcasts, mocks, and expectations, which is not modeled here.
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches

@@ -446,18 +446,6 @@ impl PathState {
         }
     }
 
-    /// Returns whether a call from this path would see a prank, mock, call expectation, or
-    /// `vm.assumeNoRevert` the test set.
-    pub(crate) fn has_test_call_cheatcodes(&self) -> bool {
-        self.prank.has_active()
-            || !self.root_pranks.is_empty()
-            || !self.call_mocks.is_empty()
-            || !self.function_mocks.is_empty()
-            || !self.expected_calls.is_empty()
-            || !self.expected_creates.is_empty()
-            || self.assume_no_revert_next_call.is_some()
-    }
-
     /// Applies the executor's environment and the cheatcode state `setUp` left behind.
     pub(crate) fn apply_executor_env(
         &mut self,
