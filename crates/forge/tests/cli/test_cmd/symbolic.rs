@@ -2681,6 +2681,11 @@ contract SymbolicHalmosLengths {
     function checkNamedElement(bytes[] memory items) public pure {
         assert(items.length == 2 && items[1].length == 3);
     }
+
+    /// @custom:halmos --array-lengths p=1,p[0]=1,p_0=1,p_0[0]=3
+    function checkUnderscoreName(bytes[][] memory p, bytes[] memory p_0) public pure {
+        assert(p[0][0].length != 3 && p_0[0].length == 3);
+    }
 }
 "#,
     );
@@ -2694,10 +2699,11 @@ contract SymbolicHalmosLengths {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 3 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
 [PASS] checkNamedElement(bytes[]) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

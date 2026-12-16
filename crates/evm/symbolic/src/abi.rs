@@ -311,9 +311,9 @@ impl SymbolicInput {
         let ty =
             DynSolType::parse(ty).map_err(|_| SymbolicError::UnsupportedAbi(ty.to_string()))?;
         let name = format!("{prefix}_{idx}");
-        let aliases =
-            abi_name.filter(|name| !name.is_empty()).map(str::to_string).into_iter().collect();
-        builder.value_variants(state, name, aliases, &ty).map(|variants| {
+        let abi_name = abi_name.filter(|name| !name.is_empty()).map(str::to_string);
+        let path = AbiInputPath { halmos: abi_name.clone(), legacy: abi_name };
+        builder.value_variants(state, name, path, &ty).map(|variants| {
             variants.into_iter().map(|(state, value)| (state, Self { value })).collect()
         })
     }
@@ -378,18 +378,14 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &mut self,
         state: SymbolicAbiState,
         name: String,
-        aliases: Vec<String>,
+        path: AbiInputPath,
         ty: &DynSolType,
     ) -> Result<Vec<(SymbolicAbiState, SymbolicAbiValue)>, SymbolicError> {
         Ok(match ty {
             DynSolType::Bytes => {
                 let mut state = state;
-                let lengths = self.next_dynamic_length_options(
-                    &mut state,
-                    &name,
-                    &aliases,
-                    DynamicKind::Bytes,
-                )?;
+                let lengths =
+                    self.next_dynamic_length_options(&mut state, &name, &path, DynamicKind::Bytes)?;
                 let limit = calldata_variant_limit(self.config);
                 let mut variants = Vec::new();
                 for len in lengths {
@@ -410,7 +406,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 let lengths = self.next_dynamic_length_options(
                     &mut state,
                     &name,
-                    &aliases,
+                    &path,
                     DynamicKind::String,
                 )?;
                 let limit = calldata_variant_limit(self.config);
@@ -427,19 +423,15 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             }
             DynSolType::Array(inner) => {
                 let mut state = state;
-                let lengths = self.next_dynamic_length_options(
-                    &mut state,
-                    &name,
-                    &aliases,
-                    DynamicKind::Array,
-                )?;
+                let lengths =
+                    self.next_dynamic_length_options(&mut state, &name, &path, DynamicKind::Array)?;
                 let limit = calldata_variant_limit(self.config);
                 let mut variants = Vec::new();
                 for len in lengths {
                     for (state, elements) in self.array_elements_variants(
                         state.clone(),
                         &name,
-                        &aliases,
+                        &path,
                         inner,
                         len as usize,
                     )? {
@@ -452,21 +444,21 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 }
                 variants
             }
-            DynSolType::FixedArray(inner, len) => self
-                .array_elements_variants(state, &name, &aliases, inner, *len)
-                .map(|variants| {
+            DynSolType::FixedArray(inner, len) => {
+                self.array_elements_variants(state, &name, &path, inner, *len).map(|variants| {
                     variants
                         .into_iter()
                         .map(|(state, elements)| (state, SymbolicAbiValue::FixedArray { elements }))
                         .collect()
-                })?,
+                })?
+            }
             DynSolType::Tuple(types) => self
-                .tuple_elements_variants(state, &name, &aliases, types)?
+                .tuple_elements_variants(state, &name, &path, types)?
                 .into_iter()
                 .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
                 .collect(),
             DynSolType::CustomStruct { tuple, .. } => self
-                .tuple_elements_variants(state, &name, &aliases, tuple)?
+                .tuple_elements_variants(state, &name, &path, tuple)?
                 .into_iter()
                 .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
                 .collect(),
@@ -482,7 +474,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &mut self,
         state: SymbolicAbiState,
         name: &str,
-        aliases: &[String],
+        path: &AbiInputPath,
         inner: &DynSolType,
         len: usize,
     ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
@@ -491,14 +483,8 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         for idx in 0..len {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
-                // Halmos names an element `name[i]`, which wins over the legacy `name_i`.
-                let aliases = aliases
-                    .iter()
-                    .map(|alias| format!("{alias}[{idx}]"))
-                    .chain(child_aliases(aliases, idx))
-                    .collect();
                 for (state, value) in
-                    self.value_variants(state, format!("{name}_{idx}"), aliases, inner)?
+                    self.value_variants(state, format!("{name}_{idx}"), path.element(idx), inner)?
                 {
                     let mut elements = elements.clone();
                     elements.push(value);
@@ -514,7 +500,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &mut self,
         state: SymbolicAbiState,
         name: &str,
-        aliases: &[String],
+        path: &AbiInputPath,
         types: &[DynSolType],
     ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
         let limit = calldata_variant_limit(self.config);
@@ -522,12 +508,9 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         for (idx, ty) in types.iter().enumerate() {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
-                for (state, value) in self.value_variants(
-                    state,
-                    format!("{name}_{idx}"),
-                    child_aliases(aliases, idx),
-                    ty,
-                )? {
+                for (state, value) in
+                    self.value_variants(state, format!("{name}_{idx}"), path.member(idx), ty)?
+                {
                     let mut elements = elements.clone();
                     elements.push(value);
                     push_variant(&mut next_variants, (state, elements), limit)?;
@@ -578,11 +561,13 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &self,
         state: &mut SymbolicAbiState,
         name: &str,
-        aliases: &[String],
+        path: &AbiInputPath,
         kind: DynamicKind,
     ) -> Result<Vec<u32>, SymbolicError> {
+        // The Halmos path wins over the legacy one.
         let named_lengths = std::iter::once(name)
-            .chain(aliases.iter().map(String::as_str))
+            .chain(path.halmos.as_deref())
+            .chain(path.legacy.as_deref())
             .find_map(|name| self.config.dynamic_lengths.get(name));
 
         let lengths = if let Some(lengths) = named_lengths {
@@ -738,8 +723,29 @@ impl DynamicKind {
     }
 }
 
-pub(super) fn child_aliases(aliases: &[String], idx: usize) -> Vec<String> {
-    aliases.iter().map(|alias| format!("{alias}_{idx}")).collect()
+/// The names a dynamic input's lengths can be keyed by, besides its generated name.
+#[derive(Debug)]
+pub(super) struct AbiInputPath {
+    /// The Halmos path, such as `items[1]`.
+    halmos: Option<String>,
+    /// The legacy path, such as `items_1`.
+    legacy: Option<String>,
+}
+
+impl AbiInputPath {
+    /// Returns the paths of array element `idx`.
+    fn element(&self, idx: usize) -> Self {
+        Self {
+            halmos: self.halmos.as_ref().map(|path| format!("{path}[{idx}]")),
+            legacy: self.legacy.as_ref().map(|path| format!("{path}_{idx}")),
+        }
+    }
+
+    /// Returns the paths of tuple member `idx`; Halmos names members by field name, which is not
+    /// tracked here.
+    fn member(&self, idx: usize) -> Self {
+        Self { halmos: None, legacy: self.legacy.as_ref().map(|path| format!("{path}_{idx}")) }
+    }
 }
 
 #[derive(Clone, Debug)]
