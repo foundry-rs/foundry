@@ -394,15 +394,13 @@ pub async fn watch_test(args: TestArgs) -> Result<()> {
     let config: Config = args.build.load_config()?;
     let filter = args.filter(&config)?;
     let watch_deps = args.watch_deps;
-    // Keep the default watcher's behavior with inverse filters.
-    let filtered = if watch_deps {
-        args.rerun || !filter.is_empty()
-    } else {
-        filter.args().test_pattern.is_some()
-            || filter.args().path_pattern.is_some()
-            || filter.args().contract_pattern.is_some()
-    };
-    let no_reconfigure = args.watch.run_all || filtered;
+    // Config exclusions still apply alongside the generated --match-path. Explicit CLI
+    // filters take precedence in dependency mode, including negative filters.
+    let no_reconfigure = args.watch.run_all
+        || filter.args().test_pattern.is_some()
+        || filter.args().path_pattern.is_some()
+        || filter.args().contract_pattern.is_some()
+        || (watch_deps && (args.rerun || !args.filter.is_empty()));
 
     let last_test_files = Mutex::new(HashSet::<String>::default());
     let default_paths = [config.test.clone(), config.src.clone()];

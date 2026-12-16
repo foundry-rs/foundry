@@ -40,6 +40,16 @@ pub(super) fn affected_tests(config: &Config, events: &[Event]) -> Option<String
         }
         for (path, _) in event.paths() {
             if !path.is_sol() {
+                // Editors can report swap and backup files alongside a Solidity save.
+                // Other missing or hidden paths may be real inputs, including deleted fixtures.
+                if let Some(name) = path.file_name().and_then(|name| name.to_str())
+                    && let Some((stem, suffix)) = name.rsplit_once(".sol")
+                    && (matches!(suffix, "~" | "___jb_tmp___" | "___jb_old___")
+                        || (stem.starts_with('.')
+                            && matches!(suffix, ".swp" | ".swo" | ".swn" | ".swx")))
+                {
+                    continue;
+                }
                 return None;
             }
             changed.insert(canonicalize_path(config.root.join(path)).ok()?);
@@ -295,7 +305,22 @@ mod tests {
         let test = config.test.join("A.t.sol");
         fs::write(&test, "contract A {}").unwrap();
         let a = path_event("test/A.t.sol");
-        for path in ["foundry.toml", "remappings.txt", "test/data.json", "old.sol"] {
+        fs::write(config.test.join(".A.t.sol.swp"), "").unwrap();
+        let mut batch = vec![a.clone()];
+        batch.extend(
+            [
+                "test/.A.t.sol.swp",
+                "test/.A.t.sol.swx",
+                "test/.A.t.sol.swo",
+                "test/.A.t.sol.swn",
+                "test/A.t.sol~",
+                "test/A.t.sol___jb_tmp___",
+                "test/A.t.sol___jb_old___",
+            ]
+            .map(path_event),
+        );
+        assert_eq!(affected_tests(&config, &batch).as_deref(), Some("{test/A.t.sol}"));
+        for path in ["foundry.toml", "remappings.txt", ".env", "test/data.json", "old.sol"] {
             assert_eq!(affected_tests(&config, &[a.clone(), path_event(path)]), None);
         }
         let other = config.test.join("Other.t.sol");

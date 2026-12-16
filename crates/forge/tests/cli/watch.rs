@@ -40,6 +40,13 @@ contract PromptTest {
 #[forgetest]
 #[cfg(unix)]
 fn watch_deps_reruns_direct_and_transitive_suites(prj: _) {
+    prj.update_config(|config| {
+        config.path_pattern_inverse = Some("test/Excluded.t.sol".parse().unwrap());
+    });
+    prj.add_test(
+        "Excluded.t.sol",
+        r#"import "../src/B.sol"; contract Excluded is B { function testExcluded() public {} }"#,
+    );
     let a = r#"contract A { function testA() public {} }"#;
     prj.add_test("A.t.sol", a);
     prj.add_source("B.sol", "contract B {}");

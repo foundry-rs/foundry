@@ -1049,7 +1049,7 @@ pub struct TestArgs {
     pub decode_external_storage: bool,
 
     #[command(flatten)]
-    filter: FilterArgs,
+    pub(super) filter: FilterArgs,
 
     #[command(flatten)]
     evm: EvmArgs,
