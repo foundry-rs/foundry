@@ -58,6 +58,7 @@ use foundry_compilers_core::{
 };
 use semver::{Version, VersionReq};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
@@ -553,6 +554,8 @@ impl<P: SourceParser> Graph<P> {
     /// can share that compiler. It can select a downloadable version over an installed one.
     /// Offline mode only considers installed versions. Relative paths, dependency-only paths
     /// and incompatible preferences are ignored.
+    ///
+    /// If an input and its importer resolve to different jobs, both jobs include the input.
     pub fn into_sources_with_versions<'a, C, T>(
         self,
         project: &'a Project<C, T>,
@@ -571,7 +574,7 @@ impl<P: SourceParser> Graph<P> {
         /// cache entry for them as well. This can be optimized however
         fn insert_imports(
             idx: usize,
-            all_nodes: &mut HashMap<usize, (PathBuf, Source)>,
+            nodes: &[(PathBuf, Source)],
             sources: &mut Sources,
             edges: &[Vec<usize>],
             processed_sources: &mut HashSet<usize>,
@@ -585,9 +588,9 @@ impl<P: SourceParser> Graph<P> {
                 }
 
                 // library import
-                if let Some((path, source)) = all_nodes.get(&dep).cloned() {
+                if let Some((path, source)) = nodes.get(dep).cloned() {
                     sources.insert(path, source);
-                    insert_imports(dep, all_nodes, sources, edges, processed_sources);
+                    insert_imports(dep, nodes, sources, edges, processed_sources);
                 }
             }
         }
@@ -596,8 +599,6 @@ impl<P: SourceParser> Graph<P> {
         let versioned_nodes = self.resolve_settings(project, versioned_nodes)?;
         let (nodes, mut edges) = self.split();
         edges.input_jobs.resize(edges.num_input_files, None);
-
-        let mut all_nodes = nodes.into_iter().enumerate().collect::<HashMap<_, _>>();
 
         let mut resulted_sources = HashMap::new();
         let mut default_profiles = HashMap::new();
@@ -621,16 +622,12 @@ impl<P: SourceParser> Graph<P> {
                     // we only process input nodes (from sources, tests for example)
                     for idx in input_node_indexes {
                         edges.input_jobs[idx] = Some(job);
-                        // insert the input node in the sources set and remove it from the available
-                        // set
-                        let (path, source) =
-                            all_nodes.get(&idx).cloned().expect("node is preset. qed");
-
+                        let (path, source) = nodes[idx].clone();
                         default_profiles.insert(path.clone(), profile.0);
                         sources.insert(path, source);
                         insert_imports(
                             idx,
-                            &mut all_nodes,
+                            &nodes,
                             &mut sources,
                             &edges.edges,
                             &mut processed_sources,
@@ -646,7 +643,7 @@ impl<P: SourceParser> Graph<P> {
         Ok(ResolvedSources { sources: resulted_sources, primary_profiles: default_profiles, edges })
     }
 
-    /// Writes the list of imported files into the given formatter:
+    /// Highlight the conflicting pair, or every file if no single pair explains the conflict.
     ///
     /// ```text
     /// path/to/a.sol (<version>) imports:
@@ -661,13 +658,17 @@ impl<P: SourceParser> Graph<P> {
     >(
         &self,
         idx: usize,
-        incompatible: HashSet<usize>,
+        conflict: Option<[usize; 2]>,
         project: &Project<C, T>,
         f: &mut W,
     ) -> std::result::Result<(), std::fmt::Error> {
         let format_node = |idx, f: &mut W| {
             let node = self.node(idx);
-            let color = if incompatible.contains(&idx) { Color::Red } else { Color::White };
+            let color = if conflict.is_none_or(|pair| pair.contains(&idx)) {
+                Color::Red
+            } else {
+                Color::White
+            };
 
             let mut line = utils::source_name(&node.path, &self.root).display().to_string();
             if let Some(req) = self.version_requirement(idx, project) {
@@ -686,184 +687,129 @@ impl<P: SourceParser> Graph<P> {
         Ok(())
     }
 
-    /// Combines version requirement parsed from file and from project restrictions.
+    /// Borrow a single requirement. Combine both sets of comparators before matching so
+    /// either can admit a prerelease version.
     fn version_requirement<
+        'a,
         C: Compiler,
         T: ArtifactOutput<CompilerContract = C::CompilerContract>,
     >(
-        &self,
+        &'a self,
         idx: usize,
-        project: &Project<C, T>,
-    ) -> Option<VersionReq> {
+        project: &'a Project<C, T>,
+    ) -> Option<Cow<'a, VersionReq>> {
         let node = self.node(idx);
-        let parsed_req = node.data.version_req();
-        let other_req = project.restrictions.get(&node.path).and_then(|r| r.version.as_ref());
+        let parsed = node.data.version_req();
+        let restricted = project.restrictions.get(&node.path).and_then(|r| r.version.as_ref());
 
-        match (parsed_req, other_req) {
-            (Some(parsed_req), Some(other_req)) => {
-                let mut req = parsed_req.clone();
-                req.comparators.extend(other_req.comparators.clone());
-                Some(req)
-            }
-            (Some(parsed_req), None) => Some(parsed_req.clone()),
-            (None, Some(other_req)) => Some(other_req.clone()),
-            _ => None,
+        match (parsed, restricted) {
+            (Some(a), Some(b)) => Some(Cow::Owned(VersionReq {
+                comparators: [a.comparators.as_slice(), b.comparators.as_slice()].concat(),
+            })),
+            (Some(req), None) | (None, Some(req)) => Some(Cow::Borrowed(req)),
+            (None, None) => None,
         }
     }
 
-    /// Checks that the file's version is even available.
-    ///
-    /// This returns an error if the file's version is invalid semver, or is not available such as
-    /// 0.8.20, if the highest available version is `0.8.19`
-    fn check_available_version<
+    /// Filter the input's available versions against the root and its imports.
+    fn compatible_versions<
+        'a,
         C: Compiler,
         T: ArtifactOutput<CompilerContract = C::CompilerContract>,
     >(
         &self,
         idx: usize,
-        all_versions: &[&CompilerVersion],
+        versions: &'a [CompilerVersion],
         project: &Project<C, T>,
-    ) -> std::result::Result<(), SourceVersionError> {
-        let Some(req) = self.version_requirement(idx, project) else { return Ok(()) };
-
-        if !all_versions.iter().any(|v| req.matches(v.as_ref())) {
-            return if project.offline {
-                Err(SourceVersionError::NoMatchingVersionOffline(req))
-            } else {
-                Err(SourceVersionError::NoMatchingVersion(req))
-            };
-        }
-
-        Ok(())
-    }
-
-    /// Filters incompatible versions from the `candidates`. It iterates over node imports and in
-    /// case if there is no compatible version it returns the latest seen node id.
-    fn retain_compatible_versions<
-        C: Compiler,
-        T: ArtifactOutput<CompilerContract = C::CompilerContract>,
-    >(
-        &self,
-        idx: usize,
-        candidates: &mut Vec<&CompilerVersion>,
-        project: &Project<C, T>,
-    ) -> Result<(), String> {
-        let mut all_versions = candidates.clone();
-
-        let nodes: Vec<_> = self.node_ids(idx).collect();
-        let mut failed_node_idx = None;
-        for node in &nodes {
-            if let Some(req) = self.version_requirement(*node, project) {
+    ) -> Result<Vec<&'a CompilerVersion>, String> {
+        let mut candidates = versions.iter().collect::<Vec<_>>();
+        for node in self.node_ids(idx) {
+            if let Some(req) = self.version_requirement(node, project) {
                 candidates.retain(|v| req.matches(v.as_ref()));
-
                 if candidates.is_empty() {
-                    failed_node_idx = Some(*node);
-                    break;
+                    return Err(self.version_conflict(idx, node, req, versions, project));
                 }
             }
         }
-
-        let Some(failed_node_idx) = failed_node_idx else {
-            // everything is fine
-            return Ok(());
-        };
-
-        // This now keeps data for the node which were the last one before we had no candidates
-        // left. It means that there is a node directly conflicting with it in `nodes` coming
-        // before.
-        let failed_node = self.node(failed_node_idx);
-
-        if let Err(version_err) =
-            self.check_available_version(failed_node_idx, &all_versions, project)
-        {
-            // check if the version is even valid
-            let f = utils::source_name(&failed_node.path, &self.root).display();
-            return Err(format!("Encountered invalid compiler version in {f}: {version_err}"));
-        }
-
-        // if the node requirement makes sense, it means that there is at least one node
-        // which requirement conflicts with it
-
-        // retain only versions compatible with the `failed_node`
-        if let Some(req) = self.version_requirement(failed_node_idx, project) {
-            all_versions.retain(|v| req.matches(v.as_ref()));
-        }
-
-        // iterate over all the nodes once again and find the one incompatible
-        for node in &nodes {
-            if self.check_available_version(*node, &all_versions, project).is_err() {
-                let mut msg = "Found incompatible versions:\n".white().to_string();
-
-                self.format_imports_list(idx, [*node, failed_node_idx].into(), project, &mut msg)
-                    .unwrap();
-                return Err(msg);
-            }
-        }
-
-        let mut msg = "Found incompatible versions:\n".white().to_string();
-        self.format_imports_list(idx, nodes.into_iter().collect(), project, &mut msg).unwrap();
-        Err(msg)
+        Ok(candidates)
     }
 
-    /// Filters profiles incompatible with the given node and its imports.
-    fn retain_compatible_profiles<
-        C: Compiler,
-        T: ArtifactOutput<CompilerContract = C::CompilerContract>,
-    >(
+    /// Check the failing requirement in isolation using the same compiler and offline policy.
+    #[cold]
+    fn version_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
+        &self,
+        idx: usize,
+        failed: usize,
+        req: Cow<'_, VersionReq>,
+        versions: &[CompilerVersion],
+        project: &Project<C, T>,
+    ) -> String {
+        let matching = versions.iter().filter(|v| req.matches(v.as_ref())).collect::<Vec<_>>();
+        if matching.is_empty() {
+            let err = if project.offline {
+                SourceVersionError::NoMatchingVersionOffline(req.into_owned())
+            } else {
+                SourceVersionError::NoMatchingVersion(req.into_owned())
+            };
+            let f = utils::source_name(&self.node(failed).path, &self.root).display();
+            return format!("Encountered invalid compiler version in {f}: {err}");
+        }
+
+        let conflict = self.node_ids(idx).find(|&node| {
+            self.version_requirement(node, project)
+                .is_some_and(|req| !matching.iter().any(|v| req.matches(v.as_ref())))
+        });
+        let mut msg = "Found incompatible versions:\n".white().to_string();
+        self.format_imports_list(idx, conflict.map(|node| [node, failed]), project, &mut msg)
+            .unwrap();
+        msg
+    }
+
+    /// Select the first profile that satisfies the input and all its imports.
+    fn resolve_profile<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
         idx: usize,
         project: &Project<C, T>,
-        candidates: &mut Vec<(usize, (&str, &C::Settings))>,
-    ) -> Result<(), String> {
-        let mut all_profiles = candidates.clone();
-
-        let nodes: Vec<_> = self.node_ids(idx).collect();
-        let mut failed_node_idx = None;
-        for node in &nodes {
-            if let Some(req) = project.restrictions.get(&self.node(*node).path) {
-                candidates.retain(|(_, (_, settings))| settings.satisfies_restrictions(&**req));
+    ) -> Result<usize, String> {
+        let mut candidates = project.settings_profiles().enumerate().collect::<Vec<_>>();
+        for node in self.node_ids(idx) {
+            if let Some(req) = project.restrictions.get(&self.node(node).path) {
+                candidates.retain(|(_, (_, settings))| settings.satisfies_restrictions(req));
                 if candidates.is_empty() {
-                    failed_node_idx = Some(*node);
-                    break;
+                    return Err(self.profile_conflict(idx, node, &req.restrictions, project));
                 }
             }
         }
+        Ok(candidates[0].0)
+    }
 
-        let Some(failed_node_idx) = failed_node_idx else {
-            // everything is fine
-            return Ok(());
-        };
-
-        let failed_node = self.node(failed_node_idx);
-
-        // retain only profiles compatible with the `failed_node`
-        if let Some(req) = project.restrictions.get(&failed_node.path) {
-            all_profiles.retain(|(_, (_, settings))| settings.satisfies_restrictions(&**req));
+    /// Distinguish a missing profile from conflicting restrictions on the input and its imports.
+    #[cold]
+    fn profile_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
+        &self,
+        idx: usize,
+        failed: usize,
+        req: &<C::Settings as CompilerSettings>::Restrictions,
+        project: &Project<C, T>,
+    ) -> String {
+        let matching = project
+            .settings_profiles()
+            .filter(|(_, settings)| settings.satisfies_restrictions(req))
+            .collect::<Vec<_>>();
+        if matching.is_empty() {
+            let f = utils::source_name(&self.node(failed).path, &self.root).display();
+            return format!("Missing profile satisfying settings restrictions for {f}");
         }
 
-        if all_profiles.is_empty() {
-            let f = utils::source_name(&failed_node.path, &self.root).display();
-            return Err(format!("Missing profile satisfying settings restrictions for {f}"));
-        }
-
-        // iterate over all the nodes once again and find the one incompatible
-        for node in &nodes {
-            if let Some(req) = project.restrictions.get(&self.node(*node).path)
-                && !all_profiles
-                    .iter()
-                    .any(|(_, (_, settings))| settings.satisfies_restrictions(&**req))
-            {
-                let mut msg = "Found incompatible settings restrictions:\n".white().to_string();
-
-                self.format_imports_list(idx, [*node, failed_node_idx].into(), project, &mut msg)
-                    .unwrap();
-                return Err(msg);
-            }
-        }
-
+        let conflict = self.node_ids(idx).find(|&node| {
+            project.restrictions.get(&self.node(node).path).is_some_and(|req| {
+                !matching.iter().any(|(_, settings)| settings.satisfies_restrictions(req))
+            })
+        });
         let mut msg = "Found incompatible settings restrictions:\n".white().to_string();
-        self.format_imports_list(idx, nodes.into_iter().collect(), project, &mut msg).unwrap();
-        Err(msg)
+        self.format_imports_list(idx, conflict.map(|node| [node, failed]), project, &mut msg)
+            .unwrap();
+        msg
     }
 
     fn input_nodes_by_language(&self) -> HashMap<L<P>, Vec<usize>> {
@@ -905,7 +851,7 @@ impl<P: SourceParser> Graph<P> {
             // error message instead
             let mut errors = Vec::new();
 
-            // the sorted list of all versions
+            // The fast path uses the compiler's version order.
             let mut all_versions = project.compiler.available_versions(&language);
             let downloadable = all_versions.iter().any(|v| !v.is_installed());
             if project.offline {
@@ -929,11 +875,7 @@ impl<P: SourceParser> Graph<P> {
                 return Err(SolcError::msg(format!("Found {language} sources, but {reason}")));
             }
 
-            // stores all versions and their nodes that can be compiled
-            let mut versioned_nodes = HashMap::new();
-
-            // stores all files and the versions they're compatible with
-            let mut all_candidates = Vec::with_capacity(nodes.len());
+            let mut inputs = Vec::with_capacity(nodes.len());
             let restricted_versions = nodes
                 .iter()
                 .filter_map(|idx| restricted_compiler(*idx))
@@ -954,13 +896,13 @@ impl<P: SourceParser> Graph<P> {
                     errors.push(format!("{f}: no version of its restricted compiler is available"));
                     continue;
                 }
-                let mut candidates = versions.iter().collect::<Vec<_>>();
-                // remove all incompatible versions from the candidates list by checking the node
-                // and all its imports
-                if let Err(err) = self.retain_compatible_versions(idx, &mut candidates, project) {
-                    errors.push(err);
-                    continue;
-                }
+                let mut candidates = match self.compatible_versions(idx, versions, project) {
+                    Ok(candidates) => candidates,
+                    Err(err) => {
+                        errors.push(err);
+                        continue;
+                    }
+                };
 
                 // Let compatible inputs share the preferred compiler during version resolution.
                 if !input_versions.is_empty()
@@ -971,19 +913,7 @@ impl<P: SourceParser> Graph<P> {
                     candidates.truncate(1);
                 }
 
-                // found viable candidates, pick the most recent version that's already
-                // installed
-                let candidate = candidates
-                    .iter()
-                    .copied()
-                    .rfind(|v| v.is_installed())
-                    .unwrap_or_else(|| candidates.last().expect("not empty; qed."))
-                    .clone();
-
-                // also store all possible candidates to optimize the set
-                all_candidates.push((idx, candidates.into_iter().collect::<HashSet<_>>()));
-
-                versioned_nodes.entry(candidate).or_insert_with(|| Vec::with_capacity(1)).push(idx);
+                inputs.push(InputCandidates { idx, versions: candidates.into_boxed_slice() });
             }
 
             if !errors.is_empty() {
@@ -992,24 +922,9 @@ impl<P: SourceParser> Graph<P> {
                 return Err(SolcError::msg(message));
             }
 
-            // detected multiple versions but there might still exist a single version that
-            // satisfies all sources
-            if versioned_nodes.len() > 1 {
-                versioned_nodes = Self::resolve_multiple_versions(all_candidates);
-            }
-
-            if versioned_nodes.len() == 1 {
-                trace!(
-                    "found exact solc version for all sources  \"{}\"",
-                    versioned_nodes.keys().next().unwrap()
-                );
-            }
-
+            let versioned_nodes = InputCandidates::group(inputs);
             trace!("resolved {} versions {:?}", versioned_nodes.len(), versioned_nodes.keys());
-            resulted_nodes.insert(
-                language,
-                versioned_nodes.into_iter().map(|(v, nodes)| (Version::from(v), nodes)).collect(),
-            );
+            resulted_nodes.insert(language, versioned_nodes);
         }
 
         Ok(resulted_nodes)
@@ -1029,17 +944,17 @@ impl<P: SourceParser> Graph<P> {
         for (language, versions) in input_nodes_versions {
             let mut versioned_sources = HashMap::new();
             for (version, nodes) in versions {
-                let mut profile_to_nodes = HashMap::new();
+                // Without restrictions every input keeps the first (default) profile.
+                if project.restrictions.is_empty() {
+                    versioned_sources.insert(version, HashMap::from([(0, nodes)]));
+                    continue;
+                }
+
+                let mut profile_to_nodes = HashMap::<_, Vec<_>>::new();
                 for idx in nodes {
-                    let mut profile_candidates =
-                        project.settings_profiles().enumerate().collect::<Vec<_>>();
-                    if let Err(err) =
-                        self.retain_compatible_profiles(idx, project, &mut profile_candidates)
-                    {
-                        errors.push(err);
-                    } else {
-                        let (profile_idx, _) = profile_candidates.first().expect("exists");
-                        profile_to_nodes.entry(*profile_idx).or_insert_with(Vec::new).push(idx);
+                    match self.resolve_profile(idx, project) {
+                        Ok(profile) => profile_to_nodes.entry(profile).or_default().push(idx),
+                        Err(err) => errors.push(err),
                     }
                 }
                 versioned_sources.insert(version, profile_to_nodes);
@@ -1055,87 +970,65 @@ impl<P: SourceParser> Graph<P> {
             Err(SolcError::msg(s))
         }
     }
+}
 
-    /// Tries to find the "best" set of versions to nodes, See [Solc version
-    /// auto-detection](#solc-version-auto-detection)
+/// Compatible versions for one root, initially in the order supplied by its compiler.
+struct InputCandidates<'a> {
+    idx: usize,
+    versions: Box<[&'a CompilerVersion]>,
+}
+
+impl<'a> InputCandidates<'a> {
+    fn best(&self) -> &'a CompilerVersion {
+        self.versions
+            .iter()
+            .copied()
+            .rfind(|v| v.is_installed())
+            .unwrap_or_else(|| self.versions.last().expect("compatible input"))
+    }
+
+    /// Returns a compiler version shared by all inputs, if any.
     ///
-    /// This is a bit inefficient but is fine, the max. number of versions is ~80 and there's
-    /// a high chance that the number of source files is <50, even for larger projects.
-    fn resolve_multiple_versions(
-        all_candidates: Vec<(usize, HashSet<&CompilerVersion>)>,
-    ) -> HashMap<CompilerVersion, Vec<usize>> {
-        // returns the intersection as sorted set of nodes
-        fn intersection<'a>(
-            mut sets: Vec<&HashSet<&'a CompilerVersion>>,
-        ) -> Vec<&'a CompilerVersion> {
-            if sets.is_empty() {
-                return Vec::new();
-            }
-
-            let mut result = sets.pop().cloned().expect("not empty; qed.");
-            if !sets.is_empty() {
-                result.retain(|item| sets.iter().all(|set| set.contains(item)));
-            }
-
-            let mut v = result.into_iter().collect::<Vec<_>>();
-            v.sort_unstable();
-            v
+    /// If inputs disagree on the best version, this sorts each list in [`CompilerVersion`]
+    /// order (installed before remote) for binary search. If no version is shared,
+    /// [`Self::group`] reuses the sorted lists in input order.
+    fn common_or_sort_for_reuse(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
+        let first = inputs.first()?.best();
+        if inputs.iter().skip(1).all(|input| input.best() == first) {
+            return Some(first);
         }
 
-        /// returns the highest version that is installed
-        /// if the candidates set only contains uninstalled versions then this returns the highest
-        /// uninstalled version
-        fn remove_candidate(candidates: &mut Vec<&CompilerVersion>) -> CompilerVersion {
-            debug_assert!(!candidates.is_empty());
+        for input in &mut *inputs {
+            input.versions.sort_unstable();
+        }
 
-            if let Some(pos) = candidates.iter().rposition(|v| v.is_installed()) {
-                candidates.remove(pos)
-            } else {
-                candidates.pop().expect("not empty; qed.")
-            }
+        // Try the shortest list, installed versions first. Stop at the first common version.
+        let shortest = inputs.iter().min_by_key(|input| input.versions.len())?;
+        let descending = shortest.versions.iter().rev().copied();
+        descending
             .clone()
+            .filter(|v| v.is_installed())
+            .chain(descending.filter(|v| !v.is_installed()))
+            .find(|v| inputs.iter().all(|input| input.versions.binary_search(v).is_ok()))
+    }
+
+    fn group(mut inputs: Vec<Self>) -> HashMap<Version, Vec<usize>> {
+        if let Some(version) = Self::common_or_sort_for_reuse(&mut inputs) {
+            let nodes = inputs.into_iter().map(|input| input.idx).collect();
+            return HashMap::from([(version.as_ref().clone(), nodes)]);
         }
 
-        let all_sets = all_candidates.iter().map(|(_, versions)| versions).collect();
-
-        // find all versions that satisfy all nodes
-        let mut intersection = intersection(all_sets);
-        if !intersection.is_empty() {
-            let exact_version = remove_candidate(&mut intersection);
-            let all_nodes = all_candidates.into_iter().map(|(node, _)| node).collect();
-            trace!("resolved solc version compatible with all sources  \"{}\"", exact_version);
-            return HashMap::from([(exact_version, all_nodes)]);
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for input in inputs {
+            let version = input
+                .versions
+                .iter()
+                .copied()
+                .rfind(|v| groups.contains_key(*v))
+                .unwrap_or_else(|| input.best());
+            groups.entry(version).or_default().push(input.idx);
         }
-
-        // no version satisfies all nodes
-        let mut versioned_nodes: HashMap<_, _> = HashMap::new();
-
-        // try to minimize the set of versions, this is guaranteed to lead to `versioned_nodes.len()
-        // > 1` as no solc version exists that can satisfy all sources
-        for (node, versions) in all_candidates {
-            // need to sort them again
-            let mut versions = versions.into_iter().collect::<Vec<_>>();
-            versions.sort_unstable();
-
-            let candidate = if let Some(idx) =
-                versions.iter().rposition(|v| versioned_nodes.contains_key(*v))
-            {
-                // use a version that's already in the set
-                versions.remove(idx).clone()
-            } else {
-                // use the highest version otherwise
-                remove_candidate(&mut versions)
-            };
-
-            versioned_nodes.entry(candidate).or_insert_with(|| Vec::with_capacity(1)).push(node);
-        }
-
-        trace!(
-            "no solc version can satisfy all source files, resolved multiple versions  \"{:?}\"",
-            versioned_nodes.keys()
-        );
-
-        versioned_nodes
+        groups.into_iter().map(|(version, nodes)| (version.as_ref().clone(), nodes)).collect()
     }
 }
 
@@ -1363,7 +1256,7 @@ mod tests {
             HashMap::from([(flexible.clone(), new.clone()), (pinned.clone(), new.clone())]);
         let ResolvedSources { sources, edges, .. } =
             graph().into_sources_with_versions(&project, &versions).unwrap();
-        // Flexible is also a dependency of Pinned and must be present in both jobs.
+        // Flexible prefers 0.8.25 as a root, but its importer Pinned requires 0.8.20.
         let jobs = sources
             .into_values()
             .flatten()
@@ -1383,17 +1276,19 @@ mod tests {
     fn input_versions_preserve_greedy_reuse_without_a_common_version() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
-        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let [a, b, c, d] =
+            ["A.sol", "B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity <=0.8.25;")),
-            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (b.clone(), Source::new("pragma solidity <=0.8.25;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
+            (d.clone(), Source::new("pragma solidity ^0.8.0;")),
         ]);
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(latest.clone()),
             CompilerVersion::Installed(old.clone()),
             CompilerVersion::Installed(middle),
-            CompilerVersion::Installed(latest.clone()),
         ]);
         let project =
             ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
@@ -1401,10 +1296,152 @@ mod tests {
         let versions = HashMap::from([(a.clone(), old.clone())]);
         let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
 
-        // B can reuse A's preferred compiler even though C needs a separate job.
+        // Greedy reuse depends on input order. B follows A and can reuse only A's job.
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+        // By the time D is processed, both jobs exist and D can reuse the newer one.
+        assert_eq!(edges.input_job(edges.node_id(&d)), Some((&latest, "default")));
+    }
+
+    #[test]
+    fn input_versions_respect_installed_and_offline_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let a = paths.sources.join("A.sol");
+        let b = paths.sources.join("B.sol");
+        let sources = Sources::from([
+            (a.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+        ]);
+        let old = Version::new(0, 8, 20);
+        let remote = Version::new(0, 8, 25);
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Remote(remote.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 30)),
+            CompilerVersion::Installed(old.clone()),
+        ]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let versions = HashMap::from([(b.clone(), remote.clone())]);
+
+        // Online, finding B's preference in A's list requires sorting before binary search.
+        // Offline, both inputs agree on the last installed entry. This captures the current
+        // fast path's sensitivity to compiler order, even when a newer version is installed.
+        for (offline, expected) in [(false, &remote), (true, &old)] {
+            project.offline = offline;
+            let graph =
+                Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone())
+                    .unwrap();
+            let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
+            assert_eq!(edges.input_job(edges.node_id(&a)), Some((expected, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&b)), Some((expected, "default")));
+        }
+    }
+
+    #[test]
+    fn profiles_follow_restrictions_on_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let root = paths.sources.join("Root.sol");
+        let bridge = paths.sources.join("Bridge.sol");
+        let lib = paths.sources.join("Lib.sol");
+        std::fs::create_dir_all(&paths.sources).unwrap();
+        std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
+        std::fs::write(&bridge, r#"import "./Lib.sol";"#).unwrap();
+        let sources = Sources::from([(
+            root.clone(),
+            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#),
+        )]);
+        let version = Version::new(0, 8, 25);
+        let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let mut via_ir = project.settings.clone();
+        via_ir.solc.via_ir = Some(true);
+        project.additional_settings.insert("via_ir".into(), via_ir);
+        let graph = || {
+            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone()).unwrap()
+        };
+
+        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "default")));
+
+        project.restrictions.entry(lib).or_default().restrictions.solc.via_ir = Some(true);
+        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
+
+        project.restrictions.entry(bridge).or_default().restrictions.solc.via_ir = Some(false);
+        let err = graph().into_sources_by_version(&project).err().unwrap();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![[r#"
+[37mFound incompatible settings restrictions:
+[0m[37msrc/Root.sol ^0.8.0[0m imports:
+    [31msrc/Bridge.sol[0m
+    [31msrc/Lib.sol ^0.8.0[0m
+"#]]
+        );
+
+        project.additional_settings.remove("via_ir").unwrap();
+        let err = graph().into_sources_by_version(&project).err().unwrap();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str!["Missing profile satisfying settings restrictions for src/Lib.sol"]
+        );
+    }
+
+    #[test]
+    fn unavailable_versions_report_all_inputs_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let sources = Sources::from([
+            (paths.sources.join("A.sol"), Source::new("pragma solidity =0.8.20;")),
+            (paths.sources.join("B.sol"), Source::new("pragma solidity =0.8.30;")),
+        ]);
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(Version::new(0, 8, 25)),
+            CompilerVersion::Remote(Version::new(0, 8, 30)),
+        ]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        project.offline = true;
+        let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+        let err = graph.get_input_node_versions(&project, &HashMap::new()).unwrap_err();
+
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![[r#"
+Encountered invalid compiler version in src/A.sol: No compiler version installed that matches the version requirement: =0.8.20
+Encountered invalid compiler version in src/B.sol: No compiler version installed that matches the version requirement: =0.8.30"#]]
+        );
+    }
+
+    #[test]
+    fn combined_requirements_preserve_prerelease_matching_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let root = paths.sources.join("Root.sol");
+        let sources = Sources::from([(root.clone(), Source::new("pragma solidity >=0.8.0;"))]);
+        let version = Version::parse("0.8.25-rc.1").unwrap();
+        let compiler = VersionsOnly(vec![CompilerVersion::Installed(version)]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+
+        // The pragma alone does not opt in to prereleases, but the combined requirement does.
+        project.restrictions.entry(root.clone()).or_default().version =
+            Some("=0.8.25-rc.1".parse().unwrap());
+        graph.get_input_node_versions(&project, &HashMap::new()).unwrap();
+
+        project.restrictions.entry(root).or_default().version = Some("=0.8.25".parse().unwrap());
+        let err = graph.get_input_node_versions(&project, &HashMap::new()).unwrap_err();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![
+                "Encountered invalid compiler version in src/Root.sol: No compiler version exists that matches the version requirement: >=0.8.0, =0.8.25"
+            ]
+        );
     }
 
     #[test]

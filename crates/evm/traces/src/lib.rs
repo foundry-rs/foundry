@@ -921,8 +921,8 @@ impl TraceRequirements {
             return None;
         }
 
-        // State diffs read only SLOAD and SSTORE steps, and backtraces the step that ends each
-        // frame. Internal call decoding needs every step between its jumps.
+        // State diffs read only storage and transient storage steps, and backtraces the step that
+        // ends each frame. Internal call decoding needs every step between its jumps.
         let steps = if self.state_diff && self.steps == StepRecording::Jumps {
             StepRecording::All
         } else {
@@ -948,6 +948,8 @@ impl TraceRequirements {
                     opcodes([
                         op::SLOAD,
                         op::SSTORE,
+                        op::TLOAD,
+                        op::TSTORE,
                         op::STOP,
                         op::RETURN,
                         op::REVERT,
@@ -1405,12 +1407,15 @@ mod tests {
             StackSnapshotType::None,
             "verbosity 5 should not record stack snapshots"
         );
-        // State diff reads SLOAD/SSTORE, and backtraces the opcode that ends each frame.
+        // State diff reads storage and transient storage opcodes, and backtraces the opcode that
+        // ends each frame.
         assert_eq!(
             cfg.record_opcodes_filter,
             Some(opcodes([
                 op::SLOAD,
                 op::SSTORE,
+                op::TLOAD,
+                op::TSTORE,
                 op::STOP,
                 op::RETURN,
                 op::REVERT,

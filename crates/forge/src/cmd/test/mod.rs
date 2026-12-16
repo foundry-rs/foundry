@@ -2862,7 +2862,10 @@ impl TestArgs {
                 }
 
                 if let Some(gas_report) = &mut gas_report {
-                    gas_report.analyze(result.traces.iter().map(|(_, a)| &a.arena), &decoder).await;
+                    let traces = result.traces.iter().enumerate().filter_map(|(i, (_, trace))| {
+                        (!result.gas_report_skip.contains(&i)).then_some(&trace.arena)
+                    });
+                    gas_report.analyze(traces, &decoder).await;
 
                     if !result.gas_report_traces.is_empty() {
                         decoder.clear_addresses();

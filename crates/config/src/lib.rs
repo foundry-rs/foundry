@@ -2768,10 +2768,9 @@ impl Config {
                 }
                 _ => None,
             };
-            for source in sources.keys().filter(|path| {
-                res.paths.is_match(path)
-                    || path.strip_prefix(&paths.root).is_ok_and(|path| res.paths.is_match(path))
-            }) {
+            for source in
+                sources.keys().filter(|path| res.paths.is_match_with_root(path, &paths.root))
+            {
                 let mut res: RestrictionsWithVersion<_> =
                     res.clone().try_into().map_err(SolcError::msg)?;
                 res.compiler.clone_from(&compiler);
