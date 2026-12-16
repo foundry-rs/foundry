@@ -836,21 +836,37 @@ async fn create_fork(
         }
         _ => fork_context.network_profile,
     };
+    // Warn once per source chain and family pair.
+    static WARNED: Mutex<BTreeSet<(u64, &str, &str)>> = Mutex::new(BTreeSet::new());
+    let (fork_family, selected) =
+        (source.execution_profile_name(), execution_networks.execution_profile_name());
     if !execution_networks.supports_fork_source(&source) {
-        let (fork, selected) =
-            (source.execution_profile_name(), execution_networks.execution_profile_name());
         eyre::ensure!(
             !require_endpoint_family_match,
-            "cannot create a `{fork}` fork with an EVM instantiated for `{selected}`; run the script with --rpc-url pointing to the forked chain to select its EVM"
+            "cannot create a `{fork_family}` fork with an EVM instantiated for `{selected}`; run the script with --rpc-url pointing to the forked chain to select its EVM"
         );
         // An explicit network selection is kept even when the fork belongs to another family, so
-        // warn once per source chain and family pair instead of failing.
-        static WARNED: Mutex<BTreeSet<(u64, &str, &str)>> = Mutex::new(BTreeSet::new());
-        if WARNED.lock().unwrap().insert((chain, fork, selected)) {
+        // warn instead of failing.
+        if WARNED.lock().unwrap().insert((chain, fork_family, selected)) {
             let _ = sh_warn!(
-                "fork of chain {chain} belongs to `{fork}`, but the selected network is `{selected}`, so the fork runs with `{selected}` rules"
+                "fork of chain {chain} belongs to `{fork_family}`, but the selected network is `{selected}`, so the fork runs with `{selected}` rules"
             );
         }
+    } else if fork_family != selected
+        && {
+            let available = execution_networks.precompiles(None);
+            let available = available.values().collect::<BTreeSet<_>>();
+            source
+                .precompiles(fork_context.hardfork)
+                .values()
+                .any(|address| !available.contains(address))
+        }
+        && WARNED.lock().unwrap().insert((chain, fork_family, selected))
+    {
+        // The selected EVM can read the fork's state, but lacks some of its network's precompiles.
+        let _ = sh_warn!(
+            "fork of chain {chain} belongs to `{fork_family}`, but the selected network is `{selected}`, so some `{fork_family}` precompiles are unavailable. Set `network = \"{fork_family}\"` in foundry.toml or pass `--network {fork_family}`"
+        );
     }
     if let Some(expected) = expected_identity {
         eyre::ensure!(

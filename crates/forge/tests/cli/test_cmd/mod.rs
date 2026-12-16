@@ -9993,3 +9993,47 @@ fn verbosity_cheatcode_ignores_gas_report_bump(prj: _, cmd: _) {
         .args(["test", "--gas-report", "-vv", "--mt", "testGasReportVerbose"])
         .assert_success();
 }
+
+// Forking a Tempo chain inside a non-Tempo run warns once; a non-Tempo fork does not.
+#[forgetest]
+async fn tempo_fork_without_tempo_mode_warns(prj: _, cmd: _) {
+    let (_tempo_api, tempo_handle) = spawn(NodeConfig::test_tempo()).await;
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let tempo = tempo_handle.http_endpoint();
+    let eth = handle.http_endpoint();
+
+    prj.add_test(
+        "TempoFork.t.sol",
+        &format!(
+            r#"
+interface Vm {{
+    function createSelectFork(string calldata url) external returns (uint256 forkId);
+}}
+
+contract TempoForkTest {{
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function test_tempoFork() public {{
+        vm.createSelectFork("{tempo}");
+        vm.createSelectFork("{tempo}");
+    }}
+}}
+
+contract EthForkTest {{
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function test_ethFork() public {{
+        vm.createSelectFork("{eth}");
+    }}
+}}
+"#
+        ),
+    );
+
+    cmd.args(["test", "--mc", "EthForkTest"]).assert_success().stderr_eq(str![[""]]);
+
+    cmd.forge_fuse().args(["test", "--mc", "TempoForkTest"]).assert_success().stderr_eq(str![[r#"
+Warning: fork of chain [..] belongs to `tempo`, but the selected network is `ethereum`, so some `tempo` precompiles are unavailable. Set `network = "tempo"` in foundry.toml or pass `--network tempo`
+
+"#]]);
+}
