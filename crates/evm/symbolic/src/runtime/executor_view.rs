@@ -103,6 +103,9 @@ pub struct ExecutorView<'a> {
     pub(crate) expects_safe_memory: bool,
     /// Accounts the backend marks persistent across fork switches, which `vm.isPersistent` sees.
     pub(crate) persistent_accounts: Vec<Address>,
+    /// The test contract's `failed` flag as its account, slot, and byte offset, which Forge also
+    /// reads through `failed()` under `legacy_assertions`.
+    pub(crate) legacy_failed_flag: Option<(Address, U256, usize)>,
 }
 
 /// Block environment values exposed to symbolic execution.
@@ -249,6 +252,7 @@ impl<'a> ExecutorView<'a> {
             literals: None,
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
+            legacy_failed_flag: None,
         }
     }
 
@@ -261,6 +265,13 @@ impl<'a> ExecutorView<'a> {
     ) -> Self {
         self.known_contracts = Some(known_contracts);
         self.literals = Some(literals);
+        self
+    }
+
+    /// Attaches the test contract's `failed` flag, as its account, slot, and byte offset, which
+    /// Forge also reads through `failed()` under `legacy_assertions`.
+    pub const fn with_legacy_failed_flag(mut self, flag: Option<(Address, U256, usize)>) -> Self {
+        self.legacy_failed_flag = flag;
         self
     }
 

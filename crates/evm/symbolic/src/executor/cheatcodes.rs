@@ -112,6 +112,28 @@ impl SymbolicExecutor {
         Ok(sat)
     }
 
+    /// Returns whether the path can end with the test contract's `failed` flag set, which Forge
+    /// also reads through `failed()` under `legacy_assertions`, and constrains the path to it.
+    pub(super) fn legacy_failed_flag_set(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<bool, SymbolicError> {
+        let Some((address, slot, offset)) = executor.legacy_failed_flag else { return Ok(false) };
+        let key = SymExpr::constant(&mut self.cx, slot);
+        let word = state.world.sload(&mut self.cx, executor, address, key, Some(slot))?;
+        let shift = SymExpr::constant(&mut self.cx, U256::from(offset * 8));
+        let word = SymExpr::binop(&mut self.cx, SymBinOp::Shr, word, shift);
+        let mask = SymExpr::constant(&mut self.cx, U256::from(0xff));
+        let failed = SymExpr::binop(&mut self.cx, SymBinOp::And, word, mask);
+        let failed = failed.nonzero_bool(&mut self.cx);
+        let (constraints, sat) = self.constraints_with_condition(state, failed)?;
+        if sat {
+            state.constraints = constraints;
+        }
+        Ok(sat)
+    }
+
     pub(super) fn handle_full_word_array_assertion(
         &mut self,
         executor: &ExecutorView<'_>,

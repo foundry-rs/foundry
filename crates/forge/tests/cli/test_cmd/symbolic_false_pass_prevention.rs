@@ -545,25 +545,52 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
     }
 }
 
-// Under `legacy_assertions`, Forge also fails a test whose contract reports `failed()`, which the
-// engine does not model, so a run without a counterexample must not pass.
+// Under `legacy_assertions`, Forge also calls the test contract's `failed()`. A `failed` state
+// variable and forge-std's `failed()` are modeled, a contract with neither `failed()` nor a
+// fallback cannot fail through it, and other `failed()` code must not pass.
 #[forgetest_init]
-fn symbolic_legacy_assertions_do_not_pass(prj: _, cmd: _) {
+fn symbolic_legacy_assertions_check_failed(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicLegacyAssertions.t.sol",
         r#"
 import "forge-std/Test.sol";
 
 /// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyAssertions {
+contract SymbolicLegacyFailedFlag {
+    address owner;
     bool public failed;
 
     function checkFailedFlag(uint256 x) public {
         if (x == 7) failed = true;
     }
+}
 
-    function checkAssertion(uint256 x) public pure {
-        assert(x != 7);
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyNoFailed {
+    uint256 public count;
+
+    function checkNoFailed(uint256 x) public {
+        count = x;
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyForgeStd is Test {
+    function checkForgeStd(uint256 x) public pure {
+        assertTrue(x == x);
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyFailedFunction {
+    bool flag;
+
+    function failed() public view returns (bool) {
+        return flag;
+    }
+
+    function checkFailedFunction(uint256 x) public {
+        if (x == 7) flag = true;
     }
 }
 
@@ -598,33 +625,62 @@ contract SymbolicNoLegacyAssertions {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "^SymbolicLegacyAssertions$",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    for (contract, passes, output) in [
+        (
+            "SymbolicLegacyFailedFlag",
+            false,
+            str![[r#"
 ...
-Ran 2 tests for test/SymbolicLegacyAssertions.t.sol:SymbolicLegacyAssertions
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertion(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): symbolic execution does not model the legacy_assertions failed() call] checkFailedFlag(uint256) ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailedFlag(uint256) ([METRICS])
 ...
-"#]]);
-
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNoLegacyAssertions",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+"#]],
+        ),
+        (
+            "SymbolicLegacyNoFailed",
+            true,
+            str![[r#"
+...
+[PASS] checkNoFailed(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyForgeStd",
+            true,
+            str![[r#"
+...
+[PASS] checkForgeStd(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyFailedFunction",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): symbolic execution does not model the legacy_assertions failed() call] checkFailedFunction(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicNoLegacyAssertions",
+            true,
+            str![[r#"
 ...
 [PASS] checkFailedFlag(uint256) ([METRICS])
 ...
-"#]]);
+"#]],
+        ),
+    ] {
+        let assert = assert_symbolic_witness(cmd.forge_fuse().args([
+            "test",
+            "--symbolic",
+            "--match-contract",
+            &format!("^{contract}$"),
+        ]));
+        let assert = if passes { assert.success() } else { assert.failure() };
+        assert.stdout_eq(output);
+    }
 
     let output = cmd
         .forge_fuse()
