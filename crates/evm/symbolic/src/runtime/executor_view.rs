@@ -273,6 +273,14 @@ impl<'a> ExecutorView<'a> {
         self
     }
 
+    /// Returns whether `setUp` left a prank or mock that applies to later calls.
+    pub(crate) fn has_setup_call_cheatcodes(&self) -> bool {
+        !self.pranks.is_empty()
+            || self.cheatcodes.is_some_and(|cheats| {
+                !cheats.mocked_calls.is_empty() || !cheats.mocked_functions.is_empty()
+            })
+    }
+
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
     pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
         self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)

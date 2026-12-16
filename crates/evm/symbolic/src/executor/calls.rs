@@ -1417,8 +1417,11 @@ impl SymbolicExecutor {
         }
 
         // Forge calls `failed()` with the cheatcode state from before the test, which a call
-        // there would see through the test's pranks, mocks, and expectations.
-        if state.world.in_legacy_failed_call() && state.has_test_call_cheatcodes() {
+        // there would see through the pranks and mocks `setUp` left or the test's pranks, mocks,
+        // and expectations.
+        if state.world.in_legacy_failed_call()
+            && (state.has_test_call_cheatcodes() || executor.has_setup_call_cheatcodes())
+        {
             return Err(SymbolicError::Unsupported(
                 "legacy_assertions failed() call with active cheatcode state",
             ));
