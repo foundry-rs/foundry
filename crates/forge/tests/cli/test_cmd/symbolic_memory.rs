@@ -1,4 +1,4 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, json_test_result};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 // MLOAD, MSTORE and MSIZE with symbolic offsets are modeled instead of reported as Stuck.
@@ -1447,4 +1447,36 @@ Ran 3 tests for test/SymbolicByteLimits.t.sol:SymbolicByteLimits
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Decoding a returned `bytes` builds memory offsets of the form `((p >> 8) << 8) | p`, which is
+// `p`, so reads through them resolve against writes at `p` without the solver.
+#[forgetest_init]
+fn symbolic_memory_shifted_or_pointer_resolves_locally(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShiftedOrPointer.t.sol",
+        r#"
+contract SymbolicShiftedOrPointer {
+    function checkShiftedOrPointer(uint256 p, uint256 v) public pure {
+        require(p < 0x10000);
+        bool ok;
+        assembly {
+            mstore(add(p, 0x80), v)
+            ok := eq(mload(add(or(shl(8, shr(8, p)), p), 0x80)), v)
+        }
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicShiftedOrPointer"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkShiftedOrPointer(uint256,uint256)");
+    assert_eq!(result["symbolic"]["status"], "pass");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
