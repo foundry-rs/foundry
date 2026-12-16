@@ -22,7 +22,7 @@ use crate::{
 };
 use alloy_primitives::{Address, U256};
 use alloy_signer_local::PrivateKeySigner;
-use eth::backend::fork::ClientFork;
+use eth::backend::{fork::ClientFork, tempo::TempoFunding};
 use eyre::{Result, WrapErr};
 use foundry_common::provider::{ProviderBuilder, RetryProvider};
 use foundry_primitives::FoundryNetwork;
@@ -148,6 +148,7 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
     let init_state = config.init_state.take();
     let (backend, fork_transaction_replay) = config.setup::<FoundryNetwork>().await?;
 
+    let loaded_state = init_state.is_some();
     if let Some(state) = init_state {
         let has_head = state.block.is_some();
         backend.load_state(state).await.wrap_err("failed to load init state")?;
@@ -170,6 +171,8 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
     } else {
         None
     };
+    // State loaded at startup replaces what initialization funded.
+    let tempo_funding = (!loaded_state).then(|| backend.tempo_startup_funding().cloned()).flatten();
     let tempo_epoch_length_fallback_warning = backend.tempo_epoch_length_fallback_warning().await;
 
     backend.commit_startup_fork_cache();
@@ -290,7 +293,7 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
         task_manager,
     };
 
-    handle.print(fork.as_ref())?;
+    handle.print(fork.as_ref(), tempo_funding.as_ref())?;
     if let Some(identity) = tempo_consensus_identity {
         sh_eprintln!(
             "\nTempo Consensus\n==================\nIdentity:       {}\nProposer:       {}\nEpoch length:   {}",
@@ -351,8 +354,12 @@ impl NodeHandle {
     }
 
     /// Prints the launch info.
-    pub(crate) fn print(&self, fork: Option<&ClientFork>) -> Result<()> {
-        self.config.print(fork)?;
+    pub(crate) fn print(
+        &self,
+        fork: Option<&ClientFork>,
+        tempo: Option<&TempoFunding>,
+    ) -> Result<()> {
+        self.config.print_with_tempo(fork, tempo)?;
         if !self.config.silent {
             if let Some(ipc_path) = self.ipc_path() {
                 sh_println!("IPC path: {ipc_path}")?;

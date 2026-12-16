@@ -178,7 +178,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -1403,6 +1403,8 @@ pub struct Backend<N: Network> {
     rollback_unwind_hook: Arc<Mutex<Option<StorageAccessHook>>>,
     /// Disable pool balance checks
     disable_pool_balance_checks: bool,
+    /// What Tempo initialization funded at startup, for the startup banner.
+    tempo_startup_funding: OnceLock<crate::eth::backend::tempo::TempoFunding>,
     /// Keeps startup fork-cache rollback armed until startup initialization completes.
     ///
     /// This must remain the final field so all other backend-held database references are released
@@ -1832,6 +1834,13 @@ impl<N: Network> Backend<N> {
     /// Returns the active Tempo hardfork.
     pub fn tempo_hardfork(&self) -> TempoHardfork {
         TempoHardfork::from(self.hardfork())
+    }
+
+    /// Returns what Tempo initialization funded at startup, if it ran.
+    pub(crate) fn tempo_startup_funding(
+        &self,
+    ) -> Option<&crate::eth::backend::tempo::TempoFunding> {
+        self.tempo_startup_funding.get()
     }
 
     /// Returns the active Monad hardfork.
