@@ -1,6 +1,6 @@
 use super::*;
 use alloy_sol_types::{SolType, sol_data};
-use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
+use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall, loadCall};
 use foundry_common::ErrorExt;
 
 impl SymbolicExecutor {
@@ -1259,6 +1259,17 @@ impl SymbolicExecutor {
                 } else {
                     (in_offset, concrete_in_offset)
                 };
+                // Forge calls `failed()` with the cheatcode state from before the test, so only a
+                // `vm.load` or an assertion answers there as it does on this path.
+                if state.world.in_legacy_failed_call()
+                    && (to == SYMBOLIC_VM_COMPAT_ADDRESS
+                        || (to == CHEATCODE_ADDRESS
+                            && selector != loadCall::SELECTOR
+                            && !VmCalls::name_by_selector(selector)
+                                .is_some_and(|name| name.starts_with("assert"))))
+                {
+                    state.world.mark_legacy_failed_unmodeled();
+                }
                 let outcome = if to == CHEATCODE_ADDRESS {
                     self.handle_foundry_cheatcode(
                         executor,

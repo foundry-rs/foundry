@@ -776,6 +776,70 @@ contract SymbolicLegacyRestoredState {
     }
 }
 
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyPrank {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function who() external view returns (address) {
+        return msg.sender;
+    }
+
+    function failed() public view returns (bool) {
+        return this.who() == address(this);
+    }
+
+    function checkPrank(uint256 x) public {
+        vm.startPrank(address(0xA11CE));
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyMockCall {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function flag() external pure returns (bool) {
+        return true;
+    }
+
+    function failed() public view returns (bool) {
+        return this.flag();
+    }
+
+    function checkMockCall(uint256 x) public {
+        vm.mockCall(address(this), abi.encodeCall(this.flag, ()), abi.encode(false));
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyExpectCall {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function ping() external pure {}
+
+    function failed() public view returns (bool) {
+        this.ping();
+        return true;
+    }
+
+    function checkExpectCall(uint256 x) public {
+        vm.expectCall(address(this), abi.encodeCall(this.ping, ()), 1);
+        this.ping();
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyRecordedLogs {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function failed() public returns (bool) {
+        return vm.getRecordedLogs().length == 0;
+    }
+
+    function checkRecordedLogs(uint256 x) public {
+        vm.recordLogs();
+    }
+}
+
 contract SymbolicNoLegacyAssertions {
     bool public failed;
 
@@ -919,6 +983,42 @@ contract SymbolicNoLegacyAssertions {
             str![[r#"
 ...
 [FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRestoredState(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyPrank",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() with active cheatcode state] checkPrank(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyMockCall",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() with active cheatcode state] checkMockCall(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyExpectCall",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() with active cheatcode state] checkExpectCall(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyRecordedLogs",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkRecordedLogs(uint256) ([METRICS])
 ...
 "#]],
         ),

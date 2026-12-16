@@ -566,10 +566,11 @@ In this style:
   each path that would pass, and a path where it returns true fails. Like Forge,
   the call sees the block environment the test started with and a state that
   holds only the test contract and the cheatcode account, where a slot the test
-  call did not change reads as zero. A `failed()` that reads other accounts or
-  writes storage, or a test whose own revert an expected revert settled, is
-  reported as incomplete.
-  An invariant's symbolic result is recorded as incomplete whenever
+  call did not change reads as zero. A `failed()` that reads other accounts,
+  writes storage, or uses a cheatcode other than `vm.load` and the assertions, a
+  path with active pranks, mocks, call expectations, or storage hooks, or a test
+  whose own revert an expected revert settled, is reported as incomplete. An
+  invariant's symbolic result is recorded as incomplete whenever
   `legacy_assertions` is on.
 - User reverts terminate the current path. If every path reverts, Forge reports
   a revert-all result instead of a proof.

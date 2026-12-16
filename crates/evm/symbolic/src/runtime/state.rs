@@ -3017,6 +3017,16 @@ impl SymbolicWorld {
         self.legacy_failed_target = Some(test);
     }
 
+    /// Returns whether this world stands for the state Forge calls `failed()` on.
+    pub(crate) const fn in_legacy_failed_call(&self) -> bool {
+        self.legacy_failed_target.is_some()
+    }
+
+    /// Marks the `failed()` call as doing something the world does not model as Forge sees it.
+    pub(crate) const fn mark_legacy_failed_unmodeled(&mut self) {
+        self.legacy_failed_unmodeled = true;
+    }
+
     /// Makes this world stand for the full state again after the `failed()` call.
     pub(crate) const fn exit_legacy_failed_call(&mut self) {
         self.legacy_failed_target = None;

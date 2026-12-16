@@ -126,6 +126,23 @@ impl SymbolicExecutor {
                 "legacy_assertions failed() after an expected test revert",
             ));
         }
+        // Forge calls `failed()` with the cheatcode state from before the test, which the path
+        // does not keep apart from what the test set.
+        if state.prank.has_active()
+            || !state.root_pranks.is_empty()
+            || !state.call_mocks.is_empty()
+            || !state.function_mocks.is_empty()
+            || !state.expected_calls.is_empty()
+            || !state.expected_creates.is_empty()
+            || !state.storage_load_hooks.is_empty()
+            || !state.storage_store_hooks.is_empty()
+            || !state.mapping_storage_store_hooks.is_empty()
+            || state.assume_no_revert_next_call.is_some()
+        {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() with active cheatcode state",
+            ));
+        }
         // Forge calls `failed()` with the block environment the test started with, on a state that
         // holds only the test contract, the cheatcode account, and the slots the test call changed.
         let mut call_state = state.clone();
