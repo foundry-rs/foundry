@@ -1709,6 +1709,10 @@ impl NodeConfig {
                 evm_env.block_env.number = U256::from(number);
             }
             evm_env.block_env.beneficiary = genesis.coinbase;
+            // Fork setup already copied the remote header slot.
+            if fork.is_none() {
+                evm_env.block_env.slot_num = genesis.slot_number.unwrap_or_default();
+            }
         }
 
         // Fork setup initializes its own timestamp. For a local chain, keep the initial EVM and

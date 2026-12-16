@@ -7012,6 +7012,7 @@ where
         let is_shanghai = spec_id >= SpecId::SHANGHAI;
         let is_cancun = spec_id >= SpecId::CANCUN;
         let is_prague = spec_id >= SpecId::PRAGUE;
+        let is_amsterdam = spec_id >= SpecId::AMSTERDAM;
 
         Header {
             parent_hash,
@@ -7038,7 +7039,7 @@ where
             requests_hash: is_prague.then(|| block_result.requests.requests_hash()),
             block_access_list_hash: block_access_list
                 .map(|bal| compute_block_access_list_hash(bal.as_slice())),
-            slot_number: None,
+            slot_number: is_amsterdam.then_some(evm_env.block_env.slot_num),
         }
     }
 
@@ -9802,6 +9803,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
             } else if state.blocks.is_empty() {
                 let spec_id = self.spec_id();
                 let is_cancun = spec_id >= SpecId::CANCUN;
+                let is_amsterdam = spec_id >= SpecId::AMSTERDAM;
                 let parent_hash = selected_best_number
                     .checked_sub(1)
                     .and_then(|number| self.blockchain.storage.read().hashes.get(&number).copied())
@@ -9820,6 +9822,8 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
                     excess_blob_gas: if is_cancun { block.blob_excess_gas() } else { None },
                     withdrawals_root: (spec_id >= SpecId::SHANGHAI).then_some(EMPTY_WITHDRAWALS),
                     requests_hash: (spec_id >= SpecId::PRAGUE).then_some(EMPTY_REQUESTS_HASH),
+                    block_access_list_hash: is_amsterdam.then_some(EMPTY_BLOCK_ACCESS_LIST_HASH),
+                    slot_number: is_amsterdam.then_some(block.slot_num),
                     ..Default::default()
                 };
                 let header = foundry_header(self.fees.tempo_hardfork(), header);
@@ -11045,6 +11049,7 @@ impl Backend<FoundryNetwork> {
                         (transitions.hardfork >= EthereumHardfork::Prague)
                             .then(|| requests.requests_hash())
                     }),
+                    slot_number: is_amsterdam.then_some(block_env.slot_num),
                     ..Default::default()
                 };
                 let header = match tempo_parent_fields {
@@ -12492,6 +12497,9 @@ fn genesis_header(
         parent_beacon_block_root: (spec_id >= SpecId::CANCUN).then_some(Default::default()),
         withdrawals_root: (spec_id >= SpecId::SHANGHAI).then_some(EMPTY_WITHDRAWALS),
         requests_hash: (spec_id >= SpecId::PRAGUE).then_some(EMPTY_REQUESTS_HASH),
+        block_access_list_hash: (spec_id >= SpecId::AMSTERDAM)
+            .then_some(EMPTY_BLOCK_ACCESS_LIST_HASH),
+        slot_number: (spec_id >= SpecId::AMSTERDAM).then_some(evm_env.block_env.slot_num),
         ..Default::default()
     }
 }

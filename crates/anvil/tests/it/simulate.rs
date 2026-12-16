@@ -157,6 +157,10 @@ async fn test_simulate_block_access_list_hash_rpc() {
                 }
                 let header = serde_json::from_value::<Header>(block.clone()).unwrap();
                 assert_eq!(block["hash"], json!(header.hash_slow()));
+                assert_eq!(
+                    header.slot_number,
+                    (hardfork == EthereumHardfork::Amsterdam).then_some(0)
+                );
                 assert_eq!(block["transactions"][0]["blockHash"], block["hash"]);
             }
             if hardfork == EthereumHardfork::Amsterdam {
