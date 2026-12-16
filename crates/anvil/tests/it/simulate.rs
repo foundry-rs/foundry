@@ -1086,7 +1086,7 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
 
     // No block or state overrides: miner and COINBASE follow the mined block.
     api.anvil_set_code(
-        address!("0xc000000000000000000000000000000000000000"),
+        contract.parse().unwrap(),
         Bytes::from_static(&[0x41, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
     )
     .await
@@ -1095,18 +1095,23 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
         &endpoint,
         "eth_simulateV1",
         json!([{
-            "blockStateCalls": [{
-                "calls": [{"to": contract}]
-            }]
+            "blockStateCalls": [
+                {"calls": [{"to": contract}]},
+                {"calls": [{"to": contract}]}
+            ]
         }, "latest"]),
     )
     .await;
     assert!(response.get("error").is_none(), "{response}");
-    assert_eq!(response["result"][0]["miner"], format!("{beneficiary:#x}"));
-    assert_eq!(
-        response["result"][0]["calls"][0]["returnData"],
-        format!("0x{:0>64}", format!("{beneficiary:x}"))
-    );
+    let blocks = response["result"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        assert_eq!(block["miner"], format!("{beneficiary:#x}"));
+        assert_eq!(
+            block["calls"][0]["returnData"],
+            format!("0x{:0>64}", format!("{beneficiary:x}"))
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
