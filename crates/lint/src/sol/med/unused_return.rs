@@ -34,7 +34,12 @@ impl<'gcx> LateLintPass<'gcx> for UnusedReturn {
             StmtKind::DeclMulti(vars, expr) if vars.iter().any(Option::is_none) => {
                 (expr, expr.span)
             }
-            StmtKind::Try(t) if t.clauses[0].args.is_empty() => (&t.expr, t.expr.span),
+            StmtKind::Try(t)
+                if t.clauses[0].args.is_empty()
+                    || t.clauses[0].args.iter().any(|&v| gcx.hir.variable(v).name.is_none()) =>
+            {
+                (&t.expr, t.expr.span)
+            }
             _ => return,
         };
         if is_unused_return_call(gcx, call) {

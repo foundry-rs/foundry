@@ -34,7 +34,11 @@ impl<'gcx> LateLintPass<'gcx> for UncheckedTransferERC20 {
     fn check_stmt(&mut self, ctx: &LintContext, gcx: Gcx<'gcx>, stmt: &'gcx hir::Stmt<'gcx>) {
         let expr = match stmt.kind {
             hir::StmtKind::Expr(expr) => expr,
-            hir::StmtKind::Try(t) if t.clauses[0].args.is_empty() => &t.expr,
+            hir::StmtKind::Try(t)
+                if t.clauses[0].args.iter().all(|&v| gcx.hir.variable(v).name.is_none()) =>
+            {
+                &t.expr
+            }
             _ => return,
         };
         if is_erc20_transfer_call(gcx, expr) {
