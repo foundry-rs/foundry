@@ -1,8 +1,8 @@
 warning[erc20-unchecked-transfer]: ERC20 `transfer` or `transferFrom` call does not check the return value
    ╭▸ ROOT/testdata/TryCallReturns.sol:LL:CC
    │
-LL │         try token.transfer(to, amount) {} catch {}
-   │             ━━━━━━━━━━━━━━━━━━━━━━━━━━
+LL │ …     try token.transfer{gas: 50_000}(to, amount) {} catch {}
+   │           ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    │
    ╰ help: https://getfoundry.sh/forge/linting/erc20-unchecked-transfer
 
@@ -17,8 +17,8 @@ LL │ …     try token.transferFrom(msg.sender, to, amount) {} catch (bytes me
 warning[unused-return]: return value of an external call is not used
    ╭▸ ROOT/testdata/TryCallReturns.sol:LL:CC
    │
-LL │         try token.balanceOf(to) {} catch {}
-   │             ━━━━━━━━━━━━━━━━━━━
+LL │         try token.balanceOf{gas: 50_000}(to) {} catch {}
+   │             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    │
    ╰ help: https://getfoundry.sh/forge/linting/unused-return
 

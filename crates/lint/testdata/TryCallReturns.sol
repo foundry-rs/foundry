@@ -13,13 +13,11 @@ interface IToken {
 contract Child {}
 
 contract TryCallReturns {
-    function discarded(IToken token, address to, uint256 amount) external {
-        try token.transfer(to, amount) {} catch {} //~WARN: ERC20 `transfer` or `transferFrom` call does not check the return value
+    function tryCalls(IToken token, address to, uint256 amount) external {
+        try token.transfer{gas: 50_000}(to, amount) {} catch {} //~WARN: ERC20 `transfer` or `transferFrom` call does not check the return value
         try token.transferFrom(msg.sender, to, amount) {} catch (bytes memory) {} //~WARN: ERC20 `transfer` or `transferFrom` call does not check the return value
-        try token.balanceOf(to) {} catch {} //~WARN: return value of an external call is not used
-    }
+        try token.balanceOf{gas: 50_000}(to) {} catch {} //~WARN: return value of an external call is not used
 
-    function checked(IToken token, address to, uint256 amount) external {
         try token.transfer(to, amount) returns (bool ok) { require(ok); } catch {}
         try token.balanceOf(to) returns (uint256 balance) { require(balance >= amount); } catch {}
         try token.burn(amount) {} catch {}

@@ -46,9 +46,8 @@ impl<'gcx> LateLintPass<'gcx> for UnusedReturn {
 /// True if `expr` is an external call whose selected function has return values, excluding ERC20
 /// `transfer`/`transferFrom` member calls (covered by `erc20-unchecked-transfer`).
 fn is_unused_return_call<'gcx>(gcx: Gcx<'gcx>, expr: &Expr<'gcx>) -> bool {
-    let ExprKind::Call(callee, ..) = &expr.peel_parens().kind else { return false };
-    let Some(TyKind::Fn(function_ty)) = gcx.type_of_expr(callee.peel_parens().id).map(|ty| ty.kind)
-    else {
+    let Some((callee, ..)) = expr.peel_parens().as_call() else { return false };
+    let Some(TyKind::Fn(function_ty)) = gcx.type_of_expr(callee.id).map(|ty| ty.kind) else {
         return false;
     };
     if !matches!(function_ty.kind(), TyFnKind::External | TyFnKind::DelegateCall)
@@ -57,19 +56,18 @@ fn is_unused_return_call<'gcx>(gcx: Gcx<'gcx>, expr: &Expr<'gcx>) -> bool {
         return false;
     }
 
-    let ExprKind::Member(_, name) = &callee.peel_parens().kind else { return true };
+    let ExprKind::Member(_, name) = &callee.kind else { return true };
     let Some(fid) = gcx.resolved_function(callee) else { return false };
+    let params: &[&str] = match name.as_str() {
+        "transfer" => &["address", "uint256"],
+        "transferFrom" => &["address", "address", "uint256"],
+        _ => return true,
+    };
     let f = gcx.hir.function(fid);
 
     let sig = |vars: &[_], expected: &[&str]| {
         vars.len() == expected.len()
             && vars.iter().zip(expected).all(|(&id, &ty)| is_elementary(&gcx.hir, id, ty))
     };
-    let is_erc20_transfer = sig(f.returns, &["bool"])
-        && match name.as_str() {
-            "transfer" => sig(f.parameters, &["address", "uint256"]),
-            "transferFrom" => sig(f.parameters, &["address", "address", "uint256"]),
-            _ => false,
-        };
-    !is_erc20_transfer
+    !(sig(f.returns, &["bool"]) && sig(f.parameters, params))
 }
