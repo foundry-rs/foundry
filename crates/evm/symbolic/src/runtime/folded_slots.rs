@@ -13,11 +13,11 @@
 //! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
 //! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
 //! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
-//! proxy slots and registered ERC-7201 namespace members are never searched, even when accessed
-//! through another contract or test harness, and are also recorded as fixed slots for comparisons
-//! inside mapping preimages, where an unresolved large constant otherwise stays a word equality.
-//! An explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
-//! still be searched.
+//! proxy slots and registered ERC-7201 namespace members are never searched, even when another
+//! contract's bytecode also pushes the constant. Registered ERC-7201 namespace members are also
+//! treated as fixed slots in mapping-preimage comparisons, where an unresolved large constant
+//! otherwise stays a word equality. An explicit Solidity layout base can be chosen to coincide
+//! with a folded mapping entry and must still be searched.
 
 use super::*;
 use foundry_common::{
