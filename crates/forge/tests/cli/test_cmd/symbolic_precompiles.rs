@@ -985,3 +985,40 @@ Ran 2 tests for test/SymbolicOsakaPrecompiles.t.sol:SymbolicOsakaPrecompiles
 ...
 "#]]);
 }
+
+#[forgetest_init]
+fn symbolic_nested_sha256_keeps_injectivity(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNestedSha256.t.sol",
+        r#"
+contract SymbolicNestedSha256 {
+    function nested(bytes32 x) internal pure returns (bytes32) {
+        return sha256(abi.encode(sha256(abi.encode(x))));
+    }
+
+    function checkNestedSha256Injective(bytes32 a, bytes32 b) public pure {
+        if (nested(a) == nested(b)) assert(a == b);
+    }
+
+    function checkNestedSha256EqualOnEqualInputs(bytes32 a, bytes32 b) public pure {
+        assert(nested(a) != nested(b));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicNestedSha256",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicNestedSha256.t.sol:SymbolicNestedSha256
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedSha256EqualOnEqualInputs(bytes32,bytes32) ([METRICS])
+[PASS] checkNestedSha256Injective(bytes32,bytes32) ([METRICS])
+...
+"#]]);
+}
