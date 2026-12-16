@@ -2833,8 +2833,12 @@ pub(crate) struct SymbolicWorldState {
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
-    /// Treat accounts that are not created here and have no known code as unknown: their balance,
-    /// code size and code hash are symbolic, and calls into them are abstracted.
+    /// Equivalence-checking account mode: accounts that are not created here and have no known
+    /// code — including Foundry's harness addresses (`CHEATCODE_ADDRESS`,
+    /// `SYMBOLIC_VM_COMPAT_ADDRESS`, and `HARDHAT_CONSOLE_ADDRESS`) — are treated as ordinary
+    /// unknown accounts whose balance, code size, and code hash are symbolic and whose calls are
+    /// abstracted. Must only be enabled together with `SymbolicExecutor::equivalence`, which gates
+    /// executor-side harness interception identically.
     symbolic_accounts: bool,
     symbolic_address_aliases: HashMap<SymExpr, Address>,
     /// Aliased words that a guarded cheatcode write went through, with the concrete accounts
@@ -3131,7 +3135,8 @@ impl SymbolicWorld {
         self.created_accounts.iter().copied().collect()
     }
 
-    /// Makes accounts without known code unknown, as the equivalence check needs.
+    /// Enables equivalence-checking account mode (must be paired with
+    /// `SymbolicExecutor::equivalence`).
     pub(crate) fn enable_symbolic_accounts(&mut self) {
         Arc::make_mut(&mut self.state).symbolic_accounts = true;
     }
@@ -4998,11 +5003,8 @@ impl SymbolicWorld {
         addresses
     }
 
-    /// Returns whether `account` at `address` is only `Executor::new`'s seeded cheatcode stub,
-    /// which equivalence checks ignore.
-    ///
-    /// `CHEATCODE_CONTRACT_HASH` is also accepted defensively for library callers of
-    /// [`SymbolicExecutor::run_equivalence`] that did not clear the `Executor` stub beforehand.
+    /// Returns whether `account` at `address` is the cleared cheatcode account in equivalence
+    /// mode, which should be treated as an ordinary unknown external account.
     fn ignores_backend_cheatcode_info(
         &self,
         address: Address,
@@ -5030,9 +5032,7 @@ impl SymbolicWorld {
 
     fn is_seeded_cheatcode_stub(account: Option<&AccountInfo>) -> bool {
         account.is_none_or(|account| {
-            account.balance.is_zero()
-                && account.nonce == 0
-                && (account.is_empty_code_hash() || account.code_hash == CHEATCODE_CONTRACT_HASH)
+            account.balance.is_zero() && account.nonce == 0 && account.is_empty_code_hash()
         })
     }
 }

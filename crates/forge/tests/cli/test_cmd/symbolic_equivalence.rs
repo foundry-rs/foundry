@@ -916,14 +916,43 @@ contract DirectRelay {
         return ok ? 2 : 0;
     }
 
-    function callConsoleLog() external pure returns (uint256) {
-        return 2;
+    function callConsoleLog() external returns (uint256) {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSignature("log(string)", "bye"));
+        return ok ? 1 : 0;
+    }
+}
+
+contract RevertedSubframeLogA {
+    event E();
+
+    function g() external {
+        emit E();
+        revert();
+    }
+
+    function f() external {
+        try this.g() {} catch {}
+    }
+}
+
+contract EmittedLogB {
+    event E();
+
+    function g() external {
+        emit E();
+        revert();
+    }
+
+    function f() external {
+        emit E();
     }
 }
 "#,
     );
     let executor = deployed_bytecode(&mut cmd, "DirectExecutor");
     let relay = deployed_bytecode(&mut cmd, "DirectRelay");
+    let reverted_log_a = deployed_bytecode(&mut cmd, "RevertedSubframeLogA");
+    let emitted_log_b = deployed_bytecode(&mut cmd, "EmittedLogB");
 
     // Without `--promise-no-reent`, a state-changing CALL to `CHEATCODE_ADDRESS` stops as an
     // unknown external call rather than dispatching a cheatcode.
@@ -1141,23 +1170,22 @@ Explored [..]
 "#]]);
 
     // `HARDHAT_CONSOLE_ADDRESS` is not intercepted in symbolic execution or concrete replay: an
-    // undecodable selector (`0xdeadbeef`) and a one-sided `console.log` call (`DirectExecutor`
-    // calls `CONSOLE`, `DirectRelay` does not) both replay as ordinary calls to an empty external
-    // account without reverting or emitting synthetic console logs.
-    for sig in ["callConsoleBadSelector()", "callConsoleLog()"] {
-        cmd.forge_fuse()
-            .args([
-                "equivalence",
-                "--code-a",
-                &executor,
-                "--code-b",
-                &relay,
-                "--sig",
-                sig,
-                "--promise-no-reent",
-            ])
-            .assert_failure()
-            .stdout_eq(str![[r#"
+    // undecodable selector (`0xdeadbeef`) replays as an ordinary call to an empty external account
+    // without reverting, and distinct `console.log` payloads neither short-circuit as `Equivalent`
+    // symbolically nor emit synthetic `LogCollector` console events during concrete replay.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "callConsoleBadSelector()",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
   args:   ()
   sender [..], value 0, block [..], timestamp [..]
@@ -1166,7 +1194,49 @@ Not equivalent: the contracts differ on calldata 0x[..]
 Explored [..]
 
 "#]]);
-    }
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "callConsoleLog()",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS
+
+"#]]);
+
+    // Concrete replay drops logs emitted inside reverted subframes (`try this.g() {} catch {}`),
+    // matching symbolic execution rather than `LogCollector`'s unfiltered capture.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &reverted_log_a,
+            "--code-b",
+            &emitted_log_b,
+            "--sig",
+            "f()",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   ()
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned no data
+  code-b: returned no data
+  code-a logs:
+    (none)
+  code-b logs:
+    [..] topics [0x92bbf6e823a631f3c8e09b1c8df90f378fb56f7fbc9701827e1ff8aad7f6a028] data 0x
+Explored [..]
+
+"#]]);
 
     // Top-frame reverts carrying Forge's `MAGIC_ASSUME` (`FOUNDRY::ASSUME`) or `MAGIC_SKIP`
     // (`FOUNDRY::SKIP`) magic bytes are ordinary reverts in equivalence mode, not discarded runs.
