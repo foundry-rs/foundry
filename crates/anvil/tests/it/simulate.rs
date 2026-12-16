@@ -2339,31 +2339,35 @@ async fn test_simulate_preserves_amsterdam_transfer_logs_rpc() {
         .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
         .with_base_fee(Some(0));
     let (_api, handle) = spawn(config).await;
-    let response = rpc_request(
-        &handle.http_endpoint(),
-        "eth_simulateV1",
-        json!([{
-            "blockStateCalls": [{
-                "stateOverrides": {
-                    "0xc000000000000000000000000000000000000000": {"balance": "0x1"}
-                },
-                "calls": [{
-                    "from": "0xc000000000000000000000000000000000000000",
-                    "to": "0xc100000000000000000000000000000000000000",
-                    "value": "0x1"
-                }]
-            }],
-            "traceTransfers": false
-        }, "latest"]),
-    )
-    .await;
+    let endpoint = handle.http_endpoint();
+    // EIP-7708 already records the transfer, so traceTransfers must not add another log.
+    for trace_transfers in [false, true] {
+        let response = rpc_request(
+            &endpoint,
+            "eth_simulateV1",
+            json!([{
+                "blockStateCalls": [{
+                    "stateOverrides": {
+                        "0xc000000000000000000000000000000000000000": {"balance": "0x1"}
+                    },
+                    "calls": [{
+                        "from": "0xc000000000000000000000000000000000000000",
+                        "to": "0xc100000000000000000000000000000000000000",
+                        "value": "0x1"
+                    }]
+                }],
+                "traceTransfers": trace_transfers
+            }, "latest"]),
+        )
+        .await;
 
-    assert!(response.get("error").is_none(), "{response}");
-    assert_ne!(response["result"][0]["logsBloom"], format!("0x{}", "00".repeat(256)));
-    let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
-    assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0]["address"], "0xfffffffffffffffffffffffffffffffffffffffe");
-    assert_eq!(logs[0]["logIndex"], "0x0");
+        assert!(response.get("error").is_none(), "{trace_transfers} {response}");
+        assert_ne!(response["result"][0]["logsBloom"], format!("0x{}", "00".repeat(256)));
+        let logs = response["result"][0]["calls"][0]["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1, "traceTransfers={trace_transfers}");
+        assert_eq!(logs[0]["address"], "0xfffffffffffffffffffffffffffffffffffffffe");
+        assert_eq!(logs[0]["logIndex"], "0x0");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
