@@ -176,15 +176,20 @@ where
 
         // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
         // gas limit that `--skip-simulation` leaves unset.
-        if tempo_sponsor.is_none()
+        if !browser
+            && tempo_sponsor.is_none()
             && tx.gas_limit().is_none()
             && tx.fee_token().is_none()
             && inferred_fee_token::<N>(tx).is_some()
         {
-            estimate_gas(tx, provider, estimate_multiplier, hardfork, browser, false, None).await?;
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, false, None).await?;
         }
 
-        let fee_token = if let Some(sponsor) = tempo_sponsor {
+        // A browser wallet signs a standard EVM transaction, which pins no fee token.
+        let fee_token = if browser {
+            foundry_common::tempo::ensure_browser_request::<N>(tx)?;
+            None
+        } else if let Some(sponsor) = tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider), tx).await?;
             None
         } else {
@@ -200,16 +205,8 @@ where
         // gas to be re-estimated right before broadcasting.
         if !is_fixed_gas_limit && estimate_via_rpc {
             let sponsor = tempo_sponsor.map(TempoSponsor::sponsor);
-            estimate_gas(
-                tx,
-                provider,
-                estimate_multiplier,
-                hardfork,
-                browser,
-                sponsor.is_some(),
-                sponsor,
-            )
-            .await?;
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, sponsor.is_some(), sponsor)
+                .await?;
         }
 
         if let Some(sponsor) = tempo_sponsor {
@@ -2213,16 +2210,8 @@ impl BundledState<TempoEvmNetwork> {
             && batch_tx.fee_token.is_none()
             && inferred_fee_token::<TempoNetwork>(&batch_tx).is_some()
         {
-            estimate_gas(
-                &mut batch_tx,
-                provider.as_ref(),
-                multiplier,
-                hardfork,
-                false,
-                false,
-                None,
-            )
-            .await?;
+            estimate_gas(&mut batch_tx, provider.as_ref(), multiplier, hardfork, false, None)
+                .await?;
         }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
@@ -2241,7 +2230,6 @@ impl BundledState<TempoEvmNetwork> {
             provider.as_ref(),
             multiplier,
             hardfork,
-            false,
             tempo_sponsor.is_some(),
             tempo_sponsor.as_ref().map(TempoSponsor::sponsor),
         )
@@ -2489,7 +2477,6 @@ pub async fn estimate_gas<N: Network, P: Provider<N>>(
     provider: &P,
     estimate_multiplier: u64,
     hardfork: Option<FoundryHardfork>,
-    browser: bool,
     sponsored: bool,
     sponsor: Option<Address>,
 ) -> Result<()>
@@ -2500,7 +2487,7 @@ where
     // set in the request and omit the estimate altogether, so we remove it here
     tx.reset_gas_limit();
 
-    let request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
+    let request = tx.clone();
     // The marker's lookup also caps the margin when the caller has no hardfork.
     let (estimate, resolved) = if sponsored {
         estimate_sponsored_gas(provider, request, sponsor, None)
@@ -3419,8 +3406,7 @@ mod tests {
             asserter.push_success(&alloy_primitives::U64::from(estimate));
             let mut tx = alloy_rpc_types::TransactionRequest::default();
 
-            let result =
-                estimate_gas(&mut tx, &provider, multiplier, None, false, false, None).await;
+            let result = estimate_gas(&mut tx, &provider, multiplier, None, false, None).await;
 
             assert_eq!(result.is_ok(), expected.is_some());
             assert_eq!(tx.gas, expected);
@@ -3439,7 +3425,7 @@ mod tests {
         let mut tx = TempoTransactionRequest::default();
         tx.inner.chain_id = Some(31337);
 
-        estimate_gas(&mut tx, &provider, 130, None, false, true, None).await.unwrap();
+        estimate_gas(&mut tx, &provider, 130, None, true, None).await.unwrap();
 
         assert_eq!(tx.inner.gas, Some(30_000_000));
         assert!(asserter.read_q().is_empty());

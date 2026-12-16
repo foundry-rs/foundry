@@ -1,11 +1,8 @@
 use alloy_dyn_abi::TypedData;
 use alloy_network::Network;
 use alloy_primitives::{Address, Bytes, ChainId, TxHash};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
-
-#[cfg(feature = "tempo")]
-use alloy_primitives::B256;
 
 /// Response format for API endpoints.
 /// - `Ok(T)` serializes as: {"status":"ok","data": ...}
@@ -44,7 +41,26 @@ pub struct BrowserTransactionRequest<N: Network> {
     /// The unique identifier for the transaction.
     pub id: Uuid,
     /// The transaction request details.
+    #[serde(serialize_with = "serialize_wallet_request")]
     pub request: N::TransactionRequest,
+}
+
+/// Serializes `request` as the `eth_sendTransaction` parameters the page hands to the wallet,
+/// without null members and empty lists.
+///
+/// Both mean the field is unset, but a network's request type may still emit them for its own
+/// fields, and the page's transaction formatter treats any present field as set.
+fn serialize_wallet_request<T: Serialize, S: Serializer>(
+    request: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut request = serde_json::to_value(request).map_err(serde::ser::Error::custom)?;
+    if let Some(fields) = request.as_object_mut() {
+        fields.retain(|_, value| {
+            !value.is_null() && value.as_array().is_none_or(|values| !values.is_empty())
+        });
+    }
+    request.serialize(serializer)
 }
 
 /// Represents a transaction response sent from the browser wallet.
@@ -132,51 +148,6 @@ pub(crate) struct BrowserChainSwitchResponse {
     /// The wallet's chain ID after the switch if the request succeeded.
     pub chain_id: Option<ChainId>,
     /// The error message if the switch failed.
-    pub error: Option<String>,
-}
-
-/// Tempo `KeyAuthorization` signing request sent to the browser wallet.
-///
-/// The browser UI should display the human-readable contents of
-/// [`Self::key_authorization`] (key id, expiry, limits, and allowed calls),
-/// drive the WebAuthn / P256 / Secp256k1 ceremony for the precomputed
-/// [`Self::digest`], and POST back the resulting RLP-encoded
-/// `SignedKeyAuthorization` as a `0x`-prefixed hex string.
-///
-/// This crate treats the authorization as opaque JSON so it does not depend on
-/// a Tempo crate. The caller builds the payload and digest, and decodes and
-/// verifies the signed authorization the wallet returns.
-#[cfg(feature = "tempo")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct BrowserKeyAuthorizationRequest {
-    /// Unique id correlating request and response.
-    pub id: Uuid,
-    /// Root account that must sign the authorization. The wallet UI must
-    /// cross-check this against the connected wallet address before signing.
-    pub root_account: Address,
-    /// The full unsigned `KeyAuthorization` payload, serialized as JSON. Sent so the UI can
-    /// render a human-readable approval card.
-    pub key_authorization: serde_json::Value,
-    /// keccak256 of `RLP(key_authorization)`, the authorization's signature hash. The caller
-    /// pre-computes it so the frontend doesn't need to import RLP.
-    pub digest: B256,
-}
-
-/// Tempo `KeyAuthorization` signing response sent back from the browser
-/// wallet. Exactly one of `signed_hex` and `error` must be set.
-#[cfg(feature = "tempo")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct BrowserKeyAuthorizationResponse {
-    /// Must match the request id.
-    pub id: Uuid,
-    /// `0x`-prefixed RLP-encoded `SignedKeyAuthorization` produced by the
-    /// wallet. Returned to the caller as bytes for it to decode and verify.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signed_hex: Option<String>,
-    /// Error message if signing was rejected or failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 

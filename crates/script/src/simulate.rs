@@ -780,7 +780,6 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                             &provider_info.provider,
                             self.args.gas_estimate_multiplier,
                             self.execution_artifacts.rpc_data.hardforks.get(&tx_rpc).copied(),
-                            false,
                             self.script_config.tempo.is_sponsored(),
                             self.script_config.tempo.sponsor,
                         )

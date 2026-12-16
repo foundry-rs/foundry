@@ -13,7 +13,6 @@ use crate::{
     sources::VersionedSourceFile,
 };
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::hex;
 use foundry_compilers_artifacts::{
     BytecodeObject, ConfigurableContractArtifact, Evm, Ewasm, GeneratedSource, LosslessMetadata,
     Metadata, Settings,
@@ -835,9 +834,9 @@ impl ExtraOutputFiles {
         if self.bytecode
             && let Some(bytecode) = bytecode
         {
-            let code = hex::encode(bytecode.as_ref());
             let file = file.with_extension("bin");
-            fs::write(&file, code).map_err(|err| SolcError::io(err, file))?
+            fs::write(&file, bytecode.to_unprefixed_string().as_bytes())
+                .map_err(|err| SolcError::io(err, file))?
         }
         Ok(())
     }
@@ -850,9 +849,9 @@ impl ExtraOutputFiles {
         if self.deployed_bytecode
             && let Some(deployed) = deployed
         {
-            let code = hex::encode(deployed.as_ref());
             let file = file.with_extension("deployed-bin");
-            fs::write(&file, code).map_err(|err| SolcError::io(err, file))?
+            fs::write(&file, deployed.to_unprefixed_string().as_bytes())
+                .map_err(|err| SolcError::io(err, file))?
         }
         Ok(())
     }
@@ -944,5 +943,29 @@ mod tests {
         assert!(handler(true, true).is_dirty(&unlinked).unwrap());
         // Files without code, such as interfaces and files without contracts, have no tables.
         assert!(!handler(true, true).is_dirty(&no_code).unwrap());
+    }
+
+    #[test]
+    fn bytecode_files_preserve_library_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Contract.json");
+        let outputs =
+            ExtraOutputFiles { bytecode: true, deployed_bytecode: true, ..Default::default() };
+        let unlinked = format!("73__{}__00", utils::library_hash_placeholder("src/Lib.sol:Lib"));
+
+        for code in [unlinked.as_str(), "60ab"] {
+            let creation = format!("6000{code}");
+            let contract = serde_json::from_value(serde_json::json!({
+                "evm": {
+                    "bytecode": { "object": creation },
+                    "deployedBytecode": { "object": code }
+                }
+            }))
+            .unwrap();
+            outputs.write_extras(&contract, &file).unwrap();
+
+            assert_eq!(fs::read_to_string(file.with_extension("bin")).unwrap(), creation);
+            assert_eq!(fs::read_to_string(file.with_extension("deployed-bin")).unwrap(), code);
+        }
     }
 }

@@ -2367,6 +2367,9 @@ impl TestArgs {
             .set_debug(self.debug)
             .set_decode_internal(execution.decode_internal)
             .set_record_all_steps(self.evm_profile.is_some())
+            .set_state_diff_all_steps(
+                shell::is_json() || self.json_file.is_some() || !self.opcodes.is_empty(),
+            )
             .initial_balance(evm_opts.initial_balance)
             .sender(evm_opts.sender)
             .enable_isolation(evm_opts.isolate)

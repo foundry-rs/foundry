@@ -11,13 +11,14 @@ extern crate foundry_common;
 #[macro_use]
 extern crate tracing;
 
-use evm2::interpreter::opcode::OpCode;
+use evm2::interpreter::op;
 use evm2_inspectors::ColorChoice;
 use foundry_common::{
     contracts::{ContractsByAddress, ContractsByArtifact},
     shell,
 };
 use foundry_config::{Chain, Config};
+use foundry_evm_core::utils::opcodes;
 use foundry_evm_hardforks::{FoundryHardfork, TempoHardfork};
 use foundry_evm_networks::NetworkConfigs;
 use serde::{Deserialize, Serialize};
@@ -800,6 +801,14 @@ impl TraceRequirements {
         self
     }
 
+    /// Records every step alongside a state diff, for outputs that show all of them.
+    pub const fn with_state_diff_all_steps(mut self, yes: bool) -> Self {
+        if yes && self.state_diff {
+            self.steps = StepRecording::All;
+        }
+        self
+    }
+
     pub const fn with_verbosity(self, verbosity: u8) -> Self {
         match verbosity {
             0..3 => self,
@@ -816,9 +825,15 @@ impl TraceRequirements {
             return None;
         }
 
-        let steps = if self.state_diff { StepRecording::All } else { self.steps };
+        // State diffs read only SLOAD and SSTORE steps, and backtraces the step that ends each
+        // frame. Internal call decoding needs every step between its jumps.
+        let steps = if self.state_diff && self.steps == StepRecording::Jumps {
+            StepRecording::All
+        } else {
+            self.steps
+        };
         TracingInspectorConfig {
-            record_steps: steps != StepRecording::None,
+            record_steps: self.state_diff || steps != StepRecording::None,
             record_inputs: true,
             record_bytecode: self.bytecode,
             step_limit: None,
@@ -832,10 +847,19 @@ impl TraceRequirements {
             record_state_diff: self.state_diff,
             record_returndata_snapshots: self.returndata_snapshots,
             record_opcodes_filter: match steps {
-                StepRecording::None | StepRecording::All => None,
-                StepRecording::Jumps => {
-                    Some([OpCode::JUMP, OpCode::JUMPDEST].into_iter().map(OpCode::get).collect())
-                }
+                StepRecording::All => None,
+                StepRecording::None => self.state_diff.then(|| {
+                    opcodes([
+                        op::SLOAD,
+                        op::SSTORE,
+                        op::STOP,
+                        op::RETURN,
+                        op::REVERT,
+                        op::INVALID,
+                        op::SELFDESTRUCT,
+                    ])
+                }),
+                StepRecording::Jumps => Some(opcodes([op::JUMP, op::JUMPDEST])),
             },
             record_precompile_calls: false,
             record_immediate_bytes: self.immediate_bytes,
@@ -852,7 +876,7 @@ mod tests {
     use evm2::{
         bytecode::Bytecode,
         evm::{AccountInfo, InMemoryDB},
-        interpreter::InstrStop,
+        interpreter::{InstrStop, opcode::OpCode},
     };
     use foundry_evm_core::evm::{
         EvmEnv, EvmFactoryFor, FoundryEvmFactory, FoundryEvmNetwork, FoundryTxConversion, SpecFor,
@@ -1231,10 +1255,19 @@ mod tests {
             StackSnapshotType::None,
             "verbosity 5 should not record stack snapshots"
         );
-        // State diff requires all opcodes to capture SLOAD/SSTORE, so no filter.
-        assert!(
-            cfg.record_opcodes_filter.is_none(),
-            "verbosity 5 needs unfiltered opcodes for state diff"
+        // State diff reads SLOAD/SSTORE, and backtraces the opcode that ends each frame.
+        assert_eq!(
+            cfg.record_opcodes_filter,
+            Some(opcodes([
+                op::SLOAD,
+                op::SSTORE,
+                op::STOP,
+                op::RETURN,
+                op::REVERT,
+                op::INVALID,
+                op::SELFDESTRUCT,
+            ])),
+            "verbosity 5 records only the opcodes state diffs and backtraces read"
         );
     }
 

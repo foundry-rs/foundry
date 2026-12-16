@@ -59,6 +59,9 @@ impl<'gcx> LateLintPass<'gcx> for Ecrecover {
         if analyzer.run_block(body.stmts) {
             analyzer.use_return_values();
         }
+        // Hits are found while draining and joining hash maps, so sort them by position to
+        // keep the output independent of iteration order.
+        analyzer.hits.sort_by_key(|span| span.lo());
         for span in analyzer.hits {
             ctx.emit(&ECRECOVER, span);
         }

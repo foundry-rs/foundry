@@ -251,6 +251,20 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | replaceCall::SELECTOR
         | assertEqDecimal_0Call::SELECTOR
         | assertEqDecimal_2Call::SELECTOR
+        | assertNotEqDecimal_0Call::SELECTOR
+        | assertNotEqDecimal_2Call::SELECTOR
+        | assertGtDecimal_0Call::SELECTOR
+        | assertGtDecimal_2Call::SELECTOR
+        | assertGeDecimal_0Call::SELECTOR
+        | assertGeDecimal_2Call::SELECTOR
+        | assertLtDecimal_0Call::SELECTOR
+        | assertLtDecimal_2Call::SELECTOR
+        | assertLeDecimal_0Call::SELECTOR
+        | assertLeDecimal_2Call::SELECTOR
+        | assertApproxEqAbs_0Call::SELECTOR
+        | assertApproxEqAbs_2Call::SELECTOR
+        | assertApproxEqRel_0Call::SELECTOR
+        | assertApproxEqRel_2Call::SELECTOR
         | computeCreate2Address_0Call::SELECTOR
         | bound_0Call::SELECTOR
         | bound_1Call::SELECTOR
@@ -259,10 +273,32 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | deriveKey_3Call::SELECTOR
         | rememberKeys_1Call::SELECTOR
         | assertEqDecimal_1Call::SELECTOR
-        | assertEqDecimal_3Call::SELECTOR => Some(abi_static_input_size(4)),
+        | assertEqDecimal_3Call::SELECTOR
+        | assertNotEqDecimal_1Call::SELECTOR
+        | assertNotEqDecimal_3Call::SELECTOR
+        | assertGtDecimal_1Call::SELECTOR
+        | assertGtDecimal_3Call::SELECTOR
+        | assertGeDecimal_1Call::SELECTOR
+        | assertGeDecimal_3Call::SELECTOR
+        | assertLtDecimal_1Call::SELECTOR
+        | assertLtDecimal_3Call::SELECTOR
+        | assertLeDecimal_1Call::SELECTOR
+        | assertLeDecimal_3Call::SELECTOR
+        | assertApproxEqAbs_1Call::SELECTOR
+        | assertApproxEqAbs_3Call::SELECTOR
+        | assertApproxEqRel_1Call::SELECTOR
+        | assertApproxEqRel_3Call::SELECTOR
+        | assertApproxEqAbsDecimal_0Call::SELECTOR
+        | assertApproxEqAbsDecimal_2Call::SELECTOR
+        | assertApproxEqRelDecimal_0Call::SELECTOR
+        | assertApproxEqRelDecimal_2Call::SELECTOR => Some(abi_static_input_size(4)),
         expectEmitAnonymous_0Call::SELECTOR
         | expectEmit_1Call::SELECTOR
-        | expectEmit_4Call::SELECTOR => Some(abi_static_input_size(5)),
+        | expectEmit_4Call::SELECTOR
+        | assertApproxEqAbsDecimal_1Call::SELECTOR
+        | assertApproxEqAbsDecimal_3Call::SELECTOR
+        | assertApproxEqRelDecimal_1Call::SELECTOR
+        | assertApproxEqRelDecimal_3Call::SELECTOR => Some(abi_static_input_size(5)),
         expectEmit_5Call::SELECTOR | expectEmitAnonymous_1Call::SELECTOR => {
             Some(abi_static_input_size(6))
         }
@@ -767,12 +803,26 @@ pub(crate) fn vm_params(selector: [u8; 4]) -> Vec<DynSolType> {
 pub(crate) const fn is_full_word_array_assertion(selector: [u8; 4]) -> bool {
     matches!(
         selector,
-        assertEq_16Call::SELECTOR
+        assertEq_14Call::SELECTOR
+            | assertEq_15Call::SELECTOR
+            | assertEq_16Call::SELECTOR
+            | assertEq_17Call::SELECTOR
             | assertEq_18Call::SELECTOR
+            | assertEq_19Call::SELECTOR
+            | assertEq_20Call::SELECTOR
+            | assertEq_21Call::SELECTOR
             | assertEq_22Call::SELECTOR
+            | assertEq_23Call::SELECTOR
+            | assertNotEq_14Call::SELECTOR
+            | assertNotEq_15Call::SELECTOR
             | assertNotEq_16Call::SELECTOR
+            | assertNotEq_17Call::SELECTOR
             | assertNotEq_18Call::SELECTOR
+            | assertNotEq_19Call::SELECTOR
+            | assertNotEq_20Call::SELECTOR
+            | assertNotEq_21Call::SELECTOR
             | assertNotEq_22Call::SELECTOR
+            | assertNotEq_23Call::SELECTOR
     )
 }
 

@@ -17,7 +17,7 @@ use tempo_alloy::{
     rpc::{ConfigurableAccountSimulationSpec, TempoTransactionRequest},
 };
 use tempo_primitives::{
-    SignatureType, TempoTxType,
+    TempoTxType,
     transaction::{Call, TempoSignedAuthorization},
 };
 
@@ -210,17 +210,6 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
     fn with_nonce_key(mut self, nonce_key: U256) -> Self {
         self.set_nonce_key(nonce_key);
         self
-    }
-
-    /// Clone this request and prepare it for browser-wallet gas estimation.
-    ///
-    /// Complete signer hints are preserved. Missing or incomplete hints default to a conservative
-    /// WebAuthn signature size.
-    fn browser_wallet_gas_estimation_request(&self) -> Self
-    where
-        Self: Clone,
-    {
-        self.clone()
     }
 
     /// Get the access key ID for a Tempo transaction.
@@ -479,12 +468,6 @@ impl FoundryTransactionBuilder<Optimism> for OpTransactionRequest {
     }
 }
 
-/// Viem's Tempo formatter uses a 1,400-byte WebAuthn placeholder when the signature is not yet
-/// available. Tempo RPC encodes that size as a two-byte big-endian `keyData` value (`0x0578`).
-///
-/// See <https://github.com/wevm/viem/blob/61a40ec943652a09ee6622e2349c5fedca97ed5e/src/tempo/Formatters.ts#L148-L159>.
-const TEMPO_BROWSER_WEBAUTHN_DATA_SIZE: u16 = 1_400;
-
 impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
@@ -565,20 +548,6 @@ impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
 
     fn set_nonce_key(&mut self, nonce_key: U256) {
         self.nonce_key = Some(nonce_key);
-    }
-
-    fn browser_wallet_gas_estimation_request(&self) -> Self {
-        let mut request = self.clone();
-        if request.key_type.is_none() {
-            request.key_type = Some(SignatureType::WebAuthn);
-            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
-        } else if matches!(request.key_type, Some(SignatureType::WebAuthn))
-            && request.key_data.is_none()
-        {
-            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
-        }
-        request.convert_create_to_call();
-        request
     }
 
     fn key_id(&self) -> Option<Address> {

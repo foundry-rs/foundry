@@ -25,7 +25,6 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, btree_map::BTreeMap, hash_map},
     fs, mem,
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -889,9 +888,6 @@ pub(crate) struct ArtifactsCacheInner<
     /// All already existing artifacts.
     pub cached_artifacts: Artifacts<T::Artifact>,
 
-    /// Extra output requirements are shared by all sources in this cache snapshot.
-    extra_files_dirty: OnceLock<bool>,
-
     /// All already existing build infos.
     pub cached_builds: Builds<C::Language>,
 
@@ -918,6 +914,9 @@ pub(crate) struct ArtifactsCacheInner<
 
     /// The interface representations for source files.
     pub interface_repr_hashes: HashMap<PathBuf, String>,
+
+    /// All sources and profiles share the same artifacts and output handler during filtering.
+    missing_extra_files: Option<bool>,
 }
 
 impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
@@ -1054,14 +1053,14 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     }
 
     /// Returns whether we are missing artifacts for the given file and version.
-    fn is_missing_artifacts(&self, file: &Path, version: &Version, profile: &str) -> bool {
+    fn is_missing_artifacts(&mut self, file: &Path, version: &Version, profile: &str) -> bool {
         self.is_missing_artifacts_impl(file, version, profile).is_err()
     }
 
     /// Returns whether we are missing artifacts for the given file and version.
     #[instrument(level = "trace", name = "is_missing_artifacts", skip(self), ret)]
     fn is_missing_artifacts_impl(
-        &self,
+        &mut self,
         file: &Path,
         version: &Version,
         profile: &str,
@@ -1110,9 +1109,11 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing artifact");
         }
 
-        // If any requested extra files are missing for any artifact, mark source as dirty to
-        // generate them
-        if *self.extra_files_dirty.get_or_init(|| self.missing_extra_files()) {
+        if *self.missing_extra_files.get_or_insert_with(|| {
+            self.cached_artifacts
+                .artifact_files()
+                .any(|artifact| self.project.artifacts_handler().is_dirty(artifact).unwrap_or(true))
+        }) {
             return Err("missing extra files");
         }
 
@@ -1405,20 +1406,6 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             }
         }
     }
-
-    /// Helper function to check if any requested extra files are missing for any artifact.
-    fn missing_extra_files(&self) -> bool {
-        for artifacts in self.cached_artifacts.values() {
-            for artifacts in artifacts.values() {
-                for artifact_file in artifacts {
-                    if self.project.artifacts_handler().is_dirty(artifact_file).unwrap_or(true) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
 }
 
 /// Abstraction over configured caching which can be either non-existent or an already loaded cache
@@ -1607,7 +1594,6 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             let cache = ArtifactsCacheInner {
                 cache,
                 cached_artifacts,
-                extra_files_dirty: OnceLock::new(),
                 cached_builds,
                 edges,
                 project,
@@ -1616,6 +1602,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 content_hashes: Default::default(),
                 sources_in_scope: Default::default(),
                 interface_repr_hashes: Default::default(),
+                missing_extra_files: None,
             };
 
             ArtifactsCache::Cached(cache)
@@ -1830,7 +1817,6 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         let ArtifactsCacheInner {
             mut cache,
             mut cached_artifacts,
-            extra_files_dirty: _,
             mut cached_builds,
             dirty_sources,
             sources_in_scope,
@@ -1838,6 +1824,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             edges,
             content_hashes: _,
             interface_repr_hashes: _,
+            missing_extra_files: _,
             storage_paths,
         } = cache;
 

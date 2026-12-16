@@ -370,6 +370,81 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
 }
 
+// A power-of-two base turns EXP into a shift, so an unbounded exponent still runs, as in the
+// `exp(0x100, offset)` that legacy codegen emits for storage `bytes` writes.
+#[forgetest_init]
+fn symbolic_exp_power_of_two_base_unbounded_exponent(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicExpPowerOfTwo.t.sol",
+        r#"
+contract SymbolicExpPowerOfTwo {
+    bytes stored;
+
+    function checkPow256(uint256 x) public pure {
+        uint256 r;
+        unchecked {
+            r = 256 ** x;
+        }
+        if (x < 32) {
+            assert(r == 1 << (8 * x));
+        } else {
+            assert(r == 0);
+        }
+    }
+
+    function checkPow8(uint256 x) public pure {
+        uint256 r;
+        unchecked {
+            r = 8 ** x;
+        }
+        if (x < 86) {
+            assert(r == 1 << (3 * x));
+        } else {
+            assert(r == 0);
+        }
+    }
+
+    function checkPow16Witness(uint256 x) public pure {
+        uint256 r;
+        unchecked {
+            r = 16 ** x;
+        }
+        assert(r != 1 << 252);
+    }
+
+    function checkBytesPush(bytes memory data) public {
+        stored = data;
+        stored.push(0x01);
+        assert(stored.length == data.length + 1);
+        assert(stored[data.length] == 0x01);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicExpPowerOfTwo",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicExpPowerOfTwo.t.sol:SymbolicExpPowerOfTwo
+[PASS] checkBytesPush(bytes) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPow16Witness(uint256) ([METRICS])
+[PASS] checkPow256(uint256) ([METRICS])
+[PASS] checkPow8(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
+}
+
 // The engine does not model gas consumption, so `GAS` / `gasleft()` must fail
 // closed instead of returning a concrete max value or a symbolic approximation
 // that can produce non-replaying counterexamples.

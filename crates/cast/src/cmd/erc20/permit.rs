@@ -90,6 +90,11 @@ pub struct PermitArgs {
 impl PermitArgs {
     pub(super) async fn run(self) -> Result<()> {
         self.ensure_broadcast_options()?;
+        // The permit is signed before its transaction is built, so reject Tempo options first.
+        ensure!(
+            !self.send_tx.browser.browser || !self.tx.tempo.is_tempo(),
+            foundry_common::tempo::BROWSER_TEMPO_OPTIONS_ERROR
+        );
         ensure!(
             self.tx.tempo.session_id()?.is_none(),
             "Tempo sessions cannot sign ERC-2612 permits"

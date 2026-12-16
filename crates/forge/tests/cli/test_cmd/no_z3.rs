@@ -1547,8 +1547,9 @@ contract SymbolicUnknownBudget {
 }
 
 // A path the solver leaves undecided makes the run incomplete for that reason, even when every
-// path it did decide reverts. The solver answers `unknown`, and the product of two 120-bit primes
-// leaves the local witness search nothing to find, so only the control reports revert-all.
+// path it did decide reverts, or when it is the only path that skips. The solver answers
+// `unknown`, and the product of two 120-bit primes leaves the local witness search nothing to
+// find, so only the control reports revert-all.
 #[cfg(unix)]
 #[forgetest_init]
 fn symbolic_reports_undecided_path_before_revert_all(prj: _, cmd: _) {
@@ -1572,13 +1573,22 @@ printf 'unknown\n'
     prj.add_test(
         "SymbolicUnknownNotRevertAll.t.sol",
         r#"
-contract SymbolicUnknownNotRevertAll {
+import "forge-std/Test.sol";
+
+contract SymbolicUnknownNotRevertAll is Test {
     function checkUnknownFactor(uint256 a, uint256 b) public pure {
         require(
             a > 1 && b > 1
                 && a * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601
         );
         assert(false);
+    }
+
+    function checkUnknownSkip(uint128 a, uint128 b) public {
+        unchecked {
+            vm.skip(uint256(a) * b == 0xce85fc3d3461961ebf9118abc232750589114169e9c5cb601b0f50a4e601);
+        }
+        vm.assume(false);
     }
 
     function checkRevertAllControl(uint256 x) public pure {
@@ -1600,6 +1610,12 @@ contract SymbolicUnknownNotRevertAll {
         "{result}"
     );
     assert_eq!(result["symbolic"]["incomplete"]["kind"], "timeout", "{result}");
+    let skip = json_test_result(&output, "checkUnknownSkip(uint128,uint128)");
+    assert_eq!(
+        skip["reason"], "incomplete symbolic execution (Timeout): solver returned unknown",
+        "{skip}"
+    );
+    assert_eq!(skip["symbolic"]["incomplete"]["kind"], "timeout", "{skip}");
     let control = json_test_result(&output, "checkRevertAllControl(uint256)");
     assert_eq!(
         control["reason"], "incomplete symbolic execution (RevertAll): all symbolic paths reverted",

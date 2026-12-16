@@ -335,7 +335,7 @@ impl BenchmarkProject {
 
         // Read and parse the JSON output
         let json_content = std::fs::read_to_string(json_path)?;
-        let output: HyperfineOutput = serde_json::from_str(&json_content)?;
+        let output = HyperfineOutput::parse(&json_content)?;
 
         // Extract the first result (we only run one command at a time)
         output.results.into_iter().next().ok_or_else(|| eyre::eyre!("No results from hyperfine"))

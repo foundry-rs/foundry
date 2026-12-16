@@ -280,7 +280,7 @@ fn flaky_expect_emit_params_tests_should_fail(prj: _, cmd: _) {
 [PASS] testSelectiveChecks() ([GAS])
 Suite result: FAILED. 1 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
-[FAIL: anonymous log mismatch at param 0: expected=0x0000000000000000000000000000000000000000000000000000000000000064, got=0x00000000000000000000000000000000000000000000000000000000000003e7] testAnonymousEventMismatch() ([GAS])
+[FAIL: anonymous log mismatch at topic 0: expected=0x0000000000000000000000000000000000000000000000000000000000000064, got=0x00000000000000000000000000000000000000000000000000000000000003e7] testAnonymousEventMismatch() ([GAS])
 [FAIL: ComplexEvent != expected SimpleEvent] testCompletelyDifferentEvent() ([GAS])
 [FAIL: SimpleEvent param mismatch at b: expected=200, got=999] testIndexedParamMismatch() ([GAS])
 [FAIL: ManyParams param mismatch at a: expected=100, got=111, b: expected=200, got=222, c: expected=300, got=333, d: expected=400, got=444, e: expected=500, got=555] testManyParameterMismatches() ([GAS])
@@ -340,6 +340,30 @@ contract ExpectEmitProjectAbiFailureTest {
         emit Note("old", 1);
         this.emitNote("new", 2);
     }
+
+    function testDataLengthChange() public {
+        vm.expectEmit(false, false, false, true);
+        emit Note("old", 1);
+        this.emitNote("a string longer than thirty-two bytes", 1);
+    }
+
+    event AnonymousNote(string text, uint256 indexed id) anonymous;
+
+    function emitAnonymousNote(string calldata text, uint256 id) external {
+        emit AnonymousNote(text, id);
+    }
+
+    function testAnonymousTopicAfterData() public {
+        vm.expectEmitAnonymous(true, false, false, false, false);
+        emit AnonymousNote("old", 1);
+        this.emitAnonymousNote("new", 2);
+    }
+
+    function testAnonymousDynamicData() public {
+        vm.expectEmitAnonymous(false, false, false, false, true);
+        emit AnonymousNote("old", 1);
+        this.emitAnonymousNote("new", 2);
+    }
 }
 "#,
     );
@@ -349,10 +373,13 @@ contract ExpectEmitProjectAbiFailureTest {
         .assert_failure()
         .stdout_eq(str![[r#"[COMPILING_FILES] with [SOLC_VERSION]
 ...
+[FAIL: anonymous log mismatch at data word 2: expected=0x6f6c640000000000000000000000000000000000000000000000000000000000, got=0x6e65770000000000000000000000000000000000000000000000000000000000] testAnonymousDynamicData() ([GAS])
+[FAIL: anonymous log mismatch at topic 0: expected=0x0000000000000000000000000000000000000000000000000000000000000001, got=0x0000000000000000000000000000000000000000000000000000000000000002] testAnonymousTopicAfterData() ([GAS])
+[FAIL: Note param mismatch at text: expected="old", got="a string longer than thirty-two bytes"] testDataLengthChange() ([GAS])
 [FAIL: Note param mismatch at text: expected="old", got="new"] testDynamicData() ([GAS])
 [FAIL: CodexExpectEmitProjectAbi10342 param mismatch at dataValue: expected=2, got=3] testMismatch() ([GAS])
 [FAIL: Note param mismatch at id: expected=1, got=2] testTopicAfterData() ([GAS])
-Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

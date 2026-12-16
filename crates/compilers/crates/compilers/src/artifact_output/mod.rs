@@ -1027,7 +1027,10 @@ pub trait ArtifactOutput {
         _file: &VersionedSourceFile,
     ) -> Option<Self::Artifact>;
 
-    /// Handler allowing artifacts handler to enforce artifact recompilation.
+    /// Returns whether a cached artifact requires recompilation.
+    ///
+    /// The cache may reuse this result across sources and profiles in the same snapshot.
+    /// Implementations should return a consistent result for a given artifact during filtering.
     fn is_dirty(&self, _artifact_file: &ArtifactFile<Self::Artifact>) -> Result<bool> {
         Ok(false)
     }

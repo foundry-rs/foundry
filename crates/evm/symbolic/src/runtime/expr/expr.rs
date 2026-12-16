@@ -343,7 +343,7 @@ pub(crate) fn mask_low_bits(mask: U256) -> Option<usize> {
     (mask == mask_bits(U256::MAX, bits)).then_some(bits)
 }
 
-fn power_of_two_shift(value: U256) -> Option<usize> {
+pub(crate) fn power_of_two_shift(value: U256) -> Option<usize> {
     if value <= U256::ONE || !value.is_power_of_two() {
         return None;
     }
@@ -1270,6 +1270,12 @@ impl SymExpr {
     }
 
     fn and_const(cx: &mut SymCx, expr: Self, mask: U256) -> Self {
+        Self::and_const_probing(cx, expr, mask, true)
+    }
+
+    /// Like [`Self::and_const`]. With `probe_shr` off, a shift inside `expr` is not probed for a
+    /// constant, which keeps a shift probe from probing every shift nested under it.
+    fn and_const_probing(cx: &mut SymCx, expr: Self, mask: U256, probe_shr: bool) -> Self {
         if mask.is_zero() {
             // `a & 0 => 0`.
             return Self::zero(cx);
@@ -1284,8 +1290,8 @@ impl SymExpr {
             SymExprKind::Const(value) => Self::constant(cx, *value & mask),
             SymExprKind::BinOp(SymBinOp::Or, left, right) => {
                 // `(a | b) & mask => (a & mask) | (b & mask)`.
-                let left = Self::and_const(cx, left.clone(), mask);
-                let right = Self::and_const(cx, right.clone(), mask);
+                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
+                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
                 Self::binop(cx, SymBinOp::Or, left, right)
             }
             SymExprKind::BinOp(SymBinOp::Shl, _, shift)
@@ -1298,6 +1304,19 @@ impl SymExpr {
             {
                 // `(a << n) & low_mask(n) => 0`.
                 Self::zero(cx)
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, value, shift)
+                if probe_shr
+                    && let Some(shift) =
+                        shift.as_const().and_then(|shift| usize::try_from(shift).ok())
+                    && shift < 256
+                    && let Some(bits) =
+                        Self::and_const_probing(cx, value.clone(), mask << shift, false)
+                            .as_const() =>
+            {
+                // `(a >> n) & mask => c >> n` when `a & (mask << n)` is the constant `c`, as when
+                // reading the length of a short `bytes` that shares its slot with symbolic data.
+                Self::constant(cx, bits >> shift)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 let inner = right.as_const();
@@ -1312,7 +1331,7 @@ impl SymExpr {
                     expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
-                    Self::and_const(cx, left.clone(), mask)
+                    Self::and_const_probing(cx, left.clone(), mask, probe_shr)
                 } else {
                     let mask = Self::constant(cx, mask);
                     Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::And, expr, mask))
@@ -2751,16 +2770,7 @@ pub(crate) fn create2_address_word(
     match initcode.concrete_bytes(cx, "symbolic CREATE2 initcode") {
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
         Ok(initcode) if size.is_none() => {
-            // Record the init code hash's preimage for comparisons. The address hashes its
-            // own preimage, which records it too.
-            let hash = keccak256(&initcode).into();
-            if cx.concrete_keccak_preimage(hash).is_none() {
-                let bytes =
-                    initcode.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))).collect();
-                cx.record_concrete_keccak_preimage(hash, bytes);
-            }
-            let init_code_hash = SymExpr::constant(cx, hash);
-            let word = create2_hash_address_word(cx, &deployer, salt, &init_code_hash);
+            let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
             let address = state.world.symbolic_address_slot(word.clone());
             Ok((word, address))
         }
@@ -2787,6 +2797,23 @@ pub(crate) fn create2_address_word(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Returns the CREATE2 address of concrete `initcode`, recording the preimages of its init code
+/// hash and, for a concrete salt, of the address for comparisons.
+pub(crate) fn concrete_initcode_create2_address_word(
+    cx: &mut SymCx,
+    deployer: &SymExpr,
+    salt: SymExpr,
+    initcode: &[u8],
+) -> SymExpr {
+    let hash = keccak256(initcode).into();
+    if cx.concrete_keccak_preimage(hash).is_none() {
+        let bytes = initcode.iter().map(|byte| SymExpr::constant(cx, U256::from(*byte))).collect();
+        cx.record_concrete_keccak_preimage(hash, bytes);
+    }
+    let init_code_hash = SymExpr::constant(cx, hash);
+    create2_hash_address_word(cx, deployer, salt, &init_code_hash)
 }
 
 pub(crate) fn compute_create2_address_word(

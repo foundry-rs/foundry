@@ -2,9 +2,9 @@
 
 use alloy_primitives::{Address, Bytes};
 use foundry_compilers::{
-    Artifact, ConfigurableArtifacts, ExtraOutputFiles, ExtraOutputValues, Graph, Project,
-    ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig, RestrictionsWithVersion, SVM_BUILD,
-    TestFileFilter, Updates, apply_updates,
+    Artifact, ArtifactFile, ArtifactOutput, ConfigurableArtifacts, ExtraOutputFiles,
+    ExtraOutputValues, Graph, Project, ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig,
+    RestrictionsWithVersion, SVM_BUILD, TestFileFilter, Updates, apply_updates,
     buildinfo::{BuildInfo, SourceEdit},
     cache::{CompilerCache, SOLIDITY_FILES_CACHE_FILENAME},
     compilers::{
@@ -16,16 +16,17 @@ use foundry_compilers::{
     flatten::Flattener,
     info::ContractInfo,
     multi::{MultiCompilerInput, MultiCompilerParser, MultiCompilerRestrictions},
+    output::sources::VersionedSourceFile,
     project::{NativeDependencyState, Preprocessor, PreprocessorState, ProjectCompiler},
     project_util::*,
     solc::{Restriction, SolcRestrictions, SolcSettings},
     take_solc_installer_lock,
 };
 use foundry_compilers_artifacts::{
-    BytecodeHash, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion, FunctionDebugData,
-    Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings, Settings, Severity,
-    SolarSettings, SolcInput, Source, Sources, UserDoc, UserDocNotice,
-    output_selection::OutputSelection, remappings::Remapping,
+    BytecodeHash, CompactContractBytecode, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion,
+    FunctionDebugData, Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings,
+    Settings, Severity, SolarSettings, SolcInput, Source, SourceFile, Sources, UserDoc,
+    UserDocNotice, output_selection::OutputSelection, remappings::Remapping,
 };
 use foundry_compilers_core::{
     error::{Result, SolcError},
@@ -7388,6 +7389,65 @@ contract Consumer is Dependency {}
     let (start, length, id) = parse_src(contract["src"].as_str().unwrap());
     assert_eq!(id, alias_id);
     assert!(alias_content.get(start..start + length).unwrap().contains("contract Dependency"));
+}
+
+#[derive(Debug, Default)]
+struct CountingArtifacts {
+    checks: AtomicUsize,
+    fail: bool,
+}
+
+impl ArtifactOutput for CountingArtifacts {
+    type Artifact = CompactContractBytecode;
+    type CompilerContract = Contract;
+
+    fn contract_to_artifact(
+        &self,
+        _: &Path,
+        _: &str,
+        contract: Contract,
+        _: Option<&SourceFile>,
+    ) -> Self::Artifact {
+        contract.into()
+    }
+
+    fn standalone_source_file_to_artifact(
+        &self,
+        _: &Path,
+        _: &VersionedSourceFile,
+    ) -> Option<Self::Artifact> {
+        None
+    }
+
+    fn is_dirty(&self, _: &ArtifactFile<Self::Artifact>) -> Result<bool> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        if self.fail {
+            return Err(SolcError::msg("cannot check extra outputs"));
+        }
+        Ok(false)
+    }
+}
+
+#[test]
+fn checks_extra_outputs_once_per_cache_snapshot() {
+    let mut project = TempProject::<MultiCompiler, CountingArtifacts>::with_artifacts(
+        ProjectPathsConfig::builder(),
+        CountingArtifacts::default(),
+    )
+    .unwrap();
+    project.set_solc("0.8.30");
+    project.add_basic_source("A", "^0.8.0").unwrap();
+    project.add_basic_source("B", "^0.8.0").unwrap();
+    project.compile().unwrap().assert_success();
+
+    project.project_mut().no_compile = true;
+    assert!(project.compile().unwrap().is_unchanged());
+    assert_eq!(project.project().artifacts.checks.swap(0, Ordering::Relaxed), 2);
+
+    // A handler error on the next snapshot still invalidates both sources.
+    project.project_mut().artifacts.fail = true;
+    assert!(matches!(project.compile(), Err(SolcError::StaleSources(files)) if files.len() == 2));
+    assert_eq!(project.project().artifacts.checks.load(Ordering::Relaxed), 1);
 }
 
 // https://github.com/foundry-rs/foundry/issues/13057
