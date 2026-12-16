@@ -608,6 +608,9 @@ impl<P: SourceParser> Graph<P> {
 
             for (version, profile_to_nodes) in versioned_nodes {
                 for (profile_idx, input_node_indexes) in profile_to_nodes {
+                    let profile = profiles[profile_idx];
+                    let job = edges.jobs.len();
+                    edges.jobs.push((version.clone(), profile.0.to_owned()));
                     let mut sources = Sources::new();
 
                     // all input nodes will be processed
@@ -615,13 +618,13 @@ impl<P: SourceParser> Graph<P> {
 
                     // we only process input nodes (from sources, tests for example)
                     for idx in input_node_indexes {
-                        edges.input_jobs[idx] = Some(edges.jobs.len());
+                        edges.input_jobs[idx] = Some(job);
                         // insert the input node in the sources set and remove it from the available
                         // set
                         let (path, source) =
                             all_nodes.get(&idx).cloned().expect("node is preset. qed");
 
-                        default_profiles.insert(path.clone(), profiles[profile_idx].0);
+                        default_profiles.insert(path.clone(), profile.0);
                         sources.insert(path, source);
                         insert_imports(
                             idx,
@@ -631,8 +634,7 @@ impl<P: SourceParser> Graph<P> {
                             &mut processed_sources,
                         );
                     }
-                    edges.jobs.push((version.clone(), profiles[profile_idx].0.to_owned()));
-                    versioned_sources.push((version.clone(), sources, profiles[profile_idx]));
+                    versioned_sources.push((version.clone(), sources, profile));
                 }
             }
 
@@ -930,7 +932,7 @@ impl<P: SourceParser> Graph<P> {
             let mut preferred = BTreeMap::new();
 
             // stores all files and the versions they're compatible with
-            let mut all_candidates = Vec::with_capacity(self.edges.num_input_files);
+            let mut all_candidates = Vec::with_capacity(nodes.len());
             let restricted_versions = nodes
                 .iter()
                 .filter_map(|idx| restricted_compiler(*idx))
@@ -956,33 +958,36 @@ impl<P: SourceParser> Graph<P> {
                 // and all its imports
                 if let Err(err) = self.retain_compatible_versions(idx, &mut candidates, project) {
                     errors.push(err);
-                } else {
-                    if !input_versions.is_empty()
-                        && let Some(version) = input_versions.get(self.node(idx).path())
-                        && let Some(candidate) =
-                            candidates.iter().copied().find(|v| v.as_ref() == version)
-                    {
-                        preferred.insert(idx, candidate.clone());
-                    }
-
-                    // found viable candidates, pick the most recent version that's already
-                    // installed
-                    let candidate =
-                        if let Some(pos) = candidates.iter().rposition(|v| v.is_installed()) {
-                            candidates[pos]
-                        } else {
-                            candidates.last().expect("not empty; qed.")
-                        }
-                        .clone();
-
-                    // also store all possible candidates to optimize the set
-                    all_candidates.push((idx, candidates.into_iter().collect::<HashSet<_>>()));
-
-                    versioned_nodes
-                        .entry(candidate)
-                        .or_insert_with(|| Vec::with_capacity(1))
-                        .push(idx);
+                    continue;
                 }
+
+                if !input_versions.is_empty()
+                    && let Some(version) = input_versions.get(self.node(idx).path())
+                    && let Some(candidate) =
+                        candidates.iter().copied().find(|v| v.as_ref() == version)
+                {
+                    preferred.insert(idx, candidate.clone());
+                }
+
+                // found viable candidates, pick the most recent version that's already
+                // installed
+                let candidate = candidates
+                    .iter()
+                    .copied()
+                    .rfind(|v| v.is_installed())
+                    .unwrap_or_else(|| candidates.last().expect("not empty; qed."))
+                    .clone();
+
+                // also store all possible candidates to optimize the set
+                all_candidates.push((idx, candidates.into_iter().collect::<HashSet<_>>()));
+
+                versioned_nodes.entry(candidate).or_insert_with(|| Vec::with_capacity(1)).push(idx);
+            }
+
+            if !errors.is_empty() {
+                let message = errors.join("\n");
+                debug!("failed to resolve versions: {message}");
+                return Err(SolcError::msg(message));
             }
 
             // detected multiple versions but there might still exist a single version that
@@ -1009,20 +1014,11 @@ impl<P: SourceParser> Graph<P> {
                 );
             }
 
-            if errors.is_empty() {
-                trace!("resolved {} versions {:?}", versioned_nodes.len(), versioned_nodes.keys());
-                resulted_nodes.insert(
-                    language,
-                    versioned_nodes
-                        .into_iter()
-                        .map(|(v, nodes)| (Version::from(v), nodes))
-                        .collect(),
-                );
-            } else {
-                let s = errors.join("\n");
-                debug!("failed to resolve versions: {s}");
-                return Err(SolcError::msg(s));
-            }
+            trace!("resolved {} versions {:?}", versioned_nodes.len(), versioned_nodes.keys());
+            resulted_nodes.insert(
+                language,
+                versioned_nodes.into_iter().map(|(v, nodes)| (Version::from(v), nodes)).collect(),
+            );
         }
 
         Ok(resulted_nodes)
@@ -1346,13 +1342,50 @@ mod tests {
         let graph = || Graph::<MultiCompilerParser>::resolve(&project.paths).unwrap();
         let versions =
             HashMap::from([(flexible.clone(), new.clone()), (pinned.clone(), new.clone())]);
-        let edges = graph().into_sources_with_versions(&project, &versions).unwrap().edges;
+        let ResolvedSources { sources, edges, .. } =
+            graph().into_sources_with_versions(&project, &versions).unwrap();
+        // Flexible is also a dependency of Pinned and must be present in both jobs.
+        let jobs = sources
+            .into_values()
+            .flatten()
+            .map(|(version, sources, _)| (version, sources))
+            .collect::<HashMap<_, _>>();
+        assert!(jobs[&old].contains_key(&flexible));
+        assert!(jobs[&new].contains_key(&flexible));
         assert_eq!(edges.input_job(edges.node_id(&flexible)), Some((&new, "default")));
         assert_eq!(edges.input_job(edges.node_id(&pinned)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&other)), Some((&old, "default")));
 
         let edges = graph().into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&flexible)), Some((&old, "default")));
+    }
+
+    #[test]
+    fn input_versions_preserve_greedy_reuse_without_a_common_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let sources = Sources::from([
+            (a.clone(), Source::new("pragma solidity <=0.8.25;")),
+            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (c.clone(), Source::new("pragma solidity =0.8.30;")),
+        ]);
+        let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(old.clone()),
+            CompilerVersion::Installed(middle.clone()),
+            CompilerVersion::Installed(latest.clone()),
+        ]);
+        let project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+        let versions = HashMap::from([(a.clone(), old.clone())]);
+        let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
+
+        // B reuses A's normal choice, even though A itself will build with the older version.
+        assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&middle, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
     }
 
     #[test]

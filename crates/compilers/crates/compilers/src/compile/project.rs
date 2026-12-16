@@ -401,12 +401,12 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     ///
     /// Multiple (`Solc` -> `Sources`) pairs can be compiled in parallel if the `Project` allows
     /// multiple `jobs`, see [`crate::Project::set_solc_jobs()`].
-    #[instrument(name = "ProjectCompiler::new", skip_all)]
     pub fn with_sources(project: &'a Project<C, T>, sources: Sources) -> Result<Self> {
         Self::with_sources_and_versions(project, sources, &HashMap::new())
     }
 
     /// Like [`Self::with_sources`] with per-input version preferences for this compilation.
+    #[instrument(name = "ProjectCompiler::new", skip_all)]
     pub fn with_sources_and_versions(
         project: &'a Project<C, T>,
         mut sources: Sources,
