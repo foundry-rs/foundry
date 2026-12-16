@@ -25,6 +25,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, btree_map::BTreeMap, hash_map},
     fs, mem,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -652,13 +653,11 @@ pub struct CacheEntry {
     /// This mimics the default artifacts directory structure
     pub artifacts: CachedArtifacts,
     /// Whether this file was compiled at least once.
-    ///
-    /// If this is true and `artifacts` are empty, it means that given version of the file does
-    /// not produce any artifacts and it should not be compiled again.
-    ///
-    /// If this is false, then artifacts are definitely empty and it should be compiled if we may
-    /// need artifacts.
     pub seen_by_compiler: bool,
+    /// Jobs that produced no artifacts for this source, keyed by compiler version and profile.
+    /// Legacy entries have no such record and must be recompiled once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub empty_outputs: BTreeSet<(Version, String)>,
     /// The builds whose build infos hold this file's instrumented coverage maps, by profile.
     ///
     /// They keep those build infos when the file produces no artifacts, such as a file of free
@@ -773,6 +772,7 @@ impl CacheEntry {
 
     /// Removes only the artifacts replaced by this compiler job.
     fn invalidate_artifacts(&mut self, version: &Version, profile: &str) {
+        self.empty_outputs.retain(|(v, p)| v != version || p != profile);
         self.artifacts.retain(|_, versions| {
             versions.retain(|cached_version, profiles| {
                 if cached_version == version {
@@ -889,6 +889,9 @@ pub(crate) struct ArtifactsCacheInner<
     /// All already existing artifacts.
     pub cached_artifacts: Artifacts<T::Artifact>,
 
+    /// Extra output requirements are shared by all sources in this cache snapshot.
+    extra_files_dirty: OnceLock<bool>,
+
     /// All already existing build infos.
     pub cached_builds: Builds<C::Language>,
 
@@ -948,6 +951,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             // artifacts remain empty until we received the compiler output
             artifacts: Default::default(),
             seen_by_compiler: false,
+            empty_outputs: BTreeSet::new(),
             coverage_builds: BTreeMap::new(),
         };
 
@@ -1086,17 +1090,18 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing coverage map");
         }
 
-        // An unchanged compilation can legitimately produce no artifacts.
-        if entry.seen_by_compiler && entry.artifacts.is_empty() {
-            return Ok(());
-        }
-
         if !entry.contains(version, profile) {
-            return Err("missing linked artifacts");
+            // An empty result for one job says nothing about the outputs of another.
+            return entry
+                .empty_outputs
+                .iter()
+                .any(|(v, p)| v == version && p == profile)
+                .then_some(())
+                .ok_or("missing linked artifacts");
         }
 
-        if entry.artifacts.keys().any(|name| {
-            entry.find_artifact(name, version, profile).is_some()
+        if entry.artifacts.iter().any(|(name, versions)| {
+            versions.get(version).is_some_and(|profiles| profiles.contains_key(profile))
                 && self
                     .cached_artifacts
                     .find_artifact_with_profile(file, name, version, profile)
@@ -1107,7 +1112,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
 
         // If any requested extra files are missing for any artifact, mark source as dirty to
         // generate them
-        if self.missing_extra_files() {
+        if *self.extra_files_dirty.get_or_init(|| self.missing_extra_files()) {
             return Err("missing extra files");
         }
 
@@ -1302,12 +1307,14 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         let existing_profiles = self.project.settings_profiles().collect::<BTreeMap<_, _>>();
 
         let mut dirty_profiles = HashSet::new();
-        let mut needs_more_outputs = false;
+        let mut invalid_empty_profiles = HashSet::new();
         for (profile, settings) in &self.cache.profiles {
             let current = existing_profiles.get(profile.as_str());
             if !current.is_some_and(|p| p.can_use_cached(settings)) {
                 dirty_profiles.insert(profile.clone());
-                needs_more_outputs |= current.is_some_and(|p| !p.can_use_cached_outputs(settings));
+                if current.is_none_or(|p| !p.can_use_cached_outputs(settings)) {
+                    invalid_empty_profiles.insert(profile.clone());
+                }
             }
         }
 
@@ -1333,9 +1340,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         self.cache.files.retain(|_, entry| {
             // a missing map recompiles the file when an instrumented profile selects it
             entry.coverage_builds.retain(|profile, _| !dirty_profiles.contains(profile));
-            // A wider output selection can produce artifacts for a previously empty entry.
+            // Optimizer changes alone cannot turn empty output into an artifact.
+            entry.empty_outputs.retain(|(_, profile)| !invalid_empty_profiles.contains(profile));
             if entry.artifacts.is_empty() {
-                entry.seen_by_compiler &= !needs_more_outputs;
                 return true;
             }
             entry.artifacts.retain(|_, artifacts| {
@@ -1345,7 +1352,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 });
                 !artifacts.is_empty()
             });
-            !entry.artifacts.is_empty()
+            !entry.artifacts.is_empty() || !entry.empty_outputs.is_empty()
         });
     }
 
@@ -1563,9 +1570,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 // Only artifacts in the current source graph can be returned by this compilation.
                 // Avoid deserializing cached artifacts from unrelated partial compilations.
                 let artifacts = cache
-                    .read_artifacts_filtered::<T::Artifact, _>(|file| {
-                        edges.get_parsed_source(file).is_some()
-                    })
+                    .read_artifacts_filtered::<T::Artifact, _>(|file| edges.contains(file))
                     .unwrap_or_default();
                 trace!("read {} artifacts from cache", artifacts.artifact_files().count());
                 artifacts
@@ -1602,6 +1607,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             let cache = ArtifactsCacheInner {
                 cache,
                 cached_artifacts,
+                extra_files_dirty: OnceLock::new(),
                 cached_builds,
                 edges,
                 project,
@@ -1824,6 +1830,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         let ArtifactsCacheInner {
             mut cache,
             mut cached_artifacts,
+            extra_files_dirty: _,
             mut cached_builds,
             dirty_sources,
             sources_in_scope,
@@ -1952,28 +1959,30 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         written: &Artifacts<T::Artifact>,
     ) {
         let Self::Cached(cache) = self else { return };
-        // A repair can replace an existing artifact with fewer outputs. An AST-only build can
-        // also leave a new or edited source without an artifact, even under a wider profile.
+        // A repair with fewer outputs, including an empty result after editing a source,
+        // cannot promise all outputs of the original profile.
         let settings =
             cache.project.additional_settings.get(profile).unwrap_or(&cache.project.settings);
-        if let Some(cached) = cache.cache.profiles.get_mut(profile)
-            && !cached.can_use_cached_outputs(settings)
-            && files.iter().any(|file| {
-                !written.contains_key(file)
-                    || cache
-                        .cache
-                        .files
-                        .get(file)
-                        .is_some_and(|entry| entry.contains(version, profile))
-            })
-        {
-            *cached = settings.clone();
-        }
-
+        let manifest = &mut cache.cache;
+        let mut wider_profile = manifest
+            .profiles
+            .get_mut(profile)
+            .filter(|cached| !cached.can_use_cached_outputs(settings));
         for file in files {
-            if let Some(entry) = cache.cache.entry_mut(file) {
+            if let Some(entry) = manifest.files.get_mut(file) {
+                let empty = !written.get(file).is_some_and(|names| {
+                    names.values().flatten().any(|a| a.version == *version && a.profile == profile)
+                });
+                if let Some(cached) =
+                    wider_profile.take_if(|_| empty || entry.contains(version, profile))
+                {
+                    cached.clone_from(settings);
+                }
                 entry.invalidate_artifacts(version, profile);
                 entry.seen_by_compiler = true;
+                if empty {
+                    entry.empty_outputs.insert((version.clone(), profile.to_owned()));
+                }
             }
         }
     }
@@ -2290,6 +2299,7 @@ mod tests {
                     version_requirement: None,
                     artifacts: Default::default(),
                     seen_by_compiler: true,
+                    empty_outputs: BTreeSet::new(),
                     coverage_builds: BTreeMap::new(),
                 },
             );
@@ -2339,6 +2349,7 @@ mod tests {
                 version_requirement: None,
                 artifacts: Default::default(),
                 seen_by_compiler: true,
+                empty_outputs: BTreeSet::new(),
                 coverage_builds: BTreeMap::from([("default".to_owned(), "coverage".to_owned())]),
             },
         );

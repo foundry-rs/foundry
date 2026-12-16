@@ -2643,6 +2643,48 @@ fn cached_compile_recovers_after_artifactless_repair() {
 }
 
 #[test]
+fn cached_compile_recovers_after_ast_only_repair_in_another_profile() {
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.set_solc("0.8.30");
+    let source = tmp.add_basic_source("A", "^0.8.0").unwrap();
+    let mut default = tmp.project().clone();
+    default.cached = false;
+    let mut optimized = tmp.project().settings.clone();
+    optimized.solc.optimizer.enabled = Some(true);
+    optimized.solc.optimizer.runs = Some(10000);
+    tmp.project_mut().additional_settings.insert("optimized".into(), optimized);
+    tmp.project_mut().restrictions.entry(source).or_default().solc.optimizer_runs.min = Some(10000);
+    let original = tmp.compile().unwrap();
+    original.assert_success();
+    let (id, artifact) = original.artifact_ids().next().unwrap();
+    assert_eq!(id.profile, "optimized");
+
+    // Overwrite the optimized artifact without updating the cache, then repair only its AST.
+    let expected = default.compile().unwrap();
+    expected.assert_success();
+    assert!(expected.compiled_artifacts().has_artifact(&id.path));
+    let expected = expected.find_first("A").unwrap();
+    assert_ne!(artifact, expected);
+    assert!(expected.bytecode.is_some());
+    tmp.project_mut().additional_settings.get_mut("optimized").unwrap().solc.output_selection =
+        OutputSelection::ast_output_selection();
+    let repair = tmp.compile().unwrap();
+    repair.assert_success();
+    assert!(repair.artifacts().next().is_none());
+    assert!(!repair.output().build_infos.is_empty());
+    assert!(tmp.compile().unwrap().output().build_infos.is_empty());
+
+    // The default profile already requested bytecode before the repair.
+    tmp.project_mut().restrictions.clear();
+    let rebuilt = tmp.compile().unwrap();
+    rebuilt.assert_success();
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), Some(expected));
+    let warm = tmp.compile().unwrap();
+    warm.assert_success();
+    assert_eq!(warm.cached_artifacts().find_first("A"), Some(expected));
+}
+
+#[test]
 fn cached_compile_recovers_after_ast_only_edit() {
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");

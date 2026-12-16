@@ -1074,7 +1074,6 @@ impl<'a, L: Language, S: CompilerSettings> CompilerSources<'a, L, S> {
         let mut jobs_source_edits = Vec::new();
         for (language, versioned_sources) in self.sources {
             for (version, sources, (profile, opt_settings)) in versioned_sources {
-                let mut opt_settings = opt_settings.clone();
                 if sources.is_empty() {
                     // nothing to compile
                     trace!("skip {} for empty sources set", version);
@@ -1083,6 +1082,7 @@ impl<'a, L: Language, S: CompilerSettings> CompilerSources<'a, L, S> {
 
                 // depending on the composition of the filtered sources, the output selection can be
                 // optimized
+                let mut opt_settings = opt_settings.clone();
                 let actually_dirty =
                     sparse_output.sparse_sources(&sources, &mut opt_settings, graph);
 
@@ -1156,7 +1156,7 @@ impl<'a, L: Language, S: CompilerSettings> CompilerSources<'a, L, S> {
 
         let mut aggregated = AggregatedCompilerOutput::default();
         let mut updates = CacheUpdates {
-            recompiled: Vec::with_capacity(results.len()),
+            recompiled: Vec::with_capacity(if project.cached { results.len() } else { 0 }),
             dependencies: preprocessor_state.into_updates(),
         };
 
@@ -1218,7 +1218,9 @@ impl<'a, L: Language, S: CompilerSettings> CompilerSources<'a, L, S> {
             }
 
             aggregated.extend(version.clone(), build_info, profile, output);
-            updates.recompiled.push((version.clone(), profile, actually_dirty));
+            if project.cached {
+                updates.recompiled.push((version.clone(), profile, actually_dirty));
+            }
         }
 
         Ok((aggregated, updates))
