@@ -45,6 +45,7 @@ use foundry_config::{Config, INTERNAL_CALL_OUTPUT, providers::dependency_library
 use itertools::Itertools;
 use num_format::{Locale, ToFormattedString};
 use path_slash::PathExt;
+use semver::Version;
 use solar::{
     ast::{Arena, ContractKind, ItemKind},
     interface::{Session, source_map::FileName},
@@ -52,6 +53,7 @@ use solar::{
 };
 use std::{
     any::Any,
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     io::IsTerminal,
@@ -97,6 +99,9 @@ pub struct ProjectCompiler {
     /// Extra files to include, that are not necessarily in the project's source directory.
     files: Vec<PathBuf>,
 
+    /// Preferred compiler versions for selected input paths in this compilation.
+    input_versions: HashMap<PathBuf, Version>,
+
     /// Complete source roots to retry if filtering changed Solidity's inheritance ordering.
     source_order_fallback: Vec<PathBuf>,
 
@@ -141,6 +146,7 @@ impl ProjectCompiler {
             ignore_eip_3860: false,
             size_limits: ContractSizeLimits::default(),
             files: Vec::new(),
+            input_versions: HashMap::new(),
             source_order_fallback: Vec::new(),
             selected_paths: Vec::new(),
             dynamic_test_linking: false,
@@ -205,6 +211,20 @@ impl ProjectCompiler {
     #[inline]
     pub fn files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
         self.files.extend(files);
+        self
+    }
+
+    /// Add compiler preferences for absolute input paths. Later entries override the same path.
+    ///
+    /// Compatible inputs can share a preferred version, which may require a download unless
+    /// offline. Relative paths and files included only as dependencies are ignored.
+    pub fn input_versions(
+        mut self,
+        versions: impl IntoIterator<Item = (impl Into<PathBuf>, impl Borrow<Version>)>,
+    ) -> Self {
+        self.input_versions.extend(
+            versions.into_iter().map(|(path, version)| (path.into(), version.borrow().clone())),
+        );
         self
     }
 
@@ -301,6 +321,7 @@ impl ProjectCompiler {
         // Taking is fine since we don't need these in `compile_with`.
         let files = std::mem::take(&mut self.files);
         let fallback_files = std::mem::take(&mut self.source_order_fallback);
+        let input_versions = std::mem::take(&mut self.input_versions);
         let explicit_selection = !files.is_empty() || !self.selected_paths.is_empty();
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
@@ -328,9 +349,12 @@ impl ProjectCompiler {
             let preprocessor = DynamicTestLinkingPreprocessor::default();
             let compile = |preprocess| -> Result<ProjectCompileOutput<C>> {
                 let compile_sources = |sources| {
-                    let mut compiler = foundry_compilers::project::ProjectCompiler::with_sources(
-                        project, sources,
-                    )?;
+                    let mut compiler =
+                        foundry_compilers::project::ProjectCompiler::with_sources_and_versions(
+                            project,
+                            sources,
+                            &input_versions,
+                        )?;
                     if preprocess {
                         compiler = compiler.with_preprocessor(preprocessor.clone());
                     }
@@ -1577,5 +1601,19 @@ mod tests {
             paths.remappings.push(Remapping::from_str(explicit).unwrap());
             assert_eq!(remapping_candidates(&paths, import, &file), BTreeMap::new());
         }
+    }
+
+    #[test]
+    fn input_versions_accumulate_across_calls() {
+        let a = PathBuf::from("A.sol");
+        let b = PathBuf::from("B.sol");
+        let old = Version::new(0, 8, 20);
+        let new = Version::new(0, 8, 25);
+        let first = HashMap::from([(a.clone(), old.clone()), (b.clone(), old.clone())]);
+        let compiler = ProjectCompiler::new()
+            .input_versions(&first)
+            .input_versions([(b.clone(), new.clone())]);
+
+        assert_eq!(compiler.input_versions, HashMap::from([(a, old), (b, new)]));
     }
 }
