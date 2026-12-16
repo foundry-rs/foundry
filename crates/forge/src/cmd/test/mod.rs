@@ -1060,6 +1060,17 @@ pub struct TestArgs {
     #[command(flatten)]
     pub watch: WatchArgs,
 
+    /// With forge test --watch, rerun tests that import a changed Solidity file, directly or
+    /// indirectly. Changes to a test also select that test.
+    ///
+    /// The initial run, keyboard reruns and --run-all keep the original selection. Explicit
+    /// test filters and rerunning failures take precedence. Forge keeps the original selection
+    /// if it cannot resolve the changes or detects dynamic inputs. Use --run-all for dependencies
+    /// hidden from static analysis, such as low-level calls. Watch paths stay unchanged.
+    /// Restart the watcher after changing configuration or remappings to resume narrowing.
+    #[arg(long, requires = "watch", help_heading = "Watch options")]
+    pub(crate) watch_deps: bool,
+
     /// Enable mutation testing.
     /// If passed with file paths, only those files will be tested.
     #[arg(long, num_args(0..), value_name = "PATH")]
@@ -3182,6 +3193,14 @@ macro_rules! dict {
 /// Renders an optional path for the figment provider.
 fn path_string(path: &Option<PathBuf>) -> Option<String> {
     path.as_ref().map(|path| path.to_string_lossy().to_string())
+}
+
+/// Combines literal project paths into a single `--match-path` glob.
+pub(crate) fn match_path_glob(paths: impl Iterator<Item = impl AsRef<str>>) -> String {
+    // Commas separate alternatives even after escaping glob metacharacters.
+    let paths =
+        paths.map(|path| globset::escape(path.as_ref()).replace(',', "[,]")).collect::<Vec<_>>();
+    format!("{{{}}}", paths.join(","))
 }
 
 impl Provider for TestArgs {

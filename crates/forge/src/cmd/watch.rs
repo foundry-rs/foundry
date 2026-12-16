@@ -34,6 +34,8 @@ use watchexec_events::{
 use watchexec_signals::Signal;
 use yansi::{Color, Paint};
 
+mod deps;
+
 type SpawnHook = Arc<dyn Fn(&[Event], &mut TokioCommand) + Send + Sync + 'static>;
 type KeyboardConfig = Arc<OnceLock<Weak<watchexec::Config>>>;
 
@@ -391,33 +393,42 @@ pub async fn watch_gas_snapshot(args: GasSnapshotArgs) -> Result<()> {
 pub async fn watch_test(args: TestArgs) -> Result<()> {
     let config: Config = args.build.load_config()?;
     let filter = args.filter(&config)?;
-    // Marker to check whether to override the command.
-    let no_reconfigure = filter.args().test_pattern.is_some()
-        || filter.args().path_pattern.is_some()
-        || filter.args().contract_pattern.is_some()
-        || args.watch.run_all;
+    let watch_deps = args.watch_deps;
+    // Keep the default watcher's behavior with inverse filters.
+    let filtered = if watch_deps {
+        args.rerun || !filter.is_empty()
+    } else {
+        filter.args().test_pattern.is_some()
+            || filter.args().path_pattern.is_some()
+            || filter.args().contract_pattern.is_some()
+    };
+    let no_reconfigure = args.watch.run_all || filtered;
 
     let last_test_files = Mutex::new(HashSet::<String>::default());
-    let project_root = config.root.clone();
-    let test_failures_file = config.test_failures_file.clone();
+    let default_paths = [config.test.clone(), config.src.clone()];
     let rerun_failed = args.watch.rerun_failed;
     let watch_keyboard = std::io::stdin().is_terminal();
 
     let (config, keyboard_config) = args.watch.watchexec_config_with_override(
-        || Ok([&config.test, &config.src]),
+        || Ok(default_paths),
         watch_keyboard,
         move |events, command| {
             let rerun = if keyboard_action(events) == Some(KeyboardAction::Rerun) {
                 TestRerun::Unchanged
-            } else if rerun_failed && test_failures_file.exists() {
+            } else if rerun_failed && config.test_failures_file.exists() {
                 TestRerun::Failures
+            } else if no_reconfigure {
+                TestRerun::Unchanged
+            } else if watch_deps {
+                // A child loads config afresh. Never apply a selection from stale remappings.
+                args.build
+                    .load_config_no_warnings()
+                    .ok()
+                    .filter(|new| new == &config)
+                    .and_then(|current| deps::affected_tests(&current, events))
+                    .map_or(TestRerun::Unchanged, TestRerun::MatchPath)
             } else {
-                changed_test_rerun(
-                    events,
-                    &mut last_test_files.lock(),
-                    &project_root,
-                    no_reconfigure,
-                )
+                changed_test_rerun(events, &mut last_test_files.lock(), &config.root)
             };
             rerun.apply(command);
         },
@@ -437,7 +448,7 @@ enum TestRerun {
     Unchanged,
     /// Rerun the failures that the last run recorded, ahead of anything else.
     Failures,
-    /// Run only the tests of this project-relative file.
+    /// Run only tests matching this project-relative glob.
     MatchPath(String),
 }
 
@@ -462,13 +473,10 @@ impl TestRerun {
 ///
 /// A single changed test file becomes the last test files, so later changes to non-test files
 /// keep running its tests.
-///
-/// `no_reconfigure` keeps the command as given, for runs that the user already filtered.
 fn changed_test_rerun(
     events: &[Event],
     last_test_files: &mut HashSet<String>,
     project_root: &Path,
-    no_reconfigure: bool,
 ) -> TestRerun {
     let mut changed_sol_test_files: HashSet<_> = events
         .iter()
@@ -504,7 +512,7 @@ fn changed_test_rerun(
 
     trace!(?file, "reconfigure test command");
 
-    if no_reconfigure { TestRerun::Unchanged } else { TestRerun::MatchPath(file) }
+    TestRerun::MatchPath(file)
 }
 
 pub async fn watch_coverage(args: CoverageArgs) -> Result<()> {
@@ -654,6 +662,9 @@ fn clean_cmd_args(cmd_args: Vec<OsString>) -> Vec<OsString> {
             break;
         }
 
+        if arg == "--watch-deps" {
+            continue;
+        }
         match watch_flag(&arg, &value_less_short_flags) {
             WatchFlag::Other => {
                 let option = arg.as_encoded_bytes().strip_prefix(b"--").map(|bytes| {
@@ -848,7 +859,7 @@ mod tests {
         }
     }
 
-    fn path_event(path: &str) -> Event {
+    pub(super) fn path_event(path: &str) -> Event {
         Event {
             tags: vec![Tag::Path { path: PathBuf::from(path), file_type: None }],
             ..Default::default()
@@ -856,29 +867,30 @@ mod tests {
     }
 
     #[test]
+    fn watch_deps_requires_watch_and_stays_out_of_the_child() {
+        assert!(TestArgs::try_parse_from(["forge", "--watch-deps"]).is_err());
+        assert!(TestArgs::parse_from(["forge", "-w", "--watch-deps"]).watch_deps);
+        assert_eq!(
+            clean(&["forge", "test", "--watch", "src", "--watch-deps", "--offline"]),
+            ["forge", "test", "--offline"]
+        );
+    }
+
+    #[test]
     fn narrows_test_reruns_to_changed_test_file() {
-        let rerun = |events: &[Event], no_reconfigure| {
-            changed_test_rerun(
-                events,
-                &mut HashSet::default(),
-                Path::new("/project"),
-                no_reconfigure,
-            )
+        let rerun = |events: &[Event]| {
+            changed_test_rerun(events, &mut HashSet::default(), Path::new("/project"))
         };
 
         assert_eq!(
-            rerun(&[path_event("/project/test/A.t.sol")], false),
+            rerun(&[path_event("/project/test/A.t.sol")]),
             TestRerun::MatchPath("test/A.t.sol".to_string())
         );
-        assert_eq!(rerun(&[path_event("/project/test/A.t.sol")], true), TestRerun::Unchanged);
         assert_eq!(
-            rerun(
-                &[path_event("/project/test/A.t.sol"), path_event("/project/test/B.t.sol")],
-                false
-            ),
+            rerun(&[path_event("/project/test/A.t.sol"), path_event("/project/test/B.t.sol")]),
             TestRerun::Unchanged
         );
-        assert_eq!(rerun(&[path_event("/project/src/A.sol")], false), TestRerun::Unchanged);
+        assert_eq!(rerun(&[path_event("/project/src/A.sol")]), TestRerun::Unchanged);
 
         let mut last = HashSet::from_iter(["/project/test/B.t.sol".to_string()]);
         assert_eq!(
@@ -886,7 +898,6 @@ mod tests {
                 &[path_event("/project/src/A.sol")],
                 &mut last,
                 Path::new("/project"),
-                false,
             ),
             TestRerun::MatchPath("test/B.t.sol".to_string())
         );
@@ -900,7 +911,6 @@ mod tests {
                 &[path_event("/project-extra/test/Foo.t.sol")],
                 &mut HashSet::default(),
                 Path::new("/project"),
-                false,
             ),
             TestRerun::MatchPath("/project-extra/test/Foo.t.sol".to_string())
         );
@@ -913,7 +923,6 @@ mod tests {
             &[path_event(r"C:\work\app\test\Foo.t.sol")],
             &mut HashSet::default(),
             Path::new(r"C:\work\app"),
-            false,
         );
         let TestRerun::MatchPath(pattern) = rerun else { panic!("expected a path filter") };
         assert_eq!(pattern, r"test\Foo.t.sol");
@@ -932,7 +941,6 @@ mod tests {
                 &[path_event("/project/test/A.t.sol")],
                 &mut last,
                 Path::new("/project"),
-                false
             ),
             TestRerun::MatchPath("test/A.t.sol".to_string())
         );
@@ -942,7 +950,6 @@ mod tests {
                 &[path_event("/project/src/A.sol")],
                 &mut last,
                 Path::new("/project"),
-                false,
             ),
             TestRerun::MatchPath("test/A.t.sol".to_string())
         );
@@ -952,7 +959,6 @@ mod tests {
                 &[path_event("/project/test/B.t.sol"), path_event("/project/test/C.t.sol")],
                 &mut last,
                 Path::new("/project"),
-                false
             ),
             TestRerun::Unchanged
         );
@@ -961,7 +967,6 @@ mod tests {
                 &[path_event("/project/src/C.sol")],
                 &mut last,
                 Path::new("/project"),
-                false,
             ),
             TestRerun::Unchanged
         );
