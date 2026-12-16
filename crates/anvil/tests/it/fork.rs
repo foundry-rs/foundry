@@ -5839,7 +5839,8 @@ async fn test_fork_keeps_unknown_log_fields() {
     }]);
     let upstream_logs: Value =
         upstream.raw_request("eth_getLogs".into(), logs_params.clone()).await.unwrap();
-    let fork_logs: Value = fork.raw_request("eth_getLogs".into(), logs_params).await.unwrap();
+    let fork_logs: Value =
+        fork.raw_request("eth_getLogs".into(), logs_params.clone()).await.unwrap();
     assert_eq!(upstream_logs[0]["blockTimestampMs"], LOG_TIMESTAMP_MS);
     assert_eq!(fork_logs, upstream_logs);
 
@@ -5859,23 +5860,12 @@ async fn test_fork_keeps_unknown_log_fields() {
         upstream.raw_request("eth_getBlockReceipts".into(), block_params.clone()).await.unwrap();
     let fork_receipts: Value =
         fork.raw_request("eth_getBlockReceipts".into(), block_params).await.unwrap();
+    assert_eq!(upstream_receipts[0]["logs"][0]["blockTimestampMs"], LOG_TIMESTAMP_MS);
     assert_eq!(fork_receipts, upstream_receipts);
-    assert!(fork_receipts.as_array().unwrap().iter().any(|receipt| {
-        receipt["logs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|log| log["blockTimestampMs"] == LOG_TIMESTAMP_MS)
-    }));
 
-    let filter_params = json!([{
-        "fromBlock": format!("0x{block:x}"),
-        "toBlock": format!("0x{block:x}"),
-    }]);
     let upstream_filter: String =
-        upstream.raw_request("eth_newFilter".into(), filter_params.clone()).await.unwrap();
-    let fork_filter: String =
-        fork.raw_request("eth_newFilter".into(), filter_params).await.unwrap();
+        upstream.raw_request("eth_newFilter".into(), logs_params.clone()).await.unwrap();
+    let fork_filter: String = fork.raw_request("eth_newFilter".into(), logs_params).await.unwrap();
     let upstream_changes: Value = upstream
         .raw_request("eth_getFilterChanges".into(), json!([upstream_filter]))
         .await

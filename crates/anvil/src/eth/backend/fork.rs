@@ -16,7 +16,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{eip2930::AccessListResult, eip7840::BlobParams};
 use alloy_network::{
-    AnyNetwork, AnyRpcBlock, BlockResponse, Network, TransactionResponse,
+    AnyNetwork, AnyReceiptEnvelope, AnyRpcBlock, BlockResponse, Network, TransactionResponse,
     primitives::HeaderResponse,
 };
 use alloy_primitives::{
@@ -29,7 +29,7 @@ use alloy_provider::{
 };
 use alloy_rpc_types::{
     BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions, EIP1186AccountProofResponse,
-    FeeHistory, Filter, Index, Log,
+    FeeHistory, Filter, Index, Log, TransactionReceipt,
     request::TransactionRequest,
     simulate::{SimulatePayload, SimulatedBlock},
     state::StateOverride,
@@ -66,6 +66,9 @@ use parking_lot::{
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
+
+/// Receipt whose logs keep fields [`Log`] does not model, such as Base `blockTimestampMs`.
+type RpcReceipt = WithOtherFields<TransactionReceipt<AnyReceiptEnvelope<WithOtherFields<Log>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ForkEndpointIdentity {
@@ -1004,15 +1007,12 @@ impl ClientFork {
             return Ok(Some(receipt));
         }
 
-        let raw = self
+        let receipt = self
             .provider()
-            .raw_request::<_, Option<serde_json::Value>>(
-                "eth_getTransactionReceipt".into(),
-                (hash,),
-            )
+            .raw_request::<_, Option<RpcReceipt>>("eth_getTransactionReceipt".into(), (hash,))
             .await?;
-        if let Some(raw) = raw {
-            let receipt = FoundryTxReceipt::from_raw_rpc(raw)
+        if let Some(receipt) = receipt {
+            let receipt = FoundryTxReceipt::from_preserving_receipt(receipt)
                 .map_err(|_| BlockchainError::FailedToDecodeReceipt)?;
             let mut storage = self.storage_write();
             storage.transaction_receipts.insert(hash, receipt.clone());
@@ -1036,7 +1036,7 @@ impl ClientFork {
         if self.predates_fork_inclusive(number) {
             let receipts = self
                 .provider()
-                .raw_request::<_, Option<Vec<serde_json::Value>>>(
+                .raw_request::<_, Option<Vec<RpcReceipt>>>(
                     "eth_getBlockReceipts".into(),
                     (BlockId::from(number),),
                 )
@@ -1045,7 +1045,7 @@ impl ClientFork {
                 .map(|r| {
                     r.into_iter()
                         .map(|r| {
-                            FoundryTxReceipt::from_raw_rpc(r)
+                            FoundryTxReceipt::from_preserving_receipt(r)
                                 .map_err(|_| BlockchainError::FailedToDecodeReceipt)
                         })
                         .collect::<Result<Vec<_>, _>>()

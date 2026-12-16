@@ -33,13 +33,6 @@ impl FoundryTxReceipt {
         Self(WithOtherFields::new(inner))
     }
 
-    /// Decodes a fork receipt JSON, keeping unknown log fields.
-    pub fn from_raw_rpc(value: serde_json::Value) -> Result<Self, ConversionError> {
-        let receipt = serde_json::from_value(value)
-            .map_err(|err| ConversionError::Custom(err.to_string()))?;
-        Self::from_preserving_receipt(receipt)
-    }
-
     /// Adds a `feePayer` field to the receipt.
     pub fn with_fee_payer(mut self, fee_payer: Address) -> Self {
         self.0.other.insert("feePayer".to_string(), serde_json::to_value(fee_payer).unwrap());
@@ -51,8 +44,69 @@ impl FoundryTxReceipt {
         self.0.other.insert("feeToken".to_string(), serde_json::to_value(fee_token).unwrap());
         self
     }
+}
 
-    fn from_preserving_receipt(
+impl ReceiptResponse for FoundryTxReceipt {
+    fn contract_address(&self) -> Option<Address> {
+        self.0.contract_address
+    }
+
+    fn status(&self) -> bool {
+        self.0.inner.inner.status()
+    }
+
+    fn block_hash(&self) -> Option<BlockHash> {
+        self.0.block_hash
+    }
+
+    fn block_number(&self) -> Option<u64> {
+        self.0.block_number
+    }
+
+    fn transaction_hash(&self) -> TxHash {
+        self.0.transaction_hash
+    }
+
+    fn transaction_index(&self) -> Option<u64> {
+        self.0.inner.transaction_index
+    }
+
+    fn gas_used(&self) -> u64 {
+        self.0.inner.gas_used
+    }
+
+    fn effective_gas_price(&self) -> u128 {
+        self.0.inner.effective_gas_price
+    }
+
+    fn blob_gas_used(&self) -> Option<u64> {
+        self.0.inner.blob_gas_used
+    }
+
+    fn blob_gas_price(&self) -> Option<u128> {
+        self.0.inner.blob_gas_price
+    }
+
+    fn from(&self) -> Address {
+        self.0.inner.from
+    }
+
+    fn to(&self) -> Option<Address> {
+        self.0.inner.to
+    }
+
+    fn cumulative_gas_used(&self) -> u64 {
+        self.0.inner.inner.cumulative_gas_used()
+    }
+
+    fn state_root(&self) -> Option<B256> {
+        self.0.inner.inner.status_or_post_state().as_post_state()
+    }
+}
+
+impl FoundryTxReceipt {
+    /// Converts an RPC receipt, keeping log fields [`Log`] does not model.
+    pub fn from_preserving_receipt(
         receipt: WithOtherFields<TransactionReceipt<AnyReceiptEnvelope<RpcLog>>>,
     ) -> Result<Self, ConversionError> {
         let WithOtherFields {
@@ -128,64 +182,6 @@ impl FoundryTxReceipt {
             },
             other,
         }))
-    }
-}
-
-impl ReceiptResponse for FoundryTxReceipt {
-    fn contract_address(&self) -> Option<Address> {
-        self.0.contract_address
-    }
-
-    fn status(&self) -> bool {
-        self.0.inner.inner.status()
-    }
-
-    fn block_hash(&self) -> Option<BlockHash> {
-        self.0.block_hash
-    }
-
-    fn block_number(&self) -> Option<u64> {
-        self.0.block_number
-    }
-
-    fn transaction_hash(&self) -> TxHash {
-        self.0.transaction_hash
-    }
-
-    fn transaction_index(&self) -> Option<u64> {
-        self.0.inner.transaction_index
-    }
-
-    fn gas_used(&self) -> u64 {
-        self.0.inner.gas_used
-    }
-
-    fn effective_gas_price(&self) -> u128 {
-        self.0.inner.effective_gas_price
-    }
-
-    fn blob_gas_used(&self) -> Option<u64> {
-        self.0.inner.blob_gas_used
-    }
-
-    fn blob_gas_price(&self) -> Option<u128> {
-        self.0.inner.blob_gas_price
-    }
-
-    fn from(&self) -> Address {
-        self.0.inner.from
-    }
-
-    fn to(&self) -> Option<Address> {
-        self.0.inner.to
-    }
-
-    fn cumulative_gas_used(&self) -> u64 {
-        self.0.inner.inner.cumulative_gas_used()
-    }
-
-    fn state_root(&self) -> Option<B256> {
-        self.0.inner.inner.status_or_post_state().as_post_state()
     }
 }
 
@@ -285,7 +281,9 @@ mod tests {
         });
         value["logs"][0]["blockTimestampMs"] = serde_json::json!("0x1a27c2e8d88");
 
-        let receipt = FoundryTxReceipt::from_raw_rpc(value).unwrap();
+        let receipt =
+            FoundryTxReceipt::from_preserving_receipt(serde_json::from_value(value).unwrap())
+                .unwrap();
         let json = serde_json::to_value(&receipt).unwrap();
         assert_eq!(json["logs"][0]["blockTimestampMs"], "0x1a27c2e8d88");
         assert_eq!(json["logs"][0]["blockTimestamp"], "0x4");
