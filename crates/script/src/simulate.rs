@@ -35,8 +35,8 @@ use foundry_evm::{
     core::evm::FoundryEvmNetwork,
     hardforks::ExecutionSpec,
     traces::{
-        CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena, prune_trace_depth,
-        render_trace_arena_inner,
+        CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena,
+        render_trace_arena_with_depth,
     },
 };
 use foundry_wallets::wallet_browser::signer::BrowserSigner;
@@ -314,12 +314,14 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                 let decoder = &contexts.get(&rpc).expect("invalid rpc url").decoder;
                 for (_, trace) in &mut traces {
                     decode_trace_arena(trace, decoder).await;
-                    if let Some(trace_depth) = tracing.trace_depth {
-                        prune_trace_depth(trace, trace_depth);
-                    }
                     sh_println!(
                         "{}",
-                        render_trace_arena_inner(trace, false, tracing.verbosity > 4)
+                        render_trace_arena_with_depth(
+                            trace,
+                            false,
+                            tracing.verbosity > 4,
+                            tracing.trace_depth
+                        )
                     )?;
                 }
             }

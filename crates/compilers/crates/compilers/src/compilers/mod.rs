@@ -86,6 +86,12 @@ pub trait CompilerSettings:
     /// to be a subset of `cached.output_selection`.
     fn can_use_cached(&self, other: &Self) -> bool;
 
+    /// Whether the cached output selection covers this request, ignoring unrelated settings.
+    /// Files without artifacts need recompilation when new outputs are requested.
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.can_use_cached(other)
+    }
+
     /// Method which might be invoked to add remappings to the input.
     fn with_remappings(self, _remappings: &[Remapping]) -> Self {
         self

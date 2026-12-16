@@ -803,6 +803,13 @@ contract Expander {
             mstore(0xffffffffff, v)
         }
     }
+
+    function expandAfterTstore() external {
+        assembly {
+            tstore(0, 1)
+            mstore(0xffffffffff, 1)
+        }
+    }
 }
 "#,
     );
@@ -816,6 +823,11 @@ contract ExpanderTest {
         Expander expander = new Expander();
         expander.expand();
     }
+
+    function test_ExpandAfterTstore() public {
+        Expander expander = new Expander();
+        expander.expandAfterTstore();
+    }
 }
 "#,
     );
@@ -825,6 +837,10 @@ contract ExpanderTest {
 Backtrace:
   at Expander.expand
   at ExpanderTest.test_Expand (test/Expander.t.sol:9:9)
+...
+Backtrace:
+  at Expander.expandAfterTstore
+  at ExpanderTest.test_ExpandAfterTstore (test/Expander.t.sol:14:9)
 ...
 "#]]);
 }
