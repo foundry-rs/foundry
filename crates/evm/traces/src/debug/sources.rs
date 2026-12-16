@@ -242,11 +242,20 @@ pub fn lower_sources(output: &mut ProjectCompileOutput) {
 /// Warns about the build sources of `output` that no longer exist on disk, whose artifacts are
 /// stale until the next `forge clean`.
 pub fn warn_removed_sources(output: &ProjectCompileOutput) -> Result<()> {
-    let removed_files = output
-        .builds()
-        .flat_map(|(_, build)| build.source_id_to_path.values())
+    warn_missing_sources(
+        output
+            .builds()
+            .flat_map(|(_, build)| build.source_id_to_path.values())
+            .filter(|path| !path.exists()),
+    )
+}
+
+/// Warns about the given build sources that do not exist on disk.
+fn warn_missing_sources<'a>(missing: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    let removed_files = missing
+        .into_iter()
         // Preprocessor deploy helpers are compiled from memory and never exist on disk.
-        .filter(|path| !path.exists() && !is_deploy_helper_path(path))
+        .filter(|path| !is_deploy_helper_path(path))
         .collect::<HashSet<_>>();
     if !removed_files.is_empty() {
         let mut warning = "Detected artifacts built from source files that no longer exist. \
@@ -348,9 +357,11 @@ impl ContractSources {
         // Not all source files produce artifacts, so we are populating sources by using build
         // infos.
         let mut files: BTreeMap<PathBuf, Vec<Arc<SourceData>>> = BTreeMap::new();
+        let mut missing = Vec::new();
         for (build_id, build) in output.builds() {
             for (source_id, path) in &build.source_id_to_path {
                 if !path.exists() {
+                    missing.push(path);
                     continue;
                 }
 
@@ -407,7 +418,7 @@ impl ContractSources {
             }
         }
 
-        warn_removed_sources(output)
+        warn_missing_sources(missing)
     }
 
     /// Replaces each source that the compiler saw with different text than the file on disk, such
