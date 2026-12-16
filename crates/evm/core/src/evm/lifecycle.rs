@@ -1059,9 +1059,6 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     ) -> Evm<'a, F::Types> {
         self.materialize(evm);
         let db = self.forks.active_db();
-        // Copy the running state without its journal, so each nested transaction is independent
-        // of how much the enclosing one already did.
-        let state = evm.state().committed_copy(db.clone_backing());
         let ext = ext.unwrap_or_else(|| {
             let mut ext = evm.ext().clone();
             ext.for_next_transaction(tx);
@@ -1069,8 +1066,10 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         });
         let env = env.unwrap_or_else(|| evm_env(evm));
         let mut executor = self.factory.configure_for(&db, &env).new_evm_with_ext(db, env, ext);
-        *executor.state_mut() = state;
-        self.sync_database_policy(&mut executor);
+        // Copy the running state without its journal. Keep the child database the factory
+        // already configured for the nested transaction's empty-account policy.
+        let db = mem::replace(&mut executor.overlay_db_mut().db, Box::new(EmptyDB::default()));
+        *executor.state_mut() = evm.state().committed_copy(db);
         executor
     }
 
