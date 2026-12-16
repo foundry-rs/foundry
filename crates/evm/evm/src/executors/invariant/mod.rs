@@ -1465,6 +1465,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 run_cancelled = outcome.cancelled;
                                 outcome.continues
                             } else {
+                                // Sample handler calls between invariant checks too.
+                                current_run.run_traces.extend(result.traces);
                                 true
                             };
 
