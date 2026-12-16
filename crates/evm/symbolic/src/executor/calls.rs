@@ -2217,11 +2217,17 @@ impl SymbolicExecutor {
         }
         let sends_value = matches!(kind, CallKind::Call | CallKind::CallCode)
             && state.constrained_word(&mut self.cx, &value).is_none_or(|word| !word.is_zero());
+        let pranked_target =
+            state.world.is_pranked_address(&target) || state.prank.mentions_address(&target);
         // An equivalence check abstracts a target that is no known contract as one unknown
         // function of the call's inputs, which also covers every precompile.
         if self.equivalence.is_none() {
             candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
-            if matches!(kind, CallKind::Call) && sends_value {
+            // When a stateless prank skipped the upfront caller/origin fork, a value-sending CALL
+            // back to that prank word (e.g. a refund to `msg.sender`) still needs every known
+            // concrete account as a candidate so existing codeless accounts receive their balance
+            // update just as the upfront fork would have done.
+            if matches!(kind, CallKind::Call) && sends_value && pranked_target {
                 candidates.extend(
                     state
                         .world
@@ -2255,8 +2261,11 @@ impl SymbolicExecutor {
         );
         let outside_sat = self.is_sat_with_state(state, &outside_constraints)?;
 
-        let pranked_target =
-            state.world.is_pranked_address(&target) || state.prank.mentions_address(&target);
+        // Calls to an unsplit prank word (`msg.sender` / `tx.origin`) enter `call_symbolic_target`
+        // only because the stateless-prank fast path deferred concrete caller resolution; allow
+        // them even when `symbolic_call_targets` is false so callbacks and refunds to a pranked
+        // caller keep working (at the cost of candidate fan-out at the callback site rather than
+        // at the outer call).
         if !self.config.symbolic_call_targets
             && !pranked_target
             && self.equivalence.is_none()

@@ -957,7 +957,7 @@ impl SymbolicExecutor {
                     .into_iter()
                     .map(|word| state.link_known_symbolic_address_alias(&mut self.cx, &word))
                     .collect::<Vec<_>>();
-                words = self.known_guarded_prank_words(executor, state, &pranked, words);
+                words = self.known_guarded_words(executor, state, &pranked, words, true);
                 // An alias without code, guarded or not, stands for an empty account, which a
                 // precompile nothing touched yet differs from only once a call runs it. An
                 // equivalence check abstracts calls to unknown code, precompiles included.
@@ -1134,38 +1134,16 @@ impl SymbolicExecutor {
             .into_iter()
             .map(|word| state.link_known_symbolic_address_alias(&mut self.cx, &word))
             .collect::<Vec<_>>();
-        Ok(self.known_guarded_words(executor, state, &args, words))
+        Ok(self.known_guarded_words(executor, state, &args, words, false))
     }
 
-    /// Adds to `words` the guarded words that `exprs`, cheatcode arguments, mention, with only the
-    /// candidates from each word's guard that the run knows. A precompile nothing touched yet acts
-    /// like an empty account there, and only a call to the word, which decides it over the
-    /// precompiles, tells them apart.
+    /// Adds to `words` the guarded words that `exprs` mention, retaining candidates from each
+    /// word's guard that the run knows (since an untouched precompile acts like an empty account
+    /// until a call decides it). When `include_all_known` is set (for pranked caller and origin
+    /// words), also extends each word's candidates with every concrete account the run currently
+    /// knows so accounts deployed after a guarded write to the prank word are still checked when
+    /// the prank is applied.
     fn known_guarded_words(
-        &mut self,
-        executor: &ExecutorView<'_>,
-        state: &PathState,
-        exprs: &[SymExpr],
-        words: Vec<(SymExpr, Vec<Address>)>,
-    ) -> Vec<(SymExpr, Vec<Address>)> {
-        self.collect_known_guarded_words(executor, state, exprs, words, false)
-    }
-
-    /// Adds to `words` the guarded words that `exprs`, the pranked caller and origin, mention,
-    /// extended with every concrete account the run currently knows (matching `pranked_words` so
-    /// accounts deployed after a guarded write to the prank word are still checked when the prank
-    /// is applied).
-    fn known_guarded_prank_words(
-        &mut self,
-        executor: &ExecutorView<'_>,
-        state: &PathState,
-        exprs: &[SymExpr],
-        words: Vec<(SymExpr, Vec<Address>)>,
-    ) -> Vec<(SymExpr, Vec<Address>)> {
-        self.collect_known_guarded_words(executor, state, exprs, words, true)
-    }
-
-    fn collect_known_guarded_words(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
@@ -1256,7 +1234,7 @@ impl SymbolicExecutor {
         mut words: Vec<(SymExpr, Vec<Address>)>,
     ) -> Vec<(SymExpr, Vec<Address>)> {
         let pranked = state.prank.words().cloned().collect::<Vec<_>>();
-        words = self.known_guarded_prank_words(executor, state, &pranked, words);
+        words = self.known_guarded_words(executor, state, &pranked, words, true);
         self.pranked_words(executor, state, words, true, self.equivalence.is_some())
     }
 
@@ -1272,14 +1250,11 @@ impl SymbolicExecutor {
         fork_caller: bool,
         fork_origin: bool,
     ) -> Vec<(SymExpr, Vec<Address>)> {
-        if !fork_caller && !fork_origin {
-            return words;
-        }
         let pranked: Vec<SymExpr> = match (fork_caller, fork_origin) {
             (true, true) => state.prank.words().cloned().collect(),
             (true, false) => state.prank.caller_words().cloned().collect(),
             (false, true) => state.prank.origin_words().cloned().collect(),
-            (false, false) => Vec::new(),
+            (false, false) => return words,
         };
         for raw_word in pranked {
             let word = state.link_known_symbolic_address_alias(&mut self.cx, &raw_word);
