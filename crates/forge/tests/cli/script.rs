@@ -13030,6 +13030,28 @@ contract BroadcastsThroughTwoUrls is Base {
 }
 "#;
 
+#[forgetest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["script", "Deploy", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "config.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
+
 // With `--json`, a failure ends stdout with an envelope whose code tells reverts and config
 // failures apart, while stderr is unchanged.
 #[forgetest]

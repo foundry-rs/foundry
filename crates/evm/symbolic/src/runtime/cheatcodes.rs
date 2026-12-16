@@ -680,6 +680,44 @@ pub(crate) fn read_abi_symbolic_dynamic_bytes_arg(
     Ok(state.memory.read_bytes(cx, data_offset, len))
 }
 
+/// Returns whether the first two of `arg_count` dynamic `bytes` or `string` arguments hold the same
+/// bytes. Like an ABI decoder, it rejects arguments that end past `end`, the end of the input.
+pub(crate) fn abi_dynamic_bytes_args_equal(
+    cx: &mut SymCx,
+    state: &PathState,
+    args_offset: usize,
+    arg_count: usize,
+    end: usize,
+) -> Result<SymBoolExpr, SymbolicError> {
+    const REASON: &str = "symbolic vm.assertEq/assertNotEq bytes arguments";
+    if args_offset.checked_add(arg_count * 32).is_none_or(|head_end| head_end > end) {
+        return Err(SymbolicError::Unsupported(REASON));
+    }
+    let mut values = Vec::with_capacity(2);
+    for index in 0..arg_count {
+        let offset = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
+        let offset = state.expect_constrained_usize(cx, offset, REASON)?;
+        let len_offset =
+            args_offset.checked_add(offset).ok_or(SymbolicError::Unsupported(REASON))?;
+        let data_offset = len_offset
+            .checked_add(32)
+            .filter(|data_offset| *data_offset <= end)
+            .ok_or(SymbolicError::Unsupported(REASON))?;
+        let len = state.memory.load_word(cx, len_offset)?;
+        let len = state.expect_constrained_usize(cx, len, REASON)?;
+        if data_offset.checked_add(len).is_none_or(|data_end| data_end > end) {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        // A trailing error string only needs to be well formed.
+        if index < 2 {
+            values.push(state.memory.read_bytes(cx, data_offset, len));
+        }
+    }
+    let (left, right) = (&values[0], &values[1]);
+    let equal = if left.len() == right.len() { left.prefix_condition(cx, right) } else { None };
+    Ok(equal.unwrap_or_else(|| SymBoolExpr::constant(cx, false)))
+}
+
 pub(crate) fn read_abi_symbolic_dynamic_byte_exprs_arg(
     cx: &mut SymCx,
     state: &PathState,
