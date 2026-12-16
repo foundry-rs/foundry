@@ -24,6 +24,8 @@ use watchexec::{
     Watchexec,
     action::ActionHandler,
     command::{Command, Program},
+    error::RuntimeError,
+    filter::Filterer,
     job::{CommandState, Job},
     paths::summarise_events_to_env,
 };
@@ -432,11 +434,33 @@ pub async fn watch_test(args: TestArgs) -> Result<()> {
         },
     )?;
 
+    config.filterer(TestWatchFilter);
+
     if watch_keyboard {
         let _ = sh_eprintln!("[Press 'a' to rerun all tests]");
     }
 
     run_inner(config, keyboard_config).await
+}
+
+/// Discard editor-only writes before they can restart a test run.
+#[derive(Debug)]
+struct TestWatchFilter;
+
+impl Filterer for TestWatchFilter {
+    fn check_event(&self, event: &Event, _: Priority) -> Result<bool, RuntimeError> {
+        let mut paths = event.paths().peekable();
+        Ok(paths.peek().is_none() || paths.any(|(path, _)| !is_editor_backup(path)))
+    }
+}
+
+fn is_editor_backup(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str).and_then(|name| name.rsplit_once(".sol")).is_some_and(
+        |(stem, suffix)| {
+            matches!(suffix, "~" | "___jb_tmp___" | "___jb_old___")
+                || (stem.starts_with('.') && matches!(suffix, ".swp" | ".swo" | ".swn" | ".swx"))
+        },
+    )
 }
 
 /// How `forge test --watch` narrows the test command for one batch of events.
@@ -862,6 +886,19 @@ mod tests {
             tags: vec![Tag::Path { path: PathBuf::from(path), file_type: None }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ignores_editor_writes_but_keeps_saves_and_keyboard_events() {
+        let accepts = |event: &Event| TestWatchFilter.check_event(event, Priority::Normal).unwrap();
+        assert!(!accepts(&path_event("src/.A.sol.swp")));
+        assert!(accepts(&path_event("test/.env")));
+        assert!(accepts(&key_event('a', Modifiers::default())));
+
+        let mut rename = path_event("src/A.sol___jb_tmp___");
+        assert!(!accepts(&rename));
+        rename.tags.extend(path_event("src/A.sol").tags);
+        assert!(accepts(&rename));
     }
 
     #[test]

@@ -40,14 +40,8 @@ pub(super) fn affected_tests(config: &Config, events: &[Event]) -> Option<String
         }
         for (path, _) in event.paths() {
             if !path.is_sol() {
-                // Editors can report swap and backup files alongside a Solidity save.
-                // Other missing or hidden paths may be real inputs, including deleted fixtures.
-                if let Some(name) = path.file_name().and_then(|name| name.to_str())
-                    && let Some((stem, suffix)) = name.rsplit_once(".sol")
-                    && (matches!(suffix, "~" | "___jb_tmp___" | "___jb_old___")
-                        || (stem.starts_with('.')
-                            && matches!(suffix, ".swp" | ".swo" | ".swn" | ".swx")))
-                {
+                // A rename event can contain both the backup and the saved source.
+                if super::is_editor_backup(path) {
                     continue;
                 }
                 return None;
