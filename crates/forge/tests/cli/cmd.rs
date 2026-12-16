@@ -1060,6 +1060,20 @@ Installing tempo-std in [..] (url: https://github.com/tempoxyz/tempo-std, tag: N
     assert!(prj.root().join(".github").join("workflows").join("test.yml").exists());
 
     assert!(prj.root().join("README.md").exists());
+
+    // The template builds without lint warnings, which are printed to stderr.
+    cmd.forge_fuse()
+        .arg("build")
+        .arg("--root")
+        .arg(prj.root())
+        .assert_success()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+"#]])
+        .stderr_eq(str![""]);
 }
 
 // checks that `forge init --network tempo` correctly setup network key in config
