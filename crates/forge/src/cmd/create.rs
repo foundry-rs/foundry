@@ -263,8 +263,8 @@ impl CreateArgs {
             .external_compilers(&config)
             .target_files([target_path.clone()])
             .dynamic_test_linking(
-                // Dynamic linking rewrites test contracts, so only reuse its cache for others.
-                config.dynamic_test_linking && !project.paths.is_test(&target_path),
+                config.dynamic_test_linking
+                    && compile::dynamic_test_linking_keeps_native(&project, &target_path),
             );
         let output = compiler.compile(&project)?;
 

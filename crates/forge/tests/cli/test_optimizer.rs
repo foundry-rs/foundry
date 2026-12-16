@@ -1368,7 +1368,8 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     assert!(!abi_cache.exists());
 }
 
-// Dynamic linking rewrites test contracts, so inspecting one still reports its native bytecode.
+// Dynamic linking rewrites test and script contracts, so inspecting one, or a contract that
+// imports one, still reports its native bytecode.
 #[forgetest_init]
 fn inspect_test_contract_reports_native_bytecode(prj: _, cmd: _) {
     prj.initialize_default_contracts();
@@ -1385,29 +1386,60 @@ contract Factory {
 }
 "#,
     );
+    // Sources outside test and script directories embed the rewritten code of those they import.
+    prj.add_source(
+        "UsesFactory.sol",
+        r#"
+import {Factory} from "../test/Factory.t.sol";
+
+contract UsesFactory {
+    function make() external returns (Factory) {
+        return new Factory();
+    }
+}
+"#,
+    );
+    prj.add_script(
+        "ScriptFactory.s.sol",
+        r#"
+import {Counter} from "../src/Counter.sol";
+
+contract ScriptFactory {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
     cmd.arg("build").assert_success();
 
-    let dynamic = cmd
-        .forge_fuse()
-        .args(["inspect", "Factory", "bytecode"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let native = cmd
-        .forge_fuse()
-        .args(["inspect", "Factory", "bytecode", "--no-dynamic-test-linking"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert_eq!(dynamic, native);
-    // Without a contract name, the file must not also yield the generated linking helper.
-    let by_path = cmd
-        .forge_fuse()
-        .args(["inspect", "test/Factory.t.sol", "bytecode"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert_eq!(by_path, native);
+    for (target, path) in [
+        ("Factory", "test/Factory.t.sol"),
+        ("UsesFactory", "src/UsesFactory.sol"),
+        ("ScriptFactory", "script/ScriptFactory.s.sol"),
+    ] {
+        let dynamic = cmd
+            .forge_fuse()
+            .args(["inspect", target, "bytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let native = cmd
+            .forge_fuse()
+            .args(["inspect", target, "bytecode", "--no-dynamic-test-linking"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(dynamic, native, "{target}");
+        // Without a contract name, the file must not also yield the generated linking helper.
+        let by_path = cmd
+            .forge_fuse()
+            .args(["inspect", path, "bytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(by_path, native, "{path}");
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/8842>

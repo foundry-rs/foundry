@@ -22,7 +22,7 @@ use evm2::{
 use eyre::{OptionExt, Result};
 use foundry_block_explorers::contract::Metadata;
 use foundry_compilers::{
-    Artifact, ConfigurableArtifacts, Project, ProjectBuilder, ProjectCompileOutput,
+    Artifact, ConfigurableArtifacts, Graph, Project, ProjectBuilder, ProjectCompileOutput,
     ProjectPathsConfig, SolcConfig,
     artifacts::{
         BytecodeObject, Contract, Error as SolcError, Metadata as SolcMetadata,
@@ -36,7 +36,7 @@ use foundry_compilers::{
     },
     error::SolcError as CompilerError,
     info::ContractInfo as CompilerContractInfo,
-    multi::{MultiCompiler, MultiCompilerError, MultiCompilerSettings},
+    multi::{MultiCompiler, MultiCompilerError, MultiCompilerParser, MultiCompilerSettings},
     project::Preprocessor,
     report::{BasicStdoutReporter, NoReporter, Report},
     solc::SolcSettings,
@@ -979,6 +979,22 @@ pub fn compile_target_abi(
         .find(&target_path, target_name)
         .ok_or_eyre("failed to find target artifact when compiling for abi")?;
     artifact.abi.clone().ok_or_eyre("target artifact does not have an ABI")
+}
+
+/// Returns whether dynamic test linking leaves the target's bytecode native.
+///
+/// Dynamic test linking rewrites test and script sources, and a contract embeds the code of the
+/// sources it imports, so the target and all of its imports must be outside those directories.
+/// Returns `false` when the target's imports cannot be resolved.
+pub fn dynamic_test_linking_keeps_native(project: &Project, target_path: &Path) -> bool {
+    Source::read_all([target_path.to_path_buf()])
+        .ok()
+        .and_then(|sources| {
+            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).ok()
+        })
+        .is_some_and(|graph| {
+            !graph.nodes.iter().any(|node| project.paths.is_test_or_script(node.path()))
+        })
 }
 
 /// Creates a [Project] from an Etherscan source.
