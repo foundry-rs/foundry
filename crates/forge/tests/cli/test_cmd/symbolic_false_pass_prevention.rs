@@ -682,6 +682,100 @@ contract SymbolicLegacyShortFailed {
     }
 }
 
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacySetUpState {
+    bool ready;
+
+    function setUp() public {
+        ready = true;
+    }
+
+    function failed() public view returns (bool) {
+        return !ready;
+    }
+
+    function checkSetUpState(uint256 x) public pure {}
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyRolledBlock {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function failed() public view returns (bool) {
+        return block.number < 10;
+    }
+
+    function checkRolledBlock(uint256 x) public {
+        vm.roll(10);
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+/// forge-config: default.allow_internal_expect_revert = true
+contract SymbolicLegacyExpectedRevert {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    bool ok;
+
+    function failed() public view returns (bool) {
+        return !ok;
+    }
+
+    function checkExpectedRevert(uint256 x) public {
+        vm.expectRevert();
+        ok = true;
+        revert();
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyAssertingFailed {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function failed() public pure returns (bool) {
+        vm.assertTrue(false);
+        return true;
+    }
+
+    function checkAssertingFailed(uint256 x) public pure {}
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyReadState {
+    bool initialized;
+    uint256 sink;
+
+    function setUp() public {
+        initialized = true;
+    }
+
+    function failed() public view returns (bool) {
+        return !initialized;
+    }
+
+    function checkReadState(uint256 x) public {
+        sink = initialized ? 1 : 2;
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyRestoredState {
+    bool initialized;
+
+    function setUp() public {
+        initialized = true;
+    }
+
+    function failed() public view returns (bool) {
+        return !initialized;
+    }
+
+    function checkRestoredState(uint256 x) public {
+        initialized = false;
+        initialized = true;
+    }
+}
+
 contract SymbolicNoLegacyAssertions {
     bool public failed;
 
@@ -771,6 +865,60 @@ contract SymbolicNoLegacyAssertions {
             str![[r#"
 ...
 [PASS] checkShortFailed(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacySetUpState",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetUpState(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyRolledBlock",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRolledBlock(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyExpectedRevert",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() after an expected test revert] checkExpectedRevert(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyAssertingFailed",
+            true,
+            str![[r#"
+...
+[PASS] checkAssertingFailed(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyReadState",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReadState(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacyRestoredState",
+            false,
+            str![[r#"
+...
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRestoredState(uint256) ([METRICS])
 ...
 "#]],
         ),

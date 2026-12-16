@@ -1703,6 +1703,7 @@ impl SymbolicExecutor {
             state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
+            state.test_revert_expected = true;
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection

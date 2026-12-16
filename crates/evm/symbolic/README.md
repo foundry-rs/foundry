@@ -563,11 +563,14 @@ In this style:
 - `assert`, forge-std assertions, and DSTest failure signals are treated as
   properties to disprove. With `legacy_assertions = true`, Forge also calls the
   test contract's `failed()`. Symbolic execution runs that call at the end of
-  each path that would pass, and a path where it returns true fails. Forge runs
-  that call against only the test contract and cheatcode accounts, where
-  storage the test did not touch reads as zero, while symbolic execution sees
-  the whole state. An invariant's symbolic result is recorded as incomplete
-  whenever `legacy_assertions` is on.
+  each path that would pass, and a path where it returns true fails. Like Forge,
+  the call sees the block environment the test started with and a state that
+  holds only the test contract and the cheatcode account, where a slot the test
+  call did not change reads as zero. A `failed()` that reads other accounts or
+  writes storage, or a test whose own revert an expected revert settled, is
+  reported as incomplete.
+  An invariant's symbolic result is recorded as incomplete whenever
+  `legacy_assertions` is on.
 - User reverts terminate the current path. If every path reverts, Forge reports
   a revert-all result instead of a proof.
 - Exceptional halts, such as `INVALID`, memory accesses beyond `memory_limit`,

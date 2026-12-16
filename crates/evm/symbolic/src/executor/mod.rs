@@ -23,6 +23,8 @@ pub(crate) use loop_merge::LoopMerge;
 struct CallOutcome {
     status: CallStatus,
     state: PathState,
+    /// Whether the call reverted or halted, which a sequence call can report as `Failure`.
+    reverted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -510,7 +512,7 @@ impl SymbolicExecutor {
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;
-                outcomes.push(CallOutcome { status: CallStatus::Revert, state });
+                outcomes.push(CallOutcome { status: CallStatus::Revert, state, reverted: true });
                 continue;
             }
             let completed_paths = budget.used_paths(outcomes.len());
@@ -552,7 +554,11 @@ impl SymbolicExecutor {
                                 halted.return_data = SymReturnData::empty(&mut self.cx);
                                 let status =
                                     self.successful_call_status(executor, kind, &mut halted)?;
-                                outcomes.push(CallOutcome { status, state: halted });
+                                outcomes.push(CallOutcome {
+                                    status,
+                                    state: halted,
+                                    reverted: false,
+                                });
                             }
 
                             if in_bounds_sat {
@@ -574,7 +580,7 @@ impl SymbolicExecutor {
                         // Running past the end of code stops like STOP, with no output.
                         state.return_data = SymReturnData::empty(&mut self.cx);
                         let status = self.successful_call_status(executor, kind, &mut state)?;
-                        outcomes.push(CallOutcome { status, state });
+                        outcomes.push(CallOutcome { status, state, reverted: false });
                         break;
                     }
                     CallPathOpcode::Discard => break,
@@ -598,13 +604,13 @@ impl SymbolicExecutor {
                     StepOutcome::Halt => {
                         budget.record_completion(outcomes.len(), path_limit)?;
                         let status = self.successful_call_status(executor, kind, &mut state)?;
-                        outcomes.push(CallOutcome { status, state });
+                        outcomes.push(CallOutcome { status, state, reverted: false });
                         break;
                     }
                     StepOutcome::Revert => {
                         budget.record_completion(outcomes.len(), path_limit)?;
                         let status = Self::failed_call_status(kind, &state, CallStatus::Revert);
-                        outcomes.push(CallOutcome { status, state });
+                        outcomes.push(CallOutcome { status, state, reverted: true });
                         break;
                     }
                     StepOutcome::ExceptionalHalt => {
@@ -613,12 +619,16 @@ impl SymbolicExecutor {
                         state.return_data = SymReturnData::empty(&mut self.cx);
                         let status =
                             Self::failed_call_status(kind, &state, CallStatus::ExceptionalHalt);
-                        outcomes.push(CallOutcome { status, state });
+                        outcomes.push(CallOutcome { status, state, reverted: true });
                         break;
                     }
                     StepOutcome::Failure => {
                         budget.record_completion(outcomes.len(), path_limit)?;
-                        outcomes.push(CallOutcome { status: CallStatus::Failure, state });
+                        outcomes.push(CallOutcome {
+                            status: CallStatus::Failure,
+                            state,
+                            reverted: true,
+                        });
                         break;
                     }
                     StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {

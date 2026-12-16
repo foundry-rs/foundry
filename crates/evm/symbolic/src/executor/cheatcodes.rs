@@ -121,19 +121,36 @@ impl SymbolicExecutor {
         state: &mut PathState,
     ) -> Result<bool, SymbolicError> {
         let Some(target) = executor.legacy_failed_target else { return Ok(false) };
+        if state.test_revert_expected {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() after an expected test revert",
+            ));
+        }
+        // Forge calls `failed()` with the block environment the test started with, on a state that
+        // holds only the test contract, the cheatcode account, and the slots the test call changed.
+        let mut call_state = state.clone();
+        let root_calldata = call_state.root_calldata.take();
+        call_state.block = SymbolicBlock::from_executor(&mut self.cx, executor);
+        call_state.gas_price = SymExpr::constant(&mut self.cx, U256::from(executor.gas_price));
+        call_state.world.enter_legacy_failed_call(target);
         // `failed()`.
         let calldata = SymBytes::concrete(&mut self.cx, vec![0xba, 0x41, 0x4f, 0xa6]);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
         let mut call =
-            self.prepare_sequence_call(executor, state.clone(), target, CALLER, calldata, vec![])?;
+            self.prepare_sequence_call(executor, call_state, target, CALLER, calldata, vec![])?;
         // The call is part of the test's own check, not a path of its own.
         let mut call_paths = 0;
         while let Some(outcome) =
             self.execute_sequence_call_next(executor, &mut call, &mut call_paths)?
         {
+            if outcome.state.world.legacy_failed_unmodeled() {
+                return Err(SymbolicError::Unsupported(
+                    "legacy_assertions failed() touches state Forge does not give it",
+                ));
+            }
             // Like Forge, a call that reverts or returns too little to decode does not fail. Forge
             // decodes a return that fails its own assertions too.
-            if matches!(outcome.status, CallStatus::Revert | CallStatus::ExceptionalHalt) {
+            if outcome.reverted {
                 continue;
             }
             let Some(len) = outcome.state.return_data.len_word.as_const() else {
@@ -147,6 +164,8 @@ impl SymbolicExecutor {
             let (constraints, sat) = self.constraints_with_condition(&outcome.state, failed)?;
             if sat {
                 *state = outcome.state;
+                state.world.exit_legacy_failed_call();
+                state.root_calldata = root_calldata;
                 state.constraints = constraints;
                 return Ok(true);
             }
