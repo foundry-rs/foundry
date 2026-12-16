@@ -1042,7 +1042,7 @@ impl ConstraintContext {
         })
     }
 
-    pub(super) fn normalize_bool(
+    fn normalize_bool(
         &self,
         cx: &mut SymCx,
         expr: SymBoolExpr,

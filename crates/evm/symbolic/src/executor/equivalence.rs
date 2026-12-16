@@ -792,34 +792,6 @@ fn bytes_mismatch(
     (len_a, a): (&SymExpr, &SymBytes),
     (len_b, b): (&SymExpr, &SymBytes),
 ) -> SymBoolExpr {
-    if let (Some(la), Some(lb)) = (len_a.as_const(), len_b.as_const()) {
-        if la != lb {
-            return SymBoolExpr::constant(cx, true);
-        }
-        if let Ok(len) = usize::try_from(la)
-            && len.is_multiple_of(32)
-        {
-            let limit = a
-                .len()
-                .max(b.len())
-                .checked_next_multiple_of(32)
-                .map_or(len, |max_len| len.min(max_len));
-            let mut diffs = Vec::new();
-            for start in (0..limit).step_by(32) {
-                let left = a.word_at(cx, start);
-                let right = b.word_at(cx, start);
-                let differ = SymBoolExpr::eq(cx, left, right).not(cx);
-                if differ.as_const() == Some(true) {
-                    return differ;
-                }
-                if differ.as_const() != Some(false) {
-                    diffs.push(differ);
-                }
-            }
-            return SymBoolExpr::or(cx, diffs);
-        }
-    }
-
     let mut diffs = vec![SymBoolExpr::eq(cx, len_a.clone(), len_b.clone()).not(cx)];
     for idx in 0..a.len().max(b.len()) {
         let left = a.byte(cx, idx);
@@ -847,49 +819,4 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
         }
     }
     SymBoolExpr::and(cx, same)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bytes_mismatch_compares_aligned_words_and_preserves_unaligned_buffers() {
-        let mut cx = SymCx::new();
-        let salt = SymExpr::var(&mut cx, "salt");
-        let mask160 = SymExpr::constant(&mut cx, (U256::ONE << 160) - U256::ONE);
-
-        // Two distinct Keccak symbols with equal 160-bit masked return words reduce directly via
-        // `word_at` -> `SymBoolExpr::address_keccak_eq` when the length is a multiple of 32.
-        let mut pre_a = vec![SymExpr::constant(&mut cx, U256::from(0xff))];
-        pre_a.extend(salt.into_byte_exprs(&mut cx));
-        let k_a = keccak_word(&mut cx, pre_a.clone());
-        let other_sym = cx.intern("keccak_alias");
-        let len_expr = SymExpr::constant(&mut cx, U256::from(pre_a.len()));
-        let k_b = SymExpr::keccak_symbol(&mut cx, other_sym, len_expr, pre_a);
-        let addr_a = SymExpr::binop(&mut cx, SymBinOp::And, k_a, mask160.clone());
-        let addr_b = SymExpr::binop(&mut cx, SymBinOp::And, k_b, mask160);
-
-        let len32 = SymExpr::constant(&mut cx, U256::from(32));
-        let buf_a = SymBytes::word(&mut cx, addr_a);
-        let buf_b = SymBytes::word(&mut cx, addr_b);
-        let aligned = bytes_mismatch(&mut cx, (&len32, &buf_a), (&len32, &buf_b));
-        assert_eq!(aligned.as_const(), Some(false));
-
-        // Different constant lengths immediately mismatch.
-        let len36 = SymExpr::constant(&mut cx, U256::from(36));
-        assert_eq!(
-            bytes_mismatch(&mut cx, (&len32, &buf_a), (&len36, &buf_b)).as_const(),
-            Some(true)
-        );
-
-        // Non-32-aligned lengths still compare only in-range bytes accurately.
-        let len4 = SymExpr::constant(&mut cx, U256::from(4));
-        let sel_a = SymBytes::concrete(&mut cx, vec![1, 2, 3, 4, 9]);
-        let sel_b = SymBytes::concrete(&mut cx, vec![1, 2, 3, 4, 8]);
-        assert_eq!(
-            bytes_mismatch(&mut cx, (&len4, &sel_a), (&len4, &sel_b)).as_const(),
-            Some(false)
-        );
-    }
 }
