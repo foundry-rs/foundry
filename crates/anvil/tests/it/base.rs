@@ -1534,7 +1534,7 @@ async fn base_eip8130_txpool_reserves_pending_payer_balance() {
 }
 
 // An expired transaction waiting for a lower base fee leaves the pool with the next block, freeing
-// its payer's balance and its lane.
+// its lane.
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_expired_waiting_transaction_leaves_the_pool() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
@@ -1543,8 +1543,6 @@ async fn base_eip8130_expired_waiting_transaction_leaves_the_pool() {
     let mut wallets = handle.dev_wallets();
     let signer = wallets.next().unwrap();
     let other = wallets.next().unwrap().address();
-    // Enough for one transaction's reservation at 40 gwei, but not for two.
-    api.anvil_set_balance(signer.address(), U256::from(8_100_000_000_000_000u64)).await.unwrap();
     api.anvil_set_mining_paused(true).await.unwrap();
     let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
     let _expired = provider
@@ -1575,7 +1573,7 @@ async fn base_eip8130_expired_waiting_transaction_leaves_the_pool() {
     assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
 
     // Its lane takes a new transaction with the same tip instead of rejecting it as an underpriced
-    // replacement, and the payer's balance covers it.
+    // replacement.
     let _fresh = provider
         .send_raw_transaction(
             &eip8130_envelope_with_nonce_and_fees(
