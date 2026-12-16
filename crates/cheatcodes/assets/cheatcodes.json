@@ -13213,6 +13213,26 @@
     },
     {
       "func": {
+        "id": "tryExecuteTransaction",
+        "description": "Executes an RLP-encoded signed transaction like `executeTransaction`, but returns its result\nlike a low-level call instead of reverting when the transaction reverts.\nReturns whether the transaction succeeded and its exact output or revert data.\nMalformed transactions, validation failures, and halts still revert with a cheatcode error.\nThis cheatcode is not allowed in `forge script` contexts.",
+        "declaration": "function tryExecuteTransaction(bytes calldata rawTx) external returns (bool success, bytes memory output);",
+        "visibility": "external",
+        "mutability": "",
+        "signature": "tryExecuteTransaction(bytes)",
+        "selector": "0x10bcf6a6",
+        "selectorBytes": [
+          16,
+          188,
+          246,
+          166
+        ]
+      },
+      "group": "evm",
+      "status": "stable",
+      "safety": "unsafe"
+    },
+    {
+      "func": {
         "id": "tryFfi",
         "description": "Performs a foreign function call via terminal and returns the exit code, stdout, and stderr.",
         "declaration": "function tryFfi(string[] calldata commandInput) external returns (FfiResult memory result);",
