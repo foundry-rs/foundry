@@ -2,7 +2,6 @@
 pragma solidity ^0.8.13;
 
 import {Test} from "forge-std/Test.sol";
-import {TempoTest} from "tempo-std/TempoTest.sol";
 import {ITIP20} from "tempo-std/interfaces/ITIP20.sol";
 import {ITIP20RolesAuth} from "tempo-std/interfaces/ITIP20RolesAuth.sol";
 import {StdPrecompiles} from "tempo-std/StdPrecompiles.sol";
@@ -11,7 +10,7 @@ import {TempoCall, TempoTransaction, TempoTransactionLib} from "tempo-std/tx/Tem
 import {Mail} from "../src/Mail.sol";
 
 /// @notice Tests for direct mail sending (no signature verification).
-contract MailTest is Test, TempoTest {
+contract MailTest is Test {
     ITIP20 public token;
     Mail public mail;
 
@@ -155,7 +154,7 @@ contract MailRelayTest is MailTest {
             abi.encodeWithSignature("sendMail(address,string,(uint256,bytes32))", BOB, "Hello Bob!", attachment)
         );
         TempoTransaction memory batch = TempoTransactionLib.create().withGasLimit(2_000_000).withCalls(calls);
-        executeTempoTx(signTempoTx(batch, ALICE_PK, SPONSOR_PK));
+        vm.executeTransaction(batch.sign(ALICE_PK, SPONSOR_PK));
 
         assertEq(token.balanceOf(BOB), attachment.amount);
     }
