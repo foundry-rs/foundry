@@ -3358,8 +3358,8 @@ mod tests {
 
         stack.tracing_requirements(TraceRequirements::none().with_all_steps(true));
         assert_eq!(steps(&mut stack), OpcodeSet::ALL);
-        // A state diff steps storage opcodes and the opcodes that end a frame, plus the revert
-        // diagnostic's.
+        // A state diff steps storage and transient storage opcodes and the opcodes that end a
+        // frame, plus the revert diagnostic's.
         stack.tracing_requirements(TraceRequirements::none().with_state_changes(true));
         assert_eq!(
             steps(&mut stack),
@@ -3368,6 +3368,8 @@ mod tests {
                 op::EXTCODESIZE,
                 op::SLOAD,
                 op::SSTORE,
+                op::TLOAD,
+                op::TSTORE,
                 op::STOP,
                 op::RETURN,
                 op::INVALID,
