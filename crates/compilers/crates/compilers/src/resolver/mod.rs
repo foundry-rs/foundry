@@ -554,6 +554,9 @@ impl<P: SourceParser> Graph<P> {
     /// can share that compiler. It can select a downloadable version over an installed one.
     /// Offline mode only considers installed versions. Relative paths, dependency-only paths
     /// and incompatible preferences are ignored.
+    ///
+    /// An input also builds with its importer's compiler when used as a dependency. If the
+    /// importer cannot use the preferred version, the input can appear in both jobs.
     pub fn into_sources_with_versions<'a, C, T>(
         self,
         project: &'a Project<C, T>,
@@ -733,6 +736,7 @@ impl<P: SourceParser> Graph<P> {
     }
 
     /// Check the failing requirement in isolation using the same compiler and offline policy.
+    #[cold]
     fn version_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
         idx: usize,
@@ -781,6 +785,7 @@ impl<P: SourceParser> Graph<P> {
     }
 
     /// Distinguish a missing profile from conflicting restrictions on the input and its imports.
+    #[cold]
     fn profile_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
         idx: usize,
@@ -847,7 +852,7 @@ impl<P: SourceParser> Graph<P> {
             // error message instead
             let mut errors = Vec::new();
 
-            // the sorted list of all versions
+            // The fast path uses the compiler's version order.
             let mut all_versions = project.compiler.available_versions(&language);
             let downloadable = all_versions.iter().any(|v| !v.is_installed());
             if project.offline {
@@ -983,13 +988,14 @@ impl<'a> InputCandidates<'a> {
             .unwrap_or_else(|| self.versions.last().expect("compatible input"))
     }
 
+    /// When inputs disagree on the best version, sort each list for binary search.
+    /// If no version is shared, `group` reuses the sorted lists in input order.
     fn common_or_sort_for_reuse(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
         let first = inputs.first()?.best();
         if inputs.iter().skip(1).all(|input| input.best() == first) {
             return Some(first);
         }
 
-        // The greedy fallback also uses this order. Keep the roots themselves in input order.
         for input in &mut *inputs {
             input.versions.sort_unstable();
         }
@@ -1248,7 +1254,7 @@ mod tests {
             HashMap::from([(flexible.clone(), new.clone()), (pinned.clone(), new.clone())]);
         let ResolvedSources { sources, edges, .. } =
             graph().into_sources_with_versions(&project, &versions).unwrap();
-        // Flexible is also a dependency of Pinned and must be present in both jobs.
+        // Flexible prefers 0.8.25 as a root, but its importer Pinned requires 0.8.20.
         let jobs = sources
             .into_values()
             .flatten()
@@ -1272,7 +1278,7 @@ mod tests {
             ["A.sol", "B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity <=0.8.25;")),
-            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (b.clone(), Source::new("pragma solidity <=0.8.25;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
             (d.clone(), Source::new("pragma solidity ^0.8.0;")),
         ]);
@@ -1288,11 +1294,11 @@ mod tests {
         let versions = HashMap::from([(a.clone(), old.clone())]);
         let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
 
-        // B can reuse A's preferred compiler even though C needs a separate job.
+        // Greedy reuse depends on input order. B follows A and can reuse only A's job.
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
-        // D can reuse either job and should pick the newer one.
+        // By the time D is processed, both jobs exist and D can reuse the newer one.
         assert_eq!(edges.input_job(edges.node_id(&d)), Some((&latest, "default")));
     }
 
@@ -1317,8 +1323,9 @@ mod tests {
             ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
         let versions = HashMap::from([(b.clone(), remote.clone())]);
 
-        // Online, A must find B's preference in an unsorted list. Offline, both keep the
-        // compiler's last installed version before sorting.
+        // Online, finding B's preference in A's list requires sorting before binary search.
+        // Offline, both inputs agree on the last installed entry. This captures the current
+        // fast path's sensitivity to compiler order, even when a newer version is installed.
         for (offline, expected) in [(false, &remote), (true, &old)] {
             project.offline = offline;
             let graph =
@@ -1335,10 +1342,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
         let root = paths.sources.join("Root.sol");
+        let bridge = paths.sources.join("Bridge.sol");
         let lib = paths.sources.join("Lib.sol");
         std::fs::create_dir_all(&paths.sources).unwrap();
         std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
-        std::fs::write(paths.sources.join("Bridge.sol"), r#"import "./Lib.sol";"#).unwrap();
+        std::fs::write(&bridge, r#"import "./Lib.sol";"#).unwrap();
         let sources = Sources::from([(
             root.clone(),
             Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#),
@@ -1361,14 +1369,14 @@ mod tests {
         let edges = graph().into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
 
-        project.restrictions.entry(root).or_default().restrictions.solc.via_ir = Some(false);
+        project.restrictions.entry(bridge).or_default().restrictions.solc.via_ir = Some(false);
         let err = graph().into_sources_by_version(&project).err().unwrap();
         snapbox::assert_data_eq!(
             err.to_string(),
             snapbox::str![[r#"
 [37mFound incompatible settings restrictions:
-[0m[31msrc/Root.sol ^0.8.0[0m imports:
-    [37msrc/Bridge.sol[0m
+[0m[37msrc/Root.sol ^0.8.0[0m imports:
+    [31msrc/Bridge.sol[0m
     [31msrc/Lib.sol ^0.8.0[0m
 "#]]
         );
