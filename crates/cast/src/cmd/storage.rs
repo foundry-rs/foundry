@@ -1,5 +1,5 @@
 use crate::opts::parse_slot;
-use alloy_dyn_abi::DynSolType;
+use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_ens::NameOrAddress;
 use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -22,7 +22,7 @@ use foundry_common::{
     compile::{ProjectCompiler, add_storage_layout_output, etherscan_project},
     fmt::format_token_raw,
     has_metadata_hash, shell,
-    slot_identifier::{SlotInfo, StorageTypeInfo, parse_sol_type},
+    slot_identifier::{SlotInfo, StorageTypeInfo, resolve_sol_type},
 };
 use foundry_compilers::{
     Artifact, ArtifactId, Project, ProjectCompileOutput,
@@ -450,7 +450,12 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
     for (slot, value) in layout.storage.iter().zip(values) {
         let storage_type = layout.types.get(&slot.storage_type);
         let label = storage_type.map_or("?", |t| t.label.as_str());
-        let displayed = format_layout_value(&slot.storage_type, label, value);
+        let displayed = format_layout_value(
+            label,
+            storage_type.and_then(|t| resolve_sol_type(&slot.storage_type, t)),
+            value,
+            shell::is_markdown(),
+        );
         table.add_row([
             slot.label.as_str(),
             label,
@@ -468,27 +473,20 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
 
 /// Value column. Hex and `--json` keep the sliced word.
 ///
-/// Mappings, structs, arrays, user-defined value types, long `string`/`bytes` and an unparsed
-/// label stay decimal.
-fn format_layout_value(type_id: &str, label: &str, word: B256) -> String {
+/// Mappings, structs, arrays, long `string`/`bytes` and an unresolved type stay decimal.
+fn format_layout_value(
+    label: &str,
+    dyn_sol_type: Option<DynSolType>,
+    word: B256,
+    markdown: bool,
+) -> String {
     let raw = || Into::<U256>::into(word).to_string();
-    // A UDVT label (`C.Price`) names no underlying type, and alloy parses dotted names as `uint8`.
-    if type_id.contains("t_userDefinedValueType(") {
-        return raw();
-    }
-    let Some(dyn_sol_type) = parse_sol_type(label) else { return raw() };
+    let Some(dyn_sol_type) = dyn_sol_type else { return raw() };
     if matches!(
         dyn_sol_type,
         DynSolType::Array(_) | DynSolType::FixedArray(..) | DynSolType::Tuple(_)
     ) {
         return raw();
-    }
-    // `SlotInfo::decode` clamps an even length marker above 62. That marker is not a short value.
-    if matches!(dyn_sol_type, DynSolType::String | DynSolType::Bytes) {
-        let marker = word.0[31];
-        if marker & 1 == 0 && marker > 62 {
-            return raw();
-        }
     }
     let info = SlotInfo {
         label: label.to_string(),
@@ -499,7 +497,14 @@ fn format_layout_value(type_id: &str, label: &str, word: B256) -> String {
         decoded: None,
         keys: None,
     };
-    info.decode(word).map(|value| format_token_raw(&value)).unwrap_or_else(raw)
+    match info.decode(word) {
+        Some(DynSolValue::String(s)) => {
+            let s = s.escape_debug().to_string();
+            if markdown { s.replace('|', "\\|") } else { s }
+        }
+        Some(value) => format_token_raw(&value),
+        None => raw(),
+    }
 }
 
 #[cfg(test)]
@@ -897,33 +902,39 @@ contract Pinned {
     #[test]
     fn layout_value_falls_back_to_decimal() {
         let raw = |word: B256| Into::<U256>::into(word).to_string();
+        let string = || Some(DynSolType::String);
 
         let long = B256::from(U256::from(65u8));
-        assert_eq!(format_layout_value("t_string_storage", "string", long), raw(long));
+        assert_eq!(format_layout_value("string", string(), long, false), raw(long));
         let mut marker = B256::ZERO;
         marker.0[31] = 64;
-        assert_eq!(format_layout_value("t_string_storage", "string", marker), raw(marker));
+        assert_eq!(format_layout_value("string", string(), marker, false), raw(marker));
         let mut bad = B256::ZERO;
         bad.0[0] = 0xff;
         bad.0[31] = 2;
-        assert_eq!(format_layout_value("t_string_storage", "string", bad), raw(bad));
+        assert_eq!(format_layout_value("string", string(), bad, false), raw(bad));
+
+        let mut escaped = B256::ZERO;
+        escaped.0[..4].copy_from_slice(b"a\nb\x1b");
+        escaped.0[31] = 8;
+        assert_eq!(format_layout_value("string", string(), escaped, false), "a\\nb\\u{1b}");
+        let mut piped = B256::ZERO;
+        piped.0[..3].copy_from_slice(b"a|b");
+        piped.0[31] = 6;
+        assert_eq!(format_layout_value("string", string(), piped, false), "a|b");
+        assert_eq!(format_layout_value("string", string(), piped, true), "a\\|b");
 
         let five = B256::from(U256::from(5u8));
-        assert_eq!(
-            format_layout_value(
-                "t_mapping(t_address,t_uint256)",
-                "mapping(address => uint256)",
-                five
-            ),
-            "5"
-        );
+        assert_eq!(format_layout_value("mapping(address => uint256)", None, five, false), "5");
         let packed = B256::left_padding_from(&[1, 2, 3, 4]);
         assert_eq!(
-            format_layout_value("t_array(t_uint8)4_storage", "uint8[4]", packed),
+            format_layout_value(
+                "uint8[4]",
+                Some(DynSolType::FixedArray(Box::new(DynSolType::Uint(8)), 4)),
+                packed,
+                false
+            ),
             raw(packed)
         );
-
-        let price = B256::from(U256::from(300u16));
-        assert_eq!(format_layout_value("t_userDefinedValueType(Price)4", "C.Price", price), "300");
     }
 }
