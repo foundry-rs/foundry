@@ -12,7 +12,7 @@ use anvil::{NodeConfig, spawn};
 use foundry_evm_hardforks::EthereumHardfork;
 use serde_json::{Value, json};
 
-/// SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+/// Returns SLOTNUM as a 32-byte word: SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN.
 const SLOTNUM_PROBE: Bytes = bytes!("4b5f5260205ff3");
 
 fn amsterdam_genesis_with_slot(slot: u64) -> Genesis {
@@ -123,8 +123,17 @@ async fn amsterdam_load_state_without_blocks_keeps_slot_number() {
 
     let (api, handle) = spawn(config).await;
     api.anvil_load_state(serde_json::to_vec(&state).unwrap().into()).await.unwrap();
-    let block = handle.http_provider().get_block(BlockId::latest()).await.unwrap().unwrap();
+    let provider = handle.http_provider();
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
     assert_eq!(block.header.number, 1);
     assert_eq!(block.header.block_access_list_hash, Some(EMPTY_BLOCK_ACCESS_LIST_HASH));
+    assert_header_slot(&block.header.hash, &block.header.inner, Some(7));
+
+    // The restored block env carries the slot into the next mined block.
+    api.mine_one().await.unwrap();
+    let block = provider.get_block(BlockId::number(2)).await.unwrap().unwrap();
+    let probe = WithOtherFields::new(TransactionRequest::default().with_input(SLOTNUM_PROBE));
+    let output = provider.call(probe).block(BlockId::number(2)).await.unwrap();
+    assert_eq!(U256::from_be_slice(&output).to::<u64>(), 7);
     assert_header_slot(&block.header.hash, &block.header.inner, Some(7));
 }
