@@ -1368,8 +1368,8 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     assert!(!abi_cache.exists());
 }
 
-// Dynamic linking rewrites test and script contracts, so inspecting one, or a contract that
-// imports one, still reports its native bytecode.
+// Dynamic linking rewrites test contracts, so inspecting one, or a contract that imports one,
+// still reports its native bytecode.
 #[forgetest_init]
 fn inspect_test_contract_reports_native_bytecode(prj: _, cmd: _) {
     prj.initialize_default_contracts();
@@ -1386,7 +1386,7 @@ contract Factory {
 }
 "#,
     );
-    // Sources outside test and script directories embed the rewritten code of those they import.
+    // Sources and scripts embed the rewritten code of the tests they import.
     prj.add_source(
         "UsesFactory.sol",
         r#"
@@ -1402,11 +1402,11 @@ contract UsesFactory {
     prj.add_script(
         "ScriptFactory.s.sol",
         r#"
-import {Counter} from "../src/Counter.sol";
+import {Factory} from "../test/Factory.t.sol";
 
 contract ScriptFactory {
-    function make() external returns (Counter) {
-        return new Counter();
+    function make() external returns (Factory) {
+        return new Factory();
     }
 }
 "#,
