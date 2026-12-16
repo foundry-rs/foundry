@@ -1449,34 +1449,44 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// Decoding a returned `bytes` builds memory offsets of the form `((p >> 8) << 8) | p`, which is
-// `p`, so reads through them resolve against writes at `p` without the solver.
+// Decoding a returned `bytes` of symbolic length builds memory offsets of the form
+// `((p >> 8) << 8) | p`, which is `p`. Folding them lets reads resolve against writes at `p`;
+// without the fold this check issues 35 SMT queries and spends minutes in the solver.
 #[forgetest_init]
-fn symbolic_memory_shifted_or_pointer_resolves_locally(prj: _, cmd: _) {
+fn symbolic_memory_returned_bytes_decode_resolves_locally(prj: _, cmd: _) {
     prj.add_test(
-        "SymbolicShiftedOrPointer.t.sol",
+        "SymbolicReturnedBytes.t.sol",
         r#"
-contract SymbolicShiftedOrPointer {
-    function checkShiftedOrPointer(uint256 p, uint256 v) public pure {
-        require(p < 0x10000);
-        bool ok;
-        assembly {
-            mstore(add(p, 0x80), v)
-            ok := eq(mload(add(or(shl(8, shr(8, p)), p), 0x80)), v)
-        }
-        assert(ok);
+contract Returner {
+    function ret(uint256 n) external pure returns (bytes memory b) {
+        b = new bytes(n);
+    }
+}
+
+contract SymbolicReturnedBytes {
+    Returner r;
+
+    function setUp() public {
+        r = new Returner();
+    }
+
+    function checkReturnedBytes(uint8 n) public view {
+        require(n <= 1);
+        bytes memory b = r.ret(n);
+        assert(b.length == n);
     }
 }
 "#,
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicShiftedOrPointer"])
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicReturnedBytes"])
         .assert_success()
         .get_output()
         .stdout
         .clone();
-    let result = json_test_result(&output, "checkShiftedOrPointer(uint256,uint256)");
+    let result = json_test_result(&output, "checkReturnedBytes(uint8)");
     assert_eq!(result["symbolic"]["status"], "pass");
-    assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 26, "expected at most 26 SMT queries, got {smt_queries}");
 }
