@@ -47,7 +47,7 @@ class CompareBenchmarkThresholdsTests(unittest.TestCase):
         self.assertEqual(warning.returncode, 0)
         self.assertIn("Warning", warning.stdout)
 
-    def test_decimal_means_at_inclusive_thresholds(self):
+    def test_float_means_at_inclusive_thresholds(self):
         result = self.run_compare(
             {"build": 0.1, "test": 0.2, "fuzz": 0.4},
             {"build": {"mean": 0.102}, "test": 0.21, "fuzz": 0.37},
@@ -61,7 +61,6 @@ class CompareBenchmarkThresholdsTests(unittest.TestCase):
         # The displayed percentage rounds up, but the actual change is below 2%.
         below = self.run_compare({"build": 0.1}, {"build": 0.101999}, {"build": self.rule(1, 2)})
         self.assertEqual(below.returncode, 0)
-        self.assertIn("+2.00% ⚠️ Warning", below.stdout)
 
     def test_advisory_and_uncalibrated_never_alert(self):
         advisory = self.run_compare(

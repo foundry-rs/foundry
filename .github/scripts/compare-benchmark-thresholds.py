@@ -6,7 +6,6 @@ import json
 import math
 import pathlib
 import sys
-from decimal import Decimal
 
 
 def fail(message):
@@ -16,8 +15,7 @@ def fail(message):
 
 def load_object(path, name):
     try:
-        # Binary floats can put an exact threshold just below the cutoff (0.1 to 0.102).
-        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_float=Decimal)
+        value = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         fail(f"cannot read {name}: {error}")
     if not isinstance(value, dict):
@@ -28,12 +26,12 @@ def load_object(path, name):
 def positive_number(value, name):
     if (
         isinstance(value, bool)
-        or not isinstance(value, (int, Decimal))
+        or not isinstance(value, (int, float))
         or not math.isfinite(value)
         or value <= 0
     ):
         fail(f"{name} must be finite and positive")
-    return Decimal(value)
+    return float(value)
 
 
 def mean_of(value, key):
@@ -67,7 +65,6 @@ def load_rules(path):
 
 
 def duration(seconds):
-    seconds = float(seconds)
     if seconds < 0.001:
         return f"{seconds * 1000:.2f}ms"
     if seconds < 1:
@@ -94,7 +91,8 @@ def compare(base, candidate, rules):
 
         baseline = mean_of(base[key], key)
         nightly = mean_of(candidate[key], key)
-        delta = (nightly - baseline) / baseline * 100
+        # Round away float error so a 0.100s to 0.102s move counts as exactly 2%.
+        delta = round((nightly - baseline) / baseline * 100, 9)
         rule = rules.get(key)
         if rule is None:
             verdict = "⚪ Uncalibrated"
