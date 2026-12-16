@@ -871,8 +871,8 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
     /// Dumps the state to `dump_state`, creating its parent directory if needed.
     ///
     /// The state is written to a sibling temporary file first and then renamed over `dump_state`,
-    /// so a process killed mid-dump leaves the previous state intact. When the file cannot be
-    /// replaced, it is overwritten in place.
+    /// so a process killed mid-dump leaves the previous state intact. When the temporary file
+    /// cannot be created or renamed, the state file is overwritten in place.
     async fn dump_state(
         api: EthApi<N>,
         dump_state: PathBuf,
@@ -885,14 +885,22 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
         {
             foundry_common::fs::create_dir_all(parent)?;
         }
-        let tmp = dump_state.with_added_extension("tmp");
-        let replaced = foundry_common::fs::write_json_file(&tmp, &state).is_ok()
-            && std::fs::rename(&tmp, &dump_state).is_ok();
-        if !replaced {
-            // The state file cannot be replaced, for example when it is bind-mounted, locked, or
-            // in a read-only directory, so overwrite it in place.
+        // Replace the target of a symlinked state file rather than the link itself.
+        let target = foundry_common::fs::canonicalize_path(&dump_state)
+            .unwrap_or_else(|_| dump_state.clone());
+        let tmp = target.with_added_extension("tmp");
+        if target.is_symlink() || std::fs::File::create(&tmp).is_err() {
+            // A dangling symlink has no file to lose, and a read-only directory cannot hold the
+            // temporary file, so overwrite in place.
+            foundry_common::fs::write_json_file(&target, &state)?;
+        } else if let Err(err) = foundry_common::fs::write_json_file(&tmp, &state) {
+            // Overwriting the state file after a failed write could lose it as well.
             let _ = std::fs::remove_file(&tmp);
-            foundry_common::fs::write_json_file(&dump_state, &state)?;
+            return Err(err.into());
+        } else if std::fs::rename(&tmp, &target).is_err() {
+            // A bind-mounted or locked state file cannot be replaced, so overwrite it in place.
+            let _ = std::fs::remove_file(&tmp);
+            foundry_common::fs::write_json_file(&target, &state)?;
         }
         trace!(path=?dump_state, "Dumped state");
         Ok(())
@@ -1121,6 +1129,47 @@ mod tests {
         let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
         assert_eq!(state.best_block_number, Some(0));
         assert!(!path.with_added_extension("tmp").exists());
+    }
+
+    // A symlinked state file keeps its link, and the dump writes the link's target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_replaces_the_target_of_a_symlink() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("state.json");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        PeriodicStateDumper::dump_state(api.clone(), link.clone(), false).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&target).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+
+        // A dangling link is followed as well, creating its target.
+        std::fs::remove_file(&target).unwrap();
+        PeriodicStateDumper::dump_state(api, link.clone(), false).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&target).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+    }
+
+    // A failed write, here to a full disk, keeps the previous state file instead of overwriting it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dump_state_keeps_the_previous_file_when_the_write_fails() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::os::unix::fs::symlink("/dev/full", path.with_added_extension("tmp")).unwrap();
+
+        assert!(PeriodicStateDumper::dump_state(api, path.clone(), false).await.is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
     }
 
     // A writable state file in a read-only directory cannot be replaced, so it is overwritten.
