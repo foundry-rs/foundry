@@ -5945,7 +5945,6 @@ impl<N: Network> Backend<N> {
         let (
             local_gas_limit,
             local_base_fee,
-            local_base_fee_is_explicit,
             local_gas_price,
             local_blob_params,
             local_blob_excess_gas_and_price,
@@ -5955,11 +5954,6 @@ impl<N: Network> Backend<N> {
             (
                 staged_config.gas_limit(),
                 staged_config.get_base_fee(),
-                staged_config.base_fee.is_some()
-                    || staged_config
-                        .genesis
-                        .as_ref()
-                        .is_some_and(|genesis| genesis.base_fee_per_gas.is_some()),
                 staged_config.get_gas_price(),
                 staged_config.get_blob_params(),
                 staged_config.get_blob_excess_gas_and_price(),
@@ -5985,15 +5979,9 @@ impl<N: Network> Backend<N> {
         staged_fees.set_blob_params(local_blob_params);
         staged_fees.set_blob_excess_gas_and_price(local_blob_excess_gas_and_price);
 
-        // Explicit local configuration always wins, while Tempo configuration uses the
-        // hardfork's own seed. An implicit in-memory Ethereum chain otherwise keeps its live base
-        // fee in the reset genesis; returning from a fork restores the local default instead of
-        // leaking remote fee state. Compute this up front so the env, storage, and fee manager all
-        // agree.
-        let preserve_live_base_fee =
-            !reset_from_fork && !local_base_fee_is_explicit && local_tempo_hardfork.is_none();
-        let genesis_base_fee =
-            if preserve_live_base_fee { staged_fees.base_fee() } else { local_base_fee };
+        // The reset genesis uses the configured base fee, as a fresh start does, so the env,
+        // storage, and fee manager all agree.
+        let genesis_base_fee = local_base_fee;
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
@@ -6024,9 +6012,8 @@ impl<N: Network> Backend<N> {
         let staged_storage =
             BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
-        // Seed the next block's fee state. Tempo always advances through its hardfork rule, an
-        // implicit in-memory Ethereum reset restores Anvil's default, and explicit or
-        // fork-to-memory Ethereum resets retain the local configured value.
+        // Seed the next block's fee state. Tempo always advances through its hardfork rule, while
+        // Ethereum resets retain the local configured value.
         staged_fees.set_base_fee(genesis_base_fee);
         if staged_fees.is_eip1559() {
             let next_base_fee = if staged_fees.tempo_hardfork().is_some() {
@@ -6035,8 +6022,6 @@ impl<N: Network> Backend<N> {
                     staged_env.block_env.gas_limit,
                     genesis_base_fee,
                 )
-            } else if preserve_live_base_fee {
-                crate::eth::fees::INITIAL_BASE_FEE
             } else {
                 genesis_base_fee
             };
