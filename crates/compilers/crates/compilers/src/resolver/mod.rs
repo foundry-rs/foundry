@@ -59,7 +59,7 @@ use foundry_compilers_core::{
 };
 use semver::{Version, VersionReq};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
 };
@@ -921,12 +921,7 @@ impl<P: SourceParser> Graph<P> {
                 return Err(SolcError::msg(format!("Found {language} sources, but {reason}")));
             }
 
-            // stores all versions and their nodes that can be compiled
-            let mut versioned_nodes = HashMap::new();
-            let mut preferred = BTreeMap::new();
-
-            // stores all files and the versions they're compatible with
-            let mut all_candidates = Vec::with_capacity(nodes.len());
+            let mut inputs = Vec::with_capacity(nodes.len());
             let restricted_versions = nodes
                 .iter()
                 .filter_map(|idx| restricted_compiler(*idx))
@@ -955,27 +950,14 @@ impl<P: SourceParser> Graph<P> {
                     continue;
                 }
 
-                if !input_versions.is_empty()
-                    && let Some(version) = input_versions.get(self.node(idx).path())
-                    && let Some(candidate) =
-                        candidates.iter().copied().find(|v| v.as_ref() == version)
-                {
-                    preferred.insert(idx, candidate.clone());
-                }
-
-                // found viable candidates, pick the most recent version that's already
-                // installed
-                let candidate = candidates
-                    .iter()
-                    .copied()
-                    .rfind(|v| v.is_installed())
-                    .unwrap_or_else(|| candidates.last().expect("not empty; qed."))
-                    .clone();
-
-                // also store all possible candidates to optimize the set
-                all_candidates.push((idx, candidates.into_iter().collect::<HashSet<_>>()));
-
-                versioned_nodes.entry(candidate).or_insert_with(|| Vec::with_capacity(1)).push(idx);
+                let preferred = input_versions
+                    .get(self.node(idx).path())
+                    .and_then(|version| candidates.iter().copied().find(|v| v.as_ref() == version));
+                inputs.push(InputCandidates {
+                    idx,
+                    versions: candidates.into_boxed_slice(),
+                    preferred,
+                });
             }
 
             if !errors.is_empty() {
@@ -984,35 +966,9 @@ impl<P: SourceParser> Graph<P> {
                 return Err(SolcError::msg(message));
             }
 
-            // detected multiple versions but there might still exist a single version that
-            // satisfies all sources
-            if versioned_nodes.len() > 1 {
-                versioned_nodes = Self::resolve_multiple_versions(all_candidates);
-            }
-
-            // Apply preferences after normal resolution so they cannot affect unrelated inputs.
-            if !preferred.is_empty() {
-                versioned_nodes.retain(|_, nodes| {
-                    nodes.retain(|idx| !preferred.contains_key(idx));
-                    !nodes.is_empty()
-                });
-                for (idx, version) in preferred {
-                    versioned_nodes.entry(version).or_default().push(idx);
-                }
-            }
-
-            if versioned_nodes.len() == 1 {
-                trace!(
-                    "found exact solc version for all sources  \"{}\"",
-                    versioned_nodes.keys().next().unwrap()
-                );
-            }
-
+            let versioned_nodes = InputCandidates::group(inputs);
             trace!("resolved {} versions {:?}", versioned_nodes.len(), versioned_nodes.keys());
-            resulted_nodes.insert(
-                language,
-                versioned_nodes.into_iter().map(|(v, nodes)| (Version::from(v), nodes)).collect(),
-            );
+            resulted_nodes.insert(language, versioned_nodes);
         }
 
         Ok(resulted_nodes)
@@ -1058,87 +1014,77 @@ impl<P: SourceParser> Graph<P> {
             Err(SolcError::msg(s))
         }
     }
+}
 
-    /// Tries to find the "best" set of versions to nodes, See [Solc version
-    /// auto-detection](#solc-version-auto-detection)
-    ///
-    /// This is a bit inefficient but is fine, the max. number of versions is ~80 and there's
-    /// a high chance that the number of source files is <50, even for larger projects.
-    fn resolve_multiple_versions(
-        all_candidates: Vec<(usize, HashSet<&CompilerVersion>)>,
-    ) -> HashMap<CompilerVersion, Vec<usize>> {
-        // returns the intersection as sorted set of nodes
-        fn intersection<'a>(
-            mut sets: Vec<&HashSet<&'a CompilerVersion>>,
-        ) -> Vec<&'a CompilerVersion> {
-            if sets.is_empty() {
-                return Vec::new();
-            }
+/// Compatible versions for one root, in the order supplied by its compiler.
+struct InputCandidates<'a> {
+    idx: usize,
+    versions: Box<[&'a CompilerVersion]>,
+    preferred: Option<&'a CompilerVersion>,
+}
 
-            let mut result = sets.pop().cloned().expect("not empty; qed.");
-            if !sets.is_empty() {
-                result.retain(|item| sets.iter().all(|set| set.contains(item)));
-            }
+impl<'a> InputCandidates<'a> {
+    fn best(&self) -> &'a CompilerVersion {
+        self.versions
+            .iter()
+            .copied()
+            .rfind(|v| v.is_installed())
+            .unwrap_or_else(|| self.versions.last().expect("compatible input"))
+    }
 
-            let mut v = result.into_iter().collect::<Vec<_>>();
-            v.sort_unstable();
-            v
+    fn common(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
+        let first = inputs.first()?.best();
+        if inputs.iter().skip(1).all(|input| input.best() == first) {
+            return Some(first);
         }
 
-        /// returns the highest version that is installed
-        /// if the candidates set only contains uninstalled versions then this returns the highest
-        /// uninstalled version
-        fn remove_candidate(candidates: &mut Vec<&CompilerVersion>) -> CompilerVersion {
-            debug_assert!(!candidates.is_empty());
+        // The greedy fallback also uses this order. Keep the roots themselves in input order.
+        for input in &mut *inputs {
+            input.versions.sort_unstable();
+        }
 
-            if let Some(pos) = candidates.iter().rposition(|v| v.is_installed()) {
-                candidates.remove(pos)
-            } else {
-                candidates.pop().expect("not empty; qed.")
-            }
+        // Try the shortest list, installed versions first. Stop at the first common version.
+        let shortest = inputs.iter().min_by_key(|input| input.versions.len())?;
+        let descending = shortest.versions.iter().rev().copied();
+        descending
             .clone()
-        }
+            .filter(|v| v.is_installed())
+            .chain(descending.filter(|v| !v.is_installed()))
+            .find(|v| inputs.iter().all(|input| input.versions.binary_search(v).is_ok()))
+    }
 
-        let all_sets = all_candidates.iter().map(|(_, versions)| versions).collect();
+    fn group(mut inputs: Vec<Self>) -> HashMap<Version, Vec<usize>> {
+        let common = Self::common(&mut inputs);
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        let mut preferred = Vec::new();
 
-        // find all versions that satisfy all nodes
-        let mut intersection = intersection(all_sets);
-        if !intersection.is_empty() {
-            let exact_version = remove_candidate(&mut intersection);
-            let all_nodes = all_candidates.into_iter().map(|(node, _)| node).collect();
-            trace!("resolved solc version compatible with all sources  \"{}\"", exact_version);
-            return HashMap::from([(exact_version, all_nodes)]);
-        }
-
-        // no version satisfies all nodes
-        let mut versioned_nodes: HashMap<_, _> = HashMap::new();
-
-        // try to minimize the set of versions, this is guaranteed to lead to `versioned_nodes.len()
-        // > 1` as no solc version exists that can satisfy all sources
-        for (node, versions) in all_candidates {
-            // need to sort them again
-            let mut versions = versions.into_iter().collect::<Vec<_>>();
-            versions.sort_unstable();
-
-            let candidate = if let Some(idx) =
-                versions.iter().rposition(|v| versioned_nodes.contains_key(*v))
-            {
-                // use a version that's already in the set
-                versions.remove(idx).clone()
+        for input in inputs {
+            let version = common.unwrap_or_else(|| {
+                input
+                    .versions
+                    .iter()
+                    .copied()
+                    .rfind(|v| groups.contains_key(*v))
+                    .unwrap_or_else(|| input.best())
+            });
+            // Later roots must see the normal choice even if this root prefers another version.
+            let nodes = groups.entry(version).or_default();
+            if let Some(version) = input.preferred {
+                preferred.push((input.idx, version));
             } else {
-                // use the highest version otherwise
-                remove_candidate(&mut versions)
-            };
-
-            versioned_nodes.entry(candidate).or_insert_with(|| Vec::with_capacity(1)).push(node);
+                nodes.push(input.idx);
+            }
         }
 
-        trace!(
-            "no solc version can satisfy all source files, resolved multiple versions  \"{:?}\"",
-            versioned_nodes.keys()
-        );
-
-        versioned_nodes
+        // Append preferred roots in input order, leaving the normal choices undisturbed.
+        for (idx, version) in preferred {
+            groups.entry(version).or_default().push(idx);
+        }
+        groups
+            .into_iter()
+            .filter(|(_, nodes)| !nodes.is_empty())
+            .map(|(version, nodes)| (version.as_ref().clone(), nodes))
+            .collect()
     }
 }
 
@@ -1380,6 +1326,39 @@ mod tests {
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&b)), Some((&middle, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+    }
+
+    #[test]
+    fn input_versions_respect_installed_and_offline_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let a = paths.sources.join("A.sol");
+        let b = paths.sources.join("B.sol");
+        let sources = Sources::from([
+            (a.clone(), Source::new("pragma solidity <=0.8.25;")),
+            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+        ]);
+        let old = Version::new(0, 8, 20);
+        let remote = Version::new(0, 8, 25);
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(old.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 30)),
+            CompilerVersion::Remote(remote.clone()),
+        ]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let versions = HashMap::from([(a.clone(), remote.clone())]);
+
+        // The common installed version wins unless a root can use its explicit preference.
+        for (offline, expected) in [(false, &remote), (true, &old)] {
+            project.offline = offline;
+            let graph =
+                Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone())
+                    .unwrap();
+            let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
+            assert_eq!(edges.input_job(edges.node_id(&a)), Some((expected, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
+        }
     }
 
     #[test]
