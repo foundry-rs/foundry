@@ -1918,6 +1918,14 @@ async fn test_fill_legacy_fees_pre_london() {
     assert!(signed.is_legacy());
     assert_eq!(signed.gas_price(), Some(api.gas_price()));
 
+    // A request with an access list becomes an EIP-2930 transaction.
+    let mut access_list_tx = tx.clone();
+    access_list_tx.access_list = Some(Default::default());
+    let signed = hex::decode(api.sign_transaction(access_list_tx).await.unwrap()).unwrap();
+    let signed = TxEnvelope::decode_2718(&mut signed.as_slice()).unwrap();
+    assert!(signed.is_eip2930());
+    assert_eq!(signed.gas_price(), Some(api.gas_price()));
+
     let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
     let mined = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap().unwrap();
