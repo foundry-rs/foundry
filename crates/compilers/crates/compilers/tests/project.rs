@@ -2535,7 +2535,7 @@ fn cached_compile_rejects_overwritten_artifact() {
     ));
 
     let valid = cache.read_artifacts::<serde_json::Value>().unwrap();
-    assert!(!valid[&source].contains_key("A"));
+    assert!(!valid.contains_key(&source));
     assert!(valid.find_first("B").is_some());
 
     let rebuilt = project.compile().unwrap();
@@ -2565,7 +2565,7 @@ fn cached_compile_rejects_overwritten_artifact() {
 fn cached_compile_recovers_legacy_artifact_after_ast_only_build() {
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
-    project.add_basic_source("A", "^0.8.0").unwrap();
+    let source = project.add_basic_source("A", "^0.8.0").unwrap();
     let compile = |project| {
         let output =
             ProjectCompiler::new(project).unwrap().with_preprocessor(Noop).compile().unwrap();
@@ -2582,13 +2582,17 @@ fn cached_compile_recovers_legacy_artifact_after_ast_only_build() {
     }
     cache.write(project.cache_path()).unwrap();
 
+    // A direct lookup can still inspect a legacy file, but the compiler must rebuild it.
+    let legacy = project.project().read_cache_file().unwrap();
+    assert_eq!(Some(&legacy.read_artifact(&source, "A").unwrap()), original.find_first("A"));
+    assert!(legacy.read_artifacts::<serde_json::Value>().unwrap().is_empty());
+
     let mut ast = project.project().clone();
     ast.settings.solc.output_selection = OutputSelection::ast_output_selection();
-    for _ in 0..2 {
-        let output = compile(&ast);
-        assert!(output.compiled_artifacts().is_empty());
-        assert!(!output.output().sources.0.is_empty());
-    }
+    let output = compile(&ast);
+    assert!(output.compiled_artifacts().is_empty());
+    assert!(!output.output().sources.0.is_empty());
+    assert!(compile(&ast).output().build_infos.is_empty());
 
     let rebuilt = compile(project.project());
     assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
@@ -2598,18 +2602,61 @@ fn cached_compile_recovers_legacy_artifact_after_ast_only_build() {
 }
 
 #[test]
-fn cached_compile_reuses_bytecode_after_narrowing_outputs() {
+fn cached_compile_recovers_after_artifactless_repair() {
+    for (file, source, selection) in [
+        ("A.yul", r#"object "A" { code { stop() } }"#, OutputSelection::ast_output_selection()),
+        (
+            "Free.sol",
+            "pragma solidity ^0.8.0; function f() pure {}",
+            OutputSelection::common_output_selection(["abi".into()]),
+        ),
+    ] {
+        for preprocess in [false, true] {
+            let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+            project.set_solc("0.8.30");
+            fs::write(project.paths().sources.join(file), source).unwrap();
+            let compile = |project| {
+                let compiler = ProjectCompiler::new(project).unwrap();
+                let compiler = if preprocess { compiler.with_preprocessor(Noop) } else { compiler };
+                let output = compiler.compile().unwrap();
+                output.assert_success();
+                output
+            };
+            let original = compile(project.project());
+            let (id, artifact) = original.artifact_ids().next().unwrap();
+            fs::write(id.path, "{}").unwrap();
+
+            // Neither source declares a Solidity contract, but both can produce artifacts.
+            let mut narrow = project.project().clone();
+            narrow.settings.solc.output_selection = selection.clone();
+            let repaired = compile(&narrow);
+            assert!(!repaired.output().build_infos.is_empty());
+            assert!(repaired.artifacts().next().is_none());
+            assert!(compile(&narrow).output().build_infos.is_empty());
+
+            let rebuilt = compile(project.project());
+            assert_eq!(rebuilt.compiled_artifacts().find_first(&id.name), Some(artifact), "{file}");
+            let cached = compile(project.project());
+            assert_eq!(cached.cached_artifacts().find_first(&id.name), Some(artifact), "{file}");
+        }
+    }
+}
+
+#[test]
+fn cached_compile_recovers_after_ast_only_edit() {
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
     project.add_basic_source("A", "^0.8.0").unwrap();
-    let mut with_layout = project.project().clone();
-    with_layout.settings.solc.push_output_selection("storageLayout");
-    with_layout.compile().unwrap().assert_success();
+    project.compile().unwrap().assert_success();
 
+    // Editing the source removes its old entry before the AST-only build.
     project.add_source("A", "pragma solidity ^0.8.0; contract A { uint x; }").unwrap();
-    let rebuilt = project.compile().unwrap();
-    rebuilt.assert_success();
-    assert!(rebuilt.compiled_artifacts().find_first("A").unwrap().bytecode.is_some());
+    let mut ast = project.project().clone();
+    ast.settings.solc.output_selection = OutputSelection::ast_output_selection();
+    ast.compile().unwrap().assert_success();
+    assert!(ast.compile().unwrap().output().build_infos.is_empty());
+    let full = project.compile().unwrap();
+    assert!(full.compiled_artifacts().find_first("A").unwrap().bytecode.is_some());
     assert!(project.compile().unwrap().is_unchanged());
 }
 
