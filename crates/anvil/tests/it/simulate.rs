@@ -1084,7 +1084,8 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
         assert_eq!(block["calls"][0]["returnData"], return_data);
     }
 
-    // No block or state overrides: miner and COINBASE follow the mined block.
+    // Without an override, miner and COINBASE follow the mined block; a later override is
+    // inherited by the next block.
     api.anvil_set_code(
         contract.parse().unwrap(),
         Bytes::from_static(&[0x41, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
@@ -1097,6 +1098,7 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
         json!([{
             "blockStateCalls": [
                 {"calls": [{"to": contract}]},
+                {"blockOverrides": {"feeRecipient": fee_recipient}, "calls": [{"to": contract}]},
                 {"calls": [{"to": contract}]}
             ]
         }, "latest"]),
@@ -1104,12 +1106,14 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
     .await;
     assert!(response.get("error").is_none(), "{response}");
     let blocks = response["result"].as_array().unwrap();
-    assert_eq!(blocks.len(), 2);
-    for block in blocks {
-        assert_eq!(block["miner"], format!("{beneficiary:#x}"));
+    let beneficiary = format!("{beneficiary:#x}");
+    let expected = [beneficiary.as_str(), fee_recipient, fee_recipient];
+    assert_eq!(blocks.len(), expected.len());
+    for (block, miner) in blocks.iter().zip(expected) {
+        assert_eq!(block["miner"], miner);
         assert_eq!(
             block["calls"][0]["returnData"],
-            format!("0x{:0>64}", format!("{beneficiary:x}"))
+            format!("0x{:0>64}", miner.trim_start_matches("0x"))
         );
     }
 }
