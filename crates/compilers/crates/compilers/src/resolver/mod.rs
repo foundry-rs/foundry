@@ -992,6 +992,12 @@ impl<P: SourceParser> Graph<P> {
         for (language, versions) in input_nodes_versions {
             let mut versioned_sources = HashMap::new();
             for (version, nodes) in versions {
+                // Without restrictions every input keeps the first (default) profile.
+                if project.restrictions.is_empty() {
+                    versioned_sources.insert(version, HashMap::from([(0, nodes)]));
+                    continue;
+                }
+
                 let mut profile_to_nodes = HashMap::new();
                 for idx in nodes {
                     let mut profile_candidates =
@@ -1375,6 +1381,44 @@ mod tests {
             assert_eq!(edges.input_job(edges.node_id(&a)), Some((expected, "default")));
             assert_eq!(edges.input_job(edges.node_id(&b)), Some((expected, "default")));
         }
+    }
+
+    #[test]
+    fn profiles_follow_restrictions_on_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let root = paths.sources.join("Root.sol");
+        let lib = paths.sources.join("Lib.sol");
+        std::fs::create_dir_all(&paths.sources).unwrap();
+        std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
+        let sources = Sources::from([(
+            root.clone(),
+            Source::new(r#"pragma solidity ^0.8.0; import "./Lib.sol";"#),
+        )]);
+        let version = Version::new(0, 8, 25);
+        let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let mut via_ir = project.settings.clone();
+        via_ir.solc.via_ir = Some(true);
+        project.additional_settings.insert("via_ir".into(), via_ir);
+        let graph = || {
+            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone()).unwrap()
+        };
+
+        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "default")));
+
+        project.restrictions.entry(lib).or_default().restrictions.solc.via_ir = Some(true);
+        let edges = graph().into_sources_by_version(&project).unwrap().edges;
+        assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
+
+        project.additional_settings.remove("via_ir").unwrap();
+        let err = graph().into_sources_by_version(&project).err().unwrap();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str!["Missing profile satisfying settings restrictions for src/Lib.sol"]
+        );
     }
 
     #[test]
