@@ -53,9 +53,10 @@ use foundry_evm_core::{
         CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
     },
     evm::{
-        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork, InterpreterFor,
-        MessageFor, MessageResultFor, PersistentWrite, SnapshotRestores, SpecFor,
-        TransactionRequestFor, TxFor, TxResultFor, restore_access_warmth,
+        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork,
+        FoundryExecutionHooks, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
+        PrecompileStorageAccess, SnapshotRestores, SpecFor, TransactionRequestFor, TxFor,
+        TxResultFor, TypesFor, restore_access_warmth,
     },
     utils::opcodes,
 };
@@ -1436,6 +1437,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         data
     }
 
+    /// Records the storage accesses native precompiles made since the last call boundary, or
+    /// discards them when not recording.
+    fn drain_precompile_storage_accesses(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        TypesFor::<FEN>::drain_precompile_storage_accesses(interp.host(), |access| {
+            if !self.recording_accesses {
+                return;
+            }
+            match access {
+                PrecompileStorageAccess::Read { address, slot } => {
+                    self.accesses.record_read(address, slot)
+                }
+                PrecompileStorageAccess::Write { address, slot } => {
+                    self.accesses.record_write(address, slot)
+                }
+            }
+        });
+    }
+
     /// Handles a call, accounting for whether the executor will isolate it as a transaction.
     ///
     /// If `isolate_call` is true, the executor owns the transaction nonce increment when the call
@@ -1448,6 +1467,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         executor: &mut dyn CheatcodesExecutor<FEN>,
         isolate_call: bool,
     ) -> Option<MessageResultFor<FEN>> {
+        // Settles accesses made outside any call, such as by fee handling, before cheatcodes run.
+        self.drain_precompile_storage_accesses(interp);
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
@@ -2576,6 +2597,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         outcome: &mut MessageResultFor<FEN>,
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
+        self.drain_precompile_storage_accesses(interp);
         let curr_depth = usize::from(call.depth);
         self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self
