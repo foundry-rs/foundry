@@ -315,12 +315,16 @@ impl<N: Network> ClientFork<N> {
             .await
     }
 
-    pub async fn logs(&self, filter: &Filter) -> Result<Vec<Log>, TransportError> {
+    pub async fn logs(&self, filter: &Filter) -> Result<Vec<WithOtherFields<Log>>, TransportError> {
         if let Some(logs) = self.storage_read().logs.get(filter).cloned() {
             return Ok(logs);
         }
 
-        let logs = self.provider().get_logs(filter).await?;
+        // `Log` drops unknown fields. Base includes `blockTimestampMs` on every log.
+        let logs = self
+            .provider()
+            .raw_request::<_, Vec<WithOtherFields<Log>>>("eth_getLogs".into(), (filter,))
+            .await?;
 
         let mut storage = self.storage_write();
         storage.logs.insert(filter.clone(), logs.clone());
@@ -1000,8 +1004,15 @@ impl ClientFork {
             return Ok(Some(receipt));
         }
 
-        if let Some(receipt) = self.provider().get_transaction_receipt(hash).await? {
-            let receipt = FoundryTxReceipt::try_from(receipt)
+        let raw = self
+            .provider()
+            .raw_request::<_, Option<serde_json::Value>>(
+                "eth_getTransactionReceipt".into(),
+                (hash,),
+            )
+            .await?;
+        if let Some(raw) = raw {
+            let receipt = FoundryTxReceipt::from_raw_rpc(raw)
                 .map_err(|_| BlockchainError::FailedToDecodeReceipt)?;
             let mut storage = self.storage_write();
             storage.transaction_receipts.insert(hash, receipt.clone());
@@ -1023,12 +1034,18 @@ impl ClientFork {
         // Since alloy doesn't indicate in the result whether the block exists,
         // this is being temporarily implemented in anvil.
         if self.predates_fork_inclusive(number) {
-            let receipts = self.provider().get_block_receipts(BlockId::from(number)).await?;
+            let receipts = self
+                .provider()
+                .raw_request::<_, Option<Vec<serde_json::Value>>>(
+                    "eth_getBlockReceipts".into(),
+                    (BlockId::from(number),),
+                )
+                .await?;
             let receipts = receipts
                 .map(|r| {
                     r.into_iter()
                         .map(|r| {
-                            FoundryTxReceipt::try_from(r)
+                            FoundryTxReceipt::from_raw_rpc(r)
                                 .map_err(|_| BlockchainError::FailedToDecodeReceipt)
                         })
                         .collect::<Result<Vec<_>, _>>()
@@ -1295,7 +1312,7 @@ pub struct ForkedStorage<N: Network = AnyNetwork> {
     pub transactions: FbHashMap<32, N::TransactionResponse>,
     pub transaction_receipts: FbHashMap<32, FoundryTxReceipt>,
     pub transaction_traces: FbHashMap<32, Vec<Trace>>,
-    pub logs: HashMap<Filter, Vec<Log>>,
+    pub logs: HashMap<Filter, Vec<WithOtherFields<Log>>>,
     pub geth_transaction_traces: FbHashMap<32, Vec<(GethDebugTracingOptions, GethTrace)>>,
     pub geth_block_traces: FbHashMap<32, Vec<(GethDebugTracingOptions, Vec<TraceResult>)>>,
     pub block_traces: HashMap<u64, Vec<Trace>>,

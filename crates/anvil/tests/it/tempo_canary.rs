@@ -561,7 +561,7 @@ async fn replay(pinned: PinnedTransaction, hardfork: TempoHardfork) -> Replayed 
         input: tx.input().clone(),
         success: local.status(),
         gas_used: local.gas_used(),
-        logs: local.0.inner.inner.logs().iter().map(LogRecord::new).collect(),
+        logs: local.0.inner.inner.logs().iter().map(|log| LogRecord::new(&log.inner)).collect(),
         source_success: receipt.status(),
         source_gas_used: receipt.gas_used(),
         source_logs: receipt.inner.inner.logs().iter().map(LogRecord::new).collect(),

@@ -11,6 +11,7 @@ use alloy_consensus::TxReceipt;
 use alloy_network::{AnyRpcTransaction, Network};
 use alloy_primitives::{TxHash, map::HashMap};
 use alloy_rpc_types::{Filter, FilteredParams, Log};
+use alloy_serde::WithOtherFields;
 use anvil_core::eth::subscription::SubscriptionId;
 use anvil_rpc::{
     error::{ErrorCode, RpcError},
@@ -208,7 +209,7 @@ pub struct LogsFilter<N: Network> {
     /// existing logs that matched the filter when the listener was installed
     ///
     /// They'll be returned on the first poll
-    pub historic: Option<Vec<Log>>,
+    pub historic: Option<Vec<WithOtherFields<Log>>>,
 }
 
 impl<N: Network> std::fmt::Debug for LogsFilter<N> {
@@ -222,7 +223,7 @@ where
     N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
 {
     /// Returns all the logs since the last time this filter was polled
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Vec<Log> {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Vec<WithOtherFields<Log>> {
         let mut logs = self.historic.take().unwrap_or_default();
         while let Poll::Ready(Some(notification)) = self.blocks.poll_next_unpin(cx) {
             match notification {
@@ -232,11 +233,15 @@ where
                             filter_logs_ref(block, receipts, &self.filter)
                         })
                     {
-                        logs.extend(block_logs)
+                        logs.extend(block_logs.into_iter().map(WithOtherFields::new));
                     }
                 }
                 ChainNotification::RemovedLogs(removed) => {
-                    logs.extend(filter_removed_logs(&removed, &self.filter))
+                    logs.extend(
+                        filter_removed_logs(&removed, &self.filter)
+                            .into_iter()
+                            .map(WithOtherFields::new),
+                    );
                 }
             }
         }

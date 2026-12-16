@@ -12,6 +12,7 @@ use alloy_network::{
 use alloy_primitives::{Bloom, Log, TxHash, logs_bloom};
 use alloy_rlp::{BufMut, Decodable, Encodable, bytes};
 use alloy_rpc_types::{BlockNumHash, trace::otterscan::OtsReceipt};
+use alloy_serde::WithOtherFields;
 use serde::{Deserialize, Serialize};
 use tempo_primitives::TEMPO_TX_TYPE_ID;
 
@@ -134,10 +135,10 @@ impl FoundryReceiptEnvelope<Log> {
         transaction_hash: TxHash,
         transaction_index: u64,
         next_log_index: usize,
-    ) -> FoundryReceiptEnvelope<alloy_rpc_types::Log> {
+    ) -> FoundryReceiptEnvelope<WithOtherFields<alloy_rpc_types::Log>> {
         let mut index = 0;
         self.map_logs(|inner| {
-            let log = alloy_rpc_types::Log {
+            let log = WithOtherFields::new(alloy_rpc_types::Log {
                 inner,
                 block_hash: Some(block_numhash.hash),
                 block_number: Some(block_numhash.number),
@@ -146,7 +147,7 @@ impl FoundryReceiptEnvelope<Log> {
                 transaction_index: Some(transaction_index),
                 log_index: Some((next_log_index + index) as u64),
                 removed: false,
-            };
+            });
             index += 1;
             log
         })
@@ -484,12 +485,12 @@ impl Decodable2718 for FoundryReceiptEnvelope {
     }
 }
 
-impl From<FoundryReceiptEnvelope<alloy_rpc_types::Log>> for OtsReceipt {
-    fn from(receipt: FoundryReceiptEnvelope<alloy_rpc_types::Log>) -> Self {
+impl From<FoundryReceiptEnvelope<WithOtherFields<alloy_rpc_types::Log>>> for OtsReceipt {
+    fn from(receipt: FoundryReceiptEnvelope<WithOtherFields<alloy_rpc_types::Log>>) -> Self {
         Self {
             status: receipt.status(),
             cumulative_gas_used: receipt.cumulative_gas_used(),
-            logs: Some(receipt.logs().to_vec()),
+            logs: Some(receipt.logs().iter().map(|log| log.inner.clone()).collect()),
             logs_bloom: Some(receipt.logs_bloom().to_owned()),
             r#type: receipt.ty(),
         }

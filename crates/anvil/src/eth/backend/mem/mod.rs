@@ -6386,7 +6386,7 @@ where
         filter: &Filter,
         block: &Block,
         block_hash: B256,
-        all_logs: &mut Vec<Log>,
+        all_logs: &mut Vec<WithOtherFields<Log>>,
     ) {
         if !filter.matches_bloom(block.header.logs_bloom) {
             return;
@@ -6403,7 +6403,7 @@ where
 
             for log in logs {
                 if filter.matches(log) {
-                    all_logs.push(Log {
+                    all_logs.push(WithOtherFields::new(Log {
                         inner: log.clone(),
                         block_hash: Some(block_hash),
                         block_number: Some(block.header.number()),
@@ -6412,7 +6412,7 @@ where
                         transaction_index: Some(tx.info.transaction_index),
                         log_index: Some(block_log_index as u64),
                         removed: false,
-                    });
+                    }));
                 }
                 block_log_index += 1;
             }
@@ -6462,7 +6462,7 @@ where
         &self,
         filter: Filter,
         hash: B256,
-    ) -> Result<Vec<Log>, BlockchainError> {
+    ) -> Result<Vec<WithOtherFields<Log>>, BlockchainError> {
         {
             let storage = self.blockchain.storage.read();
             if let Some(block) = storage.blocks.get(&hash) {
@@ -6485,7 +6485,7 @@ where
         filter: &Filter,
         mut from: u64,
         to: u64,
-    ) -> Result<Vec<Log>, BlockchainError> {
+    ) -> Result<Vec<WithOtherFields<Log>>, BlockchainError> {
         let mut all_logs = Vec::new();
 
         // get the range that predates the fork if any
@@ -6520,7 +6520,7 @@ where
     }
 
     /// Returns the logs according to the filter
-    pub async fn logs(&self, filter: Filter) -> Result<Vec<Log>, BlockchainError> {
+    pub async fn logs(&self, filter: Filter) -> Result<Vec<WithOtherFields<Log>>, BlockchainError> {
         trace!(target: "backend", "get logs [{:?}]", filter);
         if let Some(hash) = filter.get_block_hash() {
             self.logs_for_block(filter, hash).await

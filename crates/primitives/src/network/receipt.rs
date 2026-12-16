@@ -1,4 +1,5 @@
 use crate::FoundryReceiptEnvelope;
+use alloy_consensus::TxReceipt;
 use alloy_network::{AnyReceiptEnvelope, AnyTransactionReceipt, ReceiptResponse};
 use alloy_primitives::{Address, B256, BlockHash, TxHash};
 use alloy_rpc_types::{ConversionError, Log, TransactionReceipt};
@@ -19,12 +20,24 @@ use base_common_consensus::BASE_TX_TYPE_ID as EIP8130_TRANSACTION_TYPE;
 #[cfg(feature = "base")]
 use base_common_consensus::TxBaseReceipt;
 
+/// RPC log that retains object fields [`Log`] does not model, such as Base `blockTimestampMs`.
+type RpcLog = WithOtherFields<Log>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, AsRef)]
-pub struct FoundryTxReceipt(pub WithOtherFields<TransactionReceipt<FoundryReceiptEnvelope<Log>>>);
+pub struct FoundryTxReceipt(
+    pub WithOtherFields<TransactionReceipt<FoundryReceiptEnvelope<RpcLog>>>,
+);
 
 impl FoundryTxReceipt {
-    pub fn new(inner: TransactionReceipt<FoundryReceiptEnvelope<Log>>) -> Self {
+    pub fn new(inner: TransactionReceipt<FoundryReceiptEnvelope<RpcLog>>) -> Self {
         Self(WithOtherFields::new(inner))
+    }
+
+    /// Decodes a fork receipt JSON, keeping unknown log fields.
+    pub fn from_raw_rpc(value: serde_json::Value) -> Result<Self, ConversionError> {
+        let receipt = serde_json::from_value(value)
+            .map_err(|err| ConversionError::Custom(err.to_string()))?;
+        Self::from_preserving_receipt(receipt)
     }
 
     /// Adds a `feePayer` field to the receipt.
@@ -38,70 +51,10 @@ impl FoundryTxReceipt {
         self.0.other.insert("feeToken".to_string(), serde_json::to_value(fee_token).unwrap());
         self
     }
-}
 
-impl ReceiptResponse for FoundryTxReceipt {
-    fn contract_address(&self) -> Option<Address> {
-        self.0.contract_address
-    }
-
-    fn status(&self) -> bool {
-        self.0.inner.status()
-    }
-
-    fn block_hash(&self) -> Option<BlockHash> {
-        self.0.block_hash
-    }
-
-    fn block_number(&self) -> Option<u64> {
-        self.0.block_number
-    }
-
-    fn transaction_hash(&self) -> TxHash {
-        self.0.transaction_hash
-    }
-
-    fn transaction_index(&self) -> Option<u64> {
-        self.0.transaction_index()
-    }
-
-    fn gas_used(&self) -> u64 {
-        self.0.gas_used()
-    }
-
-    fn effective_gas_price(&self) -> u128 {
-        self.0.effective_gas_price()
-    }
-
-    fn blob_gas_used(&self) -> Option<u64> {
-        self.0.blob_gas_used()
-    }
-
-    fn blob_gas_price(&self) -> Option<u128> {
-        self.0.blob_gas_price()
-    }
-
-    fn from(&self) -> Address {
-        self.0.from()
-    }
-
-    fn to(&self) -> Option<Address> {
-        self.0.to()
-    }
-
-    fn cumulative_gas_used(&self) -> u64 {
-        self.0.cumulative_gas_used()
-    }
-
-    fn state_root(&self) -> Option<B256> {
-        self.0.state_root()
-    }
-}
-
-impl TryFrom<AnyTransactionReceipt> for FoundryTxReceipt {
-    type Error = ConversionError;
-
-    fn try_from(receipt: AnyTransactionReceipt) -> Result<Self, Self::Error> {
+    fn from_preserving_receipt(
+        receipt: WithOtherFields<TransactionReceipt<AnyReceiptEnvelope<RpcLog>>>,
+    ) -> Result<Self, ConversionError> {
         let WithOtherFields {
             inner:
                 TransactionReceipt {
@@ -119,7 +72,7 @@ impl TryFrom<AnyTransactionReceipt> for FoundryTxReceipt {
                     inner: AnyReceiptEnvelope { inner: receipt_with_bloom, r#type },
                 },
             other,
-        } = receipt.0;
+        } = receipt;
 
         // The untyped envelope leaves the EIP-8130 `committedPhases` among the other fields; it
         // moves into the typed receipt.
@@ -178,6 +131,78 @@ impl TryFrom<AnyTransactionReceipt> for FoundryTxReceipt {
     }
 }
 
+impl ReceiptResponse for FoundryTxReceipt {
+    fn contract_address(&self) -> Option<Address> {
+        self.0.contract_address
+    }
+
+    fn status(&self) -> bool {
+        self.0.inner.inner.status()
+    }
+
+    fn block_hash(&self) -> Option<BlockHash> {
+        self.0.block_hash
+    }
+
+    fn block_number(&self) -> Option<u64> {
+        self.0.block_number
+    }
+
+    fn transaction_hash(&self) -> TxHash {
+        self.0.transaction_hash
+    }
+
+    fn transaction_index(&self) -> Option<u64> {
+        self.0.inner.transaction_index
+    }
+
+    fn gas_used(&self) -> u64 {
+        self.0.inner.gas_used
+    }
+
+    fn effective_gas_price(&self) -> u128 {
+        self.0.inner.effective_gas_price
+    }
+
+    fn blob_gas_used(&self) -> Option<u64> {
+        self.0.inner.blob_gas_used
+    }
+
+    fn blob_gas_price(&self) -> Option<u128> {
+        self.0.inner.blob_gas_price
+    }
+
+    fn from(&self) -> Address {
+        self.0.inner.from
+    }
+
+    fn to(&self) -> Option<Address> {
+        self.0.inner.to
+    }
+
+    fn cumulative_gas_used(&self) -> u64 {
+        self.0.inner.inner.cumulative_gas_used()
+    }
+
+    fn state_root(&self) -> Option<B256> {
+        self.0.inner.inner.status_or_post_state().as_post_state()
+    }
+}
+
+impl TryFrom<AnyTransactionReceipt> for FoundryTxReceipt {
+    type Error = ConversionError;
+
+    fn try_from(receipt: AnyTransactionReceipt) -> Result<Self, Self::Error> {
+        let WithOtherFields { inner, other } = receipt.0;
+        // `AnyTransactionReceipt` has already decoded logs as `Log`, which drops unknown fields.
+        let inner = inner.map_inner(|envelope| AnyReceiptEnvelope {
+            inner: envelope.inner.map_logs(WithOtherFields::new),
+            r#type: envelope.r#type,
+        });
+        Self::from_preserving_receipt(WithOtherFields { inner, other })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +252,46 @@ mod tests {
         assert!(converted.0.inner.inner.is_unknown());
         assert_eq!(converted.0.inner.inner.ty(), 0x6a);
         assert_eq!(serde_json::to_value(&converted).unwrap()["type"], "0x6a");
+    }
+
+    #[test]
+    fn fork_receipt_keeps_unmodeled_log_fields() {
+        let logs_bloom = format!("0x{}", "0".repeat(512));
+        let mut value = serde_json::json!({
+            "type": "0x2",
+            "status": "0x1",
+            "cumulativeGasUsed": "0x1",
+            "logs": [{
+                "address": "0x0000000000000000000000000000000000000001",
+                "topics": [],
+                "data": "0x",
+                "blockHash": "0x0000000000000000000000000000000000000000000000000000000000000002",
+                "blockNumber": "0x3",
+                "blockTimestamp": "0x4",
+                "transactionHash": "0x0000000000000000000000000000000000000000000000000000000000000005",
+                "transactionIndex": "0x0",
+                "logIndex": "0x0",
+                "removed": false
+            }],
+            "logsBloom": logs_bloom,
+            "transactionHash": "0x0000000000000000000000000000000000000000000000000000000000000005",
+            "transactionIndex": "0x0",
+            "blockHash": "0x0000000000000000000000000000000000000000000000000000000000000002",
+            "blockNumber": "0x3",
+            "gasUsed": "0x1",
+            "effectiveGasPrice": "0x1",
+            "from": "0x0000000000000000000000000000000000000006",
+            "to": "0x0000000000000000000000000000000000000001"
+        });
+        value["logs"][0]["blockTimestampMs"] = serde_json::json!("0x1a27c2e8d88");
+
+        let receipt = FoundryTxReceipt::from_raw_rpc(value).unwrap();
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json["logs"][0]["blockTimestampMs"], "0x1a27c2e8d88");
+        assert_eq!(json["logs"][0]["blockTimestamp"], "0x4");
+        assert_eq!(json["logs"][0]["logIndex"], "0x0");
+
+        let again: FoundryTxReceipt = serde_json::from_value(json).unwrap();
+        assert_eq!(again, receipt);
     }
 }

@@ -5808,6 +5808,145 @@ async fn test_fork_logs_cache_ignores_filter_set_order() {
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
+const LOG_TIMESTAMP_MS: &str = "0x1a27c2e8d88";
+
+/// A fork keeps unknown upstream log fields, such as Base `blockTimestampMs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_keeps_unknown_log_fields() {
+    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let wallet = origin_handle.dev_wallets().next().unwrap();
+    let origin = http_provider_with_signer(&origin_handle.http_endpoint(), wallet.into());
+    let contract =
+        crate::abi::SimpleStorage::deploy(origin.clone(), "initial".to_string()).await.unwrap();
+    let mined =
+        contract.setValue("hi".to_string()).send().await.unwrap().get_receipt().await.unwrap();
+    let block = mined.block_number.unwrap();
+    let hash = mined.transaction_hash;
+
+    let endpoint = spawn_log_timestamp_proxy(origin_handle.http_endpoint()).await;
+    let (_fork_api, fork_handle) = spawn(
+        NodeConfig::test()
+            .with_eth_rpc_url(Some(endpoint.clone()))
+            .with_fork_block_number(Some(block)),
+    )
+    .await;
+    let upstream = http_provider(&endpoint);
+    let fork = fork_handle.http_provider();
+
+    let logs_params = json!([{
+        "fromBlock": format!("0x{block:x}"),
+        "toBlock": format!("0x{block:x}"),
+    }]);
+    let upstream_logs: Value =
+        upstream.raw_request("eth_getLogs".into(), logs_params.clone()).await.unwrap();
+    let fork_logs: Value = fork.raw_request("eth_getLogs".into(), logs_params).await.unwrap();
+    assert_eq!(upstream_logs[0]["blockTimestampMs"], LOG_TIMESTAMP_MS);
+    assert_eq!(fork_logs, upstream_logs);
+
+    let receipt_params = json!([hash]);
+    let upstream_receipt: Value = upstream
+        .raw_request("eth_getTransactionReceipt".into(), receipt_params.clone())
+        .await
+        .unwrap();
+    let fork_receipt: Value =
+        fork.raw_request("eth_getTransactionReceipt".into(), receipt_params).await.unwrap();
+    assert_eq!(upstream_receipt["logs"][0]["blockTimestampMs"], LOG_TIMESTAMP_MS);
+    assert_eq!(fork_receipt["logs"], upstream_receipt["logs"]);
+    assert_eq!(fork_receipt["transactionHash"], upstream_receipt["transactionHash"]);
+
+    let block_params = json!([format!("0x{block:x}")]);
+    let upstream_receipts: Value =
+        upstream.raw_request("eth_getBlockReceipts".into(), block_params.clone()).await.unwrap();
+    let fork_receipts: Value =
+        fork.raw_request("eth_getBlockReceipts".into(), block_params).await.unwrap();
+    assert_eq!(fork_receipts, upstream_receipts);
+    assert!(fork_receipts.as_array().unwrap().iter().any(|receipt| {
+        receipt["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|log| log["blockTimestampMs"] == LOG_TIMESTAMP_MS)
+    }));
+
+    let filter_params = json!([{
+        "fromBlock": format!("0x{block:x}"),
+        "toBlock": format!("0x{block:x}"),
+    }]);
+    let upstream_filter: String =
+        upstream.raw_request("eth_newFilter".into(), filter_params.clone()).await.unwrap();
+    let fork_filter: String =
+        fork.raw_request("eth_newFilter".into(), filter_params).await.unwrap();
+    let upstream_changes: Value = upstream
+        .raw_request("eth_getFilterChanges".into(), json!([upstream_filter]))
+        .await
+        .unwrap();
+    let fork_changes: Value =
+        fork.raw_request("eth_getFilterChanges".into(), json!([fork_filter])).await.unwrap();
+    assert_eq!(upstream_changes[0]["blockTimestampMs"], LOG_TIMESTAMP_MS);
+    assert_eq!(fork_changes, upstream_changes);
+}
+
+fn stamp_block_timestamp_ms(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                stamp_block_timestamp_ms(item);
+            }
+        }
+        Value::Object(map) => {
+            if map.contains_key("address") && map.contains_key("topics") && map.contains_key("data")
+            {
+                map.insert("blockTimestampMs".to_string(), json!(LOG_TIMESTAMP_MS));
+            }
+            for child in map.values_mut() {
+                stamp_block_timestamp_ms(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Forwards to `origin` and stamps `blockTimestampMs` on log objects.
+async fn spawn_log_timestamp_proxy(origin: String) -> String {
+    let client = reqwest::Client::new();
+    let router = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let client = client.clone();
+            let origin = origin.clone();
+            async move {
+                let mut response = client
+                    .post(&origin)
+                    .json(&request)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                let method = request.get("method").and_then(Value::as_str);
+                if matches!(
+                    method,
+                    Some(
+                        "eth_getLogs"
+                            | "eth_getTransactionReceipt"
+                            | "eth_getBlockReceipts"
+                            | "eth_getFilterChanges"
+                    )
+                ) && let Some(result) = response.get_mut("result")
+                {
+                    stamp_block_timestamp_ms(result);
+                }
+                Json(response)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{address}")
+}
+
 #[test]
 fn test_fork_historical_reads_with_pending_logs() {
     let origin_rt = tokio::runtime::Runtime::new().unwrap();
