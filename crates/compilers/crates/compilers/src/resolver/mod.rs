@@ -58,6 +58,7 @@ use foundry_compilers_core::{
 };
 use semver::{Version, VersionReq};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
@@ -684,28 +685,27 @@ impl<P: SourceParser> Graph<P> {
         Ok(())
     }
 
-    /// Combines version requirement parsed from file and from project restrictions.
+    /// Borrow a single requirement. Combine both sets of comparators before matching so
+    /// either can admit a prerelease version.
     fn version_requirement<
+        'a,
         C: Compiler,
         T: ArtifactOutput<CompilerContract = C::CompilerContract>,
     >(
-        &self,
+        &'a self,
         idx: usize,
-        project: &Project<C, T>,
-    ) -> Option<VersionReq> {
+        project: &'a Project<C, T>,
+    ) -> Option<Cow<'a, VersionReq>> {
         let node = self.node(idx);
-        let parsed_req = node.data.version_req();
-        let other_req = project.restrictions.get(&node.path).and_then(|r| r.version.as_ref());
+        let parsed = node.data.version_req();
+        let restricted = project.restrictions.get(&node.path).and_then(|r| r.version.as_ref());
 
-        match (parsed_req, other_req) {
-            (Some(parsed_req), Some(other_req)) => {
-                let mut req = parsed_req.clone();
-                req.comparators.extend(other_req.comparators.clone());
-                Some(req)
-            }
-            (Some(parsed_req), None) => Some(parsed_req.clone()),
-            (None, Some(other_req)) => Some(other_req.clone()),
-            _ => None,
+        match (parsed, restricted) {
+            (Some(a), Some(b)) => Some(Cow::Owned(VersionReq {
+                comparators: [a.comparators.as_slice(), b.comparators.as_slice()].concat(),
+            })),
+            (Some(req), None) | (None, Some(req)) => Some(Cow::Borrowed(req)),
+            (None, None) => None,
         }
     }
 
@@ -738,16 +738,16 @@ impl<P: SourceParser> Graph<P> {
         &self,
         idx: usize,
         failed: usize,
-        req: VersionReq,
+        req: Cow<'_, VersionReq>,
         versions: &[CompilerVersion],
         project: &Project<C, T>,
     ) -> String {
         let matching = versions.iter().filter(|v| req.matches(v.as_ref())).collect::<Vec<_>>();
         if matching.is_empty() {
             let err = if project.offline {
-                SourceVersionError::NoMatchingVersionOffline(req)
+                SourceVersionError::NoMatchingVersionOffline(req.into_owned())
             } else {
-                SourceVersionError::NoMatchingVersion(req)
+                SourceVersionError::NoMatchingVersion(req.into_owned())
             };
             let f = utils::source_name(&self.node(failed).path, &self.root).display();
             return format!("Encountered invalid compiler version in {f}: {err}");
@@ -1387,6 +1387,33 @@ mod tests {
             snapbox::str![[r#"
 Encountered invalid compiler version in src/A.sol: No compiler version installed that matches the version requirement: =0.8.20
 Encountered invalid compiler version in src/B.sol: No compiler version installed that matches the version requirement: =0.8.30"#]]
+        );
+    }
+
+    #[test]
+    fn combined_requirements_preserve_prerelease_matching_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let root = paths.sources.join("Root.sol");
+        let sources = Sources::from([(root.clone(), Source::new("pragma solidity >=0.8.0;"))]);
+        let version = Version::parse("0.8.25-rc.1").unwrap();
+        let compiler = VersionsOnly(vec![CompilerVersion::Installed(version)]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+
+        // The pragma alone does not opt in to prereleases, but the combined requirement does.
+        project.restrictions.entry(root.clone()).or_default().version =
+            Some("=0.8.25-rc.1".parse().unwrap());
+        graph.get_input_node_versions(&project, &HashMap::new()).unwrap();
+
+        project.restrictions.entry(root).or_default().version = Some("=0.8.25".parse().unwrap());
+        let err = graph.get_input_node_versions(&project, &HashMap::new()).unwrap_err();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![
+                "Encountered invalid compiler version in src/Root.sol: No compiler version exists that matches the version requirement: >=0.8.0, =0.8.25"
+            ]
         );
     }
 
