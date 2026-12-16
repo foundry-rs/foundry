@@ -5221,6 +5221,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let mut any_failure_persisted = false;
 
         if success {
+            let replay_start = self.result.traces.len();
             if let Some(best_value) = invariant_result.optimization_best_value {
                 // Optimization mode: replay and shrink to find shortest best sequence.
                 let targets = targeted.targets().keys().copied().collect::<Vec<_>>();
@@ -5276,6 +5277,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 invariant_config.show_solidity,
             ) {
                 error!(%err, "Failed to replay last invariant run");
+            } else if !invariant_result.gas_report_traces.is_empty() {
+                // Replay adds one trace per input before the invariant and afterInvariant.
+                self.result.gas_report_skip =
+                    replay_start..replay_start + invariant_result.last_run_inputs.len();
             }
         } else {
             // Total broken invariants in this campaign, used to decorate the shrink progress bar

@@ -5695,8 +5695,11 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 #[forgetest]
 async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
-    // speed up test by running with depth of 15
-    prj.update_config(|config| config.invariant.depth = 15);
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 3;
+        config.invariant.check_interval = 2;
+    });
 
     prj.insert_ds_test();
     prj.add_source(
@@ -5705,7 +5708,8 @@ async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
 import "./test.sol";
 
 contract Foo {
-    function foo() public {}
+    uint256 public count;
+    function foo() public { count++; }
 }
 
 contract Bar {
@@ -5720,7 +5724,7 @@ contract FooBarTest is DSTest {
     }
 
     function invariant_dummy() public {
-        assertTrue(true);
+        assertTrue(targetContract.count() <= 3);
     }
 
     function testFuzz_bar(uint256 _val) public {
@@ -5730,7 +5734,20 @@ contract FooBarTest is DSTest {
     "#,
     );
 
-    cmd.args(["test", "--gas-report"]).assert_success();
+    // Count all three handler calls, including the unchecked one, and the final invariant read.
+    cmd.args(["test", "--gas-report", "--json"]).assert_json_stdout(str![[r#"
+[
+  {
+    "contract": "src/Contracts.sol:Foo",
+    "functions": {
+      "foo()": { "calls": 3, "...": "{...}" },
+      "count()": { "calls": 1, "...": "{...}" }
+    },
+    "...": "{...}"
+  },
+  { "contract": "src/Contracts.sol:Bar", "...": "{...}" }
+]
+"#]]);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/5847>
