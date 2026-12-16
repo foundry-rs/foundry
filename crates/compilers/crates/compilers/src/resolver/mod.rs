@@ -733,7 +733,6 @@ impl<P: SourceParser> Graph<P> {
     }
 
     /// Check the failing requirement in isolation using the same compiler and offline policy.
-    #[cold]
     fn version_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
         idx: usize,
@@ -781,7 +780,7 @@ impl<P: SourceParser> Graph<P> {
         Ok(candidates[0].0)
     }
 
-    #[cold]
+    /// Distinguish a missing profile from conflicting restrictions on the input and its imports.
     fn profile_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
         idx: usize,
@@ -984,7 +983,7 @@ impl<'a> InputCandidates<'a> {
             .unwrap_or_else(|| self.versions.last().expect("compatible input"))
     }
 
-    fn common(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
+    fn common_or_sort_for_reuse(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
         let first = inputs.first()?.best();
         if inputs.iter().skip(1).all(|input| input.best() == first) {
             return Some(first);
@@ -1006,7 +1005,7 @@ impl<'a> InputCandidates<'a> {
     }
 
     fn group(mut inputs: Vec<Self>) -> HashMap<Version, Vec<usize>> {
-        if let Some(version) = Self::common(&mut inputs) {
+        if let Some(version) = Self::common_or_sort_for_reuse(&mut inputs) {
             let nodes = inputs.into_iter().map(|input| input.idx).collect();
             return HashMap::from([(version.as_ref().clone(), nodes)]);
         }
@@ -1269,17 +1268,19 @@ mod tests {
     fn input_versions_preserve_greedy_reuse_without_a_common_version() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
-        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let [a, b, c, d] =
+            ["A.sol", "B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity <=0.8.25;")),
             (b.clone(), Source::new("pragma solidity ^0.8.0;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
+            (d.clone(), Source::new("pragma solidity ^0.8.0;")),
         ]);
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(latest.clone()),
             CompilerVersion::Installed(old.clone()),
             CompilerVersion::Installed(middle),
-            CompilerVersion::Installed(latest.clone()),
         ]);
         let project =
             ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
@@ -1291,6 +1292,8 @@ mod tests {
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+        // D can reuse either job and should pick the newer one.
+        assert_eq!(edges.input_job(edges.node_id(&d)), Some((&latest, "default")));
     }
 
     #[test]
@@ -1300,21 +1303,22 @@ mod tests {
         let a = paths.sources.join("A.sol");
         let b = paths.sources.join("B.sol");
         let sources = Sources::from([
-            (a.clone(), Source::new("pragma solidity <=0.8.25;")),
+            (a.clone(), Source::new("pragma solidity ^0.8.0;")),
             (b.clone(), Source::new("pragma solidity ^0.8.0;")),
         ]);
         let old = Version::new(0, 8, 20);
         let remote = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![
-            CompilerVersion::Installed(old.clone()),
-            CompilerVersion::Installed(Version::new(0, 8, 30)),
             CompilerVersion::Remote(remote.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 30)),
+            CompilerVersion::Installed(old.clone()),
         ]);
         let mut project =
             ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
-        let versions = HashMap::from([(a.clone(), remote.clone())]);
+        let versions = HashMap::from([(b.clone(), remote.clone())]);
 
-        // Both inputs share the preferred version unless offline mode rules it out.
+        // Online, A must find B's preference in an unsorted list. Offline, both keep the
+        // compiler's last installed version before sorting.
         for (offline, expected) in [(false, &remote), (true, &old)] {
             project.offline = offline;
             let graph =
@@ -1334,9 +1338,10 @@ mod tests {
         let lib = paths.sources.join("Lib.sol");
         std::fs::create_dir_all(&paths.sources).unwrap();
         std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
+        std::fs::write(paths.sources.join("Bridge.sol"), r#"import "./Lib.sol";"#).unwrap();
         let sources = Sources::from([(
             root.clone(),
-            Source::new(r#"pragma solidity ^0.8.0; import "./Lib.sol";"#),
+            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#),
         )]);
         let version = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
@@ -1355,6 +1360,18 @@ mod tests {
         project.restrictions.entry(lib).or_default().restrictions.solc.via_ir = Some(true);
         let edges = graph().into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
+
+        project.restrictions.entry(root).or_default().restrictions.solc.via_ir = Some(false);
+        let err = graph().into_sources_by_version(&project).err().unwrap();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![[r#"
+[37mFound incompatible settings restrictions:
+[0m[31msrc/Root.sol ^0.8.0[0m imports:
+    [37msrc/Bridge.sol[0m
+    [31msrc/Lib.sol ^0.8.0[0m
+"#]]
+        );
 
         project.additional_settings.remove("via_ir").unwrap();
         let err = graph().into_sources_by_version(&project).err().unwrap();
