@@ -185,6 +185,19 @@ impl<'evm, FEN: FoundryEvmNetwork> CheatsCtxt<'_, 'evm, FEN> {
         if self.is_precompile(address) { Err(precompile_error(address)) } else { Ok(()) }
     }
 
+    /// Fails when `address` runs as a precompile, including storage-backed ones that are not
+    /// registered, because code etched there would never run.
+    pub(crate) fn ensure_etchable(&self, address: &Address) -> Result<()> {
+        self.ensure_not_precompile(address)?;
+        if self.evm.precompiles().contains(address) {
+            return Err(fmt_err!(
+                "cannot etch precompile {address}: calls to it run native code and ignore etched \
+                 code; use `vm.mockCall` or `vm.mockCallRevert` to change results"
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns whether `address` is one of the EVM's registered precompiles.
     ///
     /// Checks the provider's registered addresses rather than `PrecompileProvider::contains`:

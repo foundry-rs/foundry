@@ -857,7 +857,7 @@ impl Cheatcode for dealCall {
 impl Cheatcode for etchCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { target, newRuntimeBytecode } = self;
-        ccx.ensure_not_precompile(target)?;
+        ccx.ensure_etchable(target)?;
         let bytecode = Bytecode::new_raw_checked(newRuntimeBytecode.clone())
             .map_err(|e| fmt_err!("failed to create bytecode: {e}"))?;
         let is_forked = ccx.is_forked_mode();
