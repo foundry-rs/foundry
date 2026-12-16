@@ -17,7 +17,7 @@ use foundry_cli::{
     utils::{
         LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, estimate_gas_and_cap_hardfork,
         find_contract_artifacts, maybe_print_resolved_lane, parse_constructor_args,
-        read_constructor_args_file, resolve_lane,
+        read_constructor_args_file, resolve_lane, resolve_transaction_network_and_chain,
     },
 };
 use foundry_common::{
@@ -155,20 +155,22 @@ impl CreateArgs {
             "--tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE"
         );
 
-        // Resolve chain early so we can dispatch to the correct network type.
-        let chain = if let Some(chain) = self.chain_id() {
-            chain
-        } else {
-            let config = self.load_config()?;
-            let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
-            let chain_id = provider.get_chain_id().await?;
-            let chain = Chain::from(chain_id);
-            self.eth.etherscan.chain = Some(chain);
-            chain
+        // Resolve the request family the way `cast send` does, so a configured `network` selects
+        // Tempo even on a chain ID that does not identify it, such as a local Anvil.
+        let config = self.load_config()?;
+        let (network, chain) =
+            resolve_transaction_network_and_chain(&config, self.tx.tempo.is_tempo()).await?;
+        let chain = match self.chain_id().or(chain) {
+            Some(chain) => chain,
+            None => {
+                let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
+                Chain::from(provider.get_chain_id().await?)
+            }
         };
+        self.eth.etherscan.chain = Some(chain);
         let mut wallet = self.eth.wallet.clone();
         let pq_key = self.tx.tempo.pq_key.is_some();
-        if pq_key || !chain.is_tempo() && !self.tx.tempo.is_tempo() {
+        if pq_key || !network.is_tempo() {
             // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
             // deployment into a Tempo transaction, or sign instead of a post-quantum key.
             wallet.from = None;
@@ -180,8 +182,7 @@ impl CreateArgs {
         // owners' approvals.
         let config = self.load_config_no_warnings()?;
         let is_tempo = tempo_access_key.is_some()
-            || self.tx.tempo.is_tempo()
-            || chain.is_tempo()
+            || network.is_tempo()
             || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
         let account_signer = if pq_key {
             eyre::ensure!(

@@ -20,10 +20,10 @@ use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
     opts::RpcOpts,
-    utils::{LoadConfig, get_provider, load_config_from_provider},
+    utils::{LoadConfig, get_provider, load_config_from_provider, validate_tempo_network},
 };
 use foundry_common::{provider::RetryProvider, shell};
-use foundry_config::{Chain, Config, FoundryHardfork, figment::Figment};
+use foundry_config::{Config, FoundryHardfork, figment::Figment};
 use foundry_evm::{core::bytecode::InstIter, opts::EvmOpts};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use futures::StreamExt;
@@ -200,19 +200,6 @@ pub mod txpool;
 pub mod vaddr;
 pub mod wallet;
 
-/// Validates a Tempo transaction requirement against an explicit execution family.
-pub(crate) fn validate_tempo_network(config: &Config, requires_tempo: bool) -> Result<()> {
-    if requires_tempo && config.networks.has_network_selection() {
-        let network = config.networks.execution_network();
-        eyre::ensure!(
-            network.is_tempo(),
-            "Tempo transaction options conflict with configured network `{}`",
-            config.networks.execution_profile_name()
-        );
-    }
-    Ok(())
-}
-
 /// Validates that a `--hardfork` belongs to the network that executes it, which is only known once
 /// it was inferred from the endpoint. Local execution ignores a hardfork of another network.
 pub(crate) fn validate_hardfork_network(
@@ -231,31 +218,7 @@ pub(crate) async fn resolve_transaction_network(
     config: &Config,
     requires_tempo: bool,
 ) -> Result<NetworkVariant> {
-    Ok(resolve_transaction_network_and_chain(config, requires_tempo).await?.0)
-}
-
-/// Resolves the RPC request family like [`resolve_transaction_network`], with the chain when it
-/// is configured or was read from the RPC to select the family.
-pub(crate) async fn resolve_transaction_network_and_chain(
-    config: &Config,
-    requires_tempo: bool,
-) -> Result<(NetworkVariant, Option<Chain>)> {
-    validate_tempo_network(config, requires_tempo)?;
-    if requires_tempo {
-        return Ok((NetworkVariant::Tempo, config.chain));
-    }
-    if config.networks.has_network_selection() {
-        return Ok((config.networks.execution_network(), config.chain));
-    }
-    if let Some(chain) = config.chain {
-        return Ok((chain.id().into(), Some(chain)));
-    }
-    if config.eth_rpc_curl {
-        return Ok((NetworkVariant::Ethereum, None));
-    }
-
-    let chain = Chain::from_id(get_provider(config)?.get_chain_id().await?);
-    Ok((chain.id().into(), Some(chain)))
+    Ok(foundry_cli::utils::resolve_transaction_network_and_chain(config, requires_tempo).await?.0)
 }
 
 pub(crate) fn disassemble(code: &[u8]) -> Result<String> {

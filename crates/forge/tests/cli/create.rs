@@ -1077,3 +1077,54 @@ async fn create_caps_gas_margin_on_unscheduled_tempo_chain(prj: _, cmd: _) {
         .expect("forge create prints the transaction as JSON");
     assert_eq!(output["transaction"]["gas"], "0x1c9c380");
 }
+
+// A chain ID of 31337 does not identify Tempo, so only the configured `network` selects the Tempo
+// path, which explains an unfunded deployer's fee-token balance like `cast send`.
+#[forgetest_init]
+async fn create_uses_configured_tempo_network_on_local_chain(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let pk = hex::encode_prefixed(PrivateKeySigner::random().credential().to_bytes());
+    let create = |cmd: &mut foundry_test_utils::TestCommand| {
+        cmd.forge_fuse()
+            .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+            .args(["--rpc-url", &handle.http_endpoint(), "--private-key", &pk, "--broadcast"])
+            .assert_failure()
+    };
+
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Tempo.into()
+    });
+    create(&mut cmd).stderr_eq(str![[r#"
+Error: Failed to estimate gas: the Tempo fee payer [..] holds 0 PathUSD (0x20C0000000000000000000000000000000000000) and 0 OUSD (0x20c0000000000000000000006a37DA5C996874BE), not enough for the transaction fee. Fund it, or pass --tempo.fee-token with a USD TIP-20 it holds; on a testnet, `cast rpc tempo_fundAddress [..]` mints test fee tokens
+
+Context:
+- [..]gas required exceeds allowance[..]
+
+"#]]);
+
+    // Without a configured network the deployment stays on the Ethereum path.
+    prj.update_config(|config| config.networks = Default::default());
+    create(&mut cmd).stderr_eq(str![[r#"
+Error: server returned an error response: error code -32003: Out of gas: gas required exceeds allowance: 0
+
+"#]]);
+
+    // An explicit non-Tempo network rejects Tempo options before a funded deployer sends anything.
+    prj.update_config(|config| {
+        config.networks = foundry_evm_networks::NetworkVariant::Ethereum.into();
+    });
+    let funded = handle.dev_wallets().next().unwrap();
+    cmd.forge_fuse()
+        .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+        .args(["--rpc-url", &handle.http_endpoint(), "--broadcast", "--private-key"])
+        .arg(hex::encode_prefixed(funded.credential().to_bytes()))
+        .args(["--tempo.fee-token", &ALPHA_USD_ADDRESS.to_string()])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo transaction options conflict with configured network `ethereum`
+
+"#]]);
+    let nonce = handle.http_provider().get_transaction_count(funded.address()).await.unwrap();
+    assert_eq!(nonce, 0);
+}
