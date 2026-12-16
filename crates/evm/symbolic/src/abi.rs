@@ -491,12 +491,15 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         for idx in 0..len {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
-                for (state, value) in self.value_variants(
-                    state,
-                    format!("{name}_{idx}"),
-                    child_aliases(aliases, idx),
-                    inner,
-                )? {
+                // Halmos names an element `name[i]`, which wins over the legacy `name_i`.
+                let aliases = aliases
+                    .iter()
+                    .map(|alias| format!("{alias}[{idx}]"))
+                    .chain(child_aliases(aliases, idx))
+                    .collect();
+                for (state, value) in
+                    self.value_variants(state, format!("{name}_{idx}"), aliases, inner)?
+                {
                     let mut elements = elements.clone();
                     elements.push(value);
                     push_variant(&mut next_variants, (state, elements), limit)?;

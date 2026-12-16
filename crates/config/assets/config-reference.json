@@ -2052,7 +2052,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_DYNAMIC_LENGTHS"
       ],
-      "description": "Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic\nname.\n\nKeys are argument names or generated names such as `calldata_0`. Each value is a set of\nlengths, such as `{ data = [3] }`; every length becomes a separate calldata shape, and\nnested dynamic values explore the cross product. These lengths take precedence over every\nother length setting."
+      "description": "Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic\nname.\n\nKeys are argument names, array elements of them such as `\"data[1]\"`, or generated names\nsuch as `calldata_0`. Each value is a set of lengths, such as `{ data = [3] }`; every\nlength becomes a separate calldata shape, and nested dynamic values explore the cross\nproduct. These lengths take precedence over every other length setting."
     },
     {
       "key": "symbolic.default_array_lengths",

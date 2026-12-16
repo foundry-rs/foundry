@@ -310,7 +310,9 @@ fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<()
                 "default.symbolic.dynamic_lengths = {{ {} }}",
                 lengths
                     .iter()
-                    .map(|(name, lengths)| format!("{name} = [{}]", lengths.iter().format(", ")))
+                    .map(|(name, lengths)| {
+                        format!("{} = [{}]", toml_string(name), lengths.iter().format(", "))
+                    })
                     .format(", ")
             ));
         }
@@ -944,12 +946,14 @@ contract FuzzInlineConf is DSTest {
             contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
             function: Some("checkBytes".to_string()),
             line: "10:1".to_string(),
-            docs: "@custom:halmos --array-lengths values={2,4},data=8".to_string(),
+            docs: "@custom:halmos --array-lengths values={2,4},data=8,data[1]=3".to_string(),
         };
 
         assert_eq!(
             natspec.halmos_config_values().unwrap(),
-            vec!["default.symbolic.dynamic_lengths = { data = [8], values = [2, 4] }"]
+            vec![
+                r#"default.symbolic.dynamic_lengths = { "data" = [8], "data[1]" = [3], "values" = [2, 4] }"#
+            ]
         );
     }
 
