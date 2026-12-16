@@ -555,8 +555,7 @@ impl<P: SourceParser> Graph<P> {
     /// Offline mode only considers installed versions. Relative paths, dependency-only paths
     /// and incompatible preferences are ignored.
     ///
-    /// An input also builds with its importer's compiler when used as a dependency. If the
-    /// importer cannot use the preferred version, the input can appear in both jobs.
+    /// If an input and its importer resolve to different jobs, both jobs include the input.
     pub fn into_sources_with_versions<'a, C, T>(
         self,
         project: &'a Project<C, T>,
@@ -973,7 +972,7 @@ impl<P: SourceParser> Graph<P> {
     }
 }
 
-/// Compatible versions for one root, in the order supplied by its compiler.
+/// Compatible versions for one root, initially in the order supplied by its compiler.
 struct InputCandidates<'a> {
     idx: usize,
     versions: Box<[&'a CompilerVersion]>,
@@ -988,8 +987,11 @@ impl<'a> InputCandidates<'a> {
             .unwrap_or_else(|| self.versions.last().expect("compatible input"))
     }
 
-    /// When inputs disagree on the best version, sort each list for binary search.
-    /// If no version is shared, `group` reuses the sorted lists in input order.
+    /// Returns a compiler version shared by all inputs, if any.
+    ///
+    /// If inputs disagree on the best version, this sorts each list in [`CompilerVersion`]
+    /// order (installed before remote) for binary search. If no version is shared,
+    /// [`Self::group`] reuses the sorted lists in input order.
     fn common_or_sort_for_reuse(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
         let first = inputs.first()?.best();
         if inputs.iter().skip(1).all(|input| input.best() == first) {
