@@ -7,7 +7,8 @@
 
 Warns when a function with the same signature as
 `transfer(address,uint256)` or `transferFrom(address,address,uint256)` and a `bool` return type is
-invoked but the result is not checked.
+invoked but the result is not checked. This includes `try` calls that omit `returns`, since a
+transfer that returns `false` still enters the success block.
 
 ## Why is this bad?
 

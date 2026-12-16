@@ -21,8 +21,8 @@ declare_forge_lint!(
 
 impl<'gcx> LateLintPass<'gcx> for UnusedReturn {
     fn check_stmt(&mut self, ctx: &LintContext, gcx: Gcx<'gcx>, stmt: &'gcx Stmt<'gcx>) {
-        let (call, span) = match &stmt.kind {
-            StmtKind::Expr(expr) => match &expr.peel_parens().kind {
+        let (call, span) = match stmt.kind {
+            StmtKind::Expr(expr) => match expr.peel_parens().kind {
                 // `(x, ) = call()` with an ignored slot.
                 ExprKind::Assign(lhs, None, rhs)
                     if tuple_elems(lhs).is_some_and(|e| e.iter().any(Option::is_none)) =>
@@ -34,6 +34,7 @@ impl<'gcx> LateLintPass<'gcx> for UnusedReturn {
             StmtKind::DeclMulti(vars, expr) if vars.iter().any(Option::is_none) => {
                 (expr, expr.span)
             }
+            StmtKind::Try(t) if t.clauses[0].args.is_empty() => (&t.expr, t.expr.span),
             _ => return,
         };
         if is_unused_return_call(gcx, call) {

@@ -6,7 +6,8 @@
 ## What it does
 
 Detects high-level external calls, including external library calls, that return one or more
-values when the entire result is discarded or any slot of a tuple return is omitted. ERC20
+values when the entire result is discarded or any slot of a tuple return is omitted.
+This includes `try` calls that omit the `returns` clause. ERC20
 `transfer` and `transferFrom` are excluded as they are handled by the separate
 `erc20-unchecked-transfer` lint. Internal calls, including library calls and
 qualified base-contract calls, are excluded.

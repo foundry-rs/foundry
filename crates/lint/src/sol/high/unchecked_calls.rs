@@ -32,10 +32,12 @@ declare_forge_lint!(
 /// the full ERC20 specification.
 impl<'gcx> LateLintPass<'gcx> for UncheckedTransferERC20 {
     fn check_stmt(&mut self, ctx: &LintContext, gcx: Gcx<'gcx>, stmt: &'gcx hir::Stmt<'gcx>) {
-        // Only expression statements can contain unchecked transfers.
-        if let hir::StmtKind::Expr(expr) = &stmt.kind
-            && is_erc20_transfer_call(gcx, expr)
-        {
+        let expr = match stmt.kind {
+            hir::StmtKind::Expr(expr) => expr,
+            hir::StmtKind::Try(t) if t.clauses[0].args.is_empty() => &t.expr,
+            _ => return,
+        };
+        if is_erc20_transfer_call(gcx, expr) {
             ctx.emit(&ERC20_UNCHECKED_TRANSFER, expr.span);
         }
     }
