@@ -642,7 +642,7 @@ its target.
 Supported ABI shapes include:
 
 - integers, booleans, addresses, fixed bytes, and dynamic bytes
-- strings, constrained to printable ASCII for model extraction
+- strings, constrained to well-formed UTF-8, as Forge generates them
 - fixed and dynamic arrays
 - tuples and structs, represented through ABI tuples
 
@@ -1021,6 +1021,9 @@ default lengths as test parameters. The fallback bytes are cut to fit
 `symbolic.max_calldata_bytes`. An unknown or ambiguous name, a function whose
 calldata does not fit, or an ABI type that symbolic calldata does not support
 makes the result incomplete.
+
+`createString` only returns printable ASCII, so a `PASS` does not cover other
+strings it could return.
 
 Concrete replay answers each helper call with the return data that the solver
 model gives it, in call order. The counterexample records this data as

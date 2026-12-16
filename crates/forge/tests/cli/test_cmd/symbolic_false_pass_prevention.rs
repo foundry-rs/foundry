@@ -544,3 +544,40 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
         }
     }
 }
+
+// String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
+#[forgetest_init]
+fn symbolic_string_args_cover_utf8(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUtf8Strings.t.sol",
+        r#"
+contract SymbolicUtf8Strings {
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkNonAscii(string memory s) public pure {
+        assert(uint8(bytes(s)[0]) < 0x80);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [4] }
+    function checkWellFormed(string memory s) public pure {
+        bytes memory b = bytes(s);
+        // Invalid lead bytes, a lead without room for its continuation, a surrogate, and an
+        // overlong encoding.
+        assert(uint8(b[0]) != 0xc0 && uint8(b[0]) != 0xff);
+        assert(uint8(b[3]) < 0xc2 || uint8(b[3]) > 0xf4);
+        assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
+        assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicUtf8Strings"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
+[PASS] checkWellFormed(string) ([METRICS])
+...
+"#]]);
+}
