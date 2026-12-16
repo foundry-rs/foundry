@@ -569,9 +569,9 @@ In this style:
   call did not change reads as zero. A `failed()` that reads other accounts,
   writes storage, uses a cheatcode other than `vm.load`, `vm.assume`, `vm.skip`,
   `vm.bound`, and the assertions, or makes a call while `setUp` or the test has
-  a prank, mock, or call expectation, a path with storage hooks, or a test whose
-  own revert an expected revert settled, is reported as incomplete. An
-  invariant's symbolic result is recorded as incomplete whenever
+  a prank, broadcast, mock, or call expectation, a path with storage hooks, or a
+  test whose own revert an expected revert settled, is reported as incomplete.
+  An invariant's symbolic result is recorded as incomplete whenever
   `legacy_assertions` is on.
 - User reverts terminate the current path. If every path reverts, Forge reports
   a revert-all result instead of a proof.

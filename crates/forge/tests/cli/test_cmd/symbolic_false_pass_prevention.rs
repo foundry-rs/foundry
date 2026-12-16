@@ -950,6 +950,29 @@ contract SymbolicLegacyClearedMock {
     }
 }
 
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacySetUpBroadcast {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    bool ready;
+
+    function setUp() public {
+        vm.startBroadcast(address(0xA11CE));
+    }
+
+    function who() external view returns (address) {
+        return msg.sender;
+    }
+
+    function failed() public view returns (bool) {
+        return ready && this.who() == address(0xA11CE);
+    }
+
+    function checkSetUpBroadcast(uint256 x) public {
+        ready = true;
+    }
+}
+
 contract SymbolicNoLegacyAssertions {
     bool public failed;
 
@@ -1183,6 +1206,15 @@ contract SymbolicNoLegacyAssertions {
             str![[r#"
 ...
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkClearedMock(uint256) ([METRICS])
+...
+"#]],
+        ),
+        (
+            "SymbolicLegacySetUpBroadcast",
+            false,
+            str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call with active cheatcode state] checkSetUpBroadcast(uint256) ([METRICS])
 ...
 "#]],
         ),
