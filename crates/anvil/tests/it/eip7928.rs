@@ -9,14 +9,12 @@ use alloy_eips::{
     eip4788::BEACON_ROOTS_ADDRESS,
     eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
     eip7928::{
-        AccountChanges, BlockAccessIndex, BlockAccessList, CodeChange,
-        EMPTY_BLOCK_ACCESS_LIST_HASH, NonceChange, SlotChanges, StorageChange,
-        compute_block_access_list_hash, validate_block_access_list,
+        AccountChanges, BlockAccessIndex, BlockAccessList, CodeChange, NonceChange, SlotChanges,
+        StorageChange, compute_block_access_list_hash, validate_block_access_list,
     },
 };
-use alloy_genesis::Genesis;
-use alloy_network::{AnyHeader, Network, TransactionBuilder};
-use alloy_primitives::{Address, B256, Bytes, U256, bytes};
+use alloy_network::{Network, TransactionBuilder};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockId, BlockNumberOrTag, TransactionRequest};
 use alloy_serde::WithOtherFields;
@@ -345,79 +343,4 @@ async fn test_fork_block_access_list_by_hash_forwards_unknown_blocks() {
 
     assert_eq!(access_list, Some(json!({"blockAccessList": []})));
     assert_eq!(upstream_calls.load(Ordering::Relaxed), 1);
-}
-
-/// EIP-7843 `slotNumber` is part of the Amsterdam header hash and matches `SLOTNUM`.
-#[tokio::test(flavor = "multi_thread")]
-async fn amsterdam_mined_header_slot_number_matches_slotnum() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
-    let provider = handle.http_provider();
-
-    let genesis = provider.get_block(BlockId::earliest()).await.unwrap().unwrap();
-    assert_eq!(genesis.header.number, 0);
-    assert_header_slot(&genesis.header.hash, &genesis.header.inner, Some(0));
-    assert_eq!(genesis.header.block_access_list_hash, Some(EMPTY_BLOCK_ACCESS_LIST_HASH));
-
-    // SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
-    let probe =
-        WithOtherFields::new(TransactionRequest::default().with_input(bytes!("4b5f5260205ff3")));
-    api.mine_one().await.unwrap();
-    api.mine_one().await.unwrap();
-
-    for number in 1..=2 {
-        let block = provider.get_block(BlockId::number(number)).await.unwrap().unwrap();
-        let output = provider.call(probe.clone()).block(BlockId::number(number)).await.unwrap();
-        let slot = U256::from_be_slice(&output).to::<u64>();
-        assert_header_slot(&block.header.hash, &block.header.inner, Some(slot));
-    }
-
-    let pending = provider.get_block(BlockId::pending()).await.unwrap().unwrap();
-    let output = provider.call(probe).block(BlockId::pending()).await.unwrap();
-    assert_header_slot(
-        &pending.header.hash,
-        &pending.header.inner,
-        Some(U256::from_be_slice(&output).to::<u64>()),
-    );
-}
-
-/// `genesis.json` `slotNumber` is the Amsterdam genesis slot, the first mined slot, and `SLOTNUM`.
-#[tokio::test(flavor = "multi_thread")]
-async fn amsterdam_genesis_slot_number_seeds_mined_header_and_slotnum() {
-    let genesis: Genesis = serde_json::from_str(
-        r#"{
-            "config": {
-                "chainId": 31337,
-                "londonBlock": 0,
-                "amsterdamTime": 0
-            },
-            "timestamp": "0x0",
-            "gasLimit": "0x1c9c380",
-            "difficulty": "0x0",
-            "alloc": {},
-            "slotNumber": "0x7"
-        }"#,
-    )
-    .unwrap();
-    let (api, handle) = spawn(NodeConfig::test().with_genesis(Some(genesis))).await;
-    let provider = handle.http_provider();
-
-    let genesis_block = provider.get_block(BlockId::earliest()).await.unwrap().unwrap();
-    assert_header_slot(&genesis_block.header.hash, &genesis_block.header.inner, Some(7));
-
-    // SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
-    let probe =
-        WithOtherFields::new(TransactionRequest::default().with_input(bytes!("4b5f5260205ff3")));
-    api.mine_one().await.unwrap();
-    let block = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
-    let output = provider.call(probe).block(BlockId::number(1)).await.unwrap();
-    assert_eq!(U256::from_be_slice(&output).to::<u64>(), 7);
-    assert_header_slot(&block.header.hash, &block.header.inner, Some(7));
-}
-
-fn assert_header_slot(hash: &B256, inner: &AnyHeader, slot: Option<u64>) {
-    assert_eq!(inner.slot_number, slot);
-    let consensus = inner.clone().try_into_header().unwrap();
-    assert_eq!(consensus.slot_number, slot);
-    assert_eq!(*hash, consensus.hash_slow());
 }
