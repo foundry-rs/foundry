@@ -22,7 +22,7 @@ use foundry_primitives::FoundryReceiptEnvelope;
 use futures::FutureExt;
 use rand_08::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use std::{
-    io,
+    io::{self, Write},
     net::IpAddr,
     num::NonZeroU64,
     path::{Path, PathBuf, is_separator},
@@ -36,6 +36,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Interval};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Clone, Debug, Parser)]
 pub struct NodeArgs {
@@ -871,9 +874,9 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
 
     /// Dumps the state to `dump_state`, creating its parent directory if needed.
     ///
-    /// The state is written to a sibling temporary file first and then renamed over `dump_state`,
-    /// so a process killed mid-dump leaves the previous state intact. When the temporary file
-    /// cannot be created or renamed, the state file is overwritten in place.
+    /// The state is written to a new temporary file next to `dump_state` first and then renamed
+    /// over it, so a process killed mid-dump leaves the previous state intact. When the temporary
+    /// file cannot be created or renamed, the state file is overwritten in place.
     async fn dump_state(
         api: EthApi<N>,
         dump_state: PathBuf,
@@ -889,39 +892,52 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
         // Replace the target of a symlinked state file rather than the link itself.
         let target = foundry_common::fs::canonicalize_path(&dump_state)
             .unwrap_or_else(|_| dump_state.clone());
-        let tmp = target.with_added_extension("tmp");
-        let replace = !target.is_symlink()
-            && match std::fs::File::create(&tmp) {
-                Ok(_) => true,
+        let dir =
+            target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut prefix = target.file_name().unwrap_or_default().to_os_string();
+        prefix.push(".");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix).suffix(".tmp");
+        // Create the file with the default mode, as a new state file would get.
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let tmp = if target.is_symlink() {
+            None
+        } else {
+            match builder.tempfile_in(dir) {
+                Ok(tmp) => Some(tmp),
                 Err(err)
                     if matches!(
                         err.kind(),
                         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
                     ) =>
                 {
-                    false
+                    None
                 }
                 // Overwriting the state file on a full disk could lose it.
-                Err(err) => return Err(FsPathError::create_file(err, &tmp).into()),
-            };
-        if !replace {
+                Err(err) => return Err(FsPathError::create_file(err, &target).into()),
+            }
+        };
+        match tmp {
             // A dangling symlink has no file to lose, and a read-only directory cannot hold the
             // temporary file, so overwrite in place.
-            foundry_common::fs::write_json_file(&target, &state)?;
-        } else if let Err(err) = foundry_common::fs::write_json_file(&tmp, &state) {
-            // Overwriting the state file after a failed write could lose it as well.
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        } else {
-            // Keep the state file's permissions, such as `0600`, across the rename.
-            if let Ok(metadata) = std::fs::metadata(&target) {
-                let _ = std::fs::set_permissions(&tmp, metadata.permissions());
-            }
-            if std::fs::rename(&tmp, &target).is_err() {
-                // A bind-mounted or locked state file cannot be replaced, so overwrite it in
-                // place.
-                let _ = std::fs::remove_file(&tmp);
-                foundry_common::fs::write_json_file(&target, &state)?;
+            None => foundry_common::fs::write_json_file(&target, &state)?,
+            Some(mut tmp) => {
+                // A failed write drops, and so removes, the temporary file.
+                let mut writer = io::BufWriter::new(tmp.as_file_mut());
+                serde_json::to_writer(&mut writer, &state)
+                    .map_err(|source| FsPathError::WriteJson { source, path: target.clone() })?;
+                writer.flush().map_err(|err| FsPathError::write(err, &target))?;
+                drop(writer);
+                // Keep the state file's permissions, such as `0600`, across the rename.
+                if let Ok(metadata) = std::fs::metadata(&target) {
+                    let _ = tmp.as_file().set_permissions(metadata.permissions());
+                }
+                if tmp.persist(&target).is_err() {
+                    // A bind-mounted or locked state file cannot be replaced, so overwrite it in
+                    // place.
+                    foundry_common::fs::write_json_file(&target, &state)?;
+                }
             }
         }
         trace!(path=?dump_state, "Dumped state");
@@ -1081,9 +1097,6 @@ mod tests {
     #[cfg(feature = "optimism")]
     use foundry_evm_hardforks::OpHardfork;
 
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     #[tokio::test]
     async fn final_dump_cancels_suspended_periodic_dump() {
         for queued_for_mining in [false, true] {
@@ -1161,7 +1174,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&alias).unwrap(), "old");
         let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
         assert_eq!(state.best_block_number, Some(0));
-        assert!(!path.with_added_extension("tmp").exists());
+        // No temporary file is left next to the state file and its alias.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     // A symlinked state file keeps its link, and the dump writes the link's target.
@@ -1190,19 +1204,22 @@ mod tests {
         assert_eq!(state.best_block_number, Some(0));
     }
 
-    // A failed write, here to a full disk, keeps the previous state file instead of overwriting it.
-    #[cfg(target_os = "linux")]
+    // Another file named like a temporary state file, such as one another dump is writing, is
+    // left alone.
     #[tokio::test]
-    async fn dump_state_keeps_the_previous_file_when_the_write_fails() {
+    async fn dump_state_leaves_other_temporary_files_alone() {
         let (api, _handle) = crate::spawn(NodeConfig::test()).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        std::fs::write(&path, "old").unwrap();
-        std::os::unix::fs::symlink("/dev/full", path.with_added_extension("tmp")).unwrap();
+        let other = path.with_added_extension("tmp");
+        std::fs::write(&other, "other").unwrap();
 
-        assert!(PeriodicStateDumper::dump_state(api, path.clone(), false).await.is_err());
+        PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap();
 
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
     }
 
     // A writable state file in a read-only directory cannot be replaced, so it is overwritten.
