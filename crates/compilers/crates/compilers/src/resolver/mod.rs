@@ -569,7 +569,7 @@ impl<P: SourceParser> Graph<P> {
         /// cache entry for them as well. This can be optimized however
         fn insert_imports(
             idx: usize,
-            all_nodes: &mut HashMap<usize, (PathBuf, Source)>,
+            nodes: &[(PathBuf, Source)],
             sources: &mut Sources,
             edges: &[Vec<usize>],
             processed_sources: &mut HashSet<usize>,
@@ -583,9 +583,9 @@ impl<P: SourceParser> Graph<P> {
                 }
 
                 // library import
-                if let Some((path, source)) = all_nodes.get(&dep).cloned() {
+                if let Some((path, source)) = nodes.get(dep).cloned() {
                     sources.insert(path, source);
-                    insert_imports(dep, all_nodes, sources, edges, processed_sources);
+                    insert_imports(dep, nodes, sources, edges, processed_sources);
                 }
             }
         }
@@ -594,8 +594,6 @@ impl<P: SourceParser> Graph<P> {
         let versioned_nodes = self.resolve_settings(project, versioned_nodes)?;
         let (nodes, mut edges) = self.split();
         edges.input_jobs.resize(edges.num_input_files, None);
-
-        let mut all_nodes = nodes.into_iter().enumerate().collect::<HashMap<_, _>>();
 
         let mut resulted_sources = HashMap::new();
         let mut default_profiles = HashMap::new();
@@ -619,16 +617,12 @@ impl<P: SourceParser> Graph<P> {
                     // we only process input nodes (from sources, tests for example)
                     for idx in input_node_indexes {
                         edges.input_jobs[idx] = Some(job);
-                        // insert the input node in the sources set and remove it from the available
-                        // set
-                        let (path, source) =
-                            all_nodes.get(&idx).cloned().expect("node is preset. qed");
-
+                        let (path, source) = nodes[idx].clone();
                         default_profiles.insert(path.clone(), profile.0);
                         sources.insert(path, source);
                         insert_imports(
                             idx,
-                            &mut all_nodes,
+                            &nodes,
                             &mut sources,
                             &edges.edges,
                             &mut processed_sources,
