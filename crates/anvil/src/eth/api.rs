@@ -1863,7 +1863,7 @@ impl EthApi<FoundryNetwork> {
             #[cfg(feature = "base")]
             self.invalidate_base_eip8130_pool();
             let _mining = self.backend.lock_mining().await;
-            self.prune_pool_to_account_nonces().await?;
+            self.prune_pool_to_account_nonces().await;
         }
         Ok(loaded)
     }
@@ -1871,7 +1871,10 @@ impl EthApi<FoundryNetwork> {
     /// Drops the pooled transactions that the current account nonces made stale and lets the
     /// miner select the rest again, after the chain state moved without mining them, like a state
     /// load, reorg or rollback. The caller holds the mining lock.
-    async fn prune_pool_to_account_nonces(&self) -> Result<()> {
+    ///
+    /// The state change already took effect, so a sender whose nonce can't be read, e.g. after a
+    /// fork error, is skipped instead of failing the call.
+    async fn prune_pool_to_account_nonces(&self) {
         let senders = self
             .pool
             .ready_transactions()
@@ -1880,11 +1883,15 @@ impl EthApi<FoundryNetwork> {
             .collect::<AddressSet>();
         let mut nonces = AddressMap::default();
         for sender in senders {
-            nonces.insert(sender, self.backend.current_nonce(sender).await?);
+            match self.backend.current_nonce(sender).await {
+                Ok(nonce) => {
+                    nonces.insert(sender, nonce);
+                }
+                Err(err) => warn!(target: "node", ?sender, ?err, "failed to read nonce for pool"),
+            }
         }
         self.pool.prune_account_nonces(&nonces);
         self.miner.retry_ready_transactions(Duration::ZERO);
-        Ok(())
     }
 
     async fn block_request(
@@ -2062,7 +2069,8 @@ impl EthApi<FoundryNetwork> {
             self.rollback_block(common_height).await?.ok_or(BlockchainError::BlockNotFound)?;
 
         self.rollback_backend(common_block, &mining_guard).await?;
-        self.prune_pool_to_account_nonces().await
+        self.prune_pool_to_account_nonces().await;
+        Ok(())
     }
 
     /// Estimates the gas usage of the `request` with the state.
@@ -5044,7 +5052,8 @@ impl EthApi<FoundryNetwork> {
 
         self.rollback_backend(common_block, &mining_guard).await?;
         self.backend.reorg(depth, block_pool_txs, &replaced_blocks, &mining_guard).await?;
-        self.prune_pool_to_account_nonces().await
+        self.prune_pool_to_account_nonces().await;
+        Ok(())
     }
 
     /// Mine blocks, instantly.

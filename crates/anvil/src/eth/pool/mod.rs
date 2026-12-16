@@ -692,7 +692,7 @@ impl<T: Transaction> PoolInner<T> {
         }
 
         // Release the queued transactions the new nonce no longer waits for: the next one, and
-        // stale ones below it, which are pruned once they fail to execute.
+        // stale ones below it, which the caller prunes first.
         let mut markers = self
             .pending_transactions
             .transactions()
