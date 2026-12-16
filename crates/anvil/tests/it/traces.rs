@@ -1493,6 +1493,52 @@ async fn test_call_tracer_debug_trace_call() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_call_tracer_log_index_matches_receipts() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let from = wallets[0].address();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), wallets[0].clone().into());
+    let contract = SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let mut hashes = Vec::new();
+    for (offset, value) in ["first", "second", "third"].into_iter().enumerate() {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(*contract.address())
+            .with_input(contract.setValue(value.to_string()).calldata().to_owned())
+            .nonce(nonce + offset as u64)
+            .gas_limit(500_000);
+        hashes.push(api.send_transaction(WithOtherFields::new(tx)).await.unwrap());
+    }
+    api.mine_one().await.unwrap();
+
+    let options = serde_json::from_value::<GethDebugTracingOptions>(serde_json::json!({
+        "tracer": "callTracer", "tracerConfig": {"withLog": true},
+    }))
+    .unwrap();
+    let block_traces = api
+        .backend
+        .debug_trace_block_by_number(
+            provider.get_block_number().await.unwrap().into(),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    for (hash, block_trace) in hashes.iter().zip(block_traces) {
+        let receipt = provider.get_transaction_receipt(*hash).await.unwrap().unwrap();
+        let expected = receipt.inner.logs().iter().map(|log| log.log_index).collect::<Vec<_>>();
+        let TraceResult::Success { result: block_trace, .. } = block_trace else { unreachable!() };
+        let tx_trace = api.backend.debug_trace_transaction(*hash, options.clone()).await.unwrap();
+        for trace in [tx_trace, block_trace] {
+            let GethTrace::CallTracer(frame) = trace else { unreachable!() };
+            assert_eq!(frame.logs.iter().map(|log| log.index).collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_call_state_override() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
