@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {TempoTest} from "tempo-std/TempoTest.sol";
 import {ITIP20} from "tempo-std/interfaces/ITIP20.sol";
 import {ITIP20RolesAuth} from "tempo-std/interfaces/ITIP20RolesAuth.sol";
+import {StdPrecompiles} from "tempo-std/StdPrecompiles.sol";
 import {StdTokens} from "tempo-std/StdTokens.sol";
 import {TempoCall, TempoTransaction, TempoTransactionLib} from "tempo-std/tx/TempoTransactionLib.sol";
 import {Mail} from "../src/Mail.sol";
@@ -19,9 +20,12 @@ contract MailTest is Test, TempoTest {
 
     function setUp() public virtual {
         address feeToken = vm.envOr("TEMPO_FEE_TOKEN", StdTokens.PATH_USD_ADDRESS);
-        setFeeToken(address(this), feeToken);
+        StdPrecompiles.TIP_FEE_MANAGER.setUserToken(feeToken);
 
-        token = ITIP20(tip20Factory.createToken("testUSD", "tUSD", "USD", pathUSD, address(this), bytes32(0)));
+        token = ITIP20(
+            StdPrecompiles.TIP20_FACTORY
+                .createToken("testUSD", "tUSD", "USD", StdTokens.PATH_USD, address(this), bytes32(0))
+        );
 
         ITIP20RolesAuth(address(token)).grantRole(token.ISSUER_ROLE(), address(this));
 
