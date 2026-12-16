@@ -86,8 +86,8 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256, address, hex,
-    keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
+    address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};
@@ -204,7 +204,8 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, calc_gas_balance_spending,
+        MlDsa65Signature, PrimitiveSignature, SlhDsa128sSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        calc_gas_balance_spending,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -937,6 +938,8 @@ fn mock_tempo_signature(
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
+        SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa65 => PrimitiveSignatureType::MlDsa65,
     };
     let signature = mock_primitive_signature(key_type, key_data, MAX_MOCK_WEBAUTHN_DATA_LEN);
     Some(if key_id.is_some() {
@@ -980,6 +983,19 @@ fn mock_primitive_signature(
                 })
                 .unwrap_or(DEFAULT_SIZE);
             mock_webauthn_signature(size.min(max_webauthn_data_len))
+        }
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::SlhDsa128 => {
+            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
+        PrimitiveSignatureType::MlDsa65 => {
+            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
         }
     }
 }
@@ -1528,6 +1544,16 @@ impl<N: Network> Backend<N> {
         self.blockchain.storage.read().best_number
     }
 
+    /// Reads the next RPC block number and its parent hash from the same head.
+    fn next_block_number_and_parent(&self) -> Result<(u64, B256), BlockchainError> {
+        let storage = self.blockchain.storage.read();
+        let number = storage
+            .best_number
+            .checked_add(1)
+            .ok_or_else(|| BlockchainError::Internal("block height overflow".into()))?;
+        Ok((number, storage.best_hash))
+    }
+
     /// Returns the client coinbase address.
     pub fn coinbase(&self) -> Address {
         self.evm_env.read().block_env.beneficiary
@@ -1749,12 +1775,22 @@ impl<N: Network> Backend<N> {
             hardfork,
             deposit_contract_address: self.ethereum_deposit_contract_address(),
             parent_beacon_block_root,
-            // Scroll's l2geth applies EIP-2935 but has no beacon chain: its headers carry no
-            // beacon root and it never calls the EIP-4788 contract.
-            eip4788: !matches!(
-                NamedChain::try_from(self.protocol_chain_id_at(evm_env)),
-                Ok(NamedChain::Scroll | NamedChain::ScrollSepolia)
-            ),
+            // Chains without a beacon chain never call the EIP-4788 contract, and their headers
+            // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
+            // its Orbit chains, Polygon PoS, and Sonic.
+            eip4788: {
+                let chain_id = self.protocol_chain_id_at(evm_env);
+                !(is_arbitrum(chain_id)
+                    || matches!(
+                        NamedChain::try_from(chain_id),
+                        Ok(NamedChain::Scroll
+                            | NamedChain::ScrollSepolia
+                            | NamedChain::Polygon
+                            | NamedChain::PolygonAmoy
+                            | NamedChain::Sonic
+                            | NamedChain::SonicTestnet)
+                    ))
+            },
             execution_kind,
         })
     }
@@ -1931,6 +1967,11 @@ impl<N: Network> Backend<N> {
     }
 
     fn simulation_blob_params_at_timestamp(&self, timestamp: u64) -> BlobParams {
+        // A custom genesis blob schedule defines the local chain, even on a known chain ID. Outside
+        // forks, only that schedule sets the per-transaction blob limit.
+        if self.get_fork().is_none() && self.evm_env.read().cfg_env.max_blobs_per_tx.is_some() {
+            return self.blob_params();
+        }
         let configured_hardfork = self.hardfork();
         if let FoundryHardfork::Ethereum(
             configured
@@ -1953,7 +1994,7 @@ impl<N: Network> Backend<N> {
             };
             return get_blob_params_by_hardfork(hardfork.into());
         }
-        get_blob_params_by_hardfork(configured_hardfork)
+        self.blob_params()
     }
 
     #[cfg(feature = "optimism")]
@@ -5147,7 +5188,7 @@ impl<N: Network> Backend<N> {
             StagedForkDbUser { db: Some(Arc::clone(&db)), cache_lease: startup_cache_lease };
         #[cfg(feature = "base")]
         let base_activation_admin = node_config.read().await.base_activation_admin;
-        let time = TimeManager::new(start_timestamp);
+        let time = TimeManager::with_clock(start_timestamp, node_config.read().await.clock.clone());
         time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
         let backend = Self {
@@ -5956,6 +5997,8 @@ impl<N: Network> Backend<N> {
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
+        staged_cfg.max_blobs_per_tx =
+            staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
         staged_cfg.disable_eip3607 = true;
@@ -6616,14 +6659,12 @@ where
             evm_env.cfg_env.disable_base_fee = true;
         }
 
-        let best_number = self.blockchain.storage.read().best_number;
-        let block_number = best_number.saturating_add(1);
+        let (block_number, best_hash) = self.next_block_number_and_parent()?;
         evm_env.block_env.number = evm_env.block_env.number.saturating_add(U256::ONE);
         evm_env.block_env.basefee = current_base_fee;
         evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
         evm_env.block_env.timestamp = U256::from(timestamp);
 
-        let best_hash = self.blockchain.storage.read().best_hash;
         let mut prevrandao_input = [0u8; 40];
         prevrandao_input[..32].copy_from_slice(best_hash.as_slice());
         prevrandao_input[32..].copy_from_slice(&block_number.to_le_bytes());
@@ -6648,7 +6689,6 @@ where
             source_chain_id,
             self.networks,
         );
-        replay_env.block_env.difficulty = source_block.header().difficulty();
         replay_env.block_env.blob_excess_gas_and_price = blob_excess_gas_and_price;
         let arbitrum_rpc_block_number = arbitrum_block_numbers.map(|(rpc, evm)| {
             replay_env.block_env.number = evm;
@@ -7058,10 +7098,7 @@ where
                 evm_env.cfg_env.disable_base_fee = true;
             }
 
-            let (block_number, best_hash) = {
-                let storage = self.blockchain.storage.read();
-                (storage.best_number.saturating_add(1), storage.best_hash)
-            };
+            let (block_number, best_hash) = self.next_block_number_and_parent()?;
             let tempo_parent_timestamp_millis =
                 self.is_tempo().then(|| self.tempo_timestamp_millis(best_hash));
 
@@ -7577,12 +7614,9 @@ where
         ) -> T,
     {
         let db = self.db.read().await;
+        let (block_number, parent_hash) = self.next_block_number_and_parent()?;
         let evm_env = self.next_evm_env(&**db)?;
-
         let mut cache_db = CacheDB::new(&**db);
-
-        let parent_hash = self.blockchain.storage.read().best_hash;
-        let block_number = self.best_number().saturating_add(1);
 
         #[cfg(feature = "base")]
         let (pool_transactions, system_transaction_count) = {
@@ -11809,7 +11843,9 @@ where
             }
 
             // Ensure the tx does not exceed the max blobs per transaction.
-            let max_blobs_per_tx = self.blob_params().max_blobs_per_tx as usize;
+            // Execution can cap it lower than the blob schedule, for example from Osaka on.
+            let max_blobs_per_tx = (self.blob_params().max_blobs_per_tx as usize)
+                .min(evm_env.cfg_env.blobs_per_tx_limit());
             if blob_count > max_blobs_per_tx {
                 return Err(InvalidTransactionError::TooManyBlobs(blob_count, max_blobs_per_tx));
             }
@@ -12622,7 +12658,9 @@ mod tests {
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
-    use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
+    use alloy_rpc_types::{
+        Block, BlockId, BlockTransactions, TransactionRequest, state::EvmOverrides,
+    };
     use alloy_serde::WithOtherFields;
     use foundry_config::NamedChain;
     use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
@@ -12688,6 +12726,38 @@ mod tests {
             !api.backend
                 .is_optimism_jovian_at_header(&Header { timestamp, ..Default::default() }, None)
         );
+    }
+
+    #[tokio::test]
+    async fn reject_block_height_overflow() {
+        let config = NodeConfig::test().with_genesis_block_number(Some(u64::MAX - 1));
+        let (api, _handle) = spawn(config).await;
+        let backend = &api.backend;
+        let pending = backend.pending_block(Vec::new()).await.unwrap();
+        assert_eq!(pending.block.header.number, u64::MAX);
+        let mined = backend.mine_block(Vec::new()).await.unwrap();
+        assert_eq!(mined.block_number, u64::MAX);
+        let hash = backend.best_hash();
+
+        assert!(matches!(
+            backend.pending_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            backend.mine_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        let request = WithOtherFields::new(TransactionRequest::default().to(Address::ZERO));
+        assert!(matches!(
+            api.estimate_gas(request.clone(), None, EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            api.call(request, Some(BlockId::pending()), EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert_eq!(backend.best_number(), u64::MAX);
+        assert_eq!(backend.best_hash(), hash);
     }
 
     #[tokio::test]

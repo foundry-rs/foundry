@@ -121,14 +121,27 @@ impl SymbolicExecutor {
         input_size: &SymExpr,
         maximum_input_size: usize,
     ) -> Result<CheatcodeOutcome, SymbolicError> {
-        const HEAD_SIZE: usize = 4 + 2 * 32;
-        if maximum_input_size < HEAD_SIZE {
+        let with_message = matches!(
+            selector,
+            assertEq_15Call::SELECTOR
+                | assertEq_17Call::SELECTOR
+                | assertEq_19Call::SELECTOR
+                | assertEq_21Call::SELECTOR
+                | assertEq_23Call::SELECTOR
+                | assertNotEq_15Call::SELECTOR
+                | assertNotEq_17Call::SELECTOR
+                | assertNotEq_19Call::SELECTOR
+                | assertNotEq_21Call::SELECTOR
+                | assertNotEq_23Call::SELECTOR
+        );
+        let head_size = 4 + if with_message { 3 } else { 2 } * 32;
+        if maximum_input_size < head_size {
             return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
         }
 
         let minimum_offset = state.lower_bound_usize(input_offset);
         let maximum_offset = state.upper_bound_usize(&mut self.cx, input_offset);
-        let mut required_size = HEAD_SIZE;
+        let mut required_size = head_size;
         let mut layouts = [(0usize, 0usize); 2];
 
         for (index, layout) in layouts.iter_mut().enumerate() {
@@ -178,6 +191,44 @@ impl SymbolicExecutor {
             *layout = (elements_offset, length);
         }
 
+        // Forge decodes the message even when the assertion passes, so it must fit the input.
+        if with_message {
+            let offset = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                4 + 2 * 32,
+                minimum_offset,
+                maximum_offset,
+            );
+            let length_offset = self
+                .constrained_word_with_solver(state, &offset)?
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| offset.checked_add(4))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            let data_offset = length_offset
+                .checked_add(32)
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if data_offset > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            let length = state.memory.load_word_offset_with_bounds(
+                &mut self.cx,
+                input_offset,
+                length_offset,
+                minimum_offset,
+                maximum_offset,
+            );
+            let end = self
+                .constrained_word_with_solver(state, &length)?
+                .and_then(|length| usize::try_from(length).ok())
+                .and_then(|length| length.checked_add(data_offset))
+                .ok_or(SymbolicError::Unsupported("symbolic array assertion message"))?;
+            if end > maximum_input_size {
+                return Err(SymbolicError::Unsupported("short symbolic array assertion CALL"));
+            }
+            required_size = required_size.max(end);
+        }
+
         if !self.proves_expr_at_least(state, input_size, required_size)? {
             return Err(SymbolicError::Unsupported("symbolic array assertion CALL input size"));
         }
@@ -207,18 +258,34 @@ impl SymbolicExecutor {
                     minimum_offset,
                     maximum_offset,
                 );
+                // Forge decodes a dirty `bool` as nonzero and a dirty `address` by its low bits.
+                let (left, right) = match selector {
+                    assertEq_14Call::SELECTOR
+                    | assertEq_15Call::SELECTOR
+                    | assertNotEq_14Call::SELECTOR
+                    | assertNotEq_15Call::SELECTOR => {
+                        let left = left.nonzero_bool(&mut self.cx);
+                        let right = right.nonzero_bool(&mut self.cx);
+                        (
+                            SymExpr::bool_word(&mut self.cx, left),
+                            SymExpr::bool_word(&mut self.cx, right),
+                        )
+                    }
+                    assertEq_20Call::SELECTOR
+                    | assertEq_21Call::SELECTOR
+                    | assertNotEq_20Call::SELECTOR
+                    | assertNotEq_21Call::SELECTOR => {
+                        (left.address_operand(&mut self.cx), right.address_operand(&mut self.cx))
+                    }
+                    _ => (left, right),
+                };
                 equal.push(SymBoolExpr::eq(&mut self.cx, left, right));
             }
             SymBoolExpr::and(&mut self.cx, equal)
         } else {
             SymBoolExpr::constant(&mut self.cx, false)
         };
-        if matches!(
-            selector,
-            assertNotEq_16Call::SELECTOR
-                | assertNotEq_18Call::SELECTOR
-                | assertNotEq_22Call::SELECTOR
-        ) {
+        if VmCalls::name_by_selector(selector) == Some("assertNotEq") {
             condition = condition.not(&mut self.cx);
         }
         self.handle_assertion(executor, state, condition, selector, None)
@@ -257,7 +324,7 @@ impl SymbolicExecutor {
         let emitter = emitter_arg
             .map(|index| read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index))
             .transpose()?;
-        let remaining = count_arg
+        let count = count_arg
             .map(|index| {
                 read_abi_u64_arg(
                     &mut self.cx,
@@ -269,14 +336,15 @@ impl SymbolicExecutor {
             })
             .transpose()?
             .unwrap_or(1);
-        // Forge queues expectations; replacing a pending one would silently drop it.
-        if state.expected_emit.is_some() {
-            return Err(SymbolicError::Unsupported(
-                "symbolic vm.expectEmit with a pending expectation",
-            ));
-        }
-        state.expected_emit =
-            Some(ExpectedEmit::new(checks, emitter, remaining, anonymous, state.call_depth));
+        // Like Forge, a new expectation goes before the found ones, which keep their order.
+        let index = state
+            .expected_emits
+            .iter()
+            .position(ExpectedEmit::found)
+            .unwrap_or(state.expected_emits.len());
+        state
+            .expected_emits
+            .insert(index, ExpectedEmit::new(checks, emitter, count, anonymous, state.call_depth));
         Ok(CheatcodeOutcome::Continue(Vec::new()))
     }
 
@@ -1270,6 +1338,7 @@ impl SymbolicExecutor {
         }
         let in_offset = in_offset.as_usize_or("symbolic cheatcode CALL input offset")?;
         let args_offset = in_offset + 4;
+        self.prove_assertion_message_fits(state, selector, args_offset, input_size, in_size)?;
         match selector {
             assumeCall::SELECTOR => self.handle_assume(state, in_offset + 4),
             assumeNoRevert_0Call::SELECTOR
@@ -2470,11 +2539,48 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![state.block.timestamp.clone()]))
             }
             labelCall::SELECTOR => {
-                let values =
-                    decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
-                let account = dyn_address(&values[0])?;
-                let label = dyn_string(&values[1])?;
-                state.labels.insert(account, label);
+                const REASON: &str = "symbolic vm.label";
+                if in_size < abi_static_input_size(2) {
+                    return Err(SymbolicError::Unsupported(REASON));
+                }
+                let account = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?
+                    .address_operand(&mut self.cx);
+                let account = state
+                    .constrained_word(&mut self.cx, &account)
+                    .map_or(account, |account| SymExpr::constant(&mut self.cx, account));
+                // Like Forge's decoder, never read the label past the input.
+                let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
+                let offset = state.expect_constrained_usize(&mut self.cx, offset, REASON)?;
+                let max_len = (in_size - 4 - 32)
+                    .checked_sub(offset)
+                    .ok_or(SymbolicError::Unsupported(REASON))?;
+                let label = read_abi_symbolic_dynamic_byte_exprs_arg(
+                    &mut self.cx,
+                    state,
+                    args_offset,
+                    1,
+                    max_len,
+                    REASON,
+                )?;
+                // `in_size` is only the largest input size, and Forge rejects an input that ends
+                // before the label, so every feasible size must hold it.
+                let required = (4 + offset + 32 + label.len()).max(abi_static_input_size(2));
+                if !self.proves_expr_at_least(state, input_size, required)? {
+                    return Err(SymbolicError::Unsupported("symbolic vm.label CALL input size"));
+                }
+                let label = label
+                    .iter()
+                    .map(|byte| byte.as_const().map(|byte| byte.to::<u8>()))
+                    .collect::<Option<Vec<_>>>();
+                // A symbolic label changes nothing but `vm.getLabel`, which fails closed on it.
+                if let (Some(word), Some(label)) = (account.as_const(), label) {
+                    state.symbolic_labels.retain(|labeled| *labeled != account);
+                    state
+                        .labels
+                        .insert(word_to_address(word), String::from_utf8_lossy(&label).into());
+                } else {
+                    state.symbolic_labels.push(account);
+                }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getLabelCall::SELECTOR => {
@@ -2485,6 +2591,14 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.getLabel",
                 )?;
+                for labeled in &state.symbolic_labels {
+                    let alias = labeled.address_match_condition(&mut self.cx, account);
+                    let mut constraints = state.constraints.clone();
+                    constraints.push(alias);
+                    if self.is_sat_with_state(state, &constraints)? {
+                        return Err(SymbolicError::Unsupported("symbolic vm.getLabel alias"));
+                    }
+                }
                 let label = state
                     .labels
                     .get(&account)
@@ -3037,7 +3151,11 @@ impl SymbolicExecutor {
             | assertNotEq_8Call::SELECTOR
             | assertNotEq_9Call::SELECTOR
             | assertNotEq_0Call::SELECTOR
-            | assertNotEq_1Call::SELECTOR => {
+            | assertNotEq_1Call::SELECTOR
+            | assertNotEqDecimal_0Call::SELECTOR
+            | assertNotEqDecimal_1Call::SELECTOR
+            | assertNotEqDecimal_2Call::SELECTOR
+            | assertNotEqDecimal_3Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::eq(&mut self.cx, left, right);
@@ -3087,50 +3205,112 @@ impl SymbolicExecutor {
                     SymBoolExpr::constant(&mut self.cx, (values[0] == values[1]) == expect_equal);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertLt_0Call::SELECTOR | assertLt_1Call::SELECTOR => {
+            assertApproxEqAbs_0Call::SELECTOR
+            | assertApproxEqAbs_1Call::SELECTOR
+            | assertApproxEqAbs_2Call::SELECTOR
+            | assertApproxEqAbs_3Call::SELECTOR
+            | assertApproxEqAbsDecimal_0Call::SELECTOR
+            | assertApproxEqAbsDecimal_1Call::SELECTOR
+            | assertApproxEqAbsDecimal_2Call::SELECTOR
+            | assertApproxEqAbsDecimal_3Call::SELECTOR
+            | assertApproxEqRel_0Call::SELECTOR
+            | assertApproxEqRel_1Call::SELECTOR
+            | assertApproxEqRel_2Call::SELECTOR
+            | assertApproxEqRel_3Call::SELECTOR
+            | assertApproxEqRelDecimal_0Call::SELECTOR
+            | assertApproxEqRelDecimal_1Call::SELECTOR
+            | assertApproxEqRelDecimal_2Call::SELECTOR
+            | assertApproxEqRelDecimal_3Call::SELECTOR => {
+                let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
+                let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
+                let max_delta = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 2)?;
+                let (signed, relative) = match selector {
+                    assertApproxEqAbs_0Call::SELECTOR
+                    | assertApproxEqAbs_1Call::SELECTOR
+                    | assertApproxEqAbsDecimal_0Call::SELECTOR
+                    | assertApproxEqAbsDecimal_1Call::SELECTOR => (false, false),
+                    assertApproxEqAbs_2Call::SELECTOR
+                    | assertApproxEqAbs_3Call::SELECTOR
+                    | assertApproxEqAbsDecimal_2Call::SELECTOR
+                    | assertApproxEqAbsDecimal_3Call::SELECTOR => (true, false),
+                    assertApproxEqRel_0Call::SELECTOR
+                    | assertApproxEqRel_1Call::SELECTOR
+                    | assertApproxEqRelDecimal_0Call::SELECTOR
+                    | assertApproxEqRelDecimal_1Call::SELECTOR => (false, true),
+                    _ => (true, true),
+                };
+                let condition =
+                    approx_eq_condition(&mut self.cx, left, right, max_delta, signed, relative);
+                self.handle_assertion(executor, state, condition, selector, Some(args_offset))
+            }
+            assertLt_0Call::SELECTOR
+            | assertLt_1Call::SELECTOR
+            | assertLtDecimal_0Call::SELECTOR
+            | assertLtDecimal_1Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, left, right);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertLe_0Call::SELECTOR | assertLe_1Call::SELECTOR => {
+            assertLe_0Call::SELECTOR
+            | assertLe_1Call::SELECTOR
+            | assertLeDecimal_0Call::SELECTOR
+            | assertLeDecimal_1Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ule, left, right);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertGt_0Call::SELECTOR | assertGt_1Call::SELECTOR => {
+            assertGt_0Call::SELECTOR
+            | assertGt_1Call::SELECTOR
+            | assertGtDecimal_0Call::SELECTOR
+            | assertGtDecimal_1Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ugt, left, right);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertGe_0Call::SELECTOR | assertGe_1Call::SELECTOR => {
+            assertGe_0Call::SELECTOR
+            | assertGe_1Call::SELECTOR
+            | assertGeDecimal_0Call::SELECTOR
+            | assertGeDecimal_1Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Uge, left, right);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertLt_2Call::SELECTOR | assertLt_3Call::SELECTOR => {
+            assertLt_2Call::SELECTOR
+            | assertLt_3Call::SELECTOR
+            | assertLtDecimal_2Call::SELECTOR
+            | assertLtDecimal_3Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Slt, left, right);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertGt_2Call::SELECTOR | assertGt_3Call::SELECTOR => {
+            assertGt_2Call::SELECTOR
+            | assertGt_3Call::SELECTOR
+            | assertGtDecimal_2Call::SELECTOR
+            | assertGtDecimal_3Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Sgt, left, right);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertLe_2Call::SELECTOR | assertLe_3Call::SELECTOR => {
+            assertLe_2Call::SELECTOR
+            | assertLe_3Call::SELECTOR
+            | assertLeDecimal_2Call::SELECTOR
+            | assertLeDecimal_3Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Sgt, left, right);
                 let condition = condition.not(&mut self.cx);
                 self.handle_assertion(executor, state, condition, selector, Some(args_offset))
             }
-            assertGe_2Call::SELECTOR | assertGe_3Call::SELECTOR => {
+            assertGe_2Call::SELECTOR
+            | assertGe_3Call::SELECTOR
+            | assertGeDecimal_2Call::SELECTOR
+            | assertGeDecimal_3Call::SELECTOR => {
                 let left = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
                 let right = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
                 let condition = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Slt, left, right);
@@ -3493,6 +3673,58 @@ impl SymbolicExecutor {
         revert_cheatcode_call(&mut self.cx, state, out_offset.clone(), out_size, return_data)?;
         Ok(true)
     }
+
+    /// Forge decodes an assertion's trailing message even when the assertion passes, so it
+    /// reverts when the message does not fit the input. The word handlers never read the message,
+    /// so prove that it fits first.
+    fn prove_assertion_message_fits(
+        &mut self,
+        state: &PathState,
+        selector: [u8; 4],
+        args_offset: usize,
+        input_size: &SymExpr,
+        in_size: usize,
+    ) -> Result<(), SymbolicError> {
+        const REASON: &str = "symbolic assertion message";
+        if foundry_cheatcode_min_input_size(selector).is_none()
+            || !VmCalls::signature_by_selector(selector).is_some_and(|s| s.starts_with("assert"))
+        {
+            return Ok(());
+        }
+        let params = vm_params(selector);
+        if params.last() != Some(&DynSolType::String) {
+            return Ok(());
+        }
+        let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, params.len() - 1)?;
+        let data_offset = self
+            .constrained_word_with_solver(state, &offset)?
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| offset.checked_add(4 + 32))
+            .filter(|end| *end <= in_size)
+            .ok_or(SymbolicError::Unsupported(REASON))?;
+        let length = state.memory.load_word(&mut self.cx, args_offset + data_offset - 4 - 32)?;
+        // Bounding the length keeps the end below from wrapping.
+        let long = SymBoolExpr::cmp_word_const(
+            &mut self.cx,
+            SymCmpOp::Ugt,
+            &length,
+            U256::from(in_size - data_offset),
+        );
+        if self.constraints_with_condition(state, long)?.1 {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        // Some older message overloads have a table minimum without the offset word.
+        if !self.proves_expr_at_least(state, input_size, 4 + 32 * params.len())? {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        let data_offset = SymExpr::constant(&mut self.cx, U256::from(data_offset));
+        let end = SymExpr::binop(&mut self.cx, SymBinOp::Add, data_offset, length);
+        let short = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, input_size.clone(), end);
+        if self.constraints_with_condition(state, short)?.1 {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        Ok(())
+    }
 }
 
 /// Bounds the concrete accounts a cheatcode write through a free symbolic address forks over.
@@ -3520,4 +3752,45 @@ fn contract_abi<'a>(
         return Err(SymbolicError::Unsupported("symbolic svm.createCalldata ambiguous contract"));
     }
     Ok(abi)
+}
+
+/// Returns the condition under which Forge's `assertApproxEqAbs` or `assertApproxEqRel` passes.
+///
+/// The delta is `|left - right|`, which fits in a word even for signed operands. A relative check
+/// divides `delta * 10^18` by `|right|` over 512 bits, and fails when `right` is zero and `left`
+/// is not, or when the quotient does not fit in a word.
+fn approx_eq_condition(
+    cx: &mut SymCx,
+    left: SymExpr,
+    right: SymExpr,
+    max_delta: SymExpr,
+    signed: bool,
+    relative: bool,
+) -> SymBoolExpr {
+    let less = if signed { SymCmpOp::Slt } else { SymCmpOp::Ult };
+    let less = SymBoolExpr::cmp(cx, less, left.clone(), right.clone());
+    let up = SymExpr::binop(cx, SymBinOp::Sub, right.clone(), left.clone());
+    let down = SymExpr::binop(cx, SymBinOp::Sub, left.clone(), right.clone());
+    let delta = SymExpr::ite(cx, less, up, down);
+    if !relative {
+        return SymBoolExpr::cmp(cx, SymCmpOp::Ule, delta, max_delta);
+    }
+    let zero = SymExpr::zero(cx);
+    let magnitude = if signed {
+        let negative = SymBoolExpr::cmp(cx, SymCmpOp::Slt, right.clone(), zero.clone());
+        let negated = SymExpr::binop(cx, SymBinOp::Sub, zero.clone(), right.clone());
+        SymExpr::ite(cx, negative, negated, right.clone())
+    } else {
+        right.clone()
+    };
+    let scale = SymExpr::constant(cx, U256::from(10).pow(U256::from(18)));
+    let high = SymExpr::binop(cx, SymBinOp::MulHigh, delta.clone(), scale.clone());
+    let fits = SymBoolExpr::cmp(cx, SymCmpOp::Ult, high, magnitude.clone());
+    let quotient = SymExpr::ternop(cx, SymTernOp::MulDiv, delta, scale, magnitude);
+    let within = SymBoolExpr::cmp(cx, SymCmpOp::Ule, quotient, max_delta);
+    let defined = SymBoolExpr::and(cx, vec![fits, within]);
+    let right_zero = SymBoolExpr::eq(cx, right, zero.clone());
+    let left_zero = SymBoolExpr::eq(cx, left, zero);
+    let both_zero = SymBoolExpr::and(cx, vec![right_zero, left_zero]);
+    SymBoolExpr::or(cx, vec![both_zero, defined])
 }

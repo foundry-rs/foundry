@@ -4368,3 +4368,48 @@ contract SymbolicSeedBudget {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
     assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 3);
 }
+
+// A short `bytes` keeps its length beside its data, so reading it back from storage must fold the
+// length out of a slot whose other bytes are symbolic.
+#[forgetest_init]
+fn symbolic_short_bytes_storage_round_trip(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShortBytesStorage.t.sol",
+        r#"
+contract Token {
+    string public uri;
+
+    function setURI(string memory value) external {
+        uri = value;
+    }
+}
+
+contract SymbolicShortBytesStorage {
+    Token token = new Token();
+
+    function checkUriRoundTrip(string memory value) public {
+        token.setURI(value);
+        bytes memory stored = bytes(token.uri());
+        assert(stored.length == bytes(value).length);
+        assert(stored[1] == bytes(value)[1]);
+    }
+
+    function checkUriWitness(string memory value) public {
+        token.setURI(value);
+        assert(bytes(token.uri())[1] != 0x42);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkUri"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicShortBytesStorage.t.sol:SymbolicShortBytesStorage
+[PASS] checkUriRoundTrip(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUriWitness(string) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

@@ -753,7 +753,8 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
             } else {
                 InternalTraceMode::None
             })
-            .with_state_changes(self.tracing.verbosity > 4);
+            .with_state_changes(self.tracing.verbosity > 4)
+            .with_state_diff_all_steps(shell::is_json());
         self.executor.set_trace_requirements(requirements);
         self.executor.set_trace_printer(self.args.trace_printer);
 
