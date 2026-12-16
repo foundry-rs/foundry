@@ -1031,12 +1031,23 @@ async fn test_simulate_scopes_block_hash_overrides_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_inherits_parent_block_context_rpc() {
     let config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::London.into()));
-    let (_api, handle) = spawn(config).await;
+    let (api, handle) = spawn(config).await;
     let endpoint = handle.http_endpoint();
     let contract = "0xc000000000000000000000000000000000000000";
     let fee_recipient = "0xc200000000000000000000000000000000000000";
     let gas_limit = 1_000_000;
     let difficulty = 42;
+    let mined = address!("0x1111111111111111111111111111111111111111");
+    let other = address!("0x2222222222222222222222222222222222222222");
+    api.anvil_set_coinbase(mined).await.unwrap();
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+    api.anvil_set_coinbase(other).await.unwrap();
+    let number = api.block_number().unwrap().to::<u64>();
+    let header = api.block_by_number(BlockNumberOrTag::Number(number)).await.unwrap().unwrap();
+    let beneficiary = header.header.beneficiary;
+    assert_eq!(beneficiary, mined);
+    assert_eq!(api.backend.coinbase(), other);
+
     let response = rpc_request(
         &endpoint,
         "eth_simulateV1",
@@ -1072,6 +1083,30 @@ async fn test_simulate_inherits_parent_block_context_rpc() {
         assert_eq!(quantity(&block["difficulty"]), difficulty);
         assert_eq!(block["calls"][0]["returnData"], return_data);
     }
+
+    // No block or state overrides: miner and COINBASE follow the mined block.
+    api.anvil_set_code(
+        address!("0xc000000000000000000000000000000000000000"),
+        Bytes::from_static(&[0x41, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]),
+    )
+    .await
+    .unwrap();
+    let response = rpc_request(
+        &endpoint,
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "calls": [{"to": contract}]
+            }]
+        }, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(response["result"][0]["miner"], format!("{beneficiary:#x}"));
+    assert_eq!(
+        response["result"][0]["calls"][0]["returnData"],
+        format!("0x{:0>64}", format!("{beneficiary:x}"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

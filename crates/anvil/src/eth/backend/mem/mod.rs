@@ -11206,7 +11206,10 @@ impl Backend<FoundryNetwork> {
                 #[cfg(not(feature = "monad"))]
                 let monad_context = None;
 
-                self.with_database_at(block_request, |state, block_env| {
+                self.with_database_at(block_request, |state, mut block_env| {
+                    // The head's live env carries the node coinbase; simulated blocks default to
+                    // the base block's fee recipient.
+                    block_env.beneficiary = base_block.header.beneficiary();
                     simulate_at(
                         state,
                         block_env,
