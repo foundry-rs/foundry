@@ -960,8 +960,12 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             }
             None => (self.forks.local.clone(), None),
         };
+        // Restores keep the running logs, so the snapshot never needs its own copy.
+        let logs = mem::take(evm.state_mut().logs_mut());
+        let state = evm.state().snapshot();
+        *evm.state_mut().logs_mut() = logs;
         self.snapshots.insert(LifecycleSnapshot {
-            state: evm.state().snapshot(),
+            state,
             context,
             fork,
             env,
@@ -1001,24 +1005,23 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             context.created.values_mut().for_each(|in_tx| *in_tx = false);
         }
         let active = fork.as_ref().map(|(id, _)| *id);
-        let (replaced, logs) = if active == self.forks.active {
-            (None, evm.state().logs().to_vec())
-        } else {
+        // A failing frame needs the replaced state with its logs. Move the live logs into
+        // the restored state after capturing that rollback point.
+        let replaced = evm.state().snapshot();
+        let running = evm.state_mut();
+        let logs = mem::take(running.logs_mut());
+        if active != self.forks.active {
             // Other contexts are not part of the snapshot. The running context keeps what reached
             // its state before the running transaction and drops the transaction's changes.
-            let replaced = evm.state().snapshot();
-            let state = evm.state_mut();
-            let logs = mem::take(state.logs_mut());
-            state.clear_transaction_state();
-            let mut cache = mem::take(&mut state.overlay_db_mut().cache);
+            running.clear_transaction_state();
+            let mut cache = mem::take(&mut running.overlay_db_mut().cache);
             // Values accepted at the switch into the context stay accepted, as before their
             // originals were restored.
             for (address, slots) in mem::take(&mut self.active_mut().switched) {
                 cache.storage.entry(address).or_default().slots.extend(slots);
             }
             self.active_mut().cache = Some(Arc::new(cache));
-            (Some(replaced), logs)
-        };
+        }
         if let Some((id, info)) = fork {
             self.forks.forks.insert(id, ForkEntry { info, context });
         } else {
@@ -1034,8 +1037,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             *state.prewarm_set_mut() = warmth;
         }
         *state.logs_mut() = logs;
-        let running = mem::replace(evm.state_mut(), state);
-        let replaced = replaced.unwrap_or_else(|| running.snapshot());
+        *evm.state_mut() = state;
         evm.ext_mut().replace_while_executing(ext.into_inner());
         let factory = self.factory.configure_for(&db, &env);
         self.apply_env(&factory, evm, env, phase);
