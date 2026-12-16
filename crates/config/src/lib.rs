@@ -2079,7 +2079,7 @@ impl Config {
 
     /// Keys that `FOUNDRY_` prefixed environment variables don't set directly.
     pub(crate) const FOUNDRY_ENV_IGNORED: &'static [&'static str] =
-        &["PROFILE", "REMAPPINGS", "LIBRARIES", "FFI", "FS_PERMISSIONS"];
+        &["PROFILE", "REMAPPINGS", "LIBRARIES", "FFI", "FS_PERMISSIONS", "ENV_FILE"];
 
     /// Keys that `DAPP_` prefixed environment variables don't set directly.
     pub(crate) const DAPP_ENV_IGNORED: &'static [&'static str] =
