@@ -1558,6 +1558,16 @@ impl<N: Network> Backend<N> {
         self.blockchain.storage.read().best_number
     }
 
+    /// Reads the next RPC block number and its parent hash from the same head.
+    fn next_block_number_and_parent(&self) -> Result<(u64, B256), BlockchainError> {
+        let storage = self.blockchain.storage.read();
+        let number = storage
+            .best_number
+            .checked_add(1)
+            .ok_or_else(|| BlockchainError::Internal("block height overflow".into()))?;
+        Ok((number, storage.best_hash))
+    }
+
     /// Returns the client coinbase address.
     pub fn coinbase(&self) -> Address {
         self.evm_env.read().block_env.beneficiary
@@ -5193,7 +5203,7 @@ impl<N: Network> Backend<N> {
             StagedForkDbUser { db: Some(Arc::clone(&db)), cache_lease: startup_cache_lease };
         #[cfg(feature = "base")]
         let base_activation_admin = node_config.read().await.base_activation_admin;
-        let time = TimeManager::new(start_timestamp);
+        let time = TimeManager::with_clock(start_timestamp, node_config.read().await.clock.clone());
         time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
         let backend = Self {
@@ -6663,14 +6673,12 @@ where
             evm_env.cfg_env.disable_base_fee = true;
         }
 
-        let best_number = self.blockchain.storage.read().best_number;
-        let block_number = best_number.saturating_add(1);
+        let (block_number, best_hash) = self.next_block_number_and_parent()?;
         evm_env.block_env.number = evm_env.block_env.number.saturating_add(U256::ONE);
         evm_env.block_env.basefee = current_base_fee;
         evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
         evm_env.block_env.timestamp = U256::from(timestamp);
 
-        let best_hash = self.blockchain.storage.read().best_hash;
         let mut prevrandao_input = [0u8; 40];
         prevrandao_input[..32].copy_from_slice(best_hash.as_slice());
         prevrandao_input[32..].copy_from_slice(&block_number.to_le_bytes());
@@ -7103,10 +7111,7 @@ where
                 evm_env.cfg_env.disable_base_fee = true;
             }
 
-            let (block_number, best_hash) = {
-                let storage = self.blockchain.storage.read();
-                (storage.best_number.saturating_add(1), storage.best_hash)
-            };
+            let (block_number, best_hash) = self.next_block_number_and_parent()?;
             let tempo_parent_timestamp_millis =
                 self.is_tempo().then(|| self.tempo_timestamp_millis(best_hash));
 
@@ -7621,12 +7626,9 @@ where
         ) -> T,
     {
         let db = self.db.read().await;
+        let (block_number, parent_hash) = self.next_block_number_and_parent()?;
         let evm_env = self.next_evm_env(&**db)?;
-
         let mut cache_db = CacheDB::new(&**db);
-
-        let parent_hash = self.blockchain.storage.read().best_hash;
-        let block_number = self.best_number().saturating_add(1);
 
         #[cfg(feature = "base")]
         let (pool_transactions, system_transaction_count) = {
@@ -12689,7 +12691,8 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
     use alloy_rpc_types::{
-        Block, BlockTransactions, TransactionRequest, anvil::Forking, state::EvmOverrides,
+        Block, BlockId, BlockTransactions, TransactionRequest, anvil::Forking,
+        state::EvmOverrides,
     };
     use alloy_serde::WithOtherFields;
     use evm2::bytecode::Bytecode;
@@ -12757,6 +12760,38 @@ mod tests {
             !api.backend
                 .is_optimism_jovian_at_header(&Header { timestamp, ..Default::default() }, None)
         );
+    }
+
+    #[tokio::test]
+    async fn reject_block_height_overflow() {
+        let config = NodeConfig::test().with_genesis_block_number(Some(u64::MAX - 1));
+        let (api, _handle) = spawn(config).await;
+        let backend = &api.backend;
+        let pending = backend.pending_block(Vec::new()).await.unwrap();
+        assert_eq!(pending.block.header.number, u64::MAX);
+        let mined = backend.mine_block(Vec::new()).await.unwrap();
+        assert_eq!(mined.block_number, u64::MAX);
+        let hash = backend.best_hash();
+
+        assert!(matches!(
+            backend.pending_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            backend.mine_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        let request = WithOtherFields::new(TransactionRequest::default().to(Address::ZERO));
+        assert!(matches!(
+            api.estimate_gas(request.clone(), None, EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            api.call(request, Some(BlockId::pending()), EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert_eq!(backend.best_number(), u64::MAX);
+        assert_eq!(backend.best_hash(), hash);
     }
 
     #[tokio::test]

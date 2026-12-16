@@ -11,13 +11,14 @@ extern crate foundry_common;
 #[macro_use]
 extern crate tracing;
 
-use evm2::interpreter::opcode::OpCode;
+use evm2::interpreter::op;
 use evm2_inspectors::ColorChoice;
 use foundry_common::{
     contracts::{ContractsByAddress, ContractsByArtifact},
     shell,
 };
 use foundry_config::{Chain, Config};
+use foundry_evm_core::utils::opcodes;
 use foundry_evm_hardforks::{FoundryHardfork, TempoHardfork};
 use foundry_evm_networks::NetworkConfigs;
 use serde::{Deserialize, Serialize};
@@ -115,6 +116,11 @@ pub mod speedscope;
 
 pub mod erc8021;
 
+mod transient;
+pub use transient::{
+    TransientStorage, TransientStorageChange, TransientStorageChangeReason, TransientStorageTracer,
+};
+
 pub type Traces = Vec<(TraceKind, SparsedTraceArena)>;
 
 /// Presentation-only detail for an otherwise empty EVM revert.
@@ -151,9 +157,22 @@ pub struct SparsedTraceArena {
     /// Presentation-only revert diagnostics, keyed by trace node index.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub diagnostics: HashMap<usize, RevertDiagnostic>,
+    /// Transient storage accesses (`TLOAD` / `TSTORE`) recorded per trace node index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transient_storage: TransientStorage,
     /// The opcode steps recorded for the debugger, if a debug recorder ran.
     #[serde(skip)]
     pub debug_steps: Option<debug::DebugRecording>,
+}
+
+#[derive(Serialize)]
+struct ResolvedArena<'a> {
+    #[serde(flatten)]
+    arena: &'a CallTraceArena,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    ignored: &'a HashMap<(usize, usize), (usize, usize)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    transient_storage: &'a TransientStorage,
 }
 
 impl Serialize for SparsedTraceArena {
@@ -161,20 +180,24 @@ impl Serialize for SparsedTraceArena {
     where
         S: serde::Serializer,
     {
-        #[derive(Serialize)]
-        struct ResolvedArena<'a> {
-            #[serde(flatten)]
-            arena: &'a CallTraceArena,
-            #[serde(skip_serializing_if = "HashMap::is_empty")]
-            ignored: &'a HashMap<(usize, usize), (usize, usize)>,
+        ResolvedArena {
+            arena: &self.resolve_diagnostics(),
+            ignored: &self.ignored,
+            transient_storage: &self.transient_storage,
         }
-
-        ResolvedArena { arena: &self.resolve_diagnostics(), ignored: &self.ignored }
-            .serialize(serializer)
+        .serialize(serializer)
     }
 }
 
 impl SparsedTraceArena {
+    /// Decodes calls and opcode lines with the transient accesses recorded for each node.
+    pub async fn decode(&mut self, decoder: &CallTraceDecoder) {
+        decoder.prefetch_signatures(self.arena.nodes()).await;
+        decoder
+            .populate_traces_with_transient(self.arena.nodes_mut(), &self.transient_storage)
+            .await;
+    }
+
     /// Applies presentation-only diagnostics to the provided arena.
     fn apply_diagnostics(&self, arena: &mut CallTraceArena) {
         for (&node_idx, diagnostic) in &self.diagnostics {
@@ -316,6 +339,10 @@ impl SparsedTraceArena {
             .into_iter()
             .filter_map(|(node_idx, diagnostic)| Some((node_idx.checked_sub(1)?, diagnostic)))
             .collect();
+        self.transient_storage = std::mem::take(&mut self.transient_storage)
+            .into_iter()
+            .filter_map(|(node_idx, changes)| Some((node_idx.checked_sub(1)?, changes)))
+            .collect();
         if let Some(debug_steps) = &mut self.debug_steps {
             debug_steps.frames.remove(0);
             debug_steps.frames.iter_mut().for_each(|frame| frame.depth -= 1);
@@ -381,8 +408,12 @@ pub fn prune_trace_depth(arena: &mut CallTraceArena, depth: usize) {
 
 /// Returns a serializable trace arena containing only nodes visible at `depth`.
 pub fn trace_arena_at_depth(arena: &SparsedTraceArena, depth: usize) -> SparsedTraceArena {
-    let mut arena = arena.resolve_arena().into_owned();
-    let nodes = arena.nodes_mut();
+    let mut resolved = arena.resolve_arena().into_owned();
+    let mut transient_storage = arena.transient_storage.clone();
+    if !arena.ignored.is_empty() {
+        transient::retain_visible(&resolved, &mut transient_storage);
+    }
+    let nodes = resolved.nodes_mut();
     let mut reachable = vec![false; nodes.len()];
     let mut pending = vec![0];
     while let Some(node_idx) = pending.pop() {
@@ -436,10 +467,16 @@ pub fn trace_arena_at_depth(arena: &SparsedTraceArena, depth: usize) -> SparsedT
         }
     }
 
+    let transient_storage = transient_storage
+        .into_iter()
+        .filter_map(|(node_idx, changes)| Some((remapped.get(node_idx).copied()??, changes)))
+        .collect();
+
     SparsedTraceArena {
-        arena,
+        arena: resolved,
         ignored: Default::default(),
         diagnostics: Default::default(),
+        transient_storage,
         debug_steps: None,
     }
 }
@@ -451,12 +488,72 @@ pub fn render_trace_arena_inner(
     with_bytecodes: bool,
     with_storage_changes: bool,
 ) -> String {
+    render_projected(arena, with_bytecodes, with_storage_changes, None)
+}
+
+/// Renders calls through the requested depth, borrowing the original steps when no projection is
+/// needed.
+pub fn render_trace_arena_with_depth(
+    arena: &mut SparsedTraceArena,
+    with_bytecodes: bool,
+    with_storage_changes: bool,
+    depth: Option<usize>,
+) -> String {
+    if with_storage_changes
+        && !arena.transient_storage.is_empty()
+        && depth.is_none()
+        && arena.ignored.is_empty()
+        && arena.diagnostics.is_empty()
+        && !shell::is_json()
+    {
+        return transient::with_annotations(&mut arena.arena, &arena.transient_storage, |trace| {
+            render_text(Cow::Borrowed(trace), with_bytecodes, true)
+        });
+    }
+    render_projected(arena, with_bytecodes, with_storage_changes, depth)
+}
+
+fn render_projected(
+    arena: &SparsedTraceArena,
+    with_bytecodes: bool,
+    with_storage_changes: bool,
+    depth: Option<usize>,
+) -> String {
+    if shell::is_json()
+        && let Some(depth) = depth
+    {
+        let projected = trace_arena_at_depth(arena, depth);
+        return serde_json::to_string(&projected).expect("Failed to serialize traces");
+    }
+    let mut resolved = arena.resolve_arena();
+    let mut changes = Cow::Borrowed(&arena.transient_storage);
+    if !arena.ignored.is_empty() && !changes.is_empty() {
+        transient::retain_visible(&resolved, changes.to_mut());
+    }
     if shell::is_json() {
-        return serde_json::to_string(&arena.resolve_arena()).expect("Failed to serialize traces");
+        return serde_json::to_string(&ResolvedArena {
+            arena: &resolved,
+            ignored: &HashMap::default(),
+            transient_storage: &changes,
+        })
+        .expect("Failed to serialize traces");
     }
 
-    let mut resolved = arena.resolve_arena();
+    if let Some(depth) = depth {
+        prune_trace_depth(resolved.to_mut(), depth);
+    }
 
+    if with_storage_changes && !changes.is_empty() {
+        transient::annotate(resolved.to_mut(), &changes, |_, _, _, _| {});
+    }
+    render_text(resolved, with_bytecodes, with_storage_changes)
+}
+
+fn render_text(
+    mut resolved: Cow<'_, CallTraceArena>,
+    with_bytecodes: bool,
+    with_storage_changes: bool,
+) -> String {
     let mut tempo_changes = None;
     if with_storage_changes {
         tempo_changes = tempo_channel_storage_decodes(&resolved);
@@ -800,6 +897,14 @@ impl TraceRequirements {
         self
     }
 
+    /// Records every step alongside a state diff, for outputs that show all of them.
+    pub const fn with_state_diff_all_steps(mut self, yes: bool) -> Self {
+        if yes && self.state_diff {
+            self.steps = StepRecording::All;
+        }
+        self
+    }
+
     pub const fn with_verbosity(self, verbosity: u8) -> Self {
         match verbosity {
             0..3 => self,
@@ -816,9 +921,15 @@ impl TraceRequirements {
             return None;
         }
 
-        let steps = if self.state_diff { StepRecording::All } else { self.steps };
+        // State diffs read only SLOAD and SSTORE steps, and backtraces the step that ends each
+        // frame. Internal call decoding needs every step between its jumps.
+        let steps = if self.state_diff && self.steps == StepRecording::Jumps {
+            StepRecording::All
+        } else {
+            self.steps
+        };
         TracingInspectorConfig {
-            record_steps: steps != StepRecording::None,
+            record_steps: self.state_diff || steps != StepRecording::None,
             record_inputs: true,
             record_bytecode: self.bytecode,
             step_limit: None,
@@ -832,10 +943,19 @@ impl TraceRequirements {
             record_state_diff: self.state_diff,
             record_returndata_snapshots: self.returndata_snapshots,
             record_opcodes_filter: match steps {
-                StepRecording::None | StepRecording::All => None,
-                StepRecording::Jumps => {
-                    Some([OpCode::JUMP, OpCode::JUMPDEST].into_iter().map(OpCode::get).collect())
-                }
+                StepRecording::All => None,
+                StepRecording::None => self.state_diff.then(|| {
+                    opcodes([
+                        op::SLOAD,
+                        op::SSTORE,
+                        op::STOP,
+                        op::RETURN,
+                        op::REVERT,
+                        op::INVALID,
+                        op::SELFDESTRUCT,
+                    ])
+                }),
+                StepRecording::Jumps => Some(opcodes([op::JUMP, op::JUMPDEST])),
             },
             record_precompile_calls: false,
             record_immediate_bytes: self.immediate_bytes,
@@ -852,7 +972,7 @@ mod tests {
     use evm2::{
         bytecode::Bytecode,
         evm::{AccountInfo, InMemoryDB},
-        interpreter::InstrStop,
+        interpreter::{InstrStop, opcode::OpCode},
     };
     use foundry_evm_core::evm::{
         EvmEnv, EvmFactoryFor, FoundryEvmFactory, FoundryEvmNetwork, FoundryTxConversion, SpecFor,
@@ -904,6 +1024,7 @@ mod tests {
             arena,
             ignored: Default::default(),
             diagnostics: Default::default(),
+            transient_storage: Default::default(),
             debug_steps: None,
         })
     }
@@ -977,14 +1098,27 @@ mod tests {
         let root = &mut arena.nodes_mut()[0];
         root.children = vec![1, 3];
         root.ordering = vec![TraceMemberOrder::Call(0), TraceMemberOrder::Call(1)];
+        let write = TransientStorageChange {
+            step_idx: 0,
+            key: U256::ZERO,
+            value: U256::ONE,
+            had_value: Some(U256::ZERO),
+            reason: TransientStorageChangeReason::Tstore,
+        };
         let arena = SparsedTraceArena {
             arena,
             ignored: Default::default(),
             diagnostics: Default::default(),
+            transient_storage: BTreeMap::from([(2, vec![]), (3, vec![write])]),
             debug_steps: None,
         };
 
+        let json = serde_json::to_value(&arena).unwrap();
+        assert_eq!(json["transient_storage"]["3"][0]["reason"], "TSTORE");
+        let encoded = ron::to_string(&arena).unwrap();
+        let arena = ron::from_str(&encoded).unwrap();
         let arena = trace_arena_at_depth(&arena, 1);
+        assert_eq!(arena.transient_storage, BTreeMap::from([(2, vec![write])]));
 
         assert_eq!(arena.nodes().len(), 3);
         assert_eq!(arena.nodes()[0].children, [1, 2]);
@@ -1030,6 +1164,54 @@ mod tests {
         );
     }
 
+    fn storage_step(op: OpCode) -> CallTraceStep {
+        CallTraceStep {
+            pc: 0,
+            op,
+            op_naming: OpNaming::Table,
+            stack: None,
+            push_stack: None,
+            memory: None,
+            gas_remaining: 0,
+            gas_refund_counter: 0,
+            gas_cost: 0,
+            state_gas_reservoir: None,
+            storage_change: None,
+            status: Some(InstrStop::Stop),
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn transient_summary_does_not_change_subsequent_renders() {
+        let mut arena = CallTraceArena::default();
+        let root = &mut arena.nodes_mut()[0];
+        root.ordering.push(TraceMemberOrder::Step(0));
+        let mut step = storage_step(OpCode::TSTORE);
+        step.extra = CallTraceStepExtra { state_gas_cost: Some(1), ..Default::default() }.boxed();
+        root.trace.steps.push(step);
+        let write = TransientStorageChange {
+            step_idx: 0,
+            key: U256::ONE,
+            value: U256::from(2),
+            had_value: Some(U256::ZERO),
+            reason: TransientStorageChangeReason::Tstore,
+        };
+        let mut traces = SparsedTraceArena {
+            arena,
+            ignored: Default::default(),
+            diagnostics: Default::default(),
+            transient_storage: BTreeMap::from([(0, vec![write])]),
+            debug_steps: None,
+        };
+        let original = traces.arena.clone();
+        let plain = render_trace_arena(&traces);
+        let verbose = render_trace_arena_with_depth(&mut traces, false, true, None);
+        assert!(verbose.contains("transient @ 1: 0 → 2"));
+        assert_eq!(traces.arena.nodes(), original.nodes());
+        assert_eq!(render_trace_arena(&traces), plain);
+    }
+
     #[test]
     fn tempo_storage_decodes_do_not_insert_extra_blank_line() {
         let mut arena = CallTraceArena::default();
@@ -1039,24 +1221,13 @@ mod tests {
             address: TIP20_CHANNEL_RESERVE_ADDRESS,
             success: true,
             steps: vec![CallTraceStep {
-                pc: 0,
-                op: OpCode::SSTORE,
-                op_naming: OpNaming::Table,
-                stack: None,
-                push_stack: None,
-                memory: None,
-                gas_remaining: 0,
-                gas_refund_counter: 0,
-                gas_cost: 0,
-                state_gas_reservoir: None,
                 storage_change: Some(Box::new(StorageChange {
                     key: U256::ONE,
                     value: U256::from(2),
                     had_value: Some(U256::ONE),
                     reason: StorageChangeReason::SSTORE,
                 })),
-                status: Some(InstrStop::Stop),
-                extra: None,
+                ..storage_step(OpCode::SSTORE)
             }],
             ..Default::default()
         };
@@ -1066,6 +1237,7 @@ mod tests {
                 arena,
                 ignored: Default::default(),
                 diagnostics: Default::default(),
+                transient_storage: Default::default(),
                 debug_steps: None,
             },
             false,
@@ -1085,6 +1257,7 @@ mod tests {
                 0,
                 RevertDiagnostic::CallToNonContract(alloy_primitives::Address::ZERO),
             )]),
+            transient_storage: Default::default(),
             debug_steps: None,
         };
 
@@ -1113,6 +1286,7 @@ mod tests {
                 0,
                 RevertDiagnostic::CallToNonContract(alloy_primitives::Address::ZERO),
             )]),
+            transient_storage: Default::default(),
             debug_steps: None,
         };
 
@@ -1231,10 +1405,19 @@ mod tests {
             StackSnapshotType::None,
             "verbosity 5 should not record stack snapshots"
         );
-        // State diff requires all opcodes to capture SLOAD/SSTORE, so no filter.
-        assert!(
-            cfg.record_opcodes_filter.is_none(),
-            "verbosity 5 needs unfiltered opcodes for state diff"
+        // State diff reads SLOAD/SSTORE, and backtraces the opcode that ends each frame.
+        assert_eq!(
+            cfg.record_opcodes_filter,
+            Some(opcodes([
+                op::SLOAD,
+                op::SSTORE,
+                op::STOP,
+                op::RETURN,
+                op::REVERT,
+                op::INVALID,
+                op::SELFDESTRUCT,
+            ])),
+            "verbosity 5 records only the opcodes state diffs and backtraces read"
         );
     }
 

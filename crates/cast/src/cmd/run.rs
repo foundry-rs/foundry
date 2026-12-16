@@ -441,6 +441,7 @@ impl RunArgs {
             arena: call_frame_to_arena(&frame, root_create_address),
             ignored: Default::default(),
             diagnostics: Default::default(),
+            transient_storage: Default::default(),
             debug_steps: None,
         };
         let result = TraceResult {
@@ -753,7 +754,8 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
             } else {
                 InternalTraceMode::None
             })
-            .with_state_changes(self.tracing.verbosity > 4);
+            .with_state_changes(self.tracing.verbosity > 4)
+            .with_state_diff_all_steps(shell::is_json());
         self.executor.set_trace_requirements(requirements);
         self.executor.set_trace_printer(self.args.trace_printer);
 

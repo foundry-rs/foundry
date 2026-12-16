@@ -1377,13 +1377,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-contracts 1.17.0",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork 1.17.0",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1469,9 +1469,9 @@ dependencies = [
  "serde_json",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork 1.17.0",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "tokio",
 ]
 
@@ -3527,10 +3527,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-contracts 1.16.0",
- "tempo-hardfork 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-contracts 1.17.0",
+ "tempo-hardfork 1.17.0",
+ "tempo-primitives 1.17.0",
  "tokio",
  "tower",
  "tracing",
@@ -6036,7 +6036,7 @@ dependencies = [
  "soldeer-core",
  "svm-rs",
  "tempfile",
- "tempo-alloy 1.16.0",
+ "tempo-alloy 1.17.0",
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",
@@ -6141,8 +6141,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6320,10 +6320,10 @@ dependencies = [
  "sha2 0.10.9",
  "solar-compiler",
  "tempfile",
- "tempo-contracts 1.16.0",
- "tempo-hardfork 1.16.0",
+ "tempo-contracts 1.17.0",
+ "tempo-hardfork 1.17.0",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "toml",
  "toml_edit",
@@ -6392,8 +6392,8 @@ dependencies = [
  "soldeer-commands",
  "strsim",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-primitives 1.17.0",
  "tikv-jemallocator",
  "tokio",
  "toml",
@@ -6475,8 +6475,8 @@ dependencies = [
  "smolgen",
  "solar-compiler",
  "tempfile",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -6512,7 +6512,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar-asserts",
- "tempo-alloy 1.16.0",
+ "tempo-alloy 1.17.0",
  "yansi",
 ]
 
@@ -6723,7 +6723,7 @@ dependencies = [
  "serde_json",
  "soldb-core",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6791,12 +6791,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "serde",
  "serde_json",
- "tempo-alloy 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-contracts 1.17.0",
  "tempo-evm",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork 1.17.0",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6861,7 +6861,7 @@ dependencies = [
  "monad-evm2",
  "op-evm2",
  "serde",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork 1.17.0",
 ]
 
 [[package]]
@@ -6879,7 +6879,7 @@ dependencies = [
  "monad-evm2",
  "serde",
  "serde_json",
- "tempo-contracts 1.16.0",
+ "tempo-contracts 1.17.0",
 ]
 
 [[package]]
@@ -6954,7 +6954,7 @@ dependencies = [
  "solar-compiler",
  "soldb-core",
  "tempfile",
- "tempo-contracts 1.16.0",
+ "tempo-contracts 1.17.0",
  "tokio",
  "tracing",
  "yansi",
@@ -7026,8 +7026,8 @@ dependencies = [
  "op-alloy-rpc-types",
  "serde",
  "serde_json",
- "tempo-alloy 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-alloy 1.17.0",
+ "tempo-primitives 1.17.0",
 ]
 
 [[package]]
@@ -14106,8 +14106,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-alloy"
-version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.17.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -14136,9 +14136,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempo-chainspec 1.16.0",
- "tempo-contracts 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-chainspec 1.17.0",
+ "tempo-contracts 1.17.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tower",
  "tracing",
@@ -14163,8 +14163,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-chainspec"
-version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.17.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -14180,8 +14180,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempo-dkg-onchain-artifacts",
- "tempo-hardfork 1.16.0",
- "tempo-primitives 1.16.0",
+ "tempo-hardfork 1.17.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
 ]
 
@@ -14200,8 +14200,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-contracts"
-version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.17.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -14212,13 +14212,13 @@ dependencies = [
  "alloy-transport",
  "k256 0.13.4",
  "serde",
- "tempo-hardfork 1.16.0",
+ "tempo-hardfork 1.17.0",
 ]
 
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
-version = "1.19.3"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.19.4"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14228,8 +14228,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-evm"
-version = "1.19.3"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.19.4"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14253,12 +14253,13 @@ dependencies = [
  "reth-execution-types",
  "reth-primitives-traits 0.9.0",
  "reth-storage-api",
+ "reth-trie-common",
  "serde",
- "tempo-chainspec 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-chainspec 1.17.0",
+ "tempo-contracts 1.17.0",
  "tempo-dkg-onchain-artifacts",
  "tempo-precompiles",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -14277,8 +14278,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-hardfork"
-version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.17.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -14290,8 +14291,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-nitro-attestation"
-version = "1.19.3"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.19.4"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -14305,8 +14306,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-precompiles"
-version = "1.19.3"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.19.4"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -14319,19 +14320,19 @@ dependencies = [
  "paste",
  "scoped-tls",
  "serde",
- "tempo-chainspec 1.16.0",
- "tempo-contracts 1.16.0",
+ "tempo-chainspec 1.17.0",
+ "tempo-contracts 1.17.0",
  "tempo-nitro-attestation",
  "tempo-precompiles-macros",
- "tempo-primitives 1.16.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "tempo-precompiles-macros"
-version = "1.19.3"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.19.4"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14364,8 +14365,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-primitives"
-version = "1.16.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=1b8f6866b555b293b76de8a7479625f263264fd1#1b8f6866b555b293b76de8a7479625f263264fd1"
+version = "1.17.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14390,8 +14391,8 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.11.0",
  "slh-dsa",
- "tempo-contracts 1.16.0",
- "tempo-hardfork 1.16.0",
+ "tempo-contracts 1.17.0",
+ "tempo-hardfork 1.17.0",
 ]
 
 [[package]]

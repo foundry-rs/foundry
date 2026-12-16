@@ -22,7 +22,7 @@ use crate::{
         debug::{ContractSources, DebugTraceIdentifier, lower_sources},
         decode_trace_arena, folded_stack_trace,
         identifier::SignaturesIdentifier,
-        render_trace_arena_inner, speedscope,
+        render_trace_arena_with_depth, speedscope,
     },
     workspace,
 };
@@ -74,10 +74,7 @@ use foundry_evm::{
     executors::{ExecutorBuilder, ShowmapDomain},
     fuzz::{BaseCounterExample, BasicTxDetails, CounterExample},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
-    traces::{
-        backtrace::BacktraceBuilder, identifier::TraceIdentifiers, prune_trace_depth,
-        trace_arena_at_depth,
-    },
+    traces::{backtrace::BacktraceBuilder, identifier::TraceIdentifiers, trace_arena_at_depth},
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
@@ -2367,6 +2364,9 @@ impl TestArgs {
             .set_debug(self.debug)
             .set_decode_internal(execution.decode_internal)
             .set_record_all_steps(self.evm_profile.is_some())
+            .set_state_diff_all_steps(
+                shell::is_json() || self.json_file.is_some() || !self.opcodes.is_empty(),
+            )
             .initial_balance(evm_opts.initial_balance)
             .sender(evm_opts.sender)
             .enable_isolation(evm_opts.isolate)
@@ -2819,15 +2819,13 @@ impl TestArgs {
 
                         if renders_trace && should_include_trace(kind) {
                             decoder.opcodes = self.opcodes.clone();
-                            decode_trace_arena(arena, &decoder).await;
-                            let rendered = match tracing.trace_depth {
-                                Some(trace_depth) => {
-                                    let mut arena = arena.clone();
-                                    prune_trace_depth(&mut arena, trace_depth);
-                                    render_trace_arena_inner(&arena, false, trace_verbosity > 4)
-                                }
-                                None => render_trace_arena_inner(arena, false, trace_verbosity > 4),
-                            };
+                            arena.decode(&decoder).await;
+                            let rendered = render_trace_arena_with_depth(
+                                arena,
+                                false,
+                                trace_verbosity > 4,
+                                tracing.trace_depth,
+                            );
                             decoded_traces.push(rendered);
                         }
                     }

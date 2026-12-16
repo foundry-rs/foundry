@@ -1188,6 +1188,221 @@ Ran 1 test for test/SymbolicVmAssert.t.sol:SymbolicCaughtAssertionInvariant
 "#]]);
 }
 
+// `assertApproxEq*` and the decimal comparisons follow Forge's semantics, including a relative
+// delta that is undefined for a zero `right` or does not fit in a word.
+#[forgetest_init]
+fn symbolic_vm_approx_and_decimal_assertions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicApproxAssert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicApproxAssert is Test {
+    function checkConcreteApprox() public pure {
+        vm.assertApproxEqAbs(uint256(100), uint256(101), 1);
+        vm.assertApproxEqAbs(int256(-1), int256(1), 2);
+        vm.assertApproxEqAbs(type(int256).min, type(int256).max, type(uint256).max);
+        vm.assertApproxEqRel(uint256(0), uint256(0), 0);
+        vm.assertApproxEqRel(uint256(99), uint256(100), 0.01e18);
+        vm.assertApproxEqRel(int256(-99), int256(-100), 0.01e18, "rel");
+        vm.assertApproxEqAbsDecimal(uint256(100), uint256(101), 1, 18);
+        vm.assertApproxEqRelDecimal(int256(-99), int256(-100), 0.01e18, 18);
+        vm.assertApproxEqRel(type(int256).min, type(int256).min, 0);
+        vm.assertApproxEqAbsDecimal(int256(-1), int256(1), 2, 18, "abs");
+        vm.assertApproxEqRelDecimal(uint256(99), uint256(100), 0.01e18, 18, "rel");
+        assertApproxEqAbs(uint256(7), uint256(9), 2);
+        assertApproxEqRel(uint256(1000), uint256(1010), 0.01e18);
+    }
+
+    function checkConcreteDecimalOrder() public pure {
+        vm.assertGtDecimal(uint256(2), uint256(1), 18);
+        vm.assertGeDecimal(int256(-1), int256(-1), 18);
+        vm.assertLtDecimal(uint256(1), uint256(2), 18, "lt");
+        vm.assertLeDecimal(int256(-2), int256(-1), 18);
+        vm.assertNotEqDecimal(uint256(1), uint256(2), 18);
+        vm.assertNotEqDecimal(int256(-1), int256(1), 18);
+        vm.assertLeDecimal(int256(-1), int256(1), 18);
+        vm.assertGtDecimal(int256(1), int256(-1), 18);
+    }
+
+    function checkAbsFullDelta() public pure {
+        vm.assertApproxEqAbs(type(int256).min, type(int256).max, type(uint256).max - 1);
+    }
+
+    function checkRelNegativeRight() public pure {
+        vm.assertApproxEqRel(int256(-50), int256(-100), 0.1e18);
+    }
+
+    function checkRelZeroRight(uint256 x) public pure {
+        vm.assertApproxEqRel(x, uint256(0), type(uint256).max);
+    }
+
+    function checkRelOverflow() public pure {
+        vm.assertApproxEqRel(type(uint256).max, uint256(1), type(uint256).max);
+    }
+
+    function checkAbs(uint128 x) public pure {
+        vm.assertApproxEqAbs(uint256(x), uint256(x) + 1, 1);
+    }
+
+    function checkRelSafe(uint64 x) public pure {
+        vm.assume(x > 0);
+        vm.assertApproxEqRel(uint256(x) * 100, uint256(x) * 101, 0.01e18);
+    }
+
+    function checkAbsFails(uint256 x) public pure {
+        vm.assertApproxEqAbs(x, uint256(1000), 5);
+    }
+
+    function checkRelFails(uint256 x) public pure {
+        vm.assertApproxEqRel(x, uint256(1000), 0.1e18);
+    }
+
+    function checkSignedAbsFails(int256 x) public pure {
+        vm.assertApproxEqAbs(x, int256(-3), 1);
+    }
+
+    function checkGtDecimalFails(uint256 x) public pure {
+        vm.assertGtDecimal(x, uint256(7), 18, "too small");
+    }
+
+    // Forge rejects a message whose length word is past the input.
+    function checkMessageOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertApproxEqAbs(uint256,uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            mstore(add(p, 0x64), 0x80)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x84, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Every message length the input allows fits it.
+    function checkSymbolicMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), and(x, 31))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects every odd `x`, whose message length wraps the end past the input.
+    function checkWrappingMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), sub(0, mul(and(x, 1), 0x84)))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 132-byte input, which misses the message byte.
+    function checkMessageBytesOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), 1)
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(0x84, and(x, 0x20)), 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 68-byte input, which misses the message offset word.
+    function checkMessageHeadOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x44, 0, 0)
+        }
+        if (x == 0) assert(ok);
+    }
+
+    // Forge rejects the 68-byte input, which misses `maxDelta`.
+    function checkShortSymbolicInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertApproxEqAbs(uint256,uint256,uint256)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(68, and(x, 32)), 0, 0)
+        }
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicApproxAssert",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 18 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
+[PASS] checkAbs(uint128) ([METRICS])
+[FAIL: assertion failed: 0 !~= 1000 (max delta: 5, real delta: 1000); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFails(uint256) ([METRICS])
+[FAIL: assertion failed: -57896044618658097711785492504343953926634992332820282019728792003956564819968 !~= 57896044618658097711785492504343953926634992332820282019728792003956564819967 (max delta: 115792089237316195423570985008687907853269984665640564039457584007913129639934, real delta: 115792089237316195423570985008687907853269984665640564039457584007913129639935); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFullDelta() ([METRICS])
+[PASS] checkConcreteApprox() ([METRICS])
+[PASS] checkConcreteDecimalOrder() ([METRICS])
+[FAIL: too small: 0.000000000000000000 <= 0.000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkGtDecimalFails(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageBytesOutsideInput(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageHeadOutsideInput(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageOutsideInput(uint256) ([METRICS])
+[FAIL: assertion failed: 0 !~= 1000 (max delta: 10.0000000000000000%, real delta: 100.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelFails(uint256) ([METRICS])
+[FAIL: assertion failed: -50 !~= -100 (max delta: 10.0000000000000000%, real delta: 50.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelNegativeRight() ([METRICS])
+[FAIL: assertion failed: overflow in delta calculation; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelOverflow() ([METRICS])
+[PASS] checkRelSafe(uint64) ([METRICS])
+[FAIL: assertion failed: 1 !~= 0 (max delta: 11579208923731619542357098500868790785326998466564056403945758.4007913129639935%, real delta: undefined); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelZeroRight(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkShortSymbolicInput(uint256) ([METRICS])
+[FAIL: assertion failed: 0 !~= -3 (max delta: 1, real delta: 3); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSignedAbsFails(int256) ([METRICS])
+[PASS] checkSymbolicMessageLength(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkWrappingMessageLength(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 13 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
+}
+
 #[forgetest_init]
 fn symbolic_vm_recorded_logs_round_trip(prj: _, cmd: _) {
     prj.add_test(

@@ -251,6 +251,20 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | replaceCall::SELECTOR
         | assertEqDecimal_0Call::SELECTOR
         | assertEqDecimal_2Call::SELECTOR
+        | assertNotEqDecimal_0Call::SELECTOR
+        | assertNotEqDecimal_2Call::SELECTOR
+        | assertGtDecimal_0Call::SELECTOR
+        | assertGtDecimal_2Call::SELECTOR
+        | assertGeDecimal_0Call::SELECTOR
+        | assertGeDecimal_2Call::SELECTOR
+        | assertLtDecimal_0Call::SELECTOR
+        | assertLtDecimal_2Call::SELECTOR
+        | assertLeDecimal_0Call::SELECTOR
+        | assertLeDecimal_2Call::SELECTOR
+        | assertApproxEqAbs_0Call::SELECTOR
+        | assertApproxEqAbs_2Call::SELECTOR
+        | assertApproxEqRel_0Call::SELECTOR
+        | assertApproxEqRel_2Call::SELECTOR
         | computeCreate2Address_0Call::SELECTOR
         | bound_0Call::SELECTOR
         | bound_1Call::SELECTOR
@@ -259,10 +273,32 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | deriveKey_3Call::SELECTOR
         | rememberKeys_1Call::SELECTOR
         | assertEqDecimal_1Call::SELECTOR
-        | assertEqDecimal_3Call::SELECTOR => Some(abi_static_input_size(4)),
+        | assertEqDecimal_3Call::SELECTOR
+        | assertNotEqDecimal_1Call::SELECTOR
+        | assertNotEqDecimal_3Call::SELECTOR
+        | assertGtDecimal_1Call::SELECTOR
+        | assertGtDecimal_3Call::SELECTOR
+        | assertGeDecimal_1Call::SELECTOR
+        | assertGeDecimal_3Call::SELECTOR
+        | assertLtDecimal_1Call::SELECTOR
+        | assertLtDecimal_3Call::SELECTOR
+        | assertLeDecimal_1Call::SELECTOR
+        | assertLeDecimal_3Call::SELECTOR
+        | assertApproxEqAbs_1Call::SELECTOR
+        | assertApproxEqAbs_3Call::SELECTOR
+        | assertApproxEqRel_1Call::SELECTOR
+        | assertApproxEqRel_3Call::SELECTOR
+        | assertApproxEqAbsDecimal_0Call::SELECTOR
+        | assertApproxEqAbsDecimal_2Call::SELECTOR
+        | assertApproxEqRelDecimal_0Call::SELECTOR
+        | assertApproxEqRelDecimal_2Call::SELECTOR => Some(abi_static_input_size(4)),
         expectEmitAnonymous_0Call::SELECTOR
         | expectEmit_1Call::SELECTOR
-        | expectEmit_4Call::SELECTOR => Some(abi_static_input_size(5)),
+        | expectEmit_4Call::SELECTOR
+        | assertApproxEqAbsDecimal_1Call::SELECTOR
+        | assertApproxEqAbsDecimal_3Call::SELECTOR
+        | assertApproxEqRelDecimal_1Call::SELECTOR
+        | assertApproxEqRelDecimal_3Call::SELECTOR => Some(abi_static_input_size(5)),
         expectEmit_5Call::SELECTOR | expectEmitAnonymous_1Call::SELECTOR => {
             Some(abi_static_input_size(6))
         }
@@ -642,6 +678,44 @@ pub(crate) fn read_abi_symbolic_dynamic_bytes_arg(
     }
     let data_offset = len_offset.checked_add(32).ok_or(SymbolicError::Unsupported(reason))?;
     Ok(state.memory.read_bytes(cx, data_offset, len))
+}
+
+/// Returns whether the first two of `arg_count` dynamic `bytes` or `string` arguments hold the same
+/// bytes. Like an ABI decoder, it rejects arguments that end past `end`, the end of the input.
+pub(crate) fn abi_dynamic_bytes_args_equal(
+    cx: &mut SymCx,
+    state: &PathState,
+    args_offset: usize,
+    arg_count: usize,
+    end: usize,
+) -> Result<SymBoolExpr, SymbolicError> {
+    const REASON: &str = "symbolic vm.assertEq/assertNotEq bytes arguments";
+    if args_offset.checked_add(arg_count * 32).is_none_or(|head_end| head_end > end) {
+        return Err(SymbolicError::Unsupported(REASON));
+    }
+    let mut values = Vec::with_capacity(2);
+    for index in 0..arg_count {
+        let offset = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
+        let offset = state.expect_constrained_usize(cx, offset, REASON)?;
+        let len_offset =
+            args_offset.checked_add(offset).ok_or(SymbolicError::Unsupported(REASON))?;
+        let data_offset = len_offset
+            .checked_add(32)
+            .filter(|data_offset| *data_offset <= end)
+            .ok_or(SymbolicError::Unsupported(REASON))?;
+        let len = state.memory.load_word(cx, len_offset)?;
+        let len = state.expect_constrained_usize(cx, len, REASON)?;
+        if data_offset.checked_add(len).is_none_or(|data_end| data_end > end) {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
+        // A trailing error string only needs to be well formed.
+        if index < 2 {
+            values.push(state.memory.read_bytes(cx, data_offset, len));
+        }
+    }
+    let (left, right) = (&values[0], &values[1]);
+    let equal = if left.len() == right.len() { left.prefix_condition(cx, right) } else { None };
+    Ok(equal.unwrap_or_else(|| SymBoolExpr::constant(cx, false)))
 }
 
 pub(crate) fn read_abi_symbolic_dynamic_byte_exprs_arg(
