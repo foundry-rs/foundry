@@ -104,7 +104,7 @@ impl FoundryExecutionHooks for TempoEvmTypes {
         u16::from(tx.is_aa())
     }
 
-    fn drain_precompile_storage_accesses(
+    fn track_precompile_storage_accesses(
         evm: &Evm<'_, Self>,
         mut on_access: impl FnMut(PrecompileStorageAccess),
     ) {
@@ -210,7 +210,7 @@ impl FoundryEvmFactory for TempoEvmFactory {
     }
 
     fn evm_ext(&self, _env: &EvmEnv<TempoEvmTypes>) -> TempoEvmExt {
-        // Precompiles record into this shared recorder for `drain_precompile_storage_accesses`.
+        // Precompiles record into this shared recorder for `track_precompile_storage_accesses`.
         TempoEvmExt { actions: StorageActions::enabled(), ..Default::default() }
     }
 

@@ -1439,8 +1439,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
     /// Records the storage accesses native precompiles made since the last call boundary, or
     /// discards them when not recording.
-    fn drain_precompile_storage_accesses(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        TypesFor::<FEN>::drain_precompile_storage_accesses(interp.host(), |access| {
+    fn record_precompile_storage_accesses(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        TypesFor::<FEN>::track_precompile_storage_accesses(interp.host(), |access| {
             if !self.recording_accesses {
                 return;
             }
@@ -1468,7 +1468,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         isolate_call: bool,
     ) -> Option<MessageResultFor<FEN>> {
         // Settles accesses made outside any call, such as by fee handling, before cheatcodes run.
-        self.drain_precompile_storage_accesses(interp);
+        self.record_precompile_storage_accesses(interp);
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
@@ -2597,7 +2597,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         outcome: &mut MessageResultFor<FEN>,
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
-        self.drain_precompile_storage_accesses(interp);
+        self.record_precompile_storage_accesses(interp);
         let curr_depth = usize::from(call.depth);
         self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self

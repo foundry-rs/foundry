@@ -159,21 +159,19 @@ pub trait FoundryExecutionHooks: EvmTypes {
         0
     }
 
-    /// Passes the storage accesses native precompiles made since the last drain to `on_access`,
+    /// Passes the storage accesses native precompiles made since the previous call to `on_access`,
     /// in order. Such precompiles, like Tempo's TIP-20 tokens, skip `SLOAD` and `SSTORE`.
-    fn drain_precompile_storage_accesses(
+    fn track_precompile_storage_accesses(
         _evm: &Evm<'_, Self>,
         _on_access: impl FnMut(PrecompileStorageAccess),
     ) {
     }
 }
 
-/// A storage slot access made by a native precompile.
+/// A read or write of storage `slot` of account `address` by a native precompile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrecompileStorageAccess {
-    /// The precompile read `slot` of `address`.
     Read { address: Address, slot: U256 },
-    /// The precompile wrote `slot` of `address`.
     Write { address: Address, slot: U256 },
 }
 
