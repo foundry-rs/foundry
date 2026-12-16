@@ -40,7 +40,7 @@ use foundry_evm_core::{
 };
 use foundry_evm_coverage::HitMaps;
 use foundry_evm_networks::{arbitrum, hyperevm};
-use foundry_evm_traces::{SparsedTraceArena, TraceRequirements};
+use foundry_evm_traces::{SparsedTraceArena, TraceRequirements, TransientStorageTracer};
 use std::{
     mem,
     ops::{Deref, DerefMut},
@@ -460,6 +460,7 @@ pub struct InspectorStackInner {
     pub script_execution_inspector: Option<Box<ScriptExecutionInspector>>,
     pub tempo_labels: Option<Box<TempoLabels>>,
     pub tracer: Option<Box<TracingInspector>>,
+    pub transient_storage_tracer: Option<Box<TransientStorageTracer>>,
 
     // FoundryInspectorExt and other internal data.
     /// Whether to collect sancov edge coverage from instrumented native crates.
@@ -1047,7 +1048,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         } else {
             self.debug_recorder = None;
         }
-        self.refresh_static_opcode_dispatch();
+        self.refresh_tracing();
     }
 
     /// Replaces the tracer, such as with one taken before changing the trace requirements.
@@ -1060,6 +1061,15 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
             self.revert_diag = Some(Default::default());
         }
         self.tracer = tracer;
+        self.refresh_tracing();
+    }
+
+    fn refresh_tracing(&mut self) {
+        if self.tracer.as_ref().is_some_and(|t| t.config().record_state_diff) {
+            self.transient_storage_tracer.get_or_insert_with(Default::default);
+        } else {
+            self.transient_storage_tracer = None;
+        }
         self.refresh_static_opcode_dispatch();
     }
 
@@ -1100,6 +1110,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                     log_collector,
                     tempo_labels,
                     tracer,
+                    transient_storage_tracer,
                     revert_diag,
                     reverter,
                     ..
@@ -1108,6 +1119,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
 
         let trace_diagnostics =
             revert_diag.map(|revert_diag| revert_diag.into_diagnostics()).unwrap_or_default();
+        let transient_storage =
+            transient_storage_tracer.map(|transient| transient.changes).unwrap_or_default();
 
         let traces = tracer.map(|tracer| tracer.into_traces()).map(|arena| {
             let ignored = cheatcodes
@@ -1128,6 +1141,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                 arena,
                 ignored,
                 diagnostics: trace_diagnostics,
+                transient_storage,
                 debug_steps: debug_recorder.as_deref_mut().map(DebugRecorder::finish),
             };
             traces.lift_single_top_level_call();
@@ -1236,6 +1250,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let backend = Some(&mut *self.backend);
         let cheats = self.cheatcodes.as_deref_mut();
         'inspectors: {
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
+            }
             if let Some(tracer) = &mut self.inner.tracer
                 && changed!(
                     result,
@@ -1300,6 +1317,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 )
             {
                 break 'inspectors;
+            }
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
             }
             if let Some(tracer) = &mut self.inner.tracer
                 && changed!(
@@ -2021,6 +2041,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                     ],
                     |inspector| Inspector::<TypesFor<FEN>>::step(&mut **inspector, interp),
                 );
+                if let Some(tracer) = inner.tracer.as_deref()
+                    && let Some(transient) = inner.transient_storage_tracer.as_deref_mut()
+                {
+                    transient.start_step(interp, tracer);
+                }
             } else if let Some(script) = inner.script_execution_inspector.as_deref_mut() {
                 Inspector::<TypesFor<FEN>>::step(script, interp);
             }
@@ -2072,6 +2097,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 ],
                 |inspector| Inspector::<TypesFor<FEN>>::step_end(&mut **inspector, interp),
             );
+            if let Some(transient) = inner.transient_storage_tracer.as_deref_mut() {
+                transient.end_step(interp);
+            }
         }
 
         if self.inner.stepped & STEPPED_CHEAT != 0
@@ -2371,6 +2399,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             self.inner
                 .pending_call_traces
                 .push(PendingCallTrace { trace_idx, executed_address: None });
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.enter_node(trace_idx);
+            }
             if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
                 revert_diag.set_trace_node(trace_idx);
             }
@@ -2573,6 +2604,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             crate::utils::cold_path();
             let output = Inspector::<TypesFor<FEN>>::create(tracer, interp, message);
             let trace_idx = tracer.traces().nodes().len() - 1;
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.enter_node(trace_idx);
+            }
             if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
                 revert_diag.set_trace_node(trace_idx);
             }
