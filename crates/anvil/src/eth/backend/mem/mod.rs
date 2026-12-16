@@ -9358,7 +9358,17 @@ where
                                 let mut inspector = TracingInspector::new(
                                     TracingInspectorConfig::from_geth_call_config(&call_config),
                                 );
-                                if let Some(index) = self.block_log_index_before(tx) {
+                                let next_log_index = {
+                                    let storage = self.blockchain.storage.read();
+                                    storage.blocks.get(&tx.block_hash).and_then(|block| {
+                                        Self::block_log_index_before(
+                                            &storage,
+                                            block,
+                                            tx.info.transaction_index as usize,
+                                        )
+                                    })
+                                };
+                                if let Some(index) = next_log_index {
                                     inspector.set_next_log_index(index);
                                 }
                                 let frame = self.replay_tx_with_inspector(
@@ -9441,12 +9451,13 @@ where
         )
     }
 
-    /// Returns the number of logs emitted by the transactions before `tx` in its block, as
-    /// [`Self::mined_transaction_receipt`] counts them.
-    fn block_log_index_before(&self, tx: &MinedTransaction<N>) -> Option<usize> {
-        let storage = self.blockchain.storage.read();
-        let block = storage.blocks.get(&tx.block_hash)?;
-        block.body.transactions[..tx.info.transaction_index as usize]
+    /// Returns the number of logs emitted by the transactions before `index` in `block`.
+    fn block_log_index_before(
+        storage: &BlockchainStorage<N>,
+        block: &Block,
+        index: usize,
+    ) -> Option<usize> {
+        block.body.transactions[..index]
             .iter()
             .map(|tx| storage.transactions.get(&tx.hash()).map(|tx| tx.receipt.logs().len()))
             .sum()
@@ -9536,11 +9547,7 @@ where
 
         let index = transaction.info.transaction_index as usize;
         let block = storage.blocks.get(&transaction.block_hash)?;
-        let mut next_log_index = 0;
-        for block_transaction in &block.body.transactions[..index] {
-            next_log_index +=
-                storage.transactions.get(&block_transaction.hash())?.receipt.logs().len();
-        }
+        let next_log_index = Self::block_log_index_before(&storage, block, index)?;
 
         Some(self.build_mined_transaction_receipt(
             &transaction.info,
