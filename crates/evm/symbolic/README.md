@@ -1022,9 +1022,6 @@ default lengths as test parameters. The fallback bytes are cut to fit
 calldata does not fit, or an ABI type that symbolic calldata does not support
 makes the result incomplete.
 
-`createString` only returns printable ASCII, so a `PASS` does not cover other
-strings it could return.
-
 Concrete replay answers each helper call with the return data that the solver
 model gives it, in call order. The counterexample records this data as
 `svm_returns` in the JSON result, the replay artifact, and the generated

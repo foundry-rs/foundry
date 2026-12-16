@@ -546,12 +546,22 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
 }
 
 // String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
+// `createString` returns arbitrary bytes.
 #[forgetest_init]
 fn symbolic_string_args_cover_utf8(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicUtf8Strings.t.sol",
         r#"
+interface Svm {
+    function createString(uint256 len, string calldata name) external returns (string memory);
+}
+
 contract SymbolicUtf8Strings {
+    function checkCreateStringNonAscii() public {
+        string memory s = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createString(1, "s");
+        assert(uint8(bytes(s)[0]) < 0x80);
+    }
+
     /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
     function checkNonAscii(string memory s) public pure {
         assert(uint8(bytes(s)[0]) < 0x80);
@@ -575,7 +585,8 @@ contract SymbolicUtf8Strings {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+Ran 3 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
 [PASS] checkWellFormed(string) ([METRICS])
 ...
