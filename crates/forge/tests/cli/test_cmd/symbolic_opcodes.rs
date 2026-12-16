@@ -1075,3 +1075,52 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+#[forgetest_init]
+fn symbolic_keccak_nested_preimage_hash_constraints_stay_coupled(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNestedPreimageCoupling.t.sol",
+        r#"
+contract SymbolicNestedPreimageCoupling {
+    uint256 slot;
+
+    function checkNestedPreimageCoupling(uint256 x, uint256 y) external {
+        // 64-byte preimage keeps `h` out of the 32-byte bucket of `kh`, `ky`, and `kz`, so `h` is
+        // coupled to the remaining path constraints only through `kh`'s preimage.
+        uint256 h = uint256(keccak256(abi.encode(x, x)));
+        uint256 kh = uint256(keccak256(abi.encode(h))) ^ 1;
+        uint256 ky = uint256(keccak256(abi.encode(y))) ^ 1;
+        uint256 kz = uint256(keccak256(abi.encode(y ^ 1))) ^ 1;
+        if (h < 2) {
+            slot = 1;
+            if (y < 2) {
+                slot = 2;
+                if (kh != ky) {
+                    slot = 3;
+                    if (kh != kz) {
+                        slot = 4;
+                        assert(slot == 0);
+                    }
+                }
+            }
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicNestedPreimageCoupling",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+[PASS] checkNestedPreimageCoupling(uint256,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
