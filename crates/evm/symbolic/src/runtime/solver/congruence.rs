@@ -50,28 +50,22 @@ impl CollectedHashes {
         let mut out = Self::default();
         let mut seen_keccaks = HashSet::<Symbol>::default();
         let mut seen_hashes = HashSet::<Symbol>::default();
-        for constraint in constraints {
-            let _ = constraint.visit_exprs::<()>(&mut |expr| {
-                match expr.kind() {
-                    SymExprKind::Keccak { name, len, bytes } if seen_keccaks.insert(*name) => {
-                        out.keccaks.push(KeccakNode {
-                            symbol: *name,
-                            len: len.clone(),
-                            bytes: bytes.clone(),
-                        });
-                    }
-                    SymExprKind::Hash { name, algorithm, bytes } if seen_hashes.insert(*name) => {
-                        out.hashes.push(HashNode {
-                            symbol: *name,
-                            algorithm,
-                            bytes: bytes.clone(),
-                        });
-                    }
-                    _ => {}
+        let _ = visit_unique_many::<()>(std::iter::empty(), constraints, |expr| {
+            match expr.kind() {
+                SymExprKind::Keccak { name, len, bytes } if seen_keccaks.insert(*name) => {
+                    out.keccaks.push(KeccakNode {
+                        symbol: *name,
+                        len: len.clone(),
+                        bytes: bytes.clone(),
+                    });
                 }
-                ControlFlow::Continue(())
-            });
-        }
+                SymExprKind::Hash { name, algorithm, bytes } if seen_hashes.insert(*name) => {
+                    out.hashes.push(HashNode { symbol: *name, algorithm, bytes: bytes.clone() });
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
         out
     }
 
@@ -376,6 +370,32 @@ impl CongruencePlan {
                     coupled.insert(keccak.symbol);
                 }
             }
+        }
+        if !coupled.is_empty() {
+            // A hash symbol that appears at top level in only one constraint can still constrain
+            // a coupled hash when nested inside that node's length or preimage bytes.
+            let preimage_roots = self
+                .collected
+                .keccaks
+                .iter()
+                .filter(|node| coupled.contains(&node.symbol))
+                .flat_map(|node| std::iter::once(&node.len).chain(node.bytes.iter()))
+                .chain(
+                    self.collected
+                        .hashes
+                        .iter()
+                        .filter(|node| coupled.contains(&node.symbol))
+                        .flat_map(|node| node.bytes.iter()),
+                )
+                .collect::<Vec<_>>();
+            let _ = visit_unique_many::<()>(preimage_roots, std::iter::empty(), |expr| {
+                if let SymExprKind::Keccak { name, .. } | SymExprKind::Hash { name, .. } =
+                    expr.kind()
+                {
+                    coupled.insert(*name);
+                }
+                ControlFlow::Continue(())
+            });
         }
         coupled
     }

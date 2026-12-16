@@ -964,6 +964,14 @@ fn cmp_upper_bound_usize(
 pub(crate) fn visit_unique<'a, B>(
     word: Option<&'a SymExpr>,
     condition: Option<&'a SymBoolExpr>,
+    visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    visit_unique_many(word, condition, visitor)
+}
+
+pub(crate) fn visit_unique_many<'a, B>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
     mut visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     enum Node<'a> {
@@ -971,9 +979,11 @@ pub(crate) fn visit_unique<'a, B>(
         Bool(&'a SymBoolExpr),
     }
 
-    let mut pending = Vec::new();
-    pending.extend(word.map(Node::Word));
-    pending.extend(condition.map(Node::Bool));
+    let mut pending = conditions.into_iter().map(Node::Bool).collect::<Vec<_>>();
+    pending.reverse();
+    let word_start = pending.len();
+    pending.extend(words.into_iter().map(Node::Word));
+    pending[word_start..].reverse();
     let mut visited_bools = HashSet::<&SymBoolExpr>::default();
     let mut visited_words = HashSet::<&SymExpr>::default();
     while let Some(node) = pending.pop() {
