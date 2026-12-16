@@ -632,7 +632,10 @@ pub trait ArtifactOutput {
     /// Handle the aggregated set of compiled contracts from the solc [`crate::CompilerOutput`].
     ///
     /// This will be invoked with all aggregated contracts from (multiple) solc `CompilerOutput`.
-    /// See [`crate::AggregatedCompilerOutput`]
+    /// See [`crate::AggregatedCompilerOutput`].
+    ///
+    /// The cache hashes the compact JSON serialization of each returned artifact. Custom
+    /// implementations must write the same bytes as [`serde_json::to_writer`] for cache hits.
     fn on_output<L>(
         &self,
         contracts: &VersionedContracts<Self::CompilerContract>,
@@ -1024,7 +1027,10 @@ pub trait ArtifactOutput {
         _file: &VersionedSourceFile,
     ) -> Option<Self::Artifact>;
 
-    /// Handler allowing artifacts handler to enforce artifact recompilation.
+    /// Returns whether a cached artifact requires recompilation.
+    ///
+    /// The cache may reuse this result across sources and profiles in the same snapshot.
+    /// Implementations should return a consistent result for a given artifact during filtering.
     fn is_dirty(&self, _artifact_file: &ArtifactFile<Self::Artifact>) -> Result<bool> {
         Ok(false)
     }
