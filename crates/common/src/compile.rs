@@ -53,6 +53,7 @@ use solar::{
 };
 use std::{
     any::Any,
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     io::IsTerminal,
@@ -213,9 +214,17 @@ impl ProjectCompiler {
         self
     }
 
-    /// Prefer previously resolved compiler versions when compiling a subset of inputs.
-    pub fn input_versions(mut self, versions: &HashMap<PathBuf, Version>) -> Self {
-        self.input_versions.clone_from(versions);
+    /// Add compiler preferences for absolute input paths. Later entries override the same path.
+    ///
+    /// Compatible inputs can share a preferred version, which may require a download unless
+    /// offline. Relative paths and files included only as dependencies are ignored.
+    pub fn input_versions(
+        mut self,
+        versions: impl IntoIterator<Item = (impl Into<PathBuf>, impl Borrow<Version>)>,
+    ) -> Self {
+        self.input_versions.extend(
+            versions.into_iter().map(|(path, version)| (path.into(), version.borrow().clone())),
+        );
         self
     }
 
@@ -1592,5 +1601,19 @@ mod tests {
             paths.remappings.push(Remapping::from_str(explicit).unwrap());
             assert_eq!(remapping_candidates(&paths, import, &file), BTreeMap::new());
         }
+    }
+
+    #[test]
+    fn input_versions_accumulate_across_calls() {
+        let a = PathBuf::from("A.sol");
+        let b = PathBuf::from("B.sol");
+        let old = Version::new(0, 8, 20);
+        let new = Version::new(0, 8, 25);
+        let first = HashMap::from([(a.clone(), old.clone()), (b.clone(), old.clone())]);
+        let compiler = ProjectCompiler::new()
+            .input_versions(&first)
+            .input_versions([(b.clone(), new.clone())]);
+
+        assert_eq!(compiler.input_versions, HashMap::from([(a, old), (b, new)]));
     }
 }

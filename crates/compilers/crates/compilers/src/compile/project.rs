@@ -405,7 +405,11 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         Self::with_sources_and_versions(project, sources, &HashMap::new())
     }
 
-    /// Like [`Self::with_sources`] with per-input version preferences for this compilation.
+    /// Like [`Self::with_sources`] with compiler preferences keyed by absolute input paths.
+    ///
+    /// A preference may trigger a download unless offline. See
+    /// [`Graph::into_sources_with_versions`] for how preferences affect grouping and which
+    /// entries are ignored.
     #[instrument(name = "ProjectCompiler::new", skip_all)]
     pub fn with_sources_and_versions(
         project: &'a Project<C, T>,
