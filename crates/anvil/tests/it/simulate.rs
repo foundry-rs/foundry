@@ -2416,7 +2416,14 @@ async fn test_simulate_amsterdam_trace_transfers_reverted_inner_call_rpc() {
         ]
     );
     // The transfer log is the outer 0xc0.. -> 0xc2.. transfer of 2 wei.
-    assert_eq!(logs[0]["topics"][2], format!("0x{:0<64}", "000000000000000000000000c2"));
+    assert_eq!(
+        logs[0]["topics"],
+        json!([
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+            "0x000000000000000000000000c000000000000000000000000000000000000000",
+            "0x000000000000000000000000c200000000000000000000000000000000000000",
+        ])
+    );
     assert_eq!(logs[0]["data"], format!("0x{:0>64}", "2"));
 }
 
