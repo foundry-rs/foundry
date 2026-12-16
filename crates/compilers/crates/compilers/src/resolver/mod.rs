@@ -760,6 +760,7 @@ impl<P: SourceParser> Graph<P> {
         }
 
         let Some(failed_node_idx) = failed_node_idx else {
+            // everything is fine
             return Ok(());
         };
 
