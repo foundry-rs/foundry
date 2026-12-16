@@ -640,7 +640,7 @@ impl<P: SourceParser> Graph<P> {
         Ok(ResolvedSources { sources: resulted_sources, primary_profiles: default_profiles, edges })
     }
 
-    /// Writes the list of imported files into the given formatter:
+    /// Highlight the conflicting pair, or every file if no single pair explains the conflict.
     ///
     /// ```text
     /// path/to/a.sol (<version>) imports:
@@ -655,13 +655,17 @@ impl<P: SourceParser> Graph<P> {
     >(
         &self,
         idx: usize,
-        incompatible: HashSet<usize>,
+        conflict: Option<[usize; 2]>,
         project: &Project<C, T>,
         f: &mut W,
     ) -> std::result::Result<(), std::fmt::Error> {
         let format_node = |idx, f: &mut W| {
             let node = self.node(idx);
-            let color = if incompatible.contains(&idx) { Color::Red } else { Color::White };
+            let color = if conflict.is_none_or(|pair| pair.contains(&idx)) {
+                Color::Red
+            } else {
+                Color::White
+            };
 
             let mut line = utils::source_name(&node.path, &self.root).display().to_string();
             if let Some(req) = self.version_requirement(idx, project) {
@@ -705,159 +709,104 @@ impl<P: SourceParser> Graph<P> {
         }
     }
 
-    /// Checks that the file's version is even available.
-    ///
-    /// This returns an error if the file's version is invalid semver, or is not available such as
-    /// 0.8.20, if the highest available version is `0.8.19`
-    fn check_available_version<
+    /// Filter the input's available versions against the root and its imports.
+    fn compatible_versions<
+        'a,
         C: Compiler,
         T: ArtifactOutput<CompilerContract = C::CompilerContract>,
     >(
         &self,
         idx: usize,
-        all_versions: &[&CompilerVersion],
+        versions: &'a [CompilerVersion],
         project: &Project<C, T>,
-    ) -> std::result::Result<(), SourceVersionError> {
-        let Some(req) = self.version_requirement(idx, project) else { return Ok(()) };
-
-        if !all_versions.iter().any(|v| req.matches(v.as_ref())) {
-            return if project.offline {
-                Err(SourceVersionError::NoMatchingVersionOffline(req))
-            } else {
-                Err(SourceVersionError::NoMatchingVersion(req))
-            };
-        }
-
-        Ok(())
-    }
-
-    /// Filters incompatible versions from the `candidates`. It iterates over node imports and in
-    /// case if there is no compatible version it returns the latest seen node id.
-    fn retain_compatible_versions<
-        C: Compiler,
-        T: ArtifactOutput<CompilerContract = C::CompilerContract>,
-    >(
-        &self,
-        idx: usize,
-        candidates: &mut Vec<&CompilerVersion>,
-        project: &Project<C, T>,
-    ) -> Result<(), String> {
-        let mut all_versions = candidates.clone();
-
-        let nodes: Vec<_> = self.node_ids(idx).collect();
-        let mut failed_node_idx = None;
-        for node in &nodes {
-            if let Some(req) = self.version_requirement(*node, project) {
+    ) -> Result<Vec<&'a CompilerVersion>, String> {
+        let mut candidates = versions.iter().collect::<Vec<_>>();
+        for node in self.node_ids(idx) {
+            if let Some(req) = self.version_requirement(node, project) {
                 candidates.retain(|v| req.matches(v.as_ref()));
-
                 if candidates.is_empty() {
-                    failed_node_idx = Some(*node);
-                    break;
+                    return Err(self.version_conflict(idx, node, req, versions, project));
                 }
             }
         }
-
-        let Some(failed_node_idx) = failed_node_idx else {
-            // everything is fine
-            return Ok(());
-        };
-
-        // This now keeps data for the node which were the last one before we had no candidates
-        // left. It means that there is a node directly conflicting with it in `nodes` coming
-        // before.
-        let failed_node = self.node(failed_node_idx);
-
-        if let Err(version_err) =
-            self.check_available_version(failed_node_idx, &all_versions, project)
-        {
-            // check if the version is even valid
-            let f = utils::source_name(&failed_node.path, &self.root).display();
-            return Err(format!("Encountered invalid compiler version in {f}: {version_err}"));
-        }
-
-        // if the node requirement makes sense, it means that there is at least one node
-        // which requirement conflicts with it
-
-        // retain only versions compatible with the `failed_node`
-        if let Some(req) = self.version_requirement(failed_node_idx, project) {
-            all_versions.retain(|v| req.matches(v.as_ref()));
-        }
-
-        // iterate over all the nodes once again and find the one incompatible
-        for node in &nodes {
-            if self.check_available_version(*node, &all_versions, project).is_err() {
-                let mut msg = "Found incompatible versions:\n".white().to_string();
-
-                self.format_imports_list(idx, [*node, failed_node_idx].into(), project, &mut msg)
-                    .unwrap();
-                return Err(msg);
-            }
-        }
-
-        let mut msg = "Found incompatible versions:\n".white().to_string();
-        self.format_imports_list(idx, nodes.into_iter().collect(), project, &mut msg).unwrap();
-        Err(msg)
+        Ok(candidates)
     }
 
-    /// Filters profiles incompatible with the given node and its imports.
-    fn retain_compatible_profiles<
-        C: Compiler,
-        T: ArtifactOutput<CompilerContract = C::CompilerContract>,
-    >(
+    /// Check the failing requirement in isolation using the same compiler and offline policy.
+    #[cold]
+    fn version_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
+        &self,
+        idx: usize,
+        failed: usize,
+        req: VersionReq,
+        versions: &[CompilerVersion],
+        project: &Project<C, T>,
+    ) -> String {
+        let matching = versions.iter().filter(|v| req.matches(v.as_ref())).collect::<Vec<_>>();
+        if matching.is_empty() {
+            let err = if project.offline {
+                SourceVersionError::NoMatchingVersionOffline(req)
+            } else {
+                SourceVersionError::NoMatchingVersion(req)
+            };
+            let f = utils::source_name(&self.node(failed).path, &self.root).display();
+            return format!("Encountered invalid compiler version in {f}: {err}");
+        }
+
+        let conflict = self.node_ids(idx).find(|&node| {
+            self.version_requirement(node, project)
+                .is_some_and(|req| !matching.iter().any(|v| req.matches(v.as_ref())))
+        });
+        let mut msg = "Found incompatible versions:\n".white().to_string();
+        self.format_imports_list(idx, conflict.map(|node| [node, failed]), project, &mut msg)
+            .unwrap();
+        msg
+    }
+
+    /// Select the first profile that satisfies the input and all its imports.
+    fn resolve_profile<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
         idx: usize,
         project: &Project<C, T>,
-        candidates: &mut Vec<(usize, (&str, &C::Settings))>,
-    ) -> Result<(), String> {
-        let mut all_profiles = candidates.clone();
-
-        let nodes: Vec<_> = self.node_ids(idx).collect();
-        let mut failed_node_idx = None;
-        for node in &nodes {
-            if let Some(req) = project.restrictions.get(&self.node(*node).path) {
-                candidates.retain(|(_, (_, settings))| settings.satisfies_restrictions(&**req));
+    ) -> Result<usize, String> {
+        let mut candidates = project.settings_profiles().enumerate().collect::<Vec<_>>();
+        for node in self.node_ids(idx) {
+            if let Some(req) = project.restrictions.get(&self.node(node).path) {
+                candidates.retain(|(_, (_, settings))| settings.satisfies_restrictions(req));
                 if candidates.is_empty() {
-                    failed_node_idx = Some(*node);
-                    break;
+                    return Err(self.profile_conflict(idx, node, &req.restrictions, project));
                 }
             }
         }
+        Ok(candidates[0].0)
+    }
 
-        let Some(failed_node_idx) = failed_node_idx else {
-            // everything is fine
-            return Ok(());
-        };
-
-        let failed_node = self.node(failed_node_idx);
-
-        // retain only profiles compatible with the `failed_node`
-        if let Some(req) = project.restrictions.get(&failed_node.path) {
-            all_profiles.retain(|(_, (_, settings))| settings.satisfies_restrictions(&**req));
+    #[cold]
+    fn profile_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
+        &self,
+        idx: usize,
+        failed: usize,
+        req: &<C::Settings as CompilerSettings>::Restrictions,
+        project: &Project<C, T>,
+    ) -> String {
+        let matching = project
+            .settings_profiles()
+            .filter(|(_, settings)| settings.satisfies_restrictions(req))
+            .collect::<Vec<_>>();
+        if matching.is_empty() {
+            let f = utils::source_name(&self.node(failed).path, &self.root).display();
+            return format!("Missing profile satisfying settings restrictions for {f}");
         }
 
-        if all_profiles.is_empty() {
-            let f = utils::source_name(&failed_node.path, &self.root).display();
-            return Err(format!("Missing profile satisfying settings restrictions for {f}"));
-        }
-
-        // iterate over all the nodes once again and find the one incompatible
-        for node in &nodes {
-            if let Some(req) = project.restrictions.get(&self.node(*node).path)
-                && !all_profiles
-                    .iter()
-                    .any(|(_, (_, settings))| settings.satisfies_restrictions(&**req))
-            {
-                let mut msg = "Found incompatible settings restrictions:\n".white().to_string();
-
-                self.format_imports_list(idx, [*node, failed_node_idx].into(), project, &mut msg)
-                    .unwrap();
-                return Err(msg);
-            }
-        }
-
+        let conflict = self.node_ids(idx).find(|&node| {
+            project.restrictions.get(&self.node(node).path).is_some_and(|req| {
+                !matching.iter().any(|(_, settings)| settings.satisfies_restrictions(req))
+            })
+        });
         let mut msg = "Found incompatible settings restrictions:\n".white().to_string();
-        self.format_imports_list(idx, nodes.into_iter().collect(), project, &mut msg).unwrap();
-        Err(msg)
+        self.format_imports_list(idx, conflict.map(|node| [node, failed]), project, &mut msg)
+            .unwrap();
+        msg
     }
 
     fn input_nodes_by_language(&self) -> HashMap<L<P>, Vec<usize>> {
@@ -944,13 +893,13 @@ impl<P: SourceParser> Graph<P> {
                     errors.push(format!("{f}: no version of its restricted compiler is available"));
                     continue;
                 }
-                let mut candidates = versions.iter().collect::<Vec<_>>();
-                // remove all incompatible versions from the candidates list by checking the node
-                // and all its imports
-                if let Err(err) = self.retain_compatible_versions(idx, &mut candidates, project) {
-                    errors.push(err);
-                    continue;
-                }
+                let mut candidates = match self.compatible_versions(idx, versions, project) {
+                    Ok(candidates) => candidates,
+                    Err(err) => {
+                        errors.push(err);
+                        continue;
+                    }
+                };
 
                 // Let compatible inputs share the preferred compiler during version resolution.
                 if !input_versions.is_empty()
@@ -998,17 +947,11 @@ impl<P: SourceParser> Graph<P> {
                     continue;
                 }
 
-                let mut profile_to_nodes = HashMap::new();
+                let mut profile_to_nodes = HashMap::<_, Vec<_>>::new();
                 for idx in nodes {
-                    let mut profile_candidates =
-                        project.settings_profiles().enumerate().collect::<Vec<_>>();
-                    if let Err(err) =
-                        self.retain_compatible_profiles(idx, project, &mut profile_candidates)
-                    {
-                        errors.push(err);
-                    } else {
-                        let (profile_idx, _) = profile_candidates.first().expect("exists");
-                        profile_to_nodes.entry(*profile_idx).or_insert_with(Vec::new).push(idx);
+                    match self.resolve_profile(idx, project) {
+                        Ok(profile) => profile_to_nodes.entry(profile).or_default().push(idx),
+                        Err(err) => errors.push(err),
                     }
                 }
                 versioned_sources.insert(version, profile_to_nodes);
@@ -1418,6 +1361,32 @@ mod tests {
         snapbox::assert_data_eq!(
             err.to_string(),
             snapbox::str!["Missing profile satisfying settings restrictions for src/Lib.sol"]
+        );
+    }
+
+    #[test]
+    fn unavailable_versions_report_all_inputs_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let sources = Sources::from([
+            (paths.sources.join("A.sol"), Source::new("pragma solidity =0.8.20;")),
+            (paths.sources.join("B.sol"), Source::new("pragma solidity =0.8.30;")),
+        ]);
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(Version::new(0, 8, 25)),
+            CompilerVersion::Remote(Version::new(0, 8, 30)),
+        ]);
+        let mut project =
+            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        project.offline = true;
+        let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+        let err = graph.get_input_node_versions(&project, &HashMap::new()).unwrap_err();
+
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![[r#"
+Encountered invalid compiler version in src/A.sol: No compiler version installed that matches the version requirement: =0.8.20
+Encountered invalid compiler version in src/B.sol: No compiler version installed that matches the version requirement: =0.8.30"#]]
         );
     }
 
