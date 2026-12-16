@@ -7,9 +7,9 @@ use foundry_common::{
     fs::{canonicalize_path, normalize_path},
 };
 use foundry_compilers::{
-    ArtifactFile, ArtifactId, ArtifactOutput, ConfigurableArtifacts, FileFilter,
-    ProjectCompileOutput, ProjectPathsConfig, artifacts::ConfigurableContractArtifact,
-    compilers::multi::MultiCompilerParser, resolver::GraphEdges, utils::source_name,
+    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FileFilter, ProjectCompileOutput,
+    ProjectPathsConfig, compilers::multi::MultiCompilerParser, resolver::GraphEdges,
+    utils::source_name,
 };
 use foundry_config::{Config, InlineConfig, NatSpec, filter::GlobMatcher};
 use itertools::Itertools;
@@ -79,21 +79,6 @@ fn input_importers<'a>(
     })
 }
 
-/// Coverage strips the project root from artifact keys before running tests.
-fn script_files<'a>(
-    output: &'a ProjectCompileOutput,
-    path: &'a Path,
-    root: &Path,
-    name: &str,
-) -> impl Iterator<Item = &'a ArtifactFile<ConfigurableContractArtifact>> + Clone + use<'a> {
-    let source = source_name(path, root);
-    [output.compiled_artifacts(), output.cached_artifacts()]
-        .map(|artifacts| artifacts.get(path).or_else(|| artifacts.get(source))?.get(name))
-        .into_iter()
-        .flatten()
-        .flatten()
-}
-
 /// The filter to use during testing.
 ///
 /// See also `FileFilter`.
@@ -139,10 +124,14 @@ impl FilterArgs {
     pub const fn is_empty(&self) -> bool {
         self.test_pattern.is_none()
             && self.test_pattern_inverse.is_none()
-            && self.contract_pattern.is_none()
-            && self.contract_pattern_inverse.is_none()
+            && !self.has_contract_filter()
             && self.path_pattern.is_none()
             && self.path_pattern_inverse.is_none()
+    }
+
+    /// Returns whether either contract pattern is set.
+    pub(super) const fn has_contract_filter(&self) -> bool {
+        self.contract_pattern.is_some() || self.contract_pattern_inverse.is_some()
     }
 
     /// Merges the set filter globs with the config's values
@@ -309,22 +298,16 @@ impl ProjectPathsAwareFilter {
             && !self.args_filter.contract_pattern_inverse.as_ref().is_some_and(matches)
     }
 
-    /// Keep the discovery name even if a filtered build shortens the suite.
-    fn selected_name<'a>(
-        &'a self,
-        source: &Path,
-        suite: &'a str,
-        job: (&Version, &str),
-    ) -> Option<&'a str> {
-        let Some(targets) = &self.selected_scripts else { return Some(suite) };
-        targets
-            .iter()
-            .find(|id| {
+    /// Match the discovered job even if the filtered build drops a suffix.
+    fn is_script_selected(&self, source: &Path, suite: &str, job: (&Version, &str)) -> bool {
+        self.selected_scripts.as_ref().is_none_or(|targets| {
+            let name = original_name(suite);
+            targets.iter().any(|id| {
                 id.source == source
-                    && original_name(&id.name) == original_name(suite)
+                    && original_name(&id.name) == name
                     && (&id.version, id.profile.as_str()) == job
             })
-            .map(|id| id.name.as_str())
+        })
     }
 
     /// Separate builds can cache different jobs as `Deploy.json` in different directories.
@@ -338,21 +321,29 @@ impl ProjectPathsAwareFilter {
         self.script_names.clear();
         let mut aliases = HashMap::<_, Vec<_>>::new();
         for (path, contracts) in output.cached_artifacts() {
-            if !self.paths.is_script(path) {
-                continue;
-            }
             let source = source_name(path, root);
-            let path = root.join(source);
-            for name in contracts.keys() {
-                let files = script_files(output, &path, root, name);
+            let absolute = root.join(source);
+            // Coverage strips the root from artifact keys. The graph uses absolute paths.
+            let compiled = output.compiled_artifacts();
+            let compiled = compiled.get(&absolute).or_else(|| compiled.get(source));
+            for (name, cached) in contracts {
+                let fresh =
+                    compiled.and_then(|c| c.get(name)).map(Vec::as_slice).unwrap_or_default();
+                if cached.len() + fresh.len() < 2 {
+                    continue;
+                }
+                let files = fresh.iter().chain(cached);
                 if files.clone().map(|f| f.file.file_stem()).all_unique() {
                     continue;
+                }
+                if !self.paths.is_script(path) {
+                    break;
                 }
                 let jobs = files
                     .filter(|file| {
                         let job = (&file.version, file.profile.as_str());
-                        self.selected_name(source, name, job).is_some()
-                            && input_importers(output.graph(), &path, job).next().is_some()
+                        self.is_script_selected(source, name, job)
+                            && input_importers(output.graph(), &absolute, job).next().is_some()
                     })
                     .collect_vec();
                 let versions = !jobs.iter().map(|f| &f.version).all_equal();
@@ -419,9 +410,7 @@ impl ProjectPathsAwareFilter {
         targets.sort_by(|a, b| {
             (!a.name.contains('.'), &a.source).cmp(&(!b.name.contains('.'), &b.source))
         });
-        let args = self.args();
-        let by_contract =
-            args.contract_pattern.is_some() || args.contract_pattern_inverse.is_some();
+        let by_contract = self.args().has_contract_filter();
         let mut versions = InputVersions::new();
         for target in &targets {
             let path = self.paths.root.join(&target.source);
@@ -514,12 +503,15 @@ impl TestFilter for ProjectPathsAwareFilter {
     }
 
     fn matches_artifact(&self, id: &ArtifactId) -> bool {
+        if self.selected_scripts.is_none() && !self.args_filter.has_contract_filter() {
+            return true;
+        }
         if !self.script_only(&id.source) {
             return self.matches_contract(&id.name);
         }
         let job = (&id.version, id.profile.as_str());
         if self.selected_scripts.is_some() {
-            self.selected_name(&id.source, &id.name, job).is_some()
+            self.is_script_selected(&id.source, &id.name, job)
         } else {
             self.matches_script(&id.name, job)
         }

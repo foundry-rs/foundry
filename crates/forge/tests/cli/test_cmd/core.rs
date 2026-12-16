@@ -761,12 +761,19 @@ fn filtered_tests_use_selected_script_profile_with_warm_cache(prj: _, cmd: _) {
     add_prod_deploy(&prj, FAILING_SCRIPT);
     prj.update_config(|c| c.dynamic_test_linking = false);
     prj.add_test("Default.t.sol", &format!("{IMPORT_DEPLOY} {FAILING_TEST}"));
-    check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
-    check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
-    // Separately cached profiles share a display name, but both failures must survive.
     let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
-    cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
+    // The cached default artifact can collide with a fresh or separately cached prod artifact.
+    for cache_prod in [false, true] {
+        prj.clear();
+        check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
+        if cache_prod {
+            check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
+        }
+        cmd.forge_fuse()
+            .args(["test", "--json", "--mt", "testDeploy"])
+            .assert_json_stdout_with_status(false, both);
+    }
 
     // Both inputs are built, but only the prod script was selected.
     cmd.forge_fuse()
