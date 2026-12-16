@@ -4972,10 +4972,10 @@ impl SymbolicWorld {
     /// Includes accounts that exist only in the backend, such as contracts deployed in `setUp`,
     /// which the world caches only once touched, and (outside equivalence mode) the cheatcode
     /// address, which has code and can hold balances. Equivalence mode treats test-harness
-    /// addresses as ordinary accounts and ignores `Executor::new`'s seeded cheatcode stub. A
-    /// representative account only carries the state written through its expression, so it is a
-    /// candidate only where `has_state` holds; elsewhere the expression may denote a real account
-    /// whose state must show through.
+    /// addresses as ordinary accounts and ignores the backend's empty cheatcode account unless
+    /// code was explicitly written to it. A representative account only carries the state written
+    /// through its expression, so it is a candidate only where `has_state` holds; elsewhere the
+    /// expression may denote a real account whose state must show through.
     fn candidate_addresses(
         &self,
         executor: &ExecutorView<'_>,
@@ -5010,7 +5010,7 @@ impl SymbolicWorld {
         address: Address,
         account: Option<&AccountInfo>,
     ) -> bool {
-        self.ignores_backend_cheatcode_slot(address) && Self::is_seeded_cheatcode_stub(account)
+        self.ignores_backend_cheatcode_slot(address) && account.is_none_or(AccountInfo::is_empty)
     }
 
     fn ignores_backend_cheatcode_account(
@@ -5019,21 +5019,19 @@ impl SymbolicWorld {
         address: Address,
     ) -> bool {
         self.ignores_backend_cheatcode_slot(address)
-            && Self::is_seeded_cheatcode_stub(
-                executor.backend.basic(address).ok().flatten().as_ref(),
-            )
+            && executor
+                .backend
+                .basic(address)
+                .ok()
+                .flatten()
+                .as_ref()
+                .is_none_or(AccountInfo::is_empty)
     }
 
     fn ignores_backend_cheatcode_slot(&self, address: Address) -> bool {
         self.symbolic_accounts
             && address == CHEATCODE_ADDRESS
             && !self.written_code.contains(&address)
-    }
-
-    fn is_seeded_cheatcode_stub(account: Option<&AccountInfo>) -> bool {
-        account.is_none_or(|account| {
-            account.balance.is_zero() && account.nonce == 0 && account.is_empty_code_hash()
-        })
     }
 }
 

@@ -1207,7 +1207,7 @@ Explored [..]
         ])
         .assert_failure()
         .stderr_eq(str![[r#"
-Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS[..]
 
 "#]]);
 
