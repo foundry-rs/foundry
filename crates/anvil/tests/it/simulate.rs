@@ -2371,6 +2371,56 @@ async fn test_simulate_preserves_amsterdam_transfer_logs_rpc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_simulate_amsterdam_trace_transfers_reverted_inner_call_rpc() {
+    let config = NodeConfig::test()
+        .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+        .with_base_fee(Some(0));
+    let (_api, handle) = spawn(config).await;
+    // CALL(gas, 0xc3.., 1, 0, 0, 0, 0) POP LOG0(0, 0) STOP
+    let forwarder = format!("0x5f5f5f5f600173c3{}5af1505f5fa000", "00".repeat(19));
+    let response = rpc_request(
+        &handle.http_endpoint(),
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [{
+                "stateOverrides": {
+                    "0xc000000000000000000000000000000000000000": {"balance": "0x2"},
+                    "0xc200000000000000000000000000000000000000": {"code": forwarder},
+                    // PUSH0 PUSH0 REVERT
+                    "0xc300000000000000000000000000000000000000": {"code": "0x5f5ffd"}
+                },
+                "calls": [{
+                    "from": "0xc000000000000000000000000000000000000000",
+                    "to": "0xc200000000000000000000000000000000000000",
+                    "value": "0x2"
+                }]
+            }],
+            "traceTransfers": true
+        }, "latest"]),
+    )
+    .await;
+
+    assert!(response.get("error").is_none(), "{response}");
+    let call = &response["result"][0]["calls"][0];
+    assert_eq!(call["status"], "0x1", "{call}");
+    let logs = call["logs"].as_array().unwrap();
+    let summary = logs
+        .iter()
+        .map(|log| (log["address"].as_str().unwrap(), log["logIndex"].as_str().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        summary,
+        [
+            ("0xfffffffffffffffffffffffffffffffffffffffe", "0x0"),
+            ("0xc200000000000000000000000000000000000000", "0x1"),
+        ]
+    );
+    // The transfer log is the outer 0xc0.. -> 0xc2.. transfer of 2 wei.
+    assert_eq!(logs[0]["topics"][2], format!("0x{:0<64}", "000000000000000000000000c2"));
+    assert_eq!(logs[0]["data"], format!("0x{:0>64}", "2"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_simulate_trace_transfer_excludes_callcode_rpc() {
     let config = NodeConfig::test()
         .with_hardfork(Some(EthereumHardfork::Cancun.into()))

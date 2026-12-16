@@ -10766,7 +10766,8 @@ impl Backend<FoundryNetwork> {
 
                     // EIP-7708 already logs the transfer, so traceTransfers adds nothing.
                     inspector = inspector.with_simulation_logs(
-                        trace_transfers && !Version::new(spec_id).feature(EvmFeatures::EIP7708),
+                        trace_transfers
+                            && !Version::new(*evm_env.spec_id()).feature(EvmFeatures::EIP7708),
                     );
                     trace!(target: "backend", env=?evm_env, spec=?evm_env.spec_id(),"simulate evm env");
                     let mut opts = self.evm_options(&evm_env);
