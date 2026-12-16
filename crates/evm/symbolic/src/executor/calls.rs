@@ -1495,7 +1495,7 @@ impl SymbolicExecutor {
         }
         let inherited_prank = state.callers();
         let writes_caller = self.call_writes_pranked_caller(executor, state, kind, Some(&value));
-        let writes_origin = self.call_writes_pranked_origin(kind);
+        let writes_origin = self.call_writes_pranked_origin(state, kind);
         let call_context = (!matches!(kind, CallKind::DelegateCall)).then(|| {
             state.prank_for_next_call(&mut self.cx, executor, writes_caller, writes_origin)
         });
@@ -2223,11 +2223,14 @@ impl SymbolicExecutor {
         // function of the call's inputs, which also covers every precompile.
         if self.equivalence.is_none() {
             candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
-            // When a stateless prank skipped the upfront caller/origin fork, a value-sending CALL
-            // back to that prank word (e.g. a refund to `msg.sender`) still needs every known
-            // concrete account as a candidate so existing codeless accounts receive their balance
-            // update just as the upfront fork would have done.
-            if matches!(kind, CallKind::Call) && sends_value && pranked_target {
+            // Known concrete accounts (including codeless ones) need candidate branches whenever a
+            // symbolic CALL transfers value—covering targets equal to a stateless prank word even
+            // when built via arithmetic or `Ite`—or when `expectCall`/`mockFunction` hooks may
+            // observe a codeless callee.
+            if (matches!(kind, CallKind::Call) && sends_value)
+                || !state.expected_calls.is_empty()
+                || !state.function_mocks.is_empty()
+            {
                 candidates.extend(
                     state
                         .world
@@ -2284,7 +2287,7 @@ impl SymbolicExecutor {
             }
             let writes_caller =
                 self.call_writes_pranked_caller(executor, &branch, kind, Some(&value));
-            let writes_origin = self.call_writes_pranked_origin(kind);
+            let writes_origin = self.call_writes_pranked_origin(&branch, kind);
             let (call_caller, _, _) =
                 branch.prank_for_next_call(&mut self.cx, executor, writes_caller, writes_origin);
             if matches!(kind, CallKind::Call) && branch.starts_isolated_transaction(executor) {

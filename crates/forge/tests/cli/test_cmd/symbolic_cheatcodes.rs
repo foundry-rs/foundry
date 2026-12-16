@@ -11266,6 +11266,36 @@ contract LazyPrankTarget {
         lastCaller = msg.sender;
         paid += msg.value;
     }
+
+    function pingEmpty() external returns (bool ok) {
+        (ok,) = msg.sender.call("");
+    }
+
+    function pingSelector() external returns (uint256 result) {
+        (bool ok, bytes memory data) = msg.sender.call(abi.encodeWithSelector(bytes4(0x12345678)));
+        require(ok);
+        result = abi.decode(data, (uint256));
+    }
+
+    function refundCallerWithHighBit() external payable {
+        bool ok;
+        assembly {
+            ok := call(gas(), add(caller(), shl(160, 1)), 1, 0, 0, 0, 0)
+        }
+        require(ok);
+    }
+
+    function refundCallerIte(bool flag) external payable {
+        address to = flag ? msg.sender : address(0xdead);
+        (bool ok,) = to.call{value: 1}("");
+        require(ok);
+    }
+}
+
+contract MockCallbackTarget {
+    fallback(bytes calldata) external returns (bytes memory) {
+        return abi.encode(uint256(77));
+    }
 }
 
 contract SymbolicLazyPrankSinglePath is Test {
@@ -11394,6 +11424,45 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         (bool ok,) = x.call("");
         assertTrue(ok);
     }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkPrankValueRefundWithHighBitUpdatesCodelessBalance(address who) public {
+        address alice = address(0xA11CE);
+        vm.deal(alice, 5);
+        vm.deal(address(target), 1);
+        vm.prank(who);
+        target.refundCallerWithHighBit();
+        assert(alice.balance != 6);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkPrankValueRefundIteUpdatesCodelessBalance(address who, bool flag) public {
+        address alice = address(0xA11CE);
+        vm.deal(alice, 5);
+        vm.deal(address(target), 1);
+        vm.prank(who);
+        target.refundCallerIte(flag);
+        assert(alice.balance != 6);
+    }
+
+    function checkPrankCallbackReachesExpectCallOnCodelessAccount(address who) public {
+        address alice = address(0xA11CE);
+        vm.deal(alice, 5);
+        vm.expectCall(alice, "", 0);
+        vm.prank(who);
+        target.pingEmpty();
+    }
+
+    function checkPrankCallbackReachesMockFunctionOnCodelessAccount(address who) public {
+        address alice = address(0xA11CE);
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.deal(alice, 5);
+        vm.mockFunction(alice, address(mockImpl), abi.encodeWithSelector(bytes4(0x12345678)));
+        vm.prank(who);
+        try target.pingSelector() returns (uint256 result) {
+            assert(result != 77);
+        } catch {}
+    }
 }
 "#,
     );
@@ -11427,14 +11496,18 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 6 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 10 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
+[FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundIteUpdatesCodelessBalance(address,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundWithHighBitUpdatesCodelessBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenCreateAliasesFundedCreator(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
