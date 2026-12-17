@@ -7535,34 +7535,27 @@ where
         Ok(outcome)
     }
 
-    /// Mines replacement blocks after the caller has rewound the chain for a reorg.
+    /// Mines a replacement block after the caller has rewound the chain for a reorg.
     ///
-    /// `replaced_blocks` holds the hashes of the removed blocks, lowest height first. Each
-    /// replacement block derives its `prevrandao` from the block it replaces, so the new chain
-    /// always differs from the old one.
+    /// `replaced_block` is the hash of the removed block at this height. The replacement block
+    /// derives its `prevrandao` from it, so the new chain always differs from the old one.
     ///
-    /// The caller must hold the mining lock across ancestor selection, rollback, and this method.
-    pub async fn reorg(
+    /// The caller must hold the mining lock across ancestor selection, rollback, and every
+    /// replacement block.
+    pub async fn mine_reorg_block(
         &self,
-        depth: u64,
-        tx_pairs: HashMap<u64, Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>>,
-        replaced_blocks: &[B256],
+        transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        replaced_block: B256,
         _mining_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), BlockchainError> {
-        // Create the new reorged chain, filling the blocks with transactions if supplied
-        for i in 0..depth {
-            let to_be_mined = tx_pairs.get(&i).cloned().unwrap_or_else(Vec::new);
-            let replaced_block = replaced_blocks.get(i as usize).copied();
-            let outcome =
-                self.do_mine_block_locked(to_be_mined, false, false, replaced_block).await?;
-            node_info!(
-                "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
-                outcome.block_number,
-                outcome.included.len(),
-                outcome.invalid.len()
-            );
-        }
-
+        let outcome =
+            self.do_mine_block_locked(transactions, false, false, Some(replaced_block)).await?;
+        node_info!(
+            "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
+            outcome.block_number,
+            outcome.included.len(),
+            outcome.invalid.len()
+        );
         Ok(())
     }
 
