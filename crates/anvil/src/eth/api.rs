@@ -989,8 +989,8 @@ impl<N: Network> EthApi<N> {
             self.fee_history_cache.lock().clear();
             warning
         } else {
-            // Unlike fork preparation, memory preparation snapshots live local fee state and does
-            // no remote I/O. Keep that snapshot and its publication under one mining guard.
+            // Unlike fork preparation, memory preparation does no remote I/O. Keep it and its
+            // publication under one mining guard.
             let _mining = self.backend.lock_mining().await;
             let staged = self.backend.prepare_memory_reset().await?;
             self.backend.commit_memory_reset(staged).await?;
@@ -6546,22 +6546,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn memory_reset_stages_live_fees_after_active_mining() {
+    async fn memory_reset_waits_for_active_mining() {
         let (api, _handle) = spawn(NodeConfig::test()).await;
         api.backend.set_base_fee(123);
 
         // Model an in-flight miner that publishes its final fee update before completing. Reset
-        // must wait to snapshot that state until mining finishes.
+        // must wait until mining finishes, and the published fee must not leak into the reset.
         let mining = api.backend.lock_mining().await;
         let mut reset = std::pin::pin!(api.anvil_reset(None));
-        assert!(futures::poll!(reset.as_mut()).is_pending());
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut reset).await.is_err());
 
         api.backend.set_base_fee(456);
         drop(mining);
         tokio::time::timeout(Duration::from_secs(5), reset).await.unwrap().unwrap();
 
-        assert_eq!(api.backend.evm_env().read().block_env.basefee, 456);
-        assert_eq!(api.base_fee().unwrap(), Some(U256::from(crate::eth::fees::INITIAL_BASE_FEE)));
+        let initial = crate::eth::fees::INITIAL_BASE_FEE;
+        assert_eq!(api.backend.evm_env().read().block_env.basefee, initial);
+        assert_eq!(api.base_fee().unwrap(), Some(U256::from(initial)));
     }
 
     // Gas estimation runs the call at the highest gas limit, then once per step of a binary
@@ -6702,6 +6703,36 @@ mod tests {
         let rewards = fee_history.reward.unwrap();
         assert_eq!(rewards.len(), count as usize);
         assert!(rewards.iter().all(|reward| reward.len() == 1));
+    }
+
+    // Cache entries from the previous chain must not survive `anvil_reset` merely because the new
+    // chain reuses the same block number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fee_history_ignores_stale_cache_after_reset() {
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let cached = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = api.fee_history_cache.lock().get(&1) {
+                        break item.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        api.anvil_set_next_block_base_fee_per_gas(U256::from(123)).await.unwrap();
+        api.mine_one().await.unwrap();
+        let stale = cached().await;
+
+        api.anvil_reset(None).await.unwrap();
+        api.mine_one().await.unwrap();
+        cached().await;
+        api.fee_history_cache.lock().insert(1, stale);
+
+        let history = api.fee_history(U256::ONE, BlockNumber::Number(1), vec![]).await.unwrap();
+        assert_eq!(history.base_fee_per_gas[0], crate::eth::fees::INITIAL_BASE_FEE as u128);
     }
 
     #[tokio::test(flavor = "multi_thread")]
