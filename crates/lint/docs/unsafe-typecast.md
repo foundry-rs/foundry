@@ -7,8 +7,9 @@
 
 Reports casts where the source value's type can exceed the target type (for example,
 `uint256 → uint128` or `int256 → uint128`). An unsigned value masked to the target width, such
-as `uint8(value & 0xff)`, is not flagged. A preceding manual range check may still produce a
-warning; review that check before suppressing the lint.
+as `uint8(value & 0xff)`, is not flagged. Neither is a string or hex literal cast directly to a
+fixed-size bytes type, because the compiler rejects a literal that does not fit. A preceding
+manual range check may still produce a warning; review that check before suppressing the lint.
 
 ## Why is this bad?
 

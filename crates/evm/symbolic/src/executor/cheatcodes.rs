@@ -3604,10 +3604,8 @@ impl SymbolicExecutor {
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateString => {
-                let bytes = state.fresh_printable_ascii_bytes(
-                    &mut self.cx,
-                    self.config.default_dynamic_length as usize,
-                );
+                let bytes =
+                    state.fresh_bytes(&mut self.cx, self.config.default_dynamic_length as usize);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateStringSized => {
@@ -3622,7 +3620,7 @@ impl SymbolicExecutor {
                     .ok()
                     .filter(|len| *len <= self.config.max_calldata_bytes as usize)
                     .ok_or(SymbolicError::Unsupported("symbolic svm.createString length"))?;
-                let bytes = state.fresh_printable_ascii_bytes(&mut self.cx, len);
+                let bytes = state.fresh_bytes(&mut self.cx, len);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateCalldata { target, view_flag } => {

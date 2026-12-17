@@ -80,6 +80,11 @@ impl CheatsManager {
         self.state.write().auto_impersonate_accounts = enabled
     }
 
+    /// Returns whether any explicit impersonation remains active, independent of auto mode.
+    pub(crate) fn has_explicit_impersonation(&self) -> bool {
+        !self.state.read().impersonated_accounts.is_empty()
+    }
+
     /// Returns all accounts that are currently being impersonated.
     pub fn impersonated_accounts(&self) -> AddressHashSet {
         self.state.read().impersonated_accounts.clone()

@@ -2768,10 +2768,9 @@ impl Config {
                 }
                 _ => None,
             };
-            for source in sources.keys().filter(|path| {
-                res.paths.is_match(path)
-                    || path.strip_prefix(&paths.root).is_ok_and(|path| res.paths.is_match(path))
-            }) {
+            for source in
+                sources.keys().filter(|path| res.paths.is_match_with_root(path, &paths.root))
+            {
                 let mut res: RestrictionsWithVersion<_> =
                     res.clone().try_into().map_err(SolcError::msg)?;
                 res.compiler.clone_from(&compiler);
@@ -11541,6 +11540,45 @@ mod tests {
                 "Unknown vyper key should trigger warning, got: {:?}",
                 cfg.warnings
             );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn warns_on_unknown_soldeer_keys() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "foundry.toml",
+                r#"
+                [profile.default]
+                src = "src"
+
+                [soldeer]
+                remappings_generate = true
+                remappings_regenerate = false
+                remappings_version = true
+                remappings_prefix = "@"
+                remappings_location = "config"
+                recursive_deps = true
+                remapings_version = false
+                "#,
+            )?;
+
+            let cfg = Config::load().unwrap();
+            let soldeer_warnings = cfg
+                .warnings
+                .iter()
+                .filter_map(|w| match w {
+                    crate::Warning::UnknownSectionKey { key, section, .. }
+                        if section == "soldeer" =>
+                    {
+                        Some(key.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(soldeer_warnings, ["remapings_version"], "got: {:?}", cfg.warnings);
 
             Ok(())
         });

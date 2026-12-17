@@ -1,6 +1,7 @@
 //! User-visible state snapshots.
 
-use super::{EvmEnv, ForkRegistry, PersistentWrite, SendableExt, StoredExt};
+use super::{EvmEnv, ForkInfo, Parked, PersistentWrite, SendableExt, StoredExt};
+use alloy_primitives::U256;
 use evm2::{
     EvmFeatures, EvmTypesHost,
     evm::{EmptyDB, State, StateCheckpoint, StateSnapshot},
@@ -13,13 +14,14 @@ type Ledger = Vec<(usize, usize, PersistentWrite)>;
 /// Everything a snapshot revert restores.
 ///
 /// evm2's [`StateSnapshot`] covers the running context's accepted and in-flight state but not its
-/// backing database; the fork registry supplies that, along with every inactive fork's accepted
-/// state.
+/// backing database. Only the active context and its fork identity are restored.
 pub struct LifecycleSnapshot<T: EvmTypesHost> {
     /// The running context's state.
     pub(super) state: StateSnapshot,
-    /// Forks, persistent accounts and the active selection.
-    pub(super) forks: ForkRegistry<T>,
+    /// The context backing the running state.
+    pub(super) context: Parked<T>,
+    /// The active fork's identity, or `None` for the local context.
+    pub(super) fork: Option<(U256, ForkInfo)>,
     /// Environment of the running context.
     pub(super) env: EvmEnv<T>,
     /// Network extension state of the running context.
@@ -32,7 +34,8 @@ impl<T: EvmTypesHost<EvmExt: SendableExt>> Clone for LifecycleSnapshot<T> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
-            forks: self.forks.clone(),
+            context: self.context.clone(),
+            fork: self.fork.clone(),
             env: self.env,
             ext: self.ext.clone(),
             transaction: self.transaction,
@@ -42,7 +45,7 @@ impl<T: EvmTypesHost<EvmExt: SendableExt>> Clone for LifecycleSnapshot<T> {
 
 impl<T: EvmTypesHost> fmt::Debug for LifecycleSnapshot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LifecycleSnapshot").field("forks", &self.forks).finish_non_exhaustive()
+        f.debug_struct("LifecycleSnapshot").field("fork", &self.fork).finish_non_exhaustive()
     }
 }
 

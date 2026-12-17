@@ -243,7 +243,7 @@ impl From<&AccountInfo> for SnapshotAccount {
 
 impl From<SnapshotAccount> for AccountInfo {
     fn from(account: SnapshotAccount) -> Self {
-        let code = account.code.filter(|code| !code.is_empty()).map(Bytecode::new_raw);
+        let code = account.code.filter(|code| !code.is_empty()).map(Bytecode::from_stored);
         Self {
             extension: account.extension.into(),
             ..Self::new(account.balance, account.nonce, account.code_hash, code)
@@ -940,7 +940,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
             info.code = None;
         } else {
             info.code_hash = keccak256(&code);
-            info.code = Some(Bytecode::new_raw(code));
+            info.code = Some(Bytecode::from_stored(code));
         }
         self.insert_account(address, info);
         Ok(())
@@ -985,7 +985,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
                         nonce,
                         // set automatically from the code.
                         KECCAK256_EMPTY,
-                        (!account.code.is_empty()).then(|| Bytecode::new_raw(account.code)),
+                        (!account.code.is_empty()).then(|| Bytecode::from_stored(account.code)),
                     )
                 },
             );
@@ -1896,6 +1896,24 @@ mod test {
         };
         assert_eq!(code(1), Bytecode::new_eip7702(delegate).original_bytes());
         assert_eq!(code(2), Bytecode::new_eip7702(delegate).original_bytes());
+    }
+
+    #[test]
+    fn deserializes_malformed_delegation_snapshot_code() {
+        let code = Bytes::from_static(&[0xef, 0x01, 0x00, 0x01]);
+        let snapshot = serde_json::from_value::<StateSnapshot>(serde_json::json!({
+            "accounts": {
+                "0x0000000000000000000000000000000000000001": {
+                    "balance": "0x0", "nonce": 0, "code_hash": keccak256(&code), "code": code
+                }
+            },
+            "storage": {},
+            "block_hashes": {}
+        }))
+        .unwrap();
+
+        let account = &snapshot.accounts[&Address::with_last_byte(1)];
+        assert_eq!(account.code.as_ref().unwrap().original_bytes(), code);
     }
 
     #[test]

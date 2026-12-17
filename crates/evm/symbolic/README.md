@@ -653,7 +653,7 @@ its target.
 Supported ABI shapes include:
 
 - integers, booleans, addresses, fixed bytes, and dynamic bytes
-- strings, constrained to printable ASCII for model extraction
+- strings, constrained to well-formed UTF-8, as Forge generates them
 - fixed and dynamic arrays
 - tuples and structs, represented through ABI tuples
 
