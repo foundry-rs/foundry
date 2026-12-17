@@ -941,7 +941,7 @@ Password for keystore `testAccount` was changed successfully. [ADDRESS]
 // HOME does not override the default keystore directory on Windows.
 #[cfg(not(windows))]
 #[casttest]
-fn wallet_list_turnkey_skips_local_accounts(prj: _, cmd: _) {
+fn wallet_list_remote_signers_skip_local_accounts(prj: _, cmd: _) {
     let keystores = prj.root().join(".foundry/keystores");
     fs::create_dir_all(&keystores).unwrap();
     fs::write(keystores.join("local-account"), "").unwrap();
