@@ -1264,8 +1264,8 @@ fn dynamic_test_linking_failure<E: CompilationError>(
             "YulException" if error.message.contains("too deep in the stack") => "stack too deep",
             "CompilerError" if error.message.contains("Stack too deep") => {
                 // Legacy codegen compiles each function separately, so native linking fails the
-                // same way in a source that DTL did not change. The IR pipeline inlines across
-                // sources, so its `YulException` always retries.
+                // same way in a source that DTL did not change. A `YulException` can come from
+                // inlined or generated Yul in either pipeline, so it always retries.
                 if let Some(location) = &error.source_location
                     && !preprocessor.rewrote_source(Path::new(&location.file))
                 {
