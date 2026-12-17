@@ -1,6 +1,7 @@
 use chisel::session::ChiselSession;
+use foundry_compilers::solc::Solc;
 use foundry_evm::core::evm::EthEvmNetwork;
-use foundry_test_utils::{snapbox, str};
+use foundry_test_utils::{rpc::spawn_rpc_proxy_requiring_header, snapbox, str, util::SOLC_VERSION};
 use std::{fs, path::Path};
 
 use std::os::unix::fs::PermissionsExt;
@@ -146,6 +147,47 @@ async fn fork_alias_output_omits_url_credentials() {
         .success()
         .stdout_eq(str![[r#"
 Set fork URL to http://127.0.0.1:[..]/
+
+"#]])
+        .stderr_eq(str![""]);
+}
+
+// Startup detects the network before the session exists, so it needs the entry's `auth` as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_fork_uses_rpc_endpoint_auth() {
+    let solc = Solc::find_or_install(&SOLC_VERSION.parse().unwrap()).unwrap();
+    let (_api, handle) = anvil::spawn(anvil::NodeConfig::test().with_chain_id(Some(4242u64))).await;
+    let endpoint = spawn_rpc_proxy_requiring_header(
+        handle.http_endpoint(),
+        "authorization",
+        "Bearer endpoint",
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("foundry.toml"),
+        format!(
+            r#"
+[profile.default]
+eth_rpc_headers = ["Authorization: Bearer global"]
+[rpc_endpoints]
+gateway = {{ endpoint = "{endpoint}", auth = "Bearer endpoint" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    command(home.path())
+        .arg("--use")
+        .arg(&solc.solc)
+        .args(["--fork-url", "gateway", "eval", "block.chainid"])
+        .assert()
+        .success()
+        .stdout_eq(str![[r#"
+Type: uint256
+├ Hex: 0x1092
+├ Hex (full word): 0x0000000000000000000000000000000000000000000000000000000000001092
+└ Decimal: 4242
 
 "#]])
         .stderr_eq(str![""]);
