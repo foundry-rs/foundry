@@ -3074,8 +3074,7 @@ impl SymbolicWorld {
         let base = executor
             .backend
             .storage(CHEATCODE_ADDRESS, GLOBAL_FAIL_SLOT)
-            .map(|value| SymExpr::constant(cx, value))
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+            .map(|value| SymExpr::constant(cx, value))?;
         let key = SymExpr::constant(cx, GLOBAL_FAIL_SLOT);
         Ok(StorageWrite::select_from(cx, &self.storage, CHEATCODE_ADDRESS, key, base))
     }
@@ -3456,11 +3455,7 @@ impl SymbolicWorld {
             let chosen = || -> Result<bool, SymbolicError> {
                 Ok(unaliased
                     && !self.created_accounts.contains(&account)
-                    && executor
-                        .backend
-                        .basic(account)
-                        .map_err(|err| SymbolicError::Backend(err.to_string()))?
-                        .is_none_or(|info| info.is_empty()))
+                    && executor.backend.basic(account)?.is_none_or(|info| info.is_empty()))
             };
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
@@ -3788,15 +3783,10 @@ impl SymbolicWorld {
             return executor
                 .backend
                 .storage(address, key)
-                .map(|value| SymExpr::constant(cx, value))
-                .map_err(|err| SymbolicError::Backend(err.to_string()));
+                .map(|value| SymExpr::constant(cx, value));
         }
         if let Some(key) = key.as_const() {
-            executor
-                .backend
-                .storage(address, key)
-                .map(|value| SymExpr::constant(cx, value))
-                .map_err(|err| SymbolicError::Backend(err.to_string()))
+            executor.backend.storage(address, key).map(|value| SymExpr::constant(cx, value))
         } else {
             if let Some(value) = self.symbolic_key_base_reads.get(&(address, key.clone())) {
                 return Ok(value.clone());
@@ -3862,10 +3852,7 @@ impl SymbolicWorld {
             && account_overwrite != Some(true)
             && !self.arbitrary_storage_all
         {
-            let concrete = executor
-                .backend
-                .storage(address, slot)
-                .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+            let concrete = executor.backend.storage(address, slot)?;
             if !concrete.is_zero() {
                 let value = SymExpr::constant(cx, concrete);
                 return Ok(Some(StorageWrite::select_from(
@@ -4193,8 +4180,7 @@ impl SymbolicWorld {
             return executor
                 .backend
                 .storage(address, slot)
-                .map(|value| SymExpr::constant(cx, value))
-                .map_err(|err| SymbolicError::Backend(err.to_string()));
+                .map(|value| SymExpr::constant(cx, value));
         }
         // Like other storage, slots the backend has not loaded read zero under zero-init and an
         // abstract value otherwise. Without a fork, the backend holds all storage, so arbitrary
@@ -4426,7 +4412,6 @@ impl SymbolicWorld {
         executor
             .backend
             .basic(address)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))
             .map(|account| account.map(|account| account.balance).unwrap_or_default())
     }
 
@@ -4516,7 +4501,6 @@ impl SymbolicWorld {
         executor
             .backend
             .basic(address)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))
             .map(|account| account.map(|account| account.nonce).unwrap_or_default())
     }
 
@@ -4637,10 +4621,7 @@ impl SymbolicWorld {
         if let Some(code) = self.code_cache.get(&address) {
             return Ok(code.clone());
         }
-        let account = executor
-            .backend
-            .basic(address)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+        let account = executor.backend.basic(address)?;
         if let Some(account) = account.as_ref()
             && (account.nonce != 0
                 || !account.balance.is_zero()
@@ -4714,10 +4695,7 @@ impl SymbolicWorld {
         }
         for slot in 0..HISTORY_SERVE_WINDOW {
             let slot = U256::from(slot);
-            let value = executor
-                .backend
-                .storage(HISTORY_STORAGE_ADDRESS, slot)
-                .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+            let value = executor.backend.storage(HISTORY_STORAGE_ADDRESS, slot)?;
             if !value.is_zero() {
                 slots.insert(slot);
             }
@@ -4748,10 +4726,7 @@ impl SymbolicWorld {
         // until `vm.etch` or a self-destruct writes their code.
         if (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS)
             && !self.written_code.contains(&address)
-            && let Some(account) = executor
-                .backend
-                .basic(address)
-                .map_err(|err| SymbolicError::Backend(err.to_string()))?
+            && let Some(account) = executor.backend.basic(address)?
         {
             return Ok(SymExpr::constant(cx, account.code_hash.into()));
         }
@@ -5152,10 +5127,7 @@ impl SymbolicBlock {
         if let Some(hash) = self.block_hashes.get(&block_number) {
             return Ok(hash.clone());
         }
-        let hash = executor
-            .backend
-            .block_hash(block_number)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+        let hash = executor.backend.block_hash(block_number)?;
         Ok(SymExpr::constant(cx, U256::from_be_slice(hash.as_slice())))
     }
 
