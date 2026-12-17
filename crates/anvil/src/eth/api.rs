@@ -16,8 +16,11 @@ use crate::{
     ClientFork, LoggingManager, Miner, MiningMode, StorageInfo,
     eth::{
         backend::{
-            self, db::SerializableState, mem::MIN_TRANSACTION_GAS,
-            notifications::ChainNotifications, tempo_consensus::TempoConsensusIdentity,
+            self,
+            db::SerializableState,
+            mem::{MIN_TRANSACTION_GAS, ReorgBlockState},
+            notifications::ChainNotifications,
+            tempo_consensus::TempoConsensusIdentity,
             validate::TransactionValidator,
         },
         error::{
@@ -4861,6 +4864,46 @@ impl EthApi<FoundryNetwork> {
             .map_err(BlockchainError::redact_fork_request)
     }
 
+    /// Builds and signs a JSON transaction of `anvil_reorg`, estimating a missing gas limit on
+    /// `gas_estimation_block`.
+    async fn reorg_json_transaction(
+        &self,
+        request: FoundryTransactionRequest,
+        from: Address,
+        nonce: u64,
+        fee_defaults: Option<TransactionFeeDefaults>,
+        estimate_gas: impl AsyncFnOnce(FoundryTransactionRequest) -> Result<u128>,
+    ) -> Result<PendingTransaction<FoundryTxEnvelope>> {
+        let typed_tx = self
+            .build_tx_request_with_fee_defaults(request, nonce, fee_defaults, estimate_gas)
+            .await?;
+        let protocol_pending = {
+            #[cfg(feature = "monad")]
+            {
+                if from == monad_evm2::staking::constants::SYSTEM_ADDRESS {
+                    self.monad_protocol_reorg_transaction(&typed_tx.clone().into_impersonated())
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "monad"))]
+            {
+                None
+            }
+        };
+        if let Some(pending) = protocol_pending {
+            Ok(pending)
+        } else if self.is_impersonated(from) {
+            let transaction = self.backend.impersonated_transaction(typed_tx, from).await?;
+            self.ensure_typed_transaction_supported(&transaction)?;
+            Ok(PendingTransaction::with_impersonated(transaction, from))
+        } else {
+            let transaction = self.sign_request(&from, typed_tx)?;
+            self.ensure_typed_transaction_supported(&transaction)?;
+            Ok(PendingTransaction::new(transaction)?)
+        }
+    }
+
     /// Reorgs the chain on the lifecycle task.
     async fn reorg(&self, options: ReorgOptions) -> Result<()> {
         let mining_guard = self.backend.lock_mining().await;
@@ -4933,19 +4976,18 @@ impl EthApi<FoundryNetwork> {
 
         // Convert the transaction requests to pool transactions if they exist, otherwise use empty
         // hashmap
-        let block_pool_txs = if tx_block_pairs.is_empty() {
+        let mut block_pool_txs = if tx_block_pairs.is_empty() {
             HashMap::default()
         } else {
             // Manage nonces for each signer
             // address -> cumulative nonce
             let mut nonces: HashMap<Address, u64> = HashMap::default();
 
-            let mut txs: HashMap<u64, Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>> =
-                HashMap::default();
+            let mut txs = HashMap::<_, Vec<_>>::default();
             for pair in tx_block_pairs {
                 let (tx_data, block_index) = pair;
 
-                let pending = match tx_data {
+                let (pending, rebuild) = match tx_data {
                     TransactionData::Raw(bytes) => {
                         let decoded = FoundryTxEnvelope::decode_2718_exact(bytes.as_ref())
                             .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
@@ -4962,11 +5004,12 @@ impl EthApi<FoundryNetwork> {
                                 None
                             }
                         };
-                        if let Some(pending) = protocol_pending {
+                        let pending = if let Some(pending) = protocol_pending {
                             pending
                         } else {
                             PendingTransaction::new(decoded)?
-                        }
+                        };
+                        (pending, None)
                     }
 
                     TransactionData::JSON(request) => {
@@ -4996,62 +5039,85 @@ impl EthApi<FoundryNetwork> {
                             )
                             .await?,
                         );
-
-                        // Build typed transaction request. Estimate missing gas on the common
-                        // block: the head this reorg discards can price storage more cheaply than
-                        // the state these transactions execute on.
-                        let typed_tx = self
-                            .build_tx_request_with_fee_defaults(
-                                request,
-                                *curr_nonce,
-                                fee_defaults,
-                                BlockRequest::Number(common_block.header.number()),
-                            )
-                            .await?;
-
-                        // Increment nonce
+                        let nonce = *curr_nonce;
                         *curr_nonce += 1;
 
-                        let protocol_pending = {
-                            #[cfg(feature = "monad")]
-                            {
-                                if from == monad_evm2::staking::constants::SYSTEM_ADDRESS {
-                                    self.monad_protocol_reorg_transaction(
-                                        &typed_tx.clone().into_impersonated(),
+                        // A missing gas limit is estimated again once the earlier transactions of
+                        // its block have run on the new chain; this build only validates it.
+                        let rebuild =
+                            request.gas_limit().is_none().then(|| (request.clone(), from, nonce));
+                        let pending = self
+                            .reorg_json_transaction(
+                                request,
+                                from,
+                                nonce,
+                                fee_defaults,
+                                async |request| {
+                                    self.do_estimate_gas_typed(
+                                        request,
+                                        BlockRequest::Number(common_block.header.number()),
                                     )
-                                } else {
-                                    None
-                                }
-                            }
-                            #[cfg(not(feature = "monad"))]
-                            {
-                                None
-                            }
-                        };
-                        if let Some(pending) = protocol_pending {
-                            pending
-                        } else if self.is_impersonated(from) {
-                            let transaction =
-                                self.backend.impersonated_transaction(typed_tx, from).await?;
-                            self.ensure_typed_transaction_supported(&transaction)?;
-                            PendingTransaction::with_impersonated(transaction, from)
-                        } else {
-                            let transaction = self.sign_request(&from, typed_tx)?;
-                            self.ensure_typed_transaction_supported(&transaction)?;
-                            PendingTransaction::new(transaction)?
-                        }
+                                    .await
+                                },
+                            )
+                            .await?;
+                        (pending, rebuild)
                     }
                 };
 
                 let pooled = PoolTransaction::new(pending).with_replay();
-                txs.entry(block_index).or_default().push(Arc::new(pooled));
+                txs.entry(block_index).or_default().push((Arc::new(pooled), rebuild));
             }
 
             txs
         };
 
         self.rollback_backend(common_block, &mining_guard).await?;
-        self.backend.reorg(depth, block_pool_txs, &replaced_blocks, &mining_guard).await?;
+        for (index, replaced_block) in (0..depth).zip(replaced_blocks) {
+            let mut block_txs = Vec::new();
+            let mut state = ReorgBlockState::default();
+            for (pooled, rebuild) in block_pool_txs.remove(&index).unwrap_or_default() {
+                let pooled = match rebuild {
+                    Some((request, from, nonce)) => {
+                        let pending = self
+                            .reorg_json_transaction(
+                                request,
+                                from,
+                                nonce,
+                                fee_defaults,
+                                async |request| {
+                                    self.backend
+                                        .prefetch_impersonated_configurable_accounts([
+                                            request.from()
+                                        ])
+                                        .await;
+                                    self.backend
+                                        .with_reorg_block_state(
+                                            &mut state,
+                                            &block_txs,
+                                            replaced_block,
+                                            |state, block, monad_context| {
+                                                self.do_estimate_gas_with_state(
+                                                    request,
+                                                    state,
+                                                    block,
+                                                    monad_context,
+                                                    PrecompileOverrides::default(),
+                                                )
+                                            },
+                                        )
+                                        .await
+                                },
+                            )
+                            .await?;
+                        Arc::new(PoolTransaction::new(pending).with_replay())
+                    }
+                    None => pooled,
+                };
+                block_txs.push(pooled);
+            }
+            self.backend.mine_reorg_block(block_txs, replaced_block, &mining_guard).await?;
+        }
         self.prune_pool_to_account_nonces().await;
         Ok(())
     }
@@ -5607,8 +5673,10 @@ impl EthApi<FoundryNetwork> {
                     .collect();
             }
         }
-        self.build_tx_request_with_fee_defaults(request, nonce, None, BlockRequest::Pending(prefix))
-            .await
+        self.build_tx_request_with_fee_defaults(request, nonce, None, async |request| {
+            self.do_estimate_gas_typed(request, BlockRequest::Pending(prefix)).await
+        })
+        .await
     }
 
     async fn build_tx_request_with_fee_defaults(
@@ -5616,7 +5684,7 @@ impl EthApi<FoundryNetwork> {
         mut request: FoundryTransactionRequest,
         nonce: u64,
         fee_defaults: Option<TransactionFeeDefaults>,
-        gas_estimation_block: BlockRequest<FoundryTxEnvelope>,
+        estimate_gas: impl AsyncFnOnce(FoundryTransactionRequest) -> Result<u128>,
     ) -> Result<FoundryTypedTx> {
         let from = request.from().or(self.accounts()?.first().copied());
         if let Some(from) = from {
@@ -5645,11 +5713,8 @@ impl EthApi<FoundryNetwork> {
                 let evm_env = self.backend.evm_env().read();
                 self.backend.fallback_tx_gas_limit(&evm_env)
             };
-            let estimated_gas = self
-                .do_estimate_gas_typed(request.clone(), gas_estimation_block)
-                .await
-                .map(|v| v as u64)
-                .unwrap_or_else(|_| {
+            let estimated_gas =
+                estimate_gas(request.clone()).await.map(|v| v as u64).unwrap_or_else(|_| {
                     if is_simple_transfer_request(request.as_ref()) {
                         MIN_TRANSACTION_GAS as u64
                     } else {

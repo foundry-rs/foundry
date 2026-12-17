@@ -2003,6 +2003,109 @@ async fn test_reorg_estimates_json_tx_gas_against_common_block() {
     assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(3));
 }
 
+// A missing gas limit is estimated after the transactions before it in the reorged chain, so a call
+// to a contract deployed earlier in the reorg gets enough gas.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_after_earlier_reorg_txs() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    for _ in 0..2 {
+        api.mine_one().await.unwrap();
+    }
+
+    // Installs a runtime that increments slot zero on every call.
+    let init_code = alloy_primitives::bytes!("600a600c600039600a6000f360005460010160005500");
+    let contract = sender.create(0);
+    let deploy = TransactionRequest::default().from(sender).with_deploy_code(init_code);
+    let call = TransactionRequest::default().from(sender).to(contract);
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![
+            (TransactionData::JSON(deploy.into()), 0),
+            (TransactionData::JSON(call.clone().into()), 0),
+            (TransactionData::JSON(call.clone().into()), 0),
+            (TransactionData::JSON(call.into()), 1),
+        ],
+    })
+    .await
+    .unwrap();
+
+    for number in [1, 2] {
+        let block = provider.get_block(number.into()).await.unwrap().unwrap();
+        for hash in block.transactions.hashes() {
+            let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+            assert!(receipt.status(), "reorged tx {hash} reverted: {receipt:?}");
+        }
+    }
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(3));
+}
+
+// A missing gas limit is estimated at the number of the block that runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_at_reorg_block_number() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Stores to slot zero only above block 1, the common block of the reorg below.
+    let contract = Address::repeat_byte(0x42);
+    api.anvil_set_code(contract, alloy_primitives::bytes!("43600110600857005b600160005500"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        api.mine_one().await.unwrap();
+    }
+
+    let call = TransactionRequest::default().from(sender).to(contract);
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![(TransactionData::JSON(call.into()), 1)],
+    })
+    .await
+    .unwrap();
+
+    let block = provider.get_block(3.into()).await.unwrap().unwrap();
+    let hash = block.transactions.hashes().next().unwrap();
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status(), "reorged call reverted: {receipt:?}");
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(1));
+}
+
+// A missing gas limit is estimated with the `prevrandao` of the block that runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_with_reorg_block_prevrandao() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Stores to slot zero unless `prevrandao` equals the calldata.
+    let contract = Address::repeat_byte(0x42);
+    api.anvil_set_code(contract, alloy_primitives::bytes!("4460003514600e576001600055005b00"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        api.mine_one().await.unwrap();
+    }
+
+    // The common block's `prevrandao` is not the one of the block mined on top of it.
+    let common = provider.get_block(1.into()).await.unwrap().unwrap();
+    let call = TransactionRequest::default()
+        .from(sender)
+        .to(contract)
+        .input(common.header.mix_hash.unwrap().0.to_vec().into());
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![(TransactionData::JSON(call.into()), 0)],
+    })
+    .await
+    .unwrap();
+
+    let block = provider.get_block(2.into()).await.unwrap().unwrap();
+    let hash = block.transactions.hashes().next().unwrap();
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status(), "reorged call reverted: {receipt:?}");
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rollback_to_genesis_restores_initial_fees() {
     // The genesis header records 1 gwei, but the explicit zero base fee applies to block 1.
