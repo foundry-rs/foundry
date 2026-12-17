@@ -7093,6 +7093,7 @@ src/Counter.sol:
 - Statement (location: (source ID: 0, lines: 6..7, bytes: 163..168), hits: 1) -> "x > 1"
 - Line (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
 - Branch (branch: 0, path: 0) (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Branch (branch: 0, path: 1) (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 0) -> "if (x > 1) {[..]}"
 - Line (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
 - Statement (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
 - Line (location: (source ID: 0, lines: 9..10, bytes: 226..234), hits: 0) -> "return 7"
