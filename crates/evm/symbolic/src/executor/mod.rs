@@ -654,8 +654,8 @@ impl SymbolicExecutor {
         }
     }
 
-    /// Like Forge, a sequence call fails if an expectation is unmet, an assertion failed, or the
-    /// global fail slot is set.
+    /// Like Forge, a sequence call fails if an assertion failed or the global fail slot is set,
+    /// and Forge's cheatcode inspector reverts one that leaves an expectation unmet.
     fn successful_call_status(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -665,13 +665,16 @@ impl SymbolicExecutor {
         if matches!(kind, CallPathKind::External)
             // Forge decodes any normal return from `failed()`, even after a caught assertion.
             || state.world.in_legacy_failed_call()
-            || (state.expectations_satisfied()
-                && !state.assertion_failed
-                && !self.global_fail_slot_set(executor, state)?)
         {
             Ok(CallStatus::Success)
-        } else {
+        } else if state.assertion_failed || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
+        } else if !state.expectations_satisfied() {
+            // Forge's inspector takes a pending `vm.expectRevert` off as the call ends.
+            state.expected_revert = None;
+            Ok(Self::failed_call_status(kind, state, CallStatus::Revert))
+        } else {
+            Ok(CallStatus::Success)
         }
     }
 }
