@@ -373,14 +373,14 @@ evm2-inspectors = { version = "1.0.0", features = [
 ] }
 evm2-macros = "1.0.0"
 # Tempo, using upstream reth and evm2.
-tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false, features = [
+tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca", default-features = false }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca", default-features = false, features = [
     "serde",
     "std",
 ] }
-tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
+tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca", default-features = false }
 # Must match tempoxyz/tempo's reth-evm rev.
-reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "5895e5ed9f1e12f2a7bab0dfc81a8cb619dbe556", features = [
+reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "94cda3c9c353696cee0f924874681818088a494b", features = [
     "account-ext",
 ] }
 # Op and Base evm2 type families, on foundry-rs/evm2-networks at `b90cf83`.
@@ -416,17 +416,17 @@ alloy-hardforks = { version = "0.4.8", default-features = false }
 alloy-op-hardforks = { version = "0.5.0", default-features = false }
 
 ## alloy-core
-alloy-dyn-abi = "1.7.0"
-alloy-json-abi = "1.7.0"
-alloy-primitives = { version = "1.7.0", features = [
+alloy-dyn-abi = "1.8.1"
+alloy-json-abi = "1.8.1"
+alloy-primitives = { version = "1.8.1", features = [
     "getrandom",
     "rand",
     "map-fxhash",
     "map-foldhash",
 ] }
-alloy-sol-macro-expander = "1.7.0"
-alloy-sol-macro-input = "1.7.0"
-alloy-sol-types = "1.7.0"
+alloy-sol-macro-expander = "1.8.1"
+alloy-sol-macro-input = "1.8.1"
+alloy-sol-types = "1.8.1"
 
 alloy-chains = "0.2.38"
 alloy-rlp = "0.3"
@@ -450,7 +450,7 @@ clap_complete_nushell = "4"
 # macros
 proc-macro2 = "1.0"
 quote = "1.0"
-syn = "2.0"
+syn = "3.0"
 async-trait = "0.1"
 auto_impl = "1"
 async-lsp = { version = "0.2.4", default-features = false, features = ["omni-trait"] }
@@ -466,7 +466,7 @@ bytes = "1.11"
 walkdir = "2"
 which = "8"
 wait-timeout = "0.2"
-prettyplease = "0.2"
+prettyplease = "0.3"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = [
     "clock",
@@ -507,7 +507,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # https://github.com/rust-cli/rexpect/pull/106
 rexpect = { git = "https://github.com/rust-cli/rexpect", rev = "2ed0b1898d7edaf6a85bedbae71a01cc578958fc" }
 ron = "0.12"
-rustls = "0.23.46"
+rustls = "0.23.49"
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision", "unbounded_depth"] }
@@ -554,12 +554,12 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "fa567a699a70f58fd6852
     "reqwest-rustls-tls",
     "ws",
 ] }
-tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false, features = [
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca", default-features = false, features = [
     "serde",
 ] }
-tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee" }
-tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "217668d65298f1c140dc9ac7ef874f594261a0ee", default-features = false }
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca", default-features = false }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca" }
+tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "c600587cd3d138e7987e059a9f897630cd2cf6ca", default-features = false }
 
 # Tempo consensus certificate primitives.
 commonware-codec = { version = "=2026.11.0", default-features = false }
@@ -600,15 +600,15 @@ solar-lsp = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", tag = "v0.3.1" }
 
 ## alloy-core
-alloy-dyn-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-json-abi = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-primitives = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-sol-macro = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-sol-macro-expander = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-sol-macro-input = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-sol-type-parser = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-alloy-sol-types = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
-syn-solidity = { git = "https://github.com/alloy-rs/core", rev = "1e17055e111d087cd303186f9c4eeaee9af11684" }
+# alloy-dyn-abi = { path = "../../alloy-rs/core/crates/dyn-abi" }
+# alloy-json-abi = { path = "../../alloy-rs/core/crates/json-abi" }
+# alloy-primitives = { path = "../../alloy-rs/core/crates/primitives" }
+# alloy-sol-macro = { path = "../../alloy-rs/core/crates/sol-macro" }
+# alloy-sol-macro-expander = { path = "../../alloy-rs/core/crates/sol-macro-expander" }
+# alloy-sol-macro-input = { path = "../../alloy-rs/core/crates/sol-macro-input" }
+# alloy-sol-type-parser = { path = "../../alloy-rs/core/crates/sol-type-parser" }
+# alloy-sol-types = { path = "../../alloy-rs/core/crates/sol-types" }
+# syn-solidity = { path = "../../alloy-rs/core/crates/syn-solidity" }
 
 ## alloy
 # alloy-consensus = { git = "https://github.com/alloy-rs/alloy", rev = "395521c" }

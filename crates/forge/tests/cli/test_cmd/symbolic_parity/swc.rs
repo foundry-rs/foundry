@@ -1,13 +1,10 @@
 use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // SWC-104 unchecked low-level call: failure is reachable when the callee
 // returns false, but the caller still marks the operation as complete.
 #[forgetest_init]
 fn swc_unchecked_low_level_call(prj: _, cmd: _) {
-    skip_unless_z3!("swc_unchecked_low_level_call");
-
     prj.add_test(
         "SwcUncheckedCall.t.sol",
         r#"

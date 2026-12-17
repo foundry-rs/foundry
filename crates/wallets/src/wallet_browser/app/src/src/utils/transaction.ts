@@ -8,7 +8,6 @@ const transactionTypes: Record<string, string> = {
   "0x2": "eip1559",
   "0x3": "eip4844",
   "0x4": "eip7702",
-  "0x76": "tempo",
 };
 
 // Pass unrecognized types through so the selected chain's formatter can handle them.
@@ -32,16 +31,9 @@ export function prepareTransactionRequest(request: Record<string, unknown>) {
     gas,
     nonce,
     value,
-    calls,
     type,
     ...txFields
   } = request;
-
-  // The Tempo accounts SDK's eth_sendTransaction handler uses nullish
-  // coalescing to fall back from calls[] to {to, data} — but an empty
-  // array [] is truthy and bypasses the fallback. Omit calls when empty
-  // so the SDK correctly converts to+data into a call entry.
-  const resolvedCalls = Array.isArray(calls) && calls.length > 0 ? { calls } : {};
 
   // Convert hex-encoded numeric fields to BigInt/number for viem
   // compatibility. gasPrice (legacy) and EIP-1559 fee fields are
@@ -64,7 +56,6 @@ export function prepareTransactionRequest(request: Record<string, unknown>) {
   return {
     ...txFields,
     ...typeFields,
-    ...resolvedCalls,
     account: from as Address | undefined,
     ...(input ? { data: input as `0x${string}` } : {}),
     ...(to ? { to: to as Address } : {}),

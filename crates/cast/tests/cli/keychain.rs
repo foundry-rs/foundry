@@ -535,37 +535,6 @@ async fn keychain_rejects_remote_sponsor_instead_of_ignoring_it(cmd: _) {
     assert!(stderr.contains("--sponsor-url is not supported by cast keychain"), "{stderr}");
 }
 
-// TODO: remove this check once browser supports T5/T6 KeyAuthorization fields
-#[casttest]
-fn key_authorization_sign_rejects_browser_witness_before_browser_run(cmd: _) {
-    let stderr = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--witness",
-            "0x5353535353535353535353535353535353535353535353535353535353535353",
-            "--browser",
-            "--browser-disable-open",
-        ])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(
-        stderr.contains(
-            "browser key authorization signing does not support T5/T6 fields yet: witness, admin, account"
-        ),
-        "unexpected stderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("Waiting for browser wallet connection"),
-        "browser flow should not start before rejecting --browser --witness:\n{stderr}"
-    );
-}
-
 // Offline: signing an admin key authorization round-trips `is_admin`/`account` into the JSON.
 #[casttest]
 fn key_authorization_sign_admin_emits_admin_json(cmd: _) {

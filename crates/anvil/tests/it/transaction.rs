@@ -2,7 +2,7 @@ use crate::{
     abi::{Greeter, Multicall, SimpleStorage},
     utils::{connect_pubsub, http_provider_with_signer},
 };
-use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559, TxLegacy};
+use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559, TxEnvelope, TxLegacy};
 use alloy_eips::{eip2718::Encodable2718, eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP};
 use alloy_network::{
     AnyRpcTransaction, EthereumWallet, Network, ReceiptResponse, TransactionBuilder,
@@ -1898,6 +1898,39 @@ async fn test_reject_eip1559_pre_london() {
 
     let greeting = greeter_contract.greet().call().await.unwrap();
     assert_eq!("Hello World!", greeting);
+}
+
+// Pre-London chains fill a legacy gas price into requests without fees.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fill_legacy_fees_pre_london() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Berlin.into()))).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let tx = TransactionRequest::default()
+        .from(accounts.next().unwrap())
+        .to(accounts.next().unwrap())
+        .value(U256::from(1));
+    let tx = WithOtherFields::new(tx);
+
+    let signed = hex::decode(api.sign_transaction(tx.clone()).await.unwrap()).unwrap();
+    let signed = TxEnvelope::decode_2718(&mut signed.as_slice()).unwrap();
+    assert!(signed.is_legacy());
+    assert_eq!(signed.gas_price(), Some(api.gas_price()));
+
+    // A request with an access list becomes an EIP-2930 transaction.
+    let mut access_list_tx = tx.clone();
+    access_list_tx.access_list = Some(Default::default());
+    let signed = hex::decode(api.sign_transaction(access_list_tx).await.unwrap()).unwrap();
+    let signed = TxEnvelope::decode_2718(&mut signed.as_slice()).unwrap();
+    assert!(signed.is_eip2930());
+    assert_eq!(signed.gas_price(), Some(api.gas_price()));
+
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    let mined = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap().unwrap();
+    assert!(mined.inner.inner.is_legacy());
+    assert_eq!(Transaction::gas_price(&mined), Some(api.gas_price()));
 }
 
 // https://github.com/foundry-rs/foundry/issues/6931

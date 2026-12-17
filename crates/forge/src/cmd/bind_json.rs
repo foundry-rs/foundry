@@ -246,12 +246,12 @@ impl BindJsonArgs {
                         continue;
                     }
                 } else {
-                    if !include.iter().any(|matcher| matcher.is_match(path)) {
+                    if !include.iter().any(|matcher| matcher.is_match_with_root(path, root)) {
                         continue;
                     }
                 }
 
-                if exclude.iter().any(|matcher| matcher.is_match(path)) {
+                if exclude.iter().any(|matcher| matcher.is_match_with_root(path, root)) {
                     continue;
                 }
 

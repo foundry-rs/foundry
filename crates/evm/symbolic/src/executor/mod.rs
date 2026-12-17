@@ -2,6 +2,7 @@ use super::{abi::*, runtime::*, *};
 use evm2::interpreter::InstrStop;
 use foundry_evm::{
     constants::{MAGIC_ASSUME, MAGIC_SKIP},
+    decode::SkipReason,
     inspectors::cheatcodes::{DUMMY_CALL_OUTPUT, DUMMY_CREATE_ADDRESS},
 };
 
@@ -347,15 +348,15 @@ impl SymbolicExecutor {
                 state.persistent_writes.len(),
             )?;
         }
-        // Forge keeps the changes a failed call makes to a count 0 `expectEmit`, such as declaring,
-        // filling, or dropping it, which the symbolic expectation does not follow, so report them
-        // as unsupported.
+        // Like Forge, the parent keeps the queue changes a failed call made. Changes to count 0
+        // expectations, such as declaring, filling, or dropping one, stay unsupported.
         if !matches!(outcome.status, CallStatus::Success)
-            && outcome.state.expected_emit != state.expected_emit
-            && [&outcome.state.expected_emit, &state.expected_emit]
-                .into_iter()
-                .flatten()
-                .any(ExpectedEmit::is_forbidden)
+            && outcome
+                .state
+                .expected_emits
+                .iter()
+                .filter(|expected| expected.is_forbidden())
+                .ne(state.expected_emits.iter().filter(|expected| expected.is_forbidden()))
         {
             return Err(SymbolicError::Unsupported(
                 "symbolic vm.expectEmit count 0 across a failed call",
@@ -620,7 +621,9 @@ impl SymbolicExecutor {
                         outcomes.push(CallOutcome { status: CallStatus::Failure, state });
                         break;
                     }
-                    StepOutcome::AssumeRejected | StepOutcome::Forked => break,
+                    StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        break;
+                    }
                 }
             }
         }
@@ -628,13 +631,16 @@ impl SymbolicExecutor {
         Ok(outcomes)
     }
 
-    /// Like Forge, a sequence call that reverts still fails if an assertion failed in it.
+    /// Like Forge, a sequence call that reverts still fails if an assertion failed in it or it
+    /// restored away a failure with `vm.revertToState`.
     const fn failed_call_status(
         kind: CallPathKind,
         state: &PathState,
         status: CallStatus,
     ) -> CallStatus {
-        if matches!(kind, CallPathKind::Sequence) && state.assertion_failed {
+        if matches!(kind, CallPathKind::Sequence)
+            && (state.assertion_failed || state.state_snapshot_failure)
+        {
             CallStatus::Failure
         } else {
             status

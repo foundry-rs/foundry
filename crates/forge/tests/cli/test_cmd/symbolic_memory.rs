@@ -1,14 +1,9 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, z3_available};
-use foundry_common::sh_eprintln;
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, json_test_result};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
-
-use crate::skip_unless_z3;
 
 // MLOAD, MSTORE and MSIZE with symbolic offsets are modeled instead of reported as Stuck.
 #[forgetest_init]
 fn symbolic_memory_word_ops_accept_symbolic_offsets(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_memory_word_ops_accept_symbolic_offsets");
-
     prj.add_test(
         "SymbolicMload.t.sol",
         r#"
@@ -138,13 +133,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_fixed_memory_access_rejects_oversized_offset(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fixed_memory_access_rejects_oversized_offset because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicOversizedMemoryOffset.t.sol",
         r#"
@@ -252,13 +240,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_variable_memory_access_rejects_oversized_ranges(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_variable_memory_access_rejects_oversized_ranges because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicOversizedMemoryRange.t.sol",
         r#"
@@ -390,13 +371,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_fixed_memory_access_respects_memory_limit(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fixed_memory_access_respects_memory_limit because z3 is not available"
-        );
-        return;
-    }
-
     prj.wipe_contracts();
     prj.update_config(|config| config.memory_limit = 4096);
     prj.add_test(
@@ -529,13 +503,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_mstore_accepts_unconstrained_symbolic_offset(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_mstore_accepts_unconstrained_symbolic_offset because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMstoreUnconstrained.t.sol",
         r#"
@@ -575,13 +542,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_mstore8_accepts_unconstrained_symbolic_offset(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_mstore8_accepts_unconstrained_symbolic_offset because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMstore8Unconstrained.t.sol",
         r#"
@@ -621,8 +581,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_msize_tracks_read_only_memory_expansion(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_msize_tracks_read_only_memory_expansion");
-
     prj.add_test(
         "SymbolicMsizeAfterRead.t.sol",
         r#"
@@ -680,8 +638,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_msize_respects_zero_symbolic_copy_size(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_msize_respects_zero_symbolic_copy_size");
-
     prj.add_test(
         "SymbolicMsizeAfterCopy.t.sol",
         r#"
@@ -721,8 +677,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // SHA3 over a symbolic offset or a constrained or bounded symbolic size is modeled.
 #[forgetest_init]
 fn symbolic_sha3_accepts_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_sha3_accepts_symbolic_operands");
-
     prj.add_test(
         "SymbolicSha3.t.sol",
         r#"
@@ -825,8 +779,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // LOG with a symbolic offset or a bounded symbolic size is modeled.
 #[forgetest_init]
 fn symbolic_log_accepts_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_log_accepts_symbolic_operands");
-
     prj.add_test(
         "SymbolicLogOffset.t.sol",
         r#"
@@ -899,8 +851,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // RETURNDATACOPY with symbolic offsets, destination or bounded size is modeled.
 #[forgetest_init]
 fn symbolic_returndatacopy_accepts_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_returndatacopy_accepts_symbolic_operands");
-
     prj.add_test(
         "SymbolicReturndataCopyConstrained.t.sol",
         r#"
@@ -1098,13 +1048,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_returndatacopy_reverts_on_out_of_bounds_offset_with_symbolic_size(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_returndatacopy_reverts_on_out_of_bounds_offset_with_symbolic_size because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicReturndataCopyOobOffset.t.sol",
         r#"
@@ -1205,13 +1148,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_return_revert_accept_symbolic_offset(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_return_revert_accept_symbolic_offset because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicReturnRevertOffset.t.sol",
         r#"
@@ -1282,8 +1218,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // MCOPY with a symbolic source and RETURN / REVERT with a bounded symbolic size are modeled.
 #[forgetest_init]
 fn symbolic_mcopy_return_revert_accept_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_mcopy_return_revert_accept_symbolic_operands");
-
     prj.add_test(
         "SymbolicMcopy.t.sol",
         r#"
@@ -1414,8 +1348,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // expressions must stay linear in the chain length; before the fix, six rounds ran out of memory.
 #[forgetest_init]
 fn symbolic_chained_keccak_stays_linear(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_chained_keccak_stays_linear");
-
     prj.add_test(
         "SymbolicKeccakChain.t.sol",
         r#"
@@ -1446,8 +1378,6 @@ contract SymbolicKeccakChain {
 // reads past the end of code or calldata are zero even at offsets near `u64::MAX`.
 #[forgetest_init]
 fn symbolic_byte_reads_match_evm_at_word_and_offset_limits(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_byte_reads_match_evm_at_word_and_offset_limits");
-
     prj.add_test(
         "SymbolicByteLimits.t.sol",
         r#"
@@ -1517,4 +1447,47 @@ Ran 3 tests for test/SymbolicByteLimits.t.sol:SymbolicByteLimits
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
+// solver normalizer applies `n <= 1`, those bytes collapse to `((p >> 8) << 8) | p`, which is `p`.
+// Folding it lets reads resolve against writes at `p`; without the fold this check issues 35 SMT
+// queries and spends minutes in the solver.
+#[forgetest_init]
+fn symbolic_memory_returned_bytes_decode_resolves_locally(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReturnedBytes.t.sol",
+        r#"
+contract Returner {
+    function ret(uint256 n) external pure returns (bytes memory b) {
+        b = new bytes(n);
+    }
+}
+
+contract SymbolicReturnedBytes {
+    Returner r;
+
+    function setUp() public {
+        r = new Returner();
+    }
+
+    function checkReturnedBytes(uint8 n) public view {
+        require(n <= 1);
+        bytes memory b = r.ret(n);
+        assert(b.length == n);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicReturnedBytes"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkReturnedBytes(uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 26, "expected at most 26 SMT queries, got {smt_queries}");
 }

@@ -22,7 +22,7 @@ use crate::{
         debug::{ContractSources, DebugTraceIdentifier, lower_sources},
         decode_trace_arena, folded_stack_trace,
         identifier::SignaturesIdentifier,
-        render_trace_arena_inner, speedscope,
+        render_trace_arena_with_depth, speedscope,
     },
     workspace,
 };
@@ -74,10 +74,7 @@ use foundry_evm::{
     executors::{ExecutorBuilder, ShowmapDomain},
     fuzz::{BaseCounterExample, BasicTxDetails, CounterExample},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
-    traces::{
-        backtrace::BacktraceBuilder, identifier::TraceIdentifiers, prune_trace_depth,
-        trace_arena_at_depth,
-    },
+    traces::{backtrace::BacktraceBuilder, identifier::TraceIdentifiers, trace_arena_at_depth},
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_tui::tui_mode;
@@ -107,7 +104,7 @@ mod evm_profile_server;
 mod filter;
 mod gas_snapshots;
 mod summary;
-use filter::RerunFailures;
+use filter::{InputVersions, RerunFailures};
 use summary::{TestSummaryReport, format_invariant_metrics_table};
 
 pub use filter::{FilterArgs, ProjectPathsAwareFilter, RerunFailure};
@@ -1611,16 +1608,16 @@ impl TestArgs {
     fn get_sources_to_compile(
         &self,
         config: &Config,
-        test_filter: &ProjectPathsAwareFilter,
+        test_filter: &mut ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
-    ) -> Result<(BTreeSet<PathBuf>, Option<Arc<InlineConfig>>)> {
+    ) -> Result<(BTreeSet<PathBuf>, InputVersions, Option<Arc<InlineConfig>>)> {
         let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
         let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
 
         // An empty filter doesn't filter out anything.
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
-            return Ok((src_files().chain(test_files()).collect(), None));
+            return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
@@ -1628,25 +1625,39 @@ impl TestArgs {
         let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
-        let paths = config.project_paths::<MultiCompilerLanguage>();
+        let paths = test_filter.paths();
         let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
         let has_contract_or_test_filter = filter_args.test_pattern.is_some()
             || filter_args.test_pattern_inverse.is_some()
-            || filter_args.contract_pattern.is_some()
-            || filter_args.contract_pattern_inverse.is_some();
+            || filter_args.has_contract_filter();
 
         // `MultiContractRunner::build` strips the root prefix from artifact source paths so the
         // identifiers it constructs are project-relative. Match that here for the filter check
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
-        let files = output
+        let mut targets = Vec::new();
+        let mut excluded = Vec::new();
+        let mut files = output
             .artifact_ids()
-            .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, abi)))
-            // Imported dependencies must remain attached to their roots so compilation restrictions
-            // apply to the entire source graph instead of compiling dependencies with default
-            // settings.
-            .filter(|(id, _)| sources.contains(&id.source))
+            .filter_map(|(id, artifact)| {
+                let abi = artifact.abi.as_ref()?;
+                if sources.contains(&id.source) {
+                    return Some((id, abi));
+                }
+                // Build imported scripts through their roots to preserve compiler restrictions.
+                if paths.is_script(&id.source) {
+                    let id = id.with_stripped_file_prefixes(&config.root);
+                    if test_matcher.matches_contract(test_filter, &id, abi)
+                        && is_runnable_test_contract(&output, config, &id, artifact, abi)
+                    {
+                        targets.push(id);
+                    } else if !test_filter.matches_contract(&id.name) {
+                        excluded.push(id);
+                    }
+                }
+                None
+            })
             .filter(|(id, abi)| {
                 if id.source.starts_with(&paths.sources) {
                     return true;
@@ -1670,7 +1681,11 @@ impl TestArgs {
             })
             .map(|(id, _)| id.source)
             .collect();
-        Ok((files, Some(inline_config)))
+        // Filtering script jobs can change suite names, invalidating the inline config keys.
+        let inline_config = targets.is_empty().then_some(inline_config);
+        let versions =
+            test_filter.retain_script_roots(output.graph(), &mut files, targets, &excluded);
+        Ok((files, versions, inline_config))
     }
 
     /// Executes all the tests in the project.
@@ -1798,8 +1813,11 @@ impl TestArgs {
             let mut project = config.create_project(config.cache, true)?;
             (compile_abi_project_cached(&mut project, compiler)?, BTreeSet::new(), None)
         } else {
-            let (files, inline_config) =
-                self.get_sources_to_compile(&config, &filter, replay_symbolic_artifact.as_ref())?;
+            let (files, versions, inline_config) = self.get_sources_to_compile(
+                &config,
+                &mut filter,
+                replay_symbolic_artifact.as_ref(),
+            )?;
             let compile = |files: &BTreeSet<PathBuf>| {
                 let compiler = if filter.is_empty() {
                     compiler()
@@ -1812,7 +1830,7 @@ impl TestArgs {
                             )),
                     )
                 };
-                compiler.files(files.iter().cloned()).compile(&project)
+                compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
             let mut output = compile(&files);
             let mut reresolved = false;
@@ -1855,7 +1873,7 @@ impl TestArgs {
                     &project.paths,
                     Source::read_all(&roots)?,
                 )?
-                .into_sources_by_version(&project)?
+                .into_sources_with_versions(&project, &versions)?
                 .sources
                 .into_values()
                 .flatten()
@@ -2367,6 +2385,9 @@ impl TestArgs {
             .set_debug(self.debug)
             .set_decode_internal(execution.decode_internal)
             .set_record_all_steps(self.evm_profile.is_some())
+            .set_state_diff_all_steps(
+                shell::is_json() || self.json_file.is_some() || !self.opcodes.is_empty(),
+            )
             .initial_balance(evm_opts.initial_balance)
             .sender(evm_opts.sender)
             .enable_isolation(evm_opts.isolate)
@@ -2819,15 +2840,13 @@ impl TestArgs {
 
                         if renders_trace && should_include_trace(kind) {
                             decoder.opcodes = self.opcodes.clone();
-                            decode_trace_arena(arena, &decoder).await;
-                            let rendered = match tracing.trace_depth {
-                                Some(trace_depth) => {
-                                    let mut arena = arena.clone();
-                                    prune_trace_depth(&mut arena, trace_depth);
-                                    render_trace_arena_inner(&arena, false, trace_verbosity > 4)
-                                }
-                                None => render_trace_arena_inner(arena, false, trace_verbosity > 4),
-                            };
+                            arena.decode(&decoder).await;
+                            let rendered = render_trace_arena_with_depth(
+                                arena,
+                                false,
+                                trace_verbosity > 4,
+                                tracing.trace_depth,
+                            );
                             decoded_traces.push(rendered);
                         }
                     }
@@ -2864,7 +2883,10 @@ impl TestArgs {
                 }
 
                 if let Some(gas_report) = &mut gas_report {
-                    gas_report.analyze(result.traces.iter().map(|(_, a)| &a.arena), &decoder).await;
+                    let traces = result.traces.iter().enumerate().filter_map(|(i, (_, trace))| {
+                        (!result.gas_report_skip.contains(&i)).then_some(&trace.arena)
+                    });
+                    gas_report.analyze(traces, &decoder).await;
 
                     if !result.gas_report_traces.is_empty() {
                         decoder.clear_addresses();

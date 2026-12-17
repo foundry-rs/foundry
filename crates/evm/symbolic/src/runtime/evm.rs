@@ -202,8 +202,8 @@ pub(crate) fn assertion_revert_condition(
 
 /// Returns the condition under which symbolic revert data is an `Error(string)` whose message
 /// contains the assertion prefix, validated like `is_revert_assertion_failure`: the encoded length
-/// must be concrete and within the data, the concrete bytes must decode as UTF-8 and contain the
-/// prefix on their own, and every symbolic byte must be ASCII so the message stays valid UTF-8.
+/// must be concrete and within the data, the concrete bytes must contain the prefix on their own,
+/// and the whole message must be valid UTF-8.
 fn assertion_message_condition(cx: &mut SymCx, data: &SymReturnData) -> Option<SymBoolExpr> {
     let mut header = Revert::SELECTOR.to_vec();
     header.extend(U256::from(32).to_be_bytes::<32>());
@@ -211,23 +211,21 @@ fn assertion_message_condition(cx: &mut SymCx, data: &SymReturnData) -> Option<S
     let header = data.bytes.prefix_condition(cx, &header)?;
     let message_len = usize::try_from(data.bytes.word_at(cx, 36).as_const()?).ok()?;
     let end = ERROR_DATA_MIN_LEN.checked_add(message_len).filter(|end| *end <= data.len())?;
-    let mut conditions = vec![header];
-    let mut concrete = Vec::with_capacity(message_len);
-    for offset in ERROR_DATA_MIN_LEN..end {
-        let byte = data.bytes.byte(cx, offset);
-        match byte.as_const() {
-            Some(value) => concrete.push(u8::try_from(value).ok()?),
-            None => {
-                // The placeholder is outside the prefix, so symbolic bytes never complete it.
-                concrete.push(b'_');
-                let ascii = SymExpr::constant(cx, U256::from(0x80));
-                conditions.push(SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Ult, &byte, ascii));
-            }
-        }
-    }
-    if !std::str::from_utf8(&concrete).ok()?.contains(ASSERTION_FAILED_PREFIX) {
+    let message =
+        (ERROR_DATA_MIN_LEN..end).map(|offset| data.bytes.byte(cx, offset)).collect::<Vec<_>>();
+    // The placeholder is outside the prefix, so symbolic bytes never complete it.
+    let concrete = message
+        .iter()
+        .map(|byte| byte.as_const().map_or(Some(b'_'), |value| u8::try_from(value).ok()))
+        .collect::<Option<Vec<_>>>()?;
+    if !concrete
+        .windows(ASSERTION_FAILED_PREFIX.len())
+        .any(|w| w == ASSERTION_FAILED_PREFIX.as_bytes())
+    {
         return None;
     }
+    let mut conditions = vec![header];
+    conditions.extend(utf8_conditions(cx, &message));
     let len = SymExpr::constant(cx, U256::from(end));
     conditions.push(SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Uge, &data.len_word, len));
     Some(SymBoolExpr::and(cx, conditions))
