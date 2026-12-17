@@ -27,10 +27,10 @@
 //! By default, we prefer the highest installed solc version. An explicit input preference
 //! narrows that input's compatible versions before grouping and may require a download.
 //!
-//! If no single version works for every input, consider inputs in ascending order of their
-//! best version. Start a job only when no existing job can compile the input. Then assign each
-//! input to the highest compatible installed job, falling back to the highest compatible remote
-//! job. This can select an older compiler for an input with a broad version range.
+//! If no single version works for every input, consider inputs that require a download before
+//! those with an installed compiler. Within each group, process inputs in ascending order of
+//! their best version. Start a job only when none of the selected versions fit. Then assign
+//! each input to the highest compatible job, which can mean an older compiler for broad ranges.
 //!
 //! ## Performance
 //!
@@ -1018,8 +1018,11 @@ impl<'a> InputCandidates<'a> {
             return HashMap::from([(version.as_ref().clone(), nodes)]);
         }
 
-        // Start with the lowest best version so overlapping ranges can share a job.
-        inputs.sort_unstable_by_key(|input| input.best().as_ref());
+        // Plan required downloads first so installing them doesn't change which local jobs we need.
+        inputs.sort_unstable_by_key(|input| {
+            let best = input.best();
+            (best.is_installed(), best.as_ref())
+        });
         let mut jobs = Vec::new();
         for input in &inputs {
             if !jobs.iter().any(|v| input.versions.binary_search(v).is_ok()) {
@@ -1027,14 +1030,14 @@ impl<'a> InputCandidates<'a> {
             }
         }
 
-        // Assign inputs only after all jobs are known, preferring installed compilers.
+        // Compare version numbers directly because CompilerVersion sorts remote versions last.
         let mut groups = HashMap::<_, Vec<_>>::new();
         for input in inputs {
             let version = jobs
                 .iter()
                 .copied()
                 .filter(|v| input.versions.binary_search(v).is_ok())
-                .max_by_key(|v| (v.is_installed(), *v))
+                .max_by_key(|&v| v.as_ref())
                 .unwrap_or_else(|| input.best());
             groups.entry(version).or_default().push(input.idx);
         }
@@ -1355,25 +1358,31 @@ mod tests {
     }
 
     #[test]
-    fn input_versions_prefer_installed_jobs() {
+    fn input_versions_are_stable_after_downloads() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
-        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let [a, b, c, d, e] =
+            ["A.sol", "B.sol", "C.sol", "D.sol", "E.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity ^0.8.0;")),
             (b.clone(), Source::new("pragma solidity =0.8.20;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
+            (d.clone(), Source::new("pragma solidity >=0.8.20 <=0.8.25;")),
+            (e.clone(), Source::new("pragma solidity >=0.8.25 <=0.8.30;")),
         ]);
-        let [old, latest] = [20, 30].map(|patch| Version::new(0, 8, patch));
+        let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let installed = CompilerVersion::Installed;
         let remote = CompilerVersion::Remote;
-        for (lower, higher, expected) in [
-            (remote(old.clone()), installed(latest.clone()), &latest),
-            (installed(old.clone()), installed(latest.clone()), &latest),
-            (installed(old.clone()), remote(latest.clone()), &old),
-            (remote(old.clone()), remote(latest.clone()), &latest),
+
+        // B and C pin 0.8.20 and 0.8.30. If E starts a 0.8.25 job before C's download,
+        // D switches from 0.8.25 to 0.8.20 on the next build.
+        for (lower, higher) in [
+            (remote(old.clone()), installed(latest.clone())),
+            (installed(old.clone()), remote(latest.clone())),
+            (remote(old.clone()), remote(latest.clone())),
+            (installed(old.clone()), installed(latest.clone())),
         ] {
-            let compiler = VersionsOnly(vec![lower, higher]);
+            let compiler = VersionsOnly(vec![lower, installed(middle.clone()), higher]);
             let project = ProjectBuilder::<VersionsOnly>::default()
                 .paths(paths.clone())
                 .build(compiler)
@@ -1382,9 +1391,11 @@ mod tests {
                 Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone())
                     .unwrap();
             let edges = graph.into_sources_by_version(&project).unwrap().edges;
-            assert_eq!(edges.input_job(edges.node_id(&a)), Some((expected, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&a)), Some((&latest, "default")));
             assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
             assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&d)), Some((&old, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&e)), Some((&latest, "default")));
         }
     }
 
