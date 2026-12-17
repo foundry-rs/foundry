@@ -276,32 +276,28 @@ impl ProjectPathsAwareFilter {
         targets.sort_by(|a, b| {
             (!a.name.contains('.'), &a.source).cmp(&(!b.name.contains('.'), &b.source))
         });
+        // A version suffix can come from a different profile. Only constrain versions
+        // when the contract filter excluded another build within this profile.
+        let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
+        self.selected_scripts =
+            self.args().has_contract_filter().then(|| Vec::with_capacity(targets.len()));
         let mut versions = InputVersions::new();
-        for target in &targets {
-            let path = self.paths.root.join(&target.source);
-            let job = (&target.version, target.profile.as_str());
+        for id in targets {
+            let exact_version = excluded.contains(&script_key(&id));
+            let path = self.paths.root.join(&id.source);
+            let job = (&id.version, id.profile.as_str());
             let root = input_importers(graph, &path, job)
                 .min_by_key(|(path, depth)| (!files.contains(*path), *depth, *path));
-            // Ordinary tests already selected as roots keep normal version resolution.
+            // An existing root can switch compilers after filtering. Pin it only if the
+            // selected script would reject a different version.
             if let Some((root, _)) = root
-                && files.insert(root.to_owned())
+                && (files.insert(root.to_owned()) || exact_version)
             {
-                versions.insert(root.to_owned(), target.version.clone());
+                versions.insert(root.to_owned(), id.version.clone());
             }
-        }
-        if self.args().has_contract_filter() {
-            // A version suffix can come from a different profile. Only constrain versions
-            // when the contract filter excluded another build within this profile.
-            let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
-            self.selected_scripts = Some(
-                targets
-                    .into_iter()
-                    .map(|id| SelectedScript {
-                        exact_version: excluded.contains(&script_key(&id)),
-                        id,
-                    })
-                    .collect(),
-            );
+            if let Some(scripts) = &mut self.selected_scripts {
+                scripts.push(SelectedScript { id, exact_version });
+            }
         }
         versions
     }

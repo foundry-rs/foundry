@@ -835,6 +835,32 @@ fn filtered_tests_script_versions_all_selected(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn filtered_tests_script_versions_explicit_on_selected_importer(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    let test = "function testKeep() public pure {}";
+    let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
+    let pinned = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    prj.add_test("Anchor.t.sol", FAILING_TEST);
+    prj.add_test("Flexible.t.sol", &format!("{flexible} {IMPORT_DEPLOY} contract A {{ {test} }}"));
+    prj.add_test("Older.t.sol", &format!("{pinned} {IMPORT_DEPLOY}"));
+    prj.add_test("Pinned.t.sol", &format!("{pinned} contract B {{ {test} }}"));
+
+    // A would share B's compiler without the explicit selection of the newer Deploy.
+    let pattern = format!(r"^(A|B|Deploy\.{})$", regex::escape(SOLC_VERSION));
+    cmd.args(["test", "--json", "--mc", &pattern]).assert_json_stdout_with_status(
+        false,
+        str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "test/Flexible.t.sol:A": "{...}",
+  "test/Pinned.t.sol:B": "{...}"
+}
+"#]],
+    );
+    assert_script_job(&prj, SOLC_VERSION, "default");
+}
+
+#[forgetest]
 fn filtered_tests_match_only_the_displayed_script_name(prj: _, cmd: _) {
     prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
     prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
