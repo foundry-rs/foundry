@@ -333,6 +333,15 @@ async fn test_can_handle_large_timestamp() {
 async fn test_shanghai_fields() {
     let (api, _handle) =
         spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()))).await;
+
+    let genesis = api.block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
+    assert!(genesis.header.blob_gas_used.is_none());
+    assert!(genesis.header.excess_blob_gas.is_none());
+    assert_eq!(
+        genesis.header.inner.clone().into_header_with_defaults().hash_slow(),
+        genesis.header.hash
+    );
+
     api.mine_one().await.unwrap();
 
     let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();

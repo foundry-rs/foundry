@@ -12512,16 +12512,18 @@ fn genesis_header(
     genesis_number: u64,
 ) -> Header {
     let spec_id = *evm_env.spec_id();
+    let is_cancun = spec_id >= SpecId::CANCUN;
     Header {
         timestamp,
         base_fee_per_gas: base_fee,
         gas_limit: evm_env.block_env.gas_limit,
         beneficiary: evm_env.block_env.beneficiary,
         difficulty: evm_env.block_env.difficulty,
-        blob_gas_used: evm_env.block_env.blob_excess_gas_and_price.as_ref().map(|_| 0),
-        excess_blob_gas: evm_env.block_env.blob_excess_gas(),
+        blob_gas_used: (is_cancun && evm_env.block_env.blob_excess_gas_and_price.is_some())
+            .then_some(0),
+        excess_blob_gas: if is_cancun { evm_env.block_env.blob_excess_gas() } else { None },
         number: genesis_number,
-        parent_beacon_block_root: (spec_id >= SpecId::CANCUN).then_some(Default::default()),
+        parent_beacon_block_root: is_cancun.then_some(Default::default()),
         withdrawals_root: (spec_id >= SpecId::SHANGHAI).then_some(EMPTY_WITHDRAWALS),
         requests_hash: (spec_id >= SpecId::PRAGUE).then_some(EMPTY_REQUESTS_HASH),
         ..Default::default()
