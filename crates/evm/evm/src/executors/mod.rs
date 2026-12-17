@@ -43,7 +43,7 @@ use foundry_evm_core::{
     },
 };
 use foundry_evm_coverage::HitMaps;
-use foundry_evm_fuzz::ObservedCall;
+use foundry_evm_fuzz::{ObservedCall, OutgoingCall};
 use foundry_evm_networks::NetworkConfigs;
 use foundry_evm_traces::{SparsedTraceArena, TraceRequirements};
 use sancov::SancovGuard;
@@ -1116,10 +1116,15 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             .unwrap_or_default()
     }
 
-    /// Enables returning retained storage observations from committing setup calls.
-    /// Disable this before running tests so campaigns do not copy setup-only metadata.
-    pub const fn set_collect_setup_storage(&mut self, enabled: bool) {
+    /// Enables returning retained storage observations from committing setup calls, and, with
+    /// `record_create2_deployments`, recording the CREATE2 deployments that symbolic execution
+    /// compares its CREATE2 addresses with. Disable this before running tests so campaigns do not
+    /// copy setup-only metadata.
+    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_create2_deployments: bool) {
         self.collect_setup_storage = enabled;
+        if let Some(cheats) = self.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.core.record_create2_deployments = enabled && record_create2_deployments;
+        }
     }
 }
 
@@ -1431,6 +1436,8 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub evm_cmp_values: Option<Vec<CmpOperands>>,
     /// Observed sub-calls collected during the call.
     pub observed_calls: Vec<ObservedCall>,
+    /// Calls the callee made to other contracts, when the fuzzer recorded them.
+    pub outgoing_calls: Vec<OutgoingCall>,
     /// Sancov edge coverage from instrumented native Rust crates (e.g. precompiles).
     /// Tracked separately from EVM edge coverage to avoid ID-space collisions.
     pub sancov_coverage: Option<Vec<u8>>,
@@ -1513,6 +1520,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             edge_coverage: None,
             evm_cmp_values: None,
             observed_calls: Vec::new(),
+            outgoing_calls: Vec::new(),
             sancov_coverage: None,
             sancov_cmp_values: None,
             transactions: None,
@@ -1836,11 +1844,11 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let sancov_trace_cmp = inspector.inner.sancov_trace_cmp;
     let instrumented_edges = inspector.inner.instrumented_edges;
     let instrumented_cmp_log = inspector.inner.instrumented_cmp_log;
-    let observed_calls = inspector
+    let (observed_calls, outgoing_calls) = inspector
         .inner
         .fuzzer
         .as_mut()
-        .map(|fuzzer| fuzzer.take_observed_calls())
+        .map(|fuzzer| (fuzzer.take_observed_calls(), fuzzer.take_outgoing_calls()))
         .unwrap_or_default();
 
     let InspectorData {
@@ -1904,6 +1912,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         edge_coverage,
         evm_cmp_values,
         observed_calls,
+        outgoing_calls,
         sancov_coverage: None,
         sancov_cmp_values: None,
         transactions,
@@ -2226,9 +2235,9 @@ mod tests {
     #[test]
     fn collision_free_edge_merge_uses_stable_indices() {
         let first =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
         let second =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
         let mut history = Vec::new();
         let mut edge_indices = EdgeIndexMap::default();
 
@@ -2254,9 +2263,9 @@ mod tests {
     #[test]
     fn collision_free_edge_merge_handles_sparse_observation_indices() {
         let first =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
         let second =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
         let mut edge_indices = EdgeIndexMap::default();
         edge_indices.edge_index(first);
         edge_indices.edge_index(second);

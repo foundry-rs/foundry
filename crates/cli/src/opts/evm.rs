@@ -1,6 +1,6 @@
 //! CLI arguments for configuring the EVM settings.
 
-use crate::opts::RpcCommonOpts;
+use crate::{opts::RpcCommonOpts, utils::parse_uint};
 use alloy_primitives::{Address, B256, U256};
 use clap::Parser;
 use foundry_common::shell;
@@ -106,7 +106,7 @@ pub struct EvmArgs {
     pub fork_prefetch: bool,
 
     /// The initial balance of deployed test contracts.
-    #[arg(long, value_name = "BALANCE")]
+    #[arg(long, value_name = "BALANCE", value_parser = parse_uint::<U256>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_balance: Option<U256>,
 

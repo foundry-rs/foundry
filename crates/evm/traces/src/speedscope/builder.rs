@@ -131,7 +131,7 @@ pub fn build<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CallKind, CallTrace, DecodedCallData, DecodedCallTrace};
+    use crate::{CallKind, CallTrace, DecodedCallData, DecodedCallTrace, OpNaming};
     use evm2::interpreter::{InstrStop, opcode::OpCode};
     use snapbox::prelude::*;
 
@@ -139,6 +139,7 @@ mod tests {
         CallTraceStep {
             pc: 0,
             op: OpCode::STOP,
+            op_naming: OpNaming::Table,
             stack: None,
             push_stack: None,
             memory: None,

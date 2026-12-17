@@ -64,6 +64,11 @@ pub struct BatchMakeTxArgs {
 impl BatchMakeTxArgs {
     pub async fn run(self) -> Result<()> {
         let Self { calls, mut tx, force, eth, raw_unsigned, ethsign } = self;
+        eyre::ensure!(
+            !tx.tempo.is_sponsored(),
+            "sponsored batch transactions are not supported by cast batch-mktx; remove the Tempo \
+             sponsor options"
+        );
         let has_nonce = tx.nonce.is_some();
         let has_session = tx.tempo.session_id()?.is_some();
         let expires_at = tx.tempo.resolve_expires();
@@ -90,17 +95,22 @@ impl BatchMakeTxArgs {
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &eth.wallet, chain.id()).await?
         };
 
-        // Preserve key_id for modes that do not call build_with_tempo_wallet, such as raw unsigned.
+        // Raw unsigned and node-signed transactions keep the account's first unscoped key, since
+        // no wallet preparation runs. Otherwise, without one, preparation selects a key from the
+        // encoded calls.
         if let Some(access_key) = &tempo_access_key {
-            tx.tempo.key_id = Some(access_key.key_id()?);
+            if raw_unsigned || ethsign {
+                tx.tempo.key_id = Some(access_key.key_id()?);
+            } else if tx.tempo.key_id.is_none() {
+                tx.tempo.key_id = access_key.key_id().ok();
+            }
         }
 
         let configurable_account = if raw_unsigned || ethsign || tempo_access_key.is_some() {
-            eyre::ensure!(
-                tx.tempo.configurable_access_key.is_none(),
-                "--tempo.configurable-access-key cannot be combined with --raw-unsigned, \
-                 --ethsign or a Tempo access key"
-            );
+            tempo::ensure_no_configurable_account(
+                &tx.tempo,
+                "--raw-unsigned, --ethsign or a Tempo access key",
+            )?;
             None
         } else {
             tempo::resolve_configurable_account::<TempoNetwork>(

@@ -30,13 +30,16 @@ mod core;
 mod discovery;
 mod exact_fork;
 mod fork_bal;
+mod fork_cache;
 mod fork_prefetch;
 mod fork_state_by_number;
 mod fuzz;
 mod halts;
+mod internal_calls;
 mod invariant;
 mod logs;
 mod mutation;
+mod no_z3;
 mod repros;
 mod showmap;
 mod spec;
@@ -791,6 +794,9 @@ Compiler run successful!
 Ran 5 tests for test/StateDiffProxy.t.sol:StateDiffProxyTest
 [PASS] test_adminAndBeaconSlots() ([GAS])
 Logs:
+  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
+  - nonce diff: 0 → 1
+  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
@@ -800,9 +806,6 @@ Logs:
   - state diff:
   @ 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50 (eip1967.proxy.beacon, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000bEaC0
   @ 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103 (eip1967.proxy.admin, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000A11cE
-  
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
-  - nonce diff: 0 → 1
   
 
 [PASS] test_createdProxy() ([GAS])
@@ -816,21 +819,21 @@ Logs:
       minted (uint256): 0 → 5
   @ 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc (eip1967.proxy.implementation, address): 0x0000000000000000000000000000000000000000 → 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
   
-  0x4e59b44847b379578588920cA78FbF26c0B4956C
-  - nonce diff: 1 → 0
-  
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
+  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
   contract: test/StateDiffProxy.t.sol:MintLib
   - nonce diff: 0 → 1
+  
+  0x4e59b44847b379578588920cA78FbF26c0B4956C
+  - nonce diff: 1 → 0
   
 
 [PASS] test_disjointFacets() ([GAS])
 Logs:
+  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
+  - nonce diff: 0 → 1
+  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
-  
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
-  - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
   contract: test/StateDiffProxy.t.sol:Router
@@ -847,20 +850,20 @@ Logs:
   @ 0x0000000000000000000000000000000000000000000000000000000000000000 (target, address): 0x0000000000000000000000000000000000000000 → 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
   @ 0x0000000000000000000000000000000000000000000000000000000000000001 (value, uint256): 0 → 3
   
+  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
+  - nonce diff: 0 → 1
+  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
-  
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
-  - nonce diff: 0 → 1
   
 
 [PASS] test_upgradedProxy() ([GAS])
 Logs:
+  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
+  - nonce diff: 0 → 1
+  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
-  
-  0xC48F49274b2cf8e87D173C4ebC18e9a51a496c4C
-  - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
   contract: test/StateDiffProxy.t.sol:ERC1967Proxy
@@ -895,6 +898,10 @@ Compiler run successful!
 Ran 1 test for test/StateDiffProxy.t.sol:StateDiffProxyTest
 [PASS] test_createdProxy() ([GAS])
 Logs:
+  0x2e1240EA8e27065e6D1E90D85f94A80aA545799F
+  contract: test/StateDiffProxy.t.sol:MintLib
+  - nonce diff: 0 → 1
+  
   0x2e234DAe75C793f67A35089C9d99245E1C58470b
   contract: test/StateDiffProxy.t.sol:ERC1967Proxy
   - nonce diff: 0 → 1
@@ -906,10 +913,6 @@ Logs:
   
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
-  
-  0xfB717444DA32274846B7af71Ff58f4D3Bb9f38dd
-  contract: test/StateDiffProxy.t.sol:MintLib
-  - nonce diff: 0 → 1
   
 
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
@@ -1569,6 +1572,73 @@ fn test_json_trace_depth_removes_nested_nodes(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn json_output_suppresses_successful_traces(prj: _, cmd: _) {
+    prj.add_test(
+        "Mixed.t.sol",
+        r#"
+contract MixedTest {
+    function test_Pass() public pure {}
+
+    function test_Reverts() public pure {
+        require(false, "boom");
+    }
+}
+"#,
+    );
+    let traces = |results: &serde_json::Value, test: &str| {
+        results["test/Mixed.t.sol:MixedTest"]["test_results"][test]["traces"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    // Without `-s`, passing tests keep their traces.
+    let output = cmd.args(["test", "-vvv", "--json"]).assert_failure().get_output().stdout.clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_ne!(traces(&results, "test_Pass()"), 0);
+
+    // With `-s`, only failing tests keep their traces.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "-vvv", "--json", "-s"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    assert_ne!(traces(&results, "test_Reverts()"), 0);
+
+    let json_path = prj.root().join("results.json");
+    cmd.forge_fuse().args(["test", "-vvv", "-s", "--json-file"]).arg(&json_path).assert_failure();
+    let results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    assert_ne!(traces(&results, "test_Reverts()"), 0);
+
+    // With `--debug`, both JSON outputs still suppress traces while the debugger keeps them.
+    let dump_dir = prj.root().join("dump");
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "-vvv", "-s", "--json", "--mt", "test_Pass", "--debug", "--dump"])
+        .arg(&dump_dir)
+        .arg("--json-file")
+        .arg(&json_path)
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let results: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    let results: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(traces(&results, "test_Pass()"), 0);
+    let dump: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dump_dir.join("trace.json")).unwrap()).unwrap();
+    assert_ne!(dump, serde_json::Value::Null);
+}
+
+#[forgetest]
 fn can_run_test_with_json_output_non_verbose(prj: _, cmd: _) {
     prj.insert_ds_test();
     prj.insert_console();
@@ -1984,6 +2054,7 @@ contract ProfilesTest {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: GlobMatcher::from_str("src/Prod.sol").unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5160,6 +5231,28 @@ Suite result: ok. 0 passed; 0 failed; 6 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 6 skipped (6 total tests)
 
 "#]]);
+
+    // A revert reason that starts with "skipped" is a failure, not a skip.
+    prj.add_source(
+        "SkippedReason.t.sol",
+        r#"
+        contract SkippedReasonTest {
+            function testFuzz_skippedReason(uint256) public pure {
+                revert("skipped: fee was not charged");
+            }
+        }
+    "#,
+    );
+
+    cmd.forge_fuse().args(["test", "--mc", "SkippedReasonTest"]).assert_failure().stdout_eq(str![[
+        r#"
+...
+Ran 1 test for src/SkippedReason.t.sol:SkippedReasonTest
+[FAIL: skipped: fee was not charged; counterexample: [..]] testFuzz_skippedReason(uint256) (runs: 0, [AVG_GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
 }
 
 #[forgetest_init]
@@ -5201,6 +5294,31 @@ Suite result: ok. 0 passed; 0 failed; 1 skipped; [ELAPSED]
 
 Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 1 skipped (1 total tests)
 
+"#]]);
+
+    // A skipped suite is not a failure, so fail-fast still runs the suite after it. With one
+    // thread the skipped suite runs first.
+    prj.add_test(
+        "Failing.t.sol",
+        r#"
+contract FailingAfterSkipTest {
+    function test_fails() public pure {
+        revert("real failure");
+    }
+}
+    "#,
+    );
+
+    cmd.forge_fuse().args(["test", "--fail-fast", "-j1"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/Counter.t.sol:SkipCounterSetup
+[SKIP: skipped: skip counter test] setUp() ([GAS])
+Suite result: ok. 0 passed; 0 failed; 1 skipped; [ELAPSED]
+
+Ran 1 test for test/Failing.t.sol:FailingAfterSkipTest
+[FAIL: real failure] test_fails() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
 "#]]);
 }
 
@@ -9543,4 +9661,72 @@ contract SecretTest {
 "#]]
         .is_json(),
     );
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_cli_flags(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testDefault() public view { require(vm.verbosity() == 0); }
+            function testVerbose() public view { require(vm.verbosity() == 3); }
+        }
+    "#,
+    );
+    cmd.args(["test", "--match-test", "testDefault"]).assert_success();
+    cmd.forge_fuse().args(["test", "-vvv", "--match-test", "testVerbose"]).assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_project_config(prj: _, cmd: _) {
+    prj.update_config(|config| config.verbosity = 2);
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testConfigured() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.arg("test").assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_reflects_environment_variable(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testConfigured() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.env("FOUNDRY_VERBOSITY", "2");
+    cmd.arg("test").assert_success();
+}
+
+#[forgetest]
+fn verbosity_cheatcode_ignores_gas_report_bump(prj: _, cmd: _) {
+    prj.add_test(
+        "Verbosity.t.sol",
+        r#"
+        interface Vm { function verbosity() external view returns (uint8); }
+        contract VerbosityTest {
+            Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+            function testGasReportDefault() public view { require(vm.verbosity() == 0); }
+            function testGasReportVerbose() public view { require(vm.verbosity() == 2); }
+        }
+    "#,
+    );
+    cmd.args(["test", "--gas-report", "--mt", "testGasReportDefault"]).assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--gas-report", "-vv", "--mt", "testGasReportVerbose"])
+        .assert_success();
 }

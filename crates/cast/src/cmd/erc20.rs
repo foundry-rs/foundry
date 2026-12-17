@@ -15,6 +15,7 @@ use eyre::Result;
 use foundry_cli::{
     json::{print_json_success, print_scalar},
     opts::RpcOpts,
+    utils::parse_uint,
 };
 use foundry_common::{provider::RetryProvider, shell};
 
@@ -292,22 +293,21 @@ impl Erc20Subcommand {
             }
             Self::Transfer { token, to, amount, send_tx, tx } => {
                 let to = resolve(&send_tx.eth.rpc, to).await?;
-                let call = IERC20::transferCall { to, amount: U256::from_str(&amount)? };
+                let call = IERC20::transferCall { to, amount: parse_uint(&amount)? };
                 send(token, call, send_tx, tx).await
             }
             Self::Approve { token, spender, amount, send_tx, tx } => {
                 let spender = resolve(&send_tx.eth.rpc, spender).await?;
-                let call = IERC20::approveCall { spender, amount: U256::from_str(&amount)? };
+                let call = IERC20::approveCall { spender, amount: parse_uint(&amount)? };
                 send(token, call, send_tx, tx).await
             }
             Self::Mint { token, to, amount, send_tx, tx } => {
                 let to = resolve(&send_tx.eth.rpc, to).await?;
-                let call = IERC20::mintCall { to, amount: U256::from_str(&amount)? };
+                let call = IERC20::mintCall { to, amount: parse_uint(&amount)? };
                 send(token, call, send_tx, tx).await
             }
             Self::Burn { token, amount, send_tx, tx } => {
-                send(token, IERC20::burnCall { amount: U256::from_str(&amount)? }, send_tx, tx)
-                    .await
+                send(token, IERC20::burnCall { amount: parse_uint(&amount)? }, send_tx, tx).await
             }
         }
     }

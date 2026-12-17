@@ -16,8 +16,8 @@ use foundry_cli::{
     opts::{BuildOpts, EthereumOpts, EtherscanOpts, TransactionOpts},
     utils::{
         LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, find_contract_artifacts,
-        maybe_print_resolved_lane, parse_constructor_args, read_constructor_args_file,
-        resolve_lane,
+        gas_cap_hardfork, maybe_print_resolved_lane, parse_constructor_args,
+        read_constructor_args_file, resolve_lane,
     },
 };
 use foundry_common::{
@@ -29,8 +29,8 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, mark_sponsored_gas_estimation,
-        maybe_print_fee_token, resolve_and_set_fee_token,
+        configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
+        explain_fee_allowance_error, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -146,10 +146,16 @@ impl CreateArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
+        self.tx.tempo.ensure_browser_unsponsored(self.browser.browser)?;
         // Tempo rejects keychain transactions whose first call is a CREATE.
         eyre::ensure!(
             self.tx.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE"
+        );
+        // A session signs with an access key.
+        eyre::ensure!(
+            self.tx.tempo.session_id()?.is_none(),
+            "--tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE"
         );
 
         // Resolve chain early so we can dispatch to the correct network type.
@@ -174,17 +180,16 @@ impl CreateArgs {
 
         // A configurable account sender deploys with its owners' approvals.
         let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !is_tempo
-            || tempo_access_key.is_some()
-            || self.unlocked
-            || self.browser.browser
-            || (self.load_config()?.eth_rpc_curl
-                && !self.tx.tempo.has_configurable_account_options())
-        {
+        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
+            is_tempo,
+            self.load_config_no_warnings()?.eth_rpc_curl,
+        )? {
+            None
+        } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(
                 !self.tx.tempo.has_configurable_account_options(),
-                "Tempo configurable accounts need a Tempo network and an RPC, and cannot be \
-                 combined with --unlocked, --browser or an access key"
+                "Tempo configurable accounts cannot be combined with --unlocked, --browser or an \
+                 access key"
             );
             None
         } else {
@@ -256,7 +261,11 @@ impl CreateArgs {
         let compiler = compile::ProjectCompiler::new()
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
-            .target_files([target_path.clone()]);
+            .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && compile::dynamic_test_linking_keeps_native(&project, &target_path),
+            );
         let output = compiler.compile(&project)?;
 
         let (abi, bin, id) = find_contract_artifacts(output, &target_path, &self.contract.name)?;
@@ -588,28 +597,35 @@ impl CreateArgs {
             }
         } else {
             if self.tx.gas_price.is_none() || self.tx.priority_gas_price.is_none() {
-                let estimate = estimate_eip1559_fees(&provider, eip1559_fee_estimate).await.wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
+                let mut estimate = estimate_eip1559_fees(&provider, eip1559_fee_estimate).await.wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
+                // Only a Tempo network's request type pays fees in a fee token.
+                let tempo = deployer.tx.supports_fee_token();
+                if tempo {
+                    estimate = estimate.for_tempo(eip1559_fee_estimate);
+                }
 
                 // Only honor the browser-suggested tip when the user has not pinned
-                // a priority fee; `resolve_broadcast_eip1559_fees` ignores a lower tip.
-                let browser_suggested_tip =
-                    if browser_signer.is_some() && self.tx.priority_gas_price.is_none() {
-                        provider.get_max_priority_fee_per_gas().await.ok()
-                    } else {
-                        None
-                    };
+                // a priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees`
+                // ignores a lower tip.
+                let browser_suggested_tip = if browser_signer.is_some()
+                    && self.tx.priority_gas_price.is_none()
+                    && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+                {
+                    provider.get_max_priority_fee_per_gas().await.ok()
+                } else {
+                    None
+                };
 
-                // User `--gas-price`/`--priority-gas-price` overrides are applied
-                // below only for unset fields; pass `None` to avoid double-applying.
-                let estimate =
-                    resolve_broadcast_eip1559_fees(estimate, None, None, browser_suggested_tip)?;
-
-                if self.tx.priority_gas_price.is_none() {
-                    deployer.tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-                }
-                if self.tx.gas_price.is_none() {
-                    deployer.tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-                }
+                // The user's `--gas-price`/`--priority-gas-price` are already set on the
+                // request; passing them builds `maxFeePerGas` from the tip that is sent.
+                let estimate = resolve_broadcast_eip1559_fees(
+                    estimate,
+                    deployer.tx.max_fee_per_gas(),
+                    deployer.tx.max_priority_fee_per_gas(),
+                    browser_suggested_tip,
+                )?;
+                deployer.tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
+                deployer.tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
             }
             if let (Some(max_fee), Some(priority)) =
                 (deployer.tx.max_fee_per_gas(), deployer.tx.max_priority_fee_per_gas())
@@ -631,19 +647,41 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let mut request = if browser_signer.is_some() {
-                deployer.tx.browser_wallet_gas_estimation_request()
-            } else {
-                deployer.tx.clone()
+            let request = deployer.tx.clone();
+            let cap_hardfork = |resolved| {
+                gas_cap_hardfork(
+                    provider.as_ref(),
+                    Some(chain.id()),
+                    self.gas_estimate_multiplier,
+                    resolved,
+                )
             };
-            if self.tx.tempo.is_sponsored() {
-                mark_sponsored_gas_estimation(&provider, &mut request).await;
-            }
-            let estimated = provider.estimate_gas(request).await?;
+            let (estimated, hardfork) = if self.tx.tempo.is_sponsored() {
+                let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
+                // The sponsored estimate reads the hardfork, which the cap reuses.
+                let (estimated, resolved) =
+                    estimate_sponsored_gas(&provider, request, sponsor, None).await?;
+                (estimated, cap_hardfork(resolved).await)
+            } else {
+                let estimate = async { provider.estimate_gas(request.clone()).await };
+                // The hardfork only caps a successful estimate, so a failed one returns without
+                // it.
+                match tokio::try_join!(estimate, async { Ok(cap_hardfork(None).await) }) {
+                    Ok(estimated) => estimated,
+                    Err(err) => {
+                        let explanation =
+                            explain_fee_allowance_error(provider.as_ref(), &request, &err).await;
+                        let Some(explanation) = explanation else { return Err(err.into()) };
+                        return Err(eyre::Report::new(err)
+                            .wrap_err(format!("Failed to estimate gas: {explanation}")));
+                    }
+                }
+            };
             deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
                 estimated,
                 self.gas_estimate_multiplier,
                 Some(chain.id()),
+                hardfork,
             )?);
         }
 
@@ -692,7 +730,10 @@ impl CreateArgs {
         }
 
         let tempo_sponsor = self.tx.tempo.sponsor_config().await?;
-        if let Some(sponsor) = &tempo_sponsor {
+        if browser_signer.is_some() {
+            // A browser wallet signs a standard EVM transaction, which pins no fee token.
+            foundry_common::tempo::ensure_browser_request::<N>(&deployer.tx)?;
+        } else if let Some(sponsor) = &tempo_sponsor {
             sponsor
                 .resolve_and_set_fee_token(
                     resolve_unknown_fee_token_symbol.then_some(&provider),

@@ -6,7 +6,7 @@ use crate::{
 use alloy_dyn_abi::{DynSolType, DynSolValue, Resolver, TypedData, eip712_parser::EncodeType};
 use alloy_ens::namehash;
 use alloy_primitives::{B64, Bytes, I256, U256, aliases::B32, keccak256, map::HashMap};
-use alloy_rlp::{Decodable, Encodable};
+use alloy_rlp::{Encodable, decode_exact};
 use alloy_sol_types::SolValue;
 use foundry_common::{TYPE_BINDING_PREFIX, fs};
 use foundry_config::fs_permissions::FsAccessKind;
@@ -31,9 +31,15 @@ pub struct IgnoredTraces {
 }
 
 impl Cheatcode for labelCall {
-    fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { account, newLabel } = self;
-        state.labels.insert(*account, newLabel.clone());
+        // Key by the chain the fork's RPC reports, which `vm.chainId` does not change, so it
+        // matches the chain the script broadcasts to.
+        if let Some(fork) = ccx.db().active_fork_info().and_then(|info| info.remote.as_ref()) {
+            let chain_id = fork.context().execution_chain_id;
+            ccx.state.chain_labels.insert((chain_id, *account), newLabel.clone());
+        }
+        ccx.state.core.labels.insert(*account, newLabel.clone());
         Ok(Default::default())
     }
 }
@@ -520,8 +526,8 @@ impl Cheatcode for fromRlpCall {
     fn apply_context_free(&self) -> Result {
         let Self { rlp } = self;
 
-        let decoded: Vec<Bytes> = Vec::<Bytes>::decode(&mut rlp.as_ref())
-            .map_err(|e| fmt_err!("Failed to decode RLP: {e}"))?;
+        let decoded: Vec<Bytes> =
+            decode_exact(rlp).map_err(|e| fmt_err!("Failed to decode RLP: {e}"))?;
 
         Ok(decoded.abi_encode())
     }

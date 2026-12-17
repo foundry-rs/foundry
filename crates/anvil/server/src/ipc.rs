@@ -157,10 +157,6 @@ impl FrameScan {
     /// Scans the bytes not scanned yet and returns the index of the frame's last byte, once the
     /// frame is complete.
     fn advance(&mut self, bytes: &[u8]) -> Option<usize> {
-        const fn is_whitespace(byte: u8) -> bool {
-            matches!(byte, 0x0D | 0x0A | 0x20 | 0x09)
-        }
-
         while let Some(&byte) = bytes.get(self.next_idx) {
             let idx = self.next_idx;
             self.next_idx += 1;
@@ -211,6 +207,11 @@ impl FrameScan {
     }
 }
 
+/// Returns whether the byte is JSON whitespace.
+const fn is_whitespace(byte: u8) -> bool {
+    matches!(byte, 0x0D | 0x0A | 0x20 | 0x09)
+}
+
 // Adapted from <https://github.com/paritytech/jsonrpc/blob/38af3c9439aa75481805edf6c05c6622a5ab1e70/server-utils/src/stream_codec.rs#L47-L105>
 impl tokio_util::codec::Decoder for JsonRpcCodec {
     type Item = String;
@@ -227,6 +228,19 @@ impl tokio_util::codec::Decoder for JsonRpcCodec {
                 return Ok(Some(val));
             }
         }
+    }
+
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> io::Result<Option<Self::Item>> {
+        if let Some(frame) = self.decode(buf)? {
+            return Ok(Some(frame));
+        }
+        // Whitespace after the last frame, such as a final newline, is not a partial frame.
+        if buf.iter().all(|&byte| is_whitespace(byte)) {
+            buf.clear();
+            self.scan = FrameScan::default();
+            return Ok(None);
+        }
+        Err(io::Error::other("bytes remaining on stream"))
     }
 }
 
@@ -281,6 +295,14 @@ mod tests {
         // An empty batch after a CRLF-terminated message must not swallow the next request.
         let next = r#"{"id":1}"#;
         assert_eq!(decode_all(&format!("\r\n[]\r\n{next}")), ["\r\n[]", &format!("\r\n{next}")]);
+
+        // A final newline before EOF ends the stream cleanly, but a partial frame does not.
+        let mut codec = JsonRpcCodec::default();
+        let mut buf = BytesMut::from(format!("{next}\r\n").as_str());
+        assert_eq!(codec.decode_eof(&mut buf).unwrap().as_deref(), Some(next));
+        assert_eq!(codec.decode_eof(&mut buf).unwrap(), None);
+        assert!(buf.is_empty());
+        assert!(codec.decode_eof(&mut BytesMut::from("\n{\"id\"")).is_err());
     }
 
     #[test]

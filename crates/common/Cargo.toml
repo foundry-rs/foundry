@@ -63,6 +63,7 @@ dunce.workspace = true
 eyre.workspace = true
 itertools.workspace = true
 jiff.workspace = true
+memchr.workspace = true
 num-format.workspace = true
 path-slash.workspace = true
 regex.workspace = true

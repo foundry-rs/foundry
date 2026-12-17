@@ -74,7 +74,8 @@ impl<'gcx> LateLintPass<'gcx> for MissingZeroCheck {
         }
         a.visit_stmts(body.stmts);
 
-        for &p in &params {
+        // Report in declaration order: `params` is a hash set.
+        for &p in func.parameters {
             if a.sinks.contains(&p) {
                 ctx.emit(&MISSING_ZERO_CHECK, gcx.hir.variable(p).span);
             }

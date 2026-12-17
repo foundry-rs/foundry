@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use super::TempoOpts;
-use crate::utils::{parse_ether_value, parse_json};
+use crate::utils::{parse_ether_value, parse_json, parse_uint};
 use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, U64, U256, hex};
@@ -39,7 +39,7 @@ impl FromStr for CliAuthorizationList {
 #[command(next_help_heading = "Transaction options")]
 pub struct TransactionOpts {
     /// Gas limit for the transaction.
-    #[arg(long, env = "ETH_GAS_LIMIT")]
+    #[arg(long, env = "ETH_GAS_LIMIT", value_parser = parse_uint::<U256>)]
     pub gas_limit: Option<U256>,
 
     /// Gas price for legacy transactions, or max fee per gas for EIP1559 transactions, either
@@ -72,7 +72,7 @@ pub struct TransactionOpts {
     pub value: Option<U256>,
 
     /// Nonce for the transaction.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U64>)]
     pub nonce: Option<U64>,
 
     /// Send a legacy transaction instead of an EIP1559 transaction.

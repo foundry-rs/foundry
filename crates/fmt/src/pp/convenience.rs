@@ -103,6 +103,23 @@ impl Printer {
         last_line.trim().is_empty()
     }
 
+    /// Removes a trailing space from the last word, skipping box boundaries, so that a line
+    /// break printed next does not leave trailing whitespace.
+    pub fn trim_trailing_space(&mut self) {
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                Token::Begin(_) | Token::End => continue,
+                Token::String(s) if s.ends_with(' ') => {
+                    self.buf[i].token = Token::String(s.trim_end_matches(' ').to_string().into());
+                }
+                _ => {}
+            }
+            return;
+        }
+        let len = self.out.trim_end_matches(' ').len();
+        self.out.truncate(len);
+    }
+
     fn token_has_non_whitespace_content(token: &Token) -> bool {
         match token {
             Token::String(s) => !s.trim().is_empty(),

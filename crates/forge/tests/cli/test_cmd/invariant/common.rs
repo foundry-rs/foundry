@@ -1,6 +1,5 @@
 use super::*;
 use foundry_compilers::artifacts::EvmVersion;
-use foundry_config::fs_permissions::PathPermission;
 
 #[forgetest]
 fn invariant_after_invariant(prj: _, cmd: _) {
@@ -3278,6 +3277,126 @@ contract InvariantOptimizeNegativeTest is Test {
 "#]]);
 }
 
+// An optimization campaign must still fail when `afterInvariant` reverts.
+#[forgetest_init]
+fn invariant_optimization_after_invariant_failure(prj: _, cmd: _) {
+    prj.add_test(
+        "InvariantOptimizeAfterInvariant.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract OptimizeHandler {
+    int256 public value;
+
+    function increase() external {
+        value += 1;
+    }
+}
+
+contract InvariantOptimizeAfterInvariantTest is Test {
+    OptimizeHandler handler;
+
+    function setUp() public {
+        handler = new OptimizeHandler();
+        targetContract(address(handler));
+    }
+
+    function afterInvariant() public pure {
+        require(false, "afterInvariant failure");
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 3
+    function invariant_optimize_value() public view returns (int256) {
+        return handler.value();
+    }
+}
+"#,
+    );
+
+    cmd.args(["test"]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: afterInvariant failure]
+	[Sequence] (original: [..], shrunk: [..])
+...
+ invariant_optimize_value() (best: [..], runs: 1, calls: 3)
+...
+Encountered a total of 1 failing tests, 0 tests succeeded
+...
+"#]]);
+}
+
+// An optimization invariant that reverts in its initial state passes once a later evaluation
+// yields a value, and fails when no evaluation ever does.
+#[forgetest_init]
+fn invariant_optimization_preflight_revert(prj: _, cmd: _) {
+    prj.add_test(
+        "InvariantOptimizePreflightRevert.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract OptimizeHandler {
+    int256 public value;
+
+    function increase() external {
+        value += 1;
+    }
+}
+
+contract InitialRevertTest is Test {
+    OptimizeHandler handler;
+
+    function setUp() public {
+        handler = new OptimizeHandler();
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 3
+    function invariant_optimize_value() public view returns (int256) {
+        require(handler.value() > 0, "not started");
+        return handler.value();
+    }
+}
+
+contract AlwaysRevertTest is Test {
+    OptimizeHandler handler;
+
+    function setUp() public {
+        handler = new OptimizeHandler();
+        targetContract(address(handler));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 3
+    function invariant_optimize_value() public view returns (int256) {
+        require(handler.value() < 0, "no score");
+        return handler.value();
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--mc", "InitialRevertTest"]).assert_success().stdout_eq(str![[r#"
+...
+[PASS]
+	[Best sequence] (original: 3, shrunk: 3)
+...
+ invariant_optimize_value() (best: 3, runs: 1, calls: 3)
+...
+"#]]);
+
+    cmd.forge_fuse().args(["test", "--mc", "AlwaysRevertTest"]).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: no score][..]
+...
+Encountered a total of 1 failing tests, 0 tests succeeded
+...
+"#
+    ]]);
+}
+
 // Test that optimization mode:
 // 1. Evaluates at every prefix regardless of check_interval (finds true max, not just last-call
 //    value)
@@ -4363,9 +4482,8 @@ contract InvariantMinimizeTest is Test {
         .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/InvariantMinimize.t.sol:InvariantMinimizeTest
-[FAIL: assertion failed: 5001 != 0]
-	[Sequence] (original: 10, shrunk: 2)
-		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setB(uint256) args=[5001]
+[FAIL: assertion failed: 1001 != 7]
+	[Sequence] (original: 5, shrunk: 1)
 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setA(uint256) args=[1001]
 ...
 "#]]);

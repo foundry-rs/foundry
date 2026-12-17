@@ -555,3 +555,103 @@ function disableStartAfterStatement(string[2][] memory rpcs) {
         // forgefmt: disable-end
     }
 }
+
+function adjacentDisabledComments() {
+    uint256   a=1; // forgefmt: disable-line
+    // forgefmt: disable-next-line
+    uint256   b   =   2;
+    /* forgefmt: disable-start */
+    uint256   c   =   3;
+    /* forgefmt: disable-end */
+    uint256 d = 4;
+}
+
+function disabledFirstLineInIfBody(bool a) {
+    if (a) {
+        x  =  1; // forgefmt: disable-line
+        y = 2;
+    } else if (a) {
+        x  =  2; // forgefmt: disable-line
+    } else {
+        x  =  3; // forgefmt: disable-line
+    }
+    if (a)
+        x  =  1; // forgefmt: disable-line
+    if (a // forgefmt: disable-next-line
+) {
+        x = 1;
+    }
+    while (a // forgefmt: disable-start
+) {
+        x  =  1;
+        // forgefmt: disable-end
+    }
+}
+
+function mixedCommentOnDisabledLine() {
+    uint256 a = 1; // note
+    /* c */ uint256   x  =  1; // forgefmt: disable-line
+}
+
+function mixedCommentFirstInBlock() {
+    {
+        /* c */ uint256   x  =  1; // forgefmt: disable-line
+    }
+}
+
+function mixedCommentContinuesExpression() {
+    foo(a,/* c */ b); // forgefmt: disable-line
+    uint256 x = a + /* c */ b; // forgefmt: disable-line
+}
+
+function mixedCommentBeforeDirectiveInBlock(uint256 x) {
+    while (
+        x > 0
+    ) {/* before */ /* forgefmt: disable-next-line */
+        x  =  x-1;
+    }
+}
+
+contract MultipleItemsOnDisabledLine {
+    uint256 b = 1; uint256   y  =  1; // forgefmt: disable-line
+    uint256 c = 1; /* d */ uint256   x  =  1; // forgefmt: disable-line
+    uint256 d = 1; function f() public {} // forgefmt: disable-line
+    uint256 z = 2;
+}
+
+function multipleStatementsOnDisabledLine() {
+    uint256 b = 1; uint256   y  =  1; // forgefmt: disable-line
+    a = 1; b  =  2; // forgefmt: disable-line
+    uint256 z = 2;
+}
+
+function mixedCommentAfterStatement() {
+    uint256 a = 1;
+    /* c */ uint256   x  =  1; // forgefmt: disable-line
+    uint256 b = 1; /* n */
+    /* c */ uint256   y  =  1; // forgefmt: disable-line
+    {
+        uint256 c = 1;
+        /* c */ uint256   z  =  1; // forgefmt: disable-line
+    }
+}
+
+function mixedCommentFirstInBody() {
+    /* c */ uint256   x  =  1; // forgefmt: disable-line
+    for (;;) {
+        /* c */ uint256   y  =  1; // forgefmt: disable-line
+    }
+}
+
+function mixedCommentAfterDisableComment() {
+    uint256 a = 1; // forgefmt: disable-next-line
+    /* c */ uint256   x  =  1;
+    uint256 b = 2;
+}
+
+function mixedCommentInOpenDisabledRegion(I c) {
+    try c.g() { // forgefmt: disable-start
+        /* c */ uint x  =  1;
+        // forgefmt: disable-end
+    } catch {}
+}

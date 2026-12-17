@@ -60,6 +60,17 @@ contract ProxyWithDelegateCall {
     }
 }
 
+contract ProxyWithCallCode {
+    function callCode(SimpleCall simpleCall) public {
+        bytes memory data = abi.encodeWithSignature("call()");
+        bool success;
+        assembly {
+            success := callcode(gas(), simpleCall, 0, add(data, 0x20), mload(data), 0, 0)
+        }
+        require(success, "callcode failed");
+    }
+}
+
 contract ExpectCallTest is Test {
     function exposed_callTargetNTimes(Contract target, uint256 a, uint256 b, uint256 times) public {
         for (uint256 i = 0; i < times; i++) {
@@ -216,7 +227,58 @@ contract ExpectCallTest is Test {
         bytes memory data = abi.encodeWithSignature("call()");
         vm.expectCall(address(simpleCall), data);
         vm.expectDelegateCall(address(simpleCall), data);
+        vm.expectCall(Vm.CallKind.DelegateCall, address(simpleCall), data);
         proxyWithDelegateCall.delegateCall(simpleCall);
+        proxyWithDelegateCall.delegateCall(simpleCall);
+    }
+
+    function testExpectStaticCall() public {
+        Contract inner = new Contract();
+        NestedContract target = new NestedContract(inner);
+        vm.expectCall(Vm.CallKind.StaticCall, address(inner), abi.encodeWithSelector(inner.numberA.selector));
+        target.sum();
+    }
+
+    function testExpectCallAndStaticCallForSameCalldata() public {
+        Contract inner = new Contract();
+        NestedContract target = new NestedContract(inner);
+        bytes memory data = abi.encodeWithSelector(inner.numberB.selector);
+        vm.expectCall(address(inner), data);
+        vm.expectCall(Vm.CallKind.StaticCall, address(inner), data);
+        target.sum();
+    }
+
+    function testExpectRegularCall() public {
+        Contract inner = new Contract();
+        NestedContract target = new NestedContract(inner);
+        vm.expectCall(Vm.CallKind.Call, address(inner), abi.encodeWithSelector(inner.pay.selector, 1));
+        target.forwardPay{value: 1}();
+    }
+
+    function testExpectCallAndRegularCallForSameCalldata() public {
+        Contract target = new Contract();
+        bytes memory data = abi.encodeWithSelector(target.pay.selector, 2);
+        vm.expectCall(address(target), data);
+        vm.expectCall(Vm.CallKind.Call, address(target), data);
+        target.pay(2);
+    }
+
+    function testExpectCallCode() public {
+        ProxyWithCallCode proxyWithCallCode = new ProxyWithCallCode();
+        SimpleCall simpleCall = new SimpleCall();
+        vm.expectCall(Vm.CallKind.CallCode, address(simpleCall), abi.encodeWithSignature("call()"));
+        proxyWithCallCode.callCode(simpleCall);
+    }
+
+    function testExpectCallAndCallCodeForSameCalldata() public {
+        ProxyWithCallCode proxyWithCallCode = new ProxyWithCallCode();
+        SimpleCall simpleCall = new SimpleCall();
+        bytes memory data = abi.encodeWithSignature("call()");
+        vm.expectCall(address(simpleCall), data, 2);
+        vm.expectCall(Vm.CallKind.CallCode, address(simpleCall), data);
+        vm.expectCall(Vm.CallKind.Call, address(simpleCall), data);
+        proxyWithCallCode.callCode(simpleCall);
+        simpleCall.call();
     }
 }
 

@@ -74,6 +74,9 @@ pub struct ExecutorView<'a> {
     pub(crate) block: ExecutorBlock,
     pub(crate) gas_price: u128,
     pub(crate) isolate: bool,
+    /// Forge's `always_use_create_2_factory` setting, which routes a CREATE2 from a root frame, or
+    /// from a frame with a prank at its own depth, through the CREATE2 factory.
+    pub(crate) always_use_create_2_factory: bool,
     /// Whether `vm.expectRevert` may be satisfied by an internal call below the next call.
     pub(crate) internal_expect_revert: bool,
     /// Whether a failed assertion cheatcode reverts its call instead of setting the fail slot.
@@ -81,6 +84,10 @@ pub struct ExecutorView<'a> {
     pub(crate) blob_hashes: Vec<B256>,
     pub(crate) arbitrary_storage_targets: Vec<(Address, bool)>,
     pub(crate) arbitrary_storage_copies: Vec<(Address, Address)>,
+    /// Slots of arbitrary storage and copies that `setUp` wrote with `vm.store`.
+    pub(crate) arbitrary_storage_explicit_slots: Vec<(Address, U256)>,
+    /// Slots of arbitrary storage that hold a value `setUp` drew.
+    pub(crate) arbitrary_storage_cached_slots: Vec<(Address, U256)>,
     pub(crate) storage_load_hooks: Vec<(Address, SymbolicStorageHook)>,
     pub(crate) storage_store_hooks: Vec<(Address, SymbolicStorageHook)>,
     pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), SymbolicStorageHook)>,
@@ -171,6 +178,8 @@ impl<'a> ExecutorView<'a> {
                     tx.gas_price().or_else(|| tx.max_fee_per_gas()).unwrap_or_default()
                 }),
             isolate: cheats.is_some_and(|cheats| cheats.core.config.isolate),
+            always_use_create_2_factory: cheats
+                .is_some_and(|cheats| cheats.core.config.always_use_create_2_factory),
             internal_expect_revert: cheats
                 .is_some_and(|cheats| cheats.core.config.internal_expect_revert),
             assertions_revert: cheats.is_none_or(|cheats| cheats.core.config.assertions_revert),
@@ -184,6 +193,14 @@ impl<'a> ExecutorView<'a> {
             arbitrary_storage_copies: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.arbitrary_storage_copied_target_sources())
+                .collect(),
+            arbitrary_storage_explicit_slots: cheats
+                .into_iter()
+                .flat_map(|cheats| cheats.arbitrary_storage_explicit_slots())
+                .collect(),
+            arbitrary_storage_cached_slots: cheats
+                .into_iter()
+                .flat_map(|cheats| cheats.arbitrary_storage_cached_slots())
                 .collect(),
             storage_load_hooks: cheats
                 .into_iter()
@@ -245,5 +262,10 @@ impl<'a> ExecutorView<'a> {
         self.known_contracts = Some(known_contracts);
         self.literals = Some(literals);
         self
+    }
+
+    /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
+    pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
+        self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
     }
 }

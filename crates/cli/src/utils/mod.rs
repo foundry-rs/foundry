@@ -2,8 +2,9 @@ use alloy_json_abi::JsonAbi;
 use alloy_primitives::{Address, U256, map::HashMap};
 use alloy_provider::{Network, Provider, RootProvider, network::AnyNetwork};
 use eyre::{ContextCompat, Result, WrapErr};
-use foundry_common::{provider::ProviderBuilder, shell};
+use foundry_common::{provider::ProviderBuilder, shell, tempo::active_tempo_hardfork};
 use foundry_config::{Chain, Config};
+use foundry_evm::hardforks::{FoundryHardfork, TempoHardfork};
 use itertools::Itertools;
 use path_slash::PathExt;
 use regex::Regex;
@@ -50,15 +51,17 @@ pub const STATIC_FUZZ_SEED: [u8; 32] = [
 ///
 /// The margin never raises the gas limit above the chain's per-transaction cap, such as
 /// EIP-7825's on Ethereum or Tempo's, so an estimate the chain accepts stays sendable. It never
-/// lowers the estimate itself either.
+/// lowers the estimate itself either. A chain whose hardfork schedule this build does not know
+/// takes the cap of `hardfork`, the hardfork its node reports or the transaction was simulated
+/// under, if any.
 pub fn apply_gas_estimate_multiplier(
     estimate: u64,
     multiplier: Option<u64>,
     chain_id: Option<u64>,
+    hardfork: Option<FoundryHardfork>,
 ) -> Result<u64> {
     let cap = chain_id.and_then(|chain_id| {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(u64::MAX, |d| d.as_secs());
-        foundry_evm::core::evm::tx_gas_limit_cap(chain_id, now)
+        foundry_evm::core::evm::tx_gas_limit_cap(chain_id, unix_timestamp(), hardfork)
     });
     apply_capped_gas_estimate_multiplier(estimate, multiplier, cap)
 }
@@ -74,6 +77,38 @@ fn apply_capped_gas_estimate_multiplier(
         adjusted = adjusted.min(u128::from(cap)).max(u128::from(estimate));
     }
     adjusted.try_into().map_err(|_| eyre::eyre!("multiplied gas estimate exceeds u64"))
+}
+
+/// Returns the hardfork the node behind `provider` reports, for [`apply_gas_estimate_multiplier`]
+/// to cap the margin of `multiplier` with on `chain_id`.
+///
+/// Queries the node only when the multiplier changes the estimate and this build knows no
+/// hardfork schedule for the chain, such as a local or development Tempo node. Only Tempo nodes
+/// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
+/// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
+/// without querying again.
+///
+/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
+pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
+    provider: &P,
+    chain_id: Option<u64>,
+    multiplier: Option<u64>,
+    resolved: Option<TempoHardfork>,
+) -> Option<FoundryHardfork> {
+    let chain_id = chain_id?;
+    if matches!(multiplier, None | Some(100))
+        || FoundryHardfork::from_chain_and_timestamp(chain_id, unix_timestamp()).is_some()
+    {
+        return None;
+    }
+    if let Some(resolved) = resolved {
+        return Some(resolved.into());
+    }
+    active_tempo_hardfork(provider).await.ok().map(Into::into)
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(u64::MAX, |d| d.as_secs())
 }
 
 /// Regex used to parse `git submodule status` output.
@@ -181,13 +216,24 @@ where
 /// it is interpreted as wei.
 pub fn parse_ether_value(value: &str) -> Result<U256> {
     Ok(if value.starts_with("0x") || value.starts_with("0X") {
-        U256::from_str(value)?
+        parse_uint(value)?
     } else {
         alloy_dyn_abi::DynSolType::coerce_str(&alloy_dyn_abi::DynSolType::Uint(256), value)?
             .as_uint()
             .wrap_err("Could not parse ether value from string")?
             .0
     })
+}
+
+/// Parses a `ruint` integer such as [`U256`], rejecting input without digits instead of reading it
+/// as zero.
+pub fn parse_uint<T>(s: &str) -> Result<T>
+where
+    T: FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    eyre::ensure!(!is_empty_number(s), "cannot parse integer from empty string");
+    Ok(s.parse()?)
 }
 
 /// Parses a `T` from a string using [`serde_json::from_str`].
@@ -218,21 +264,28 @@ pub fn now() -> Duration {
 }
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
-pub fn common_setup() -> Vec<String> {
+pub fn common_setup() -> Result<Vec<String>> {
     install_crypto_provider();
     crate::handler::install();
-    let warnings = load_dotenv();
+    let warnings = load_dotenv()?;
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe {
+            std::env::set_var("RUST_MIN_STACK", "8388608");
+        }
+    }
     enable_paint();
-    warnings
+    Ok(warnings)
 }
 
-/// Loads dotenv files from the cwd and project root, deferring diagnostics until shell setup.
-pub fn load_dotenv() -> Vec<String> {
-    // we only want the .env file of the cwd and project root
-    // `find_project_root` calls `current_dir` internally so both paths are either both `Ok` or
-    // both `Err`
+/// Loads the file selected by `FOUNDRY_ENV_FILE`, or the project and working directory
+/// `.env` files. Relative paths resolve from the working directory. Errors are fatal for
+/// explicitly selected files and returned as warnings for discovered files.
+pub fn load_dotenv() -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+    let selected = std::env::var_os("FOUNDRY_ENV_FILE").filter(|path| !path.is_empty());
+    if let Some(path) = &selected {
+        paths.push(PathBuf::from(path));
+    } else if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
         let project_env = project_root.join(".env");
         if project_env.is_file() {
             paths.push(project_env);
@@ -256,10 +309,13 @@ pub fn load_dotenv() -> Vec<String> {
                 }
                 _ => err.to_string(),
             };
+            if selected.is_some() {
+                eyre::bail!("Failed to load FOUNDRY_ENV_FILE {}: {reason}", path.display());
+            }
             warnings.push(format!("Failed to load {}: {}", path.display(), reason));
         }
     }
-    warnings
+    Ok(warnings)
 }
 
 /// Sets the default [`yansi`] color output condition.
@@ -268,19 +324,11 @@ pub fn enable_paint() {
     yansi::whenever(yansi::Condition::cached(enable));
 }
 
-/// This force installs the default crypto provider.
-///
-/// This is necessary in case there are more than one available backends enabled in rustls (ring,
-/// aws-lc-rs).
+/// Installs aws-lc-rs as the process-wide rustls crypto provider.
 ///
 /// This should be called high in the main fn.
-///
-/// See also:
-///   <https://github.com/snapview/tokio-tungstenite/issues/353#issuecomment-2455100010>
-///   <https://github.com/awslabs/aws-sdk-rust/discussions/1257>
 pub fn install_crypto_provider() {
-    // https://github.com/snapview/tokio-tungstenite/issues/353
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default rustls crypto provider");
 }
@@ -1117,6 +1165,12 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["rev-parse", "--absolute-git-dir"]).get_stdout_lossy().map(PathBuf::from)
     }
 
+    /// Returns the absolute path to a file or directory in Git's metadata.
+    pub fn git_path(self, path: &Path) -> Result<PathBuf> {
+        let git_path = self.cmd().args(["rev-parse", "--git-path"]).arg(path).get_stdout_lossy()?;
+        Ok(self.root.join(git_path))
+    }
+
     /// Returns the fetch URL of the given remote, or `None` if it doesn't exist.
     pub fn remote_url(self, name: &str) -> Option<String> {
         self.cmd().args(["remote", "get-url", name]).get_stdout_lossy().ok()
@@ -1310,6 +1364,9 @@ impl<'a> IntoIterator for &'a Submodules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::U64;
+    use alloy_provider::ProviderBuilder;
+    use alloy_transport::mock::Asserter;
     use foundry_common::fs;
     use std::{env, fs::File, io::Write};
     use tempfile::tempdir;
@@ -1319,13 +1376,13 @@ mod tests {
 
     #[test]
     fn applies_gas_estimate_multiplier() {
-        assert_eq!(apply_gas_estimate_multiplier(21_000, None, None).unwrap(), 21_000);
-        assert_eq!(apply_gas_estimate_multiplier(21_000, Some(150), None).unwrap(), 31_500);
+        assert_eq!(apply_gas_estimate_multiplier(21_000, None, None, None).unwrap(), 21_000);
+        assert_eq!(apply_gas_estimate_multiplier(21_000, Some(150), None, None).unwrap(), 31_500);
         assert_eq!(
-            apply_gas_estimate_multiplier(21_000, Some(1_000_000_000_000_000), None).unwrap(),
+            apply_gas_estimate_multiplier(21_000, Some(1_000_000_000_000_000), None, None).unwrap(),
             210_000_000_000_000_000
         );
-        assert!(apply_gas_estimate_multiplier(u64::MAX, Some(101), None).is_err());
+        assert!(apply_gas_estimate_multiplier(u64::MAX, Some(101), None, None).is_err());
     }
 
     #[test]
@@ -1355,19 +1412,61 @@ mod tests {
 
         // Tempo mainnet and Moderato cap transactions at 30M, Ethereum mainnet at 2^24.
         assert_eq!(
-            apply_gas_estimate_multiplier(25_000_000, Some(130), Some(4217)).unwrap(),
+            apply_gas_estimate_multiplier(25_000_000, Some(130), Some(4217), None).unwrap(),
             30_000_000
         );
         assert_eq!(
-            apply_gas_estimate_multiplier(25_000_000, Some(130), Some(42431)).unwrap(),
+            apply_gas_estimate_multiplier(25_000_000, Some(130), Some(42431), None).unwrap(),
             30_000_000
         );
-        assert_eq!(apply_gas_estimate_multiplier(15_000_000, Some(130), Some(1)).unwrap(), 1 << 24);
+        assert_eq!(
+            apply_gas_estimate_multiplier(15_000_000, Some(130), Some(1), None).unwrap(),
+            1 << 24
+        );
+        // Arbitrum keeps the whole margin, since its own cap does not count L1 data gas.
+        assert_eq!(
+            apply_gas_estimate_multiplier(15_000_000, Some(130), Some(42161), None).unwrap(),
+            19_500_000
+        );
         // Chains without a known cap keep the whole margin.
         assert_eq!(
-            apply_gas_estimate_multiplier(25_000_000, Some(130), Some(31337)).unwrap(),
+            apply_gas_estimate_multiplier(25_000_000, Some(130), Some(31337), None).unwrap(),
             32_500_000
         );
+
+        // A chain without a known schedule takes the cap of the hardfork its node reports, and a
+        // known schedule wins over a reported hardfork.
+        let tempo = |hardfork: TempoHardfork| Some(FoundryHardfork::from(hardfork));
+        let apply = |estimate, chain_id, hardfork| {
+            apply_gas_estimate_multiplier(estimate, Some(130), Some(chain_id), hardfork).unwrap()
+        };
+        assert_eq!(apply(25_000_000, 31337, tempo(TempoHardfork::T1A)), 30_000_000);
+        assert_eq!(apply(15_000_000, 31337, tempo(TempoHardfork::T1)), 1 << 24);
+        assert_eq!(apply(15_000_000, 42431, tempo(TempoHardfork::T1)), 19_500_000);
+    }
+
+    #[tokio::test]
+    async fn gas_cap_hardfork_queries_only_unscheduled_chains_with_a_margin() {
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::json!({ "active": "T1A", "schedule": [] }));
+        let provider =
+            ProviderBuilder::<_, _, AnyNetwork>::default().connect_mocked_client(asserter.clone());
+
+        // Neither a known schedule, a multiplier that leaves the estimate unchanged, nor a hardfork
+        // the caller already read consumes the queued response.
+        assert_eq!(gas_cap_hardfork(&provider, Some(4217), Some(130), None).await, None);
+        assert_eq!(gas_cap_hardfork(&provider, Some(31337), None, None).await, None);
+        assert_eq!(gas_cap_hardfork(&provider, Some(31337), Some(100), None).await, None);
+        assert_eq!(gas_cap_hardfork(&provider, None, Some(130), None).await, None);
+        assert_eq!(
+            gas_cap_hardfork(&provider, Some(31337), Some(130), Some(TempoHardfork::T1)).await,
+            Some(TempoHardfork::T1.into())
+        );
+        assert_eq!(
+            gas_cap_hardfork(&provider, Some(31337), Some(130), None).await,
+            Some(TempoHardfork::T1A.into())
+        );
+        assert!(asserter.read_q().is_empty());
     }
 
     #[test]
@@ -1510,6 +1609,21 @@ mod tests {
         assert_eq!(parse_ether_value("1ether").unwrap(), U256::from(1000000000000000000u128));
     }
 
+    #[test]
+    fn parse_uint_rejects_empty_digits() {
+        for s in ["", "_", "0x", "0X", "0x_", "0b", "0o"] {
+            let err = parse_uint::<U256>(s).unwrap_err().to_string();
+            assert_eq!(err, "cannot parse integer from empty string", "{s:?}");
+            assert!(parse_uint::<U64>(s).is_err(), "{s:?}");
+            assert!(parse_ether_value(s).is_err(), "{s:?}");
+        }
+        for (s, n) in [("0", 0), ("1_000", 1000), ("0x0", 0), ("0X10", 16), ("0b11", 3)] {
+            assert_eq!(parse_uint::<U256>(s).unwrap(), U256::from(n), "{s:?}");
+        }
+        assert!(parse_uint::<U256>("1e18").is_err());
+        assert_eq!(parse_ether_value("1gwei").unwrap(), U256::from(1_000_000_000));
+    }
+
     // loads .env from cwd and project dir, See [`find_project_root()`]
     #[test]
     fn can_load_dotenv() {
@@ -1530,14 +1644,21 @@ mod tests {
         prj_file.sync_all().unwrap();
 
         let browser = env::var_os("BROWSER");
-        unsafe { env::remove_var("BROWSER") };
+        let selected = env::var_os("FOUNDRY_ENV_FILE");
+        unsafe {
+            env::remove_var("BROWSER");
+            env::remove_var("FOUNDRY_ENV_FILE");
+        }
         let cwd = env::current_dir().unwrap();
         env::set_current_dir(&nested).unwrap();
-        load_dotenv();
+        let result = load_dotenv();
         env::set_current_dir(cwd).unwrap();
 
         let loaded_browser = env::var_os("BROWSER");
         unsafe {
+            if let Some(selected) = selected {
+                env::set_var("FOUNDRY_ENV_FILE", selected);
+            }
             if let Some(browser) = browser {
                 env::set_var("BROWSER", browser);
             } else {
@@ -1545,6 +1666,7 @@ mod tests {
             }
         }
 
+        assert!(result.unwrap().is_empty());
         assert_eq!(env::var("TESTCWDKEY").unwrap(), "cwd_val");
         assert_eq!(env::var("TESTPRJKEY").unwrap(), "prj_val");
         assert_eq!(loaded_browser.as_deref(), Some(OsStr::new("./project-browser")));

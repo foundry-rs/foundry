@@ -6,9 +6,12 @@ use foundry_config::{
     DenyLevel, LintSeverity, LinterConfig, SolidityErrorCode,
     lint::{ContractException, LintSpecificConfig},
 };
+use foundry_test_utils::TestProject;
 use std::fs;
 
 mod geiger;
+
+const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode` and `environment-read-across-mutation`; all other lints are skipped for files under the configured `test` and `script` directories\n";
 
 const CONTRACT: &str = r#"
 // SPDX-License-Identifier: MIT
@@ -557,8 +560,7 @@ contract EnvironmentCapture {
 #[forgetest]
 fn block_environment_lints_tests_and_scripts(prj: _, cmd: _) {
     prj.add_test("EnvironmentCapture.t.sol", BLOCK_ENVIRONMENT_CAPTURE);
-    let expected = str![[r#"
-warning[environment-read-across-mutation]: `block.number` may be reused across `vm.roll`
+    let expected = r#"warning[environment-read-across-mutation]: `block.number` may be reused across `vm.roll`
    [FILE]:11:26
    │
 11 │         uint256 height = block.number;
@@ -582,13 +584,16 @@ warning[environment-read-across-mutation]: `block.timestamp` may be reused acros
    ├ help: capture it with `vm.getBlockTimestamp()` instead
    ╰ help: https://getfoundry.sh/forge/linting/environment-read-across-mutation
 
-
-"#]];
-    cmd.arg("lint").assert_success().stderr_eq(expected.clone());
+"#;
+    cmd.arg("lint").assert_success().stderr_eq(expected);
     cmd.forge_fuse().args(["lint", "--deny", "warnings"]).assert_failure();
 
     let script = prj.add_script("EnvironmentCapture.s.sol", BLOCK_ENVIRONMENT_CAPTURE);
-    cmd.forge_fuse().arg("lint").arg(script).assert_success().stderr_eq(expected);
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(script)
+        .assert_success()
+        .stderr_eq(format!("{SKIPPED_LINTS_WARNING}{expected}"));
 
     prj.update_config(|config| {
         config.lint.exclude_lints = vec!["environment-read-across-mutation".into()];
@@ -772,6 +777,49 @@ fn skip_test_and_script_project_lints(prj: _, cmd: _) {
     prj.add_script("Script", "pragma solidity >=0.8.0; contract Script {}");
 
     cmd.args(["lint", "--only-lint", "pragma-inconsistent"]).assert_success().stderr_eq("");
+}
+
+// <https://github.com/foundry-rs/foundry/issues/17992>
+#[forgetest]
+fn warns_when_named_path_is_test_or_script(prj: _, cmd: _) {
+    let test = prj.add_test("ContractWithLints", CONTRACT);
+    let script = prj.add_script("ContractWithLints", CONTRACT);
+    let source = prj.add_source("ContractWithLints", CONTRACT);
+
+    cmd.arg("lint").arg(&test).assert_success().stderr_eq(SKIPPED_LINTS_WARNING);
+    cmd.forge_fuse().arg("lint").arg(&script).assert_success().stderr_eq(SKIPPED_LINTS_WARNING);
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(prj.root().join("script"))
+        .args(["--only-lint", "incorrect-shift"])
+        .assert_success()
+        .stderr_eq(SKIPPED_LINTS_WARNING);
+
+    // Nothing is skipped when only lints that apply to tests and scripts are selected.
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(&script)
+        .args(["--only-lint", "unsafe-cheatcode"])
+        .assert_success()
+        .stderr_eq("");
+
+    // Named sources are linted as usual, without the warning.
+    cmd.forge_fuse()
+        .arg("lint")
+        .arg(&source)
+        .args(["--only-lint", "incorrect-shift"])
+        .assert_success()
+        .stderr_eq(str![[r#"
+warning[incorrect-shift]: the order of args in a shift operation is incorrect
+   [FILE]:13:30
+   │
+13 │         assembly { result := shr(result, 8) }
+   │                              ━━━━━━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/incorrect-shift
+
+
+"#]]);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/16662>
@@ -1516,6 +1564,180 @@ Context:
 "#]]);
 }
 
+// An unchanged build replays the stored lint result, including a denied exit, and a configuration
+// change invalidates it.
+#[forgetest]
+fn build_replays_lint_result_until_inputs_change(prj: _, cmd: _) {
+    // Denying notes disables the compiler cache, so the lint cache creates the cache directory.
+    prj.clear_cache_dir();
+    prj.add_source("CounterAWithLints", COUNTER_A);
+    prj.update_config(|config| {
+        config.lint.severity = vec![LintSeverity::Info];
+        config.deny = DenyLevel::Notes;
+    });
+
+    let denied = str![[r#"
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:6:20
+  │
+6 │     uint256 public CounterA_Fail_Lint;
+  │                    ━━━━━━━━━━━━━━━━━━ help: consider using: `counterAFailLint`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter note(s)
+
+"#]];
+    cmd.arg("build").assert_failure().stderr_eq(denied);
+
+    // Mark the stored output to prove that the next run replays it with the stored denial.
+    mark_lint_cache(&prj);
+    cmd.forge_fuse().arg("build").assert_failure().stderr_eq(str![[r#"
+replayed lint output
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter note(s)
+
+"#]]);
+
+    // A configuration change lints again: files under the script directory only get the test
+    // and script lints.
+    prj.update_config(|config| config.script = "src".into());
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(str![[""]]);
+
+    // `forge clean` removes the stored result.
+    let cache = prj.root().join("cache/lint-cache.json");
+    assert!(cache.exists());
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!cache.exists());
+}
+
+// Changing a linted source, one of its imports, or passing `--force` lints again instead of
+// replaying the stored result.
+#[forgetest]
+fn build_relints_after_source_or_import_change(prj: _, cmd: _) {
+    let dep = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Dep {}
+"#;
+    prj.add_lib("Dep", dep);
+    let counter = r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+import "../lib/Dep.sol";
+
+contract CounterA is Dep {
+    uint256 public CounterA_Fail_Lint;
+}
+"#;
+    prj.add_source("CounterA", counter);
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    let linted = || {
+        str![[r#"
+note[unaliased-plain-import]: plain import has no alias; use named imports `{A, B}` or alias `import ".." as X`
+  [FILE]:4:8
+  │
+4 │ import "../lib/Dep.sol";
+  │        ━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/unaliased-plain-import
+
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:7:20
+  │
+7 │     uint256 public CounterA_Fail_Lint;
+  │                    ━━━━━━━━━━━━━━━━━━ help: consider using: `counterAFailLint`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+
+"#]]
+    };
+    cmd.arg("build").assert_success().stderr_eq(linted());
+
+    mark_lint_cache(&prj);
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(str![[r#"
+replayed lint output
+
+"#]]);
+
+    mark_lint_cache(&prj);
+    prj.add_lib("Dep", &format!("{dep}// edited\n"));
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(linted());
+
+    mark_lint_cache(&prj);
+    prj.add_source("CounterA", &format!("{counter}// edited\n"));
+    cmd.forge_fuse().arg("build").assert_success().stderr_eq(linted());
+
+    mark_lint_cache(&prj);
+    cmd.forge_fuse().args(["build", "--force"]).assert_success().stderr_eq(linted());
+}
+
+// Solar loads an import from disk when the compiled sources omit it, here a file without artifacts
+// whose pragma excludes the newest compiler version. That file is not part of the cache key, so
+// the run is not stored.
+#[forgetest]
+fn build_does_not_store_lint_result_with_unhashed_imports(prj: _, cmd: _) {
+    prj.add_lib(
+        "Old",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity =0.8.20;
+
+struct S {
+    uint256 x;
+}
+"#,
+    );
+    prj.add_source(
+        "A",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity =0.8.20;
+
+import "../lib/Old.sol";
+
+contract A {
+    S s;
+}
+"#,
+    );
+    prj.add_source(
+        "B",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity =0.8.30;
+
+contract B {}
+"#,
+    );
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    cmd.arg("build").assert_success().stderr_eq(str![[r#"
+note[unaliased-plain-import]: plain import has no alias; use named imports `{A, B}` or alias `import ".." as X`
+  [FILE]:4:8
+  │
+4 │ import "../lib/Old.sol";
+  │        ━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/unaliased-plain-import
+
+note[pragma-inconsistent]: 2 different Solidity pragma version requirements are used: `=0.8.20`, `=0.8.30`
+  [FILE]:2:1
+  │
+2 │ pragma solidity =0.8.20;
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/pragma-inconsistent
+
+
+"#]]);
+    assert!(!prj.root().join("cache/lint-cache.json").exists());
+}
+
 // Solar currently rejects enum `@param` tags while solc accepts them. This recoverable frontend
 // diagnostic must not prevent type-dependent late lints from running.
 #[forgetest]
@@ -1608,7 +1830,7 @@ note[unused-import]: unused import
 #[forgetest]
 fn can_lint_only_built_files(prj: _, cmd: _) {
     prj.add_source("CounterAWithLints", COUNTER_A);
-    prj.add_source("CounterBWithLints", COUNTER_B);
+    prj.add_source("counters/CounterBWithLints", COUNTER_B);
 
     prj.update_config(|config| {
         config.lint.severity = vec![LintSeverity::Info];
@@ -1622,9 +1844,8 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 ...
 "#]]);
 
-    // Only contract CounterBWithLints that we build should be linted.
-    let args = ["build", "src/CounterBWithLints.sol"];
-    cmd.forge_fuse().args(args).assert_success().stderr_eq(str![[r#"
+    // Selecting the file or its parent directory reports only CounterB.
+    let expected = str![[r#"
 note[mixed-case-variable]: mutable variable name is not `mixedCase`
   [FILE]:6:20
   │
@@ -1633,8 +1854,46 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
   │
   ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
 
+Error: post-build lint step failed
 
-"#]]);
+Context:
+- aborting due to 1 linter note(s)
+
+"#]];
+    prj.update_config(|config| config.lint.ignore = vec!["src/**".into()]);
+    cmd.forge_fuse().args(["build", "-D", "notes"]).assert_success().stderr_eq("");
+    cmd.forge_fuse().args(["build", "src", "-D", "notes"]).assert_success().stderr_eq("");
+    cmd.forge_fuse()
+        .args(["build", "src", "src/counters/CounterBWithLints.sol", "-D", "notes"])
+        .assert_failure()
+        .stderr_eq(expected.clone());
+
+    prj.update_config(|config| config.lint.ignore.clear());
+    let yul = prj.create_file("src/counters/Y.yul", r#"object "Y" { code { sstore(0, 1) } }"#);
+    let outside = prj.root().parent().unwrap();
+    for (cwd, target) in [
+        (outside, "src/counters"),
+        (outside, "src/counters/CounterBWithLints.sol"),
+        (&prj.paths().tests, "../src/counters"),
+    ] {
+        cmd.forge_fuse()
+            .current_dir(cwd)
+            .args(["build", "--root"])
+            .arg(prj.root())
+            .args(["-D", "notes", target])
+            .assert_failure()
+            .stderr_eq(expected.clone());
+    }
+    cmd.forge_fuse()
+        .args(["build", "src", "-D", "notes", "--skip", "CounterAWithLints"])
+        .assert_failure()
+        .stderr_eq(expected);
+    cmd.forge_fuse()
+        .current_dir(&prj.paths().sources)
+        .args(["build", "--root", "..", "counters", "-D", "notes", "--skip", "counters/**"])
+        .assert_success()
+        .stderr_eq("");
+    cmd.forge_fuse().arg("build").arg(yul).assert_success().stderr_eq("");
 }
 
 // <https://github.com/foundry-rs/foundry/issues/11392>
@@ -1903,7 +2162,7 @@ deny_warnings = true
 "#,
     );
     cmd.forge_fuse().arg("lint").assert_failure().stderr_eq(str![[r#"
-Warning: Key `deny_warnings` is being deprecated in favor of `deny = warnings`. It will be removed in future versions.
+Warning: Key `deny_warnings` is being deprecated in favor of `deny = "warnings"`. It will be removed in future versions.
 ...
 
 "#]]);
@@ -2419,7 +2678,7 @@ contract NoActiveLints {
         "--report-unused-suppressions",
     ])
     .assert_success()
-    .stderr_eq("");
+    .stderr_eq(SKIPPED_LINTS_WARNING);
 }
 
 // Only suppressions for rules active in the current run are assessed, while import diagnostics
@@ -2635,6 +2894,52 @@ fn lint_resolves_nested_library_absolute_imports(prj: _, cmd: _) {
     cmd.forge_fuse().arg("test").assert_success().stderr_eq(str![[""]]);
 }
 
+#[cfg(unix)]
+#[forgetest]
+fn build_lints_symlink_with_relative_import(prj: _, cmd: _) {
+    let entry = prj.create_file(
+        "hidden/Entry.sol",
+        r#"pragma solidity ^0.8.0;
+import {Dep} from "./Dep.sol";
+contract Entry is Dep {
+    uint256 public Bad_Name;
+}"#,
+    );
+    prj.create_file("examples/Dep.sol", "pragma solidity ^0.8.0; contract Dep {}");
+    std::os::unix::fs::symlink(entry, prj.root().join("examples/Entry.sol")).unwrap();
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    cmd.args(["build", "examples"]).assert_success().stderr_eq(str![[r#"
+note[mixed-case-variable]: mutable variable name is not `mixedCase`
+  [FILE]:4:20
+  │
+4 │     uint256 public Bad_Name;
+  │                    ━━━━━━━━ help: consider using: `badName`
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/mixed-case-variable
+
+
+"#]]);
+
+    for ignored in ["examples/**", "hidden/**"] {
+        prj.update_config(|config| config.lint.ignore = vec![ignored.into()]);
+        cmd.forge_fuse().args(["build", "examples", "-D", "notes"]).assert_success().stderr_eq("");
+    }
+
+    prj.create_file(
+        "shared/Nested.sol",
+        "pragma solidity ^0.8.0; contract Nested { uint256 public Bad_Name; }",
+    );
+    std::os::unix::fs::symlink("../shared", prj.root().join("examples/nested")).unwrap();
+    std::os::unix::fs::symlink("examples", prj.root().join("suite")).unwrap();
+    for ignored in ["suite/**", "examples/**"] {
+        prj.update_config(|config| config.lint.ignore = vec![ignored.into()]);
+        for dir in ["suite", "examples"] {
+            cmd.forge_fuse().args(["build", dir, "-D", "notes"]).assert_success().stderr_eq("");
+        }
+    }
+}
+
 // Symlinked sources are loaded under their canonical path and must still be linted.
 #[cfg(unix)]
 #[forgetest]
@@ -2680,4 +2985,167 @@ note[mixed-case-variable]: mutable variable name is not `mixedCase`
 
 
 "#]]);
+
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+    let shared_tests = prj.root().join("vendor/suite");
+    fs::create_dir_all(prj.root().join("vendor")).unwrap();
+    fs::rename(&prj.paths().tests, &shared_tests).unwrap();
+    std::os::unix::fs::symlink(&shared_tests, &prj.paths().tests).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(prj.root(), outside.path().join("workspace")).unwrap();
+    let mut targets = vec!["vendor/suite", "test", "workspace/test"];
+    if prj.root().join("TEST").is_dir() {
+        targets.push("TEST");
+    }
+    for target in targets {
+        cmd.forge_fuse()
+            .current_dir(outside.path())
+            .args(["build", "--root", "workspace", target])
+            .assert_success()
+            .stderr_eq("");
+    }
+
+    // Relative imports resolve through the `test` link, not its target in `vendor/suite`.
+    fs::write(
+        shared_tests.join("Import.t.sol"),
+        r#"pragma solidity ^0.8.0;
+import {Entry} from "../src/Entry.sol";
+contract ImportTest is Entry { uint256 public Bad_Name; }"#,
+    )
+    .unwrap();
+    for target in ["test", "test/Import.t.sol"] {
+        cmd.forge_fuse().args(["build", target]).assert_success().stderr_eq("");
+    }
+
+    // A linked directory inside `test` keeps the test policy.
+    fs::remove_file(shared_tests.join("Import.t.sol")).unwrap();
+    fs::create_dir_all(prj.root().join("shared")).unwrap();
+    fs::write(
+        prj.root().join("shared/Helper.sol"),
+        "pragma solidity ^0.8.0; contract Helper { uint256 public Bad_Name; }",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(prj.root().join("shared"), shared_tests.join("shared")).unwrap();
+    cmd.forge_fuse().args(["build", "test"]).assert_success().stderr_eq("");
+    cmd.forge_fuse().args(["lint", "test"]).assert_success().stderr_eq("");
+}
+
+#[cfg(unix)]
+#[forgetest]
+fn build_lints_symlinked_test_dir_with_relative_import(prj: _, cmd: _) {
+    prj.add_source("Vm", "interface Vm { function readFile(string calldata path) external; }");
+    prj.create_file(
+        "vendor/suite/Entry.t.sol",
+        r#"pragma solidity ^0.8.0;
+import {Vm} from "../src/Vm.sol";
+contract Entry {
+    function Read_File(Vm vm) external {
+        vm.readFile("input.txt");
+    }
+}"#,
+    );
+    fs::remove_dir(&prj.paths().tests).unwrap();
+    std::os::unix::fs::symlink("vendor/suite", &prj.paths().tests).unwrap();
+    prj.update_config(|config| config.lint.severity = vec![LintSeverity::Info]);
+
+    cmd.args(["build", "test"]).assert_success().stderr_eq(str![[r#"
+note[unsafe-cheatcode]: usage of unsafe cheatcodes that can perform dangerous operations
+  [FILE]:5:12
+  │
+5 │         vm.readFile("input.txt");
+  │            ━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/unsafe-cheatcode
+
+
+"#]]);
+}
+
+// Retargeting a directory symlink changes which rules apply, so it must not replay the old result.
+#[cfg(unix)]
+#[forgetest]
+fn build_lint_cache_follows_retargeted_directory_symlink(prj: _, cmd: _) {
+    let source = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n\ncontract A {\n    uint256 public value;\n}\n";
+    fs::write(prj.paths().tests.join("A.sol"), source).unwrap();
+    fs::write(prj.paths().sources.join("A.sol"), source).unwrap();
+    std::os::unix::fs::symlink("test", prj.root().join("suite")).unwrap();
+    cmd.args(["build", "suite/A.sol", "-D", "warnings"]).assert_success();
+
+    fs::remove_file(prj.root().join("suite")).unwrap();
+    std::os::unix::fs::symlink("src", prj.root().join("suite")).unwrap();
+    cmd.assert_failure().stderr_eq(str![[r#"
+warning[uninitialized-state]: state variable is read but never written
+  [FILE]:5:5
+  │
+5 │     uint256 public value;
+  │     ━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter warning(s)
+
+"#]]);
+}
+
+// `forge clean` removes the cache directory along with the stored lint result.
+#[forgetest]
+fn clean_removes_cache_dir_with_lint_result(prj: _, cmd: _) {
+    prj.add_source("CounterAWithLints", COUNTER_A);
+    cmd.arg("build").assert_success();
+    assert!(prj.root().join("cache/lint-cache.json").exists());
+
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!prj.root().join("cache").exists());
+
+    // A denied build stores only the lint result.
+    cmd.forge_fuse().args(["build", "-D", "warnings"]).assert_failure();
+    assert_eq!(fs::read_dir(prj.root().join("cache")).unwrap().count(), 1);
+
+    cmd.forge_fuse().arg("clean").assert_success();
+    assert!(!prj.root().join("cache").exists());
+}
+
+// `--force` lints again even when cleaning cannot remove the stored result.
+#[cfg(unix)]
+#[forgetest]
+fn build_force_relints_when_cache_dir_is_readonly(prj: _, cmd: _) {
+    use std::os::unix::fs::PermissionsExt;
+
+    prj.add_source(
+        "A",
+        "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.0;\n\ncontract A {\n    uint256 public value;\n}\n",
+    );
+    cmd.args(["build", "-D", "warnings"]).assert_failure();
+
+    mark_lint_cache(&prj);
+    let cache_dir = prj.root().join("cache");
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = cmd.forge_fuse().args(["build", "-D", "warnings", "--force"]).assert_failure();
+    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    output.stderr_eq(str![[r#"
+warning[uninitialized-state]: state variable is read but never written
+  [FILE]:5:5
+  │
+5 │     uint256 public value;
+  │     ━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ help: https://getfoundry.sh/forge/linting/uninitialized-state
+
+Error: post-build lint step failed
+
+Context:
+- aborting due to 1 linter warning(s)
+
+"#]]);
+}
+
+/// Replaces the stored lint output with a marker, so a test can tell a replay from a new lint run.
+fn mark_lint_cache(prj: &TestProject) {
+    let cache = prj.root().join("cache/lint-cache.json");
+    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    entry["output"] = "replayed lint output\n".into();
+    fs::write(&cache, serde_json::to_vec(&entry).unwrap()).unwrap();
 }

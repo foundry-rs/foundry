@@ -1,6 +1,6 @@
 use super::*;
 use alloy_sol_types::{SolType, sol_data};
-use foundry_cheatcodes_spec::Vm::VmCalls;
+use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
 use foundry_common::ErrorExt;
 
 impl SymbolicExecutor {
@@ -9,11 +9,34 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
-        let free_write_targets = self.free_address_write_targets(executor, state, kind)?;
-        self.guard_free_address_words(state, &free_write_targets)?;
+        let is_cheatcode_call = matches!(kind, CallKind::Call | CallKind::StaticCall)
+            && state
+                .stack
+                .peek(1)
+                .ok()
+                .and_then(|word| {
+                    let target = word.clone().address_operand(&mut self.cx);
+                    state.constrained_word(&mut self.cx, &target).map(word_to_address)
+                })
+                .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS);
+        let free_write_targets = if is_cheatcode_call {
+            self.cx.start_recording_concrete_ite_split();
+            let result = self.free_address_write_targets(executor, state, kind);
+            let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some(cond) = recorded_split
+                && state.constrained_bool(&mut self.cx, &cond).is_none()
+            {
+                self.fork_current_step_on_condition(state, worklist, cond);
+                return Ok(StepOutcome::Forked);
+            }
+            result?
+        } else {
+            self.free_address_write_targets(executor, state, kind)?
+        };
+        self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
             || !state.expected_calls.is_empty()
@@ -35,6 +58,9 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Forked);
             }
         }
+        // The fork may have fixed a word.
+        state.settle_fixed_addresses(&mut self.cx, executor)?;
+        let cheatcode_pre_state = is_cheatcode_call.then(|| state.clone());
 
         let has_value = matches!(kind, CallKind::Call | CallKind::CallCode);
         let in_offset_idx = if has_value { 3 } else { 2 };
@@ -225,10 +251,11 @@ impl SymbolicExecutor {
                 executor,
                 state,
                 worklist,
-                completed_paths,
+                used_paths,
                 kind,
                 to,
                 Some(target),
+                cheatcode_pre_state.as_ref(),
                 value,
                 gas,
                 in_offset,
@@ -239,18 +266,8 @@ impl SymbolicExecutor {
         }
 
         self.call_symbolic_target(
-            executor,
-            state,
-            worklist,
-            completed_paths,
-            kind,
-            target,
-            value,
-            gas,
-            in_offset,
-            in_size,
-            out_offset,
-            out_size,
+            executor, state, worklist, used_paths, kind, target, value, gas, in_offset, in_size,
+            out_offset, out_size,
         )
     }
 
@@ -401,8 +418,9 @@ impl SymbolicExecutor {
         Ok(Some(state.call_mocks[idx].next_outcome(&mut self.cx)))
     }
 
-    /// Selects the most specific `vm.mockCall` matching this call, with the constraints of the
-    /// match, before deciding whether it answers the call, as Forge does.
+    /// Selects the most specific `vm.mockCall` matching this call, the latest of equally specific
+    /// ones, with the constraints of the match, before deciding whether it answers the call, as
+    /// Forge does.
     fn select_call_mock(
         &mut self,
         state: &PathState,
@@ -425,7 +443,7 @@ impl SymbolicExecutor {
             let specificity = state.call_mocks[idx].specificity();
             if best.as_ref().is_none_or(
                 |(_, best_specificity, _): &(usize, (usize, bool), Vec<SymBoolExpr>)| {
-                    specificity > *best_specificity
+                    specificity >= *best_specificity
                 },
             ) {
                 best = Some((idx, specificity, constraints));
@@ -696,6 +714,10 @@ impl SymbolicExecutor {
         {
             return_data = SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec());
         }
+        // The call ran a frame deeper, so a revert of the caller can meet its expectation.
+        if assumed_revert && let Some(expected) = &mut state.expected_revert {
+            expected.mark_deeper_frame_ran();
+        }
         // Like Forge, internal `expectRevert` mode keeps waiting after a successful call.
         if !assumed_revert
             && let Some(mut expected) = state.expected_revert.clone()
@@ -836,70 +858,135 @@ impl SymbolicExecutor {
 
     pub(super) fn handle_log(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         log: SymbolicLog,
     ) -> Result<StepOutcome, SymbolicError> {
-        let Some(mut expected) = state.expected_emit.take() else {
+        // Like Forge's `observe_log`, a log changes nothing once every expectation is found.
+        if state.expected_emits.iter().all(|expected| expected.found()) {
             state.record_log(log);
             return Ok(StepOutcome::Continue);
-        };
-
-        if let Some(template) = expected.template().cloned() {
-            // Like Forge, a log that does not match keeps the expectation pending for a later
-            // log, so a feasible mismatch continues on its own path.
-            let condition = match expected.match_condition(&mut self.cx, &template, &log) {
-                Some(condition) => condition,
-                None if expected.is_forbidden() => {
-                    return Err(SymbolicError::Unsupported(
+        }
+        // A log matching a `count = 0` expectation reverts the emitting frame first.
+        let mut forbidden = Vec::new();
+        for expected in &state.expected_emits {
+            if let Some(template) = expected.template()
+                && expected.is_forbidden()
+                && !expected.found()
+            {
+                forbidden.push(expected.match_condition(&mut self.cx, template, &log).ok_or(
+                    SymbolicError::Unsupported(
                         "symbolic vm.expectEmit count 0 with symbolic log size",
-                    ));
-                }
-                None => {
-                    // The log may still match, so its mismatch path alone cannot prove the test.
-                    self.defer_incomplete("symbolic vm.expectEmit with symbolic log size");
-                    SymBoolExpr::constant(&mut self.cx, false)
-                }
-            };
-            let (match_constraints, match_sat) =
-                self.constraints_with_condition(state, condition.clone())?;
-            if !match_sat {
-                state.expected_emit = Some(expected);
-                state.record_log(log);
-                return Ok(StepOutcome::Continue);
+                    ),
+                )?);
             }
-            let mismatch = condition.not(&mut self.cx);
-            if let Some(constraints) = self.constraints_for_condition(state, mismatch)? {
-                let mut mismatch_state = state.clone();
-                mismatch_state.constraints = constraints;
-                mismatch_state.expected_emit = Some(expected.clone());
-                mismatch_state.record_log(log.clone());
-                worklist.push_back(mismatch_state);
+        }
+        let forbidden = SymBoolExpr::or(&mut self.cx, forbidden);
+        let (forbidden_constraints, forbidden_sat) =
+            self.constraints_with_condition(state, forbidden.clone())?;
+        let allowed = forbidden.not(&mut self.cx);
+        let allowed_constraints =
+            if forbidden_sat { self.constraints_for_condition(state, allowed)? } else { None };
+
+        // Like Forge, a log without topics cannot fill the template of a non-anonymous
+        // expectation and reverts the emitting frame.
+        let index = state.expected_emit_to_observe();
+        if let Some(index) = index
+            && let expected = &state.expected_emits[index]
+            && expected.template().is_none()
+            && !expected.is_anonymous()
+            && !log.has_topics()
+        {
+            if forbidden_sat && allowed_constraints.is_some() {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic vm.expectEmit count 0 with an anonymous log",
+                ));
             }
-            state.constraints = match_constraints;
-            if expected.is_forbidden() {
-                // Like Forge, a log matching a `count = 0` expectation reverts the emitting frame.
-                state.expected_emit = Some(expected);
-                return self.revert_expect_emit(state, "log emitted but expected 0 times");
-            }
-            if !expected.consume_one() {
-                state.expected_emit = Some(expected);
-            }
-        } else {
-            // Like Forge, a log without topics cannot fill the template of a non-anonymous
-            // expectation and reverts the emitting frame.
-            if !expected.is_anonymous() && !log.has_topics() {
+            if forbidden_sat {
                 return self.revert_expect_emit(
+                    executor,
                     state,
-                    "use vm.expectEmitAnonymous to match anonymous events",
+                    "log emitted but expected 0 times",
                 );
             }
-            expected.set_template(log.clone());
-            state.expected_emit = Some(expected);
+            // Like Forge, the expectation it could not fill is dropped.
+            state.expected_emits.remove(index);
+            return self.revert_expect_emit(
+                executor,
+                state,
+                "use vm.expectEmitAnonymous to match anonymous events",
+            );
         }
 
+        if !forbidden_sat {
+            self.observe_expected_log(state, worklist, index, log)?;
+            return Ok(StepOutcome::Continue);
+        }
+        if let Some(constraints) = allowed_constraints {
+            let mut allowed_state = state.clone();
+            allowed_state.constraints = constraints;
+            self.observe_expected_log(&mut allowed_state, worklist, index, log)?;
+            worklist.push_back(allowed_state);
+        }
+        state.constraints = forbidden_constraints;
+        self.revert_expect_emit(executor, state, "log emitted but expected 0 times")
+    }
+
+    /// Fills or checks the expectation at `index` with `log`, as Forge's `observe_log` does, and
+    /// records the log. A feasible mismatch of a checked log continues on its own path.
+    fn observe_expected_log(
+        &mut self,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        index: Option<usize>,
+        log: SymbolicLog,
+    ) -> Result<(), SymbolicError> {
+        let Some(index) = index else {
+            state.record_log(log);
+            return Ok(());
+        };
+        let mut expected = state.expected_emits.remove(index);
+        let Some(template) = expected.template().cloned() else {
+            expected.set_template(log.clone());
+            state.expected_emits.insert(index, expected);
+            state.record_log(log);
+            return Ok(());
+        };
+
+        // Like Forge, a log that does not match keeps the expectation pending for a later log, at
+        // the front of the queue.
+        let condition = match expected.match_condition(&mut self.cx, &template, &log) {
+            Some(condition) => condition,
+            None => {
+                // The log may still match, so its mismatch path alone cannot prove the test.
+                self.defer_incomplete("symbolic vm.expectEmit with symbolic log size");
+                SymBoolExpr::constant(&mut self.cx, false)
+            }
+        };
+        let (match_constraints, match_sat) =
+            self.constraints_with_condition(state, condition.clone())?;
+        if !match_sat {
+            state.expected_emits.insert(0, expected);
+            state.record_log(log);
+            return Ok(());
+        }
+        let mismatch = condition.not(&mut self.cx);
+        if let Some(constraints) = self.constraints_for_condition(state, mismatch)? {
+            let mut mismatch_state = state.clone();
+            mismatch_state.constraints = constraints;
+            mismatch_state.expected_emits.insert(0, expected.clone());
+            mismatch_state.record_log(log.clone());
+            worklist.push_back(mismatch_state);
+        }
+        state.constraints = match_constraints;
+        if expected.consume_one() {
+            state.expected_emits.push(expected);
+        } else {
+            state.expected_emits.insert(0, expected);
+        }
         state.record_log(log);
-        Ok(StepOutcome::Continue)
+        Ok(())
     }
 
     /// Return data of a call that failed the pending `vm.expectEmit`: an ABI-encoded string
@@ -916,11 +1003,12 @@ impl SymbolicExecutor {
     /// frame.
     fn revert_expect_emit(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         reason: &str,
     ) -> Result<StepOutcome, SymbolicError> {
         state.return_data = error_string_return_data(&mut self.cx, reason);
-        self.classify_revert(state)
+        self.classify_revert(executor, state)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -929,10 +1017,11 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
         to: Address,
         target_word: Option<SymExpr>,
+        cheatcode_pre_state: Option<&PathState>,
         value: SymExpr,
         gas: SymExpr,
         in_offset: SymExpr,
@@ -967,266 +1056,323 @@ impl SymbolicExecutor {
         if (matches!(kind, CallKind::Call | CallKind::StaticCall) && to == CHEATCODE_ADDRESS)
             || compatibility_cheatcode
         {
-            if !state.constrained_word(&mut self.cx, &value).is_some_and(|value| value.is_zero()) {
-                return Err(SymbolicError::Unsupported("value-bearing cheatcode CALL"));
-            }
-            let (in_size_word, in_size, has_symbolic_in_size) = in_size.parts(&mut self.cx);
-            let has_symbolic_input_offset = in_offset.as_const().is_none();
-            let concrete_in_offset = if has_symbolic_input_offset {
-                None
-            } else {
-                Some(in_offset.as_usize_or("symbolic cheatcode CALL input offset")?)
-            };
-            // Forge fails a cheatcode call whose calldata its ABI decoder rejects.
-            let concrete_input = concrete_in_offset
-                .filter(|_| to == CHEATCODE_ADDRESS && !has_symbolic_in_size)
-                .and_then(|offset| state.memory.read_concrete(&mut self.cx, offset, in_size).ok());
-            if let Some(input) = &concrete_input
-                && let Err(error) = decode_cheatcode_call(input)
-            {
-                let return_data = error_string_return_data(&mut self.cx, &error.to_string());
-                revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, return_data)?;
-                return Ok(StepOutcome::Continue);
-            }
-            if in_size < 4 {
-                return Err(SymbolicError::Unsupported("short cheatcode CALL"));
-            }
-            // After an allocation of symbolic size the input offset is symbolic, but the input
-            // is still the `in_size` bytes there: read them with the offset bounds.
-            let symbolic_offset_input = has_symbolic_input_offset.then(|| {
-                let minimum_offset = state.lower_bound_usize(&in_offset);
-                let maximum_offset = state.upper_bound_usize(&mut self.cx, &in_offset);
-                state.memory.read_bytes_offset_with_bounds(
-                    &mut self.cx,
-                    in_offset.clone(),
-                    in_size,
-                    minimum_offset,
-                    maximum_offset,
-                )
-            });
-            let selector = if let Some(input) = &symbolic_offset_input {
-                let selector = input.right_aligned_word(&mut self.cx, 0, 4);
-                self.constrained_word_with_solver(state, &selector)?
-                    .map(|selector| selector.to_be_bytes::<32>()[28..].try_into().unwrap())
-                    .ok_or(SymbolicError::Unsupported("symbolic cheatcode selector"))?
-            } else {
-                state
-                    .memory
-                    .read_concrete(
-                        &mut self.cx,
-                        concrete_in_offset.expect("ordinary cheatcode input offset is concrete"),
-                        4,
-                    )?
-                    .try_into()
-                    .map_err(|_| SymbolicError::Unsupported("symbolic cheatcode selector"))?
-            };
-            let full_word_array_assertion =
-                to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
-            let min_size = if to == CHEATCODE_ADDRESS {
-                foundry_cheatcode_min_input_size(selector)
-            } else {
-                symbolic_vm_cheatcode_min_input_size(selector)
-            };
-            if has_symbolic_in_size {
-                let min_size = min_size
-                    .ok_or(SymbolicError::Unsupported("symbolic cheatcode CALL input size"))?;
-                if min_size > in_size {
-                    return Err(SymbolicError::Unsupported("symbolic cheatcode CALL input size"));
-                }
-                if !full_word_array_assertion
-                    && state.lower_bound_usize(&in_size_word) < min_size
-                    && !self.assume_expr_at_least(state, &in_size_word, min_size)?
+            let prev_deferred = self.deferred_incomplete;
+            let prev_deadline = self.deadline;
+            let prev_stateless_retry_safe = self.stateless_retry_safe;
+            let prev_worklist_len = worklist.len();
+            let fallback_in_offset = in_offset.clone();
+            let fallback_in_size = in_size.clone();
+            self.cx.start_recording_concrete_ite_split();
+            let result = (|| -> Result<StepOutcome, SymbolicError> {
+                if !state
+                    .constrained_word(&mut self.cx, &value)
+                    .is_some_and(|value| value.is_zero())
                 {
-                    return Ok(StepOutcome::AssumeRejected);
+                    return Err(SymbolicError::Unsupported("value-bearing cheatcode CALL"));
                 }
-            } else if concrete_input.is_none() && !full_word_array_assertion {
-                // The decoder needs concrete bytes at a concrete offset. Without it, never read
-                // arguments past the input, which Forge rejects as too short to decode, and at a
-                // symbolic offset only accept an input known to hold every argument.
-                if min_size.is_some_and(|min_size| in_size < min_size) {
-                    return Err(SymbolicError::Unsupported("short cheatcode CALL"));
-                }
-                if has_symbolic_input_offset && min_size.is_none() {
-                    return Err(SymbolicError::Unsupported("symbolic cheatcode CALL input offset"));
-                }
-            }
-
-            // The handlers decode the input from memory at a concrete offset. The callee cannot
-            // see the caller's memory, so an input read at a symbolic offset is decoded from a
-            // scratch memory that holds it at offset 0; the array assertions read the offset.
-            let scratch_input =
-                symbolic_offset_input.filter(|_| !full_word_array_assertion).map(|input| {
-                    let mut scratch = SymMemory::default();
-                    scratch.store_bytes(&mut self.cx, 0, input);
-                    scratch
-                });
-            let input_offset = if scratch_input.is_some() { Some(0) } else { concrete_in_offset };
-
-            if to == CHEATCODE_ADDRESS
-                && let Some(input_offset) = input_offset
-                && let Some(outcome) = self.branch_assume_cheatcode_if_needed(
-                    state,
-                    worklist,
-                    selector,
-                    scratch_input.as_ref(),
-                    input_offset,
-                    out_offset.clone(),
-                    &out_size,
-                )?
-            {
-                return Ok(outcome);
-            }
-
-            if to == CHEATCODE_ADDRESS
-                && let Some(concrete_in_offset) = concrete_in_offset
-                && let Some(outcome) = self.branch_accesses_cheatcode_if_needed(
-                    state,
-                    worklist,
-                    selector,
-                    concrete_in_offset,
-                    out_offset.clone(),
-                    &out_size,
-                )?
-            {
-                return Ok(outcome);
-            }
-
-            if to == CHEATCODE_ADDRESS
-                && let Some(concrete_in_offset) = concrete_in_offset
-                && let Some(outcome) = self.deploy_code_cheatcode_if_needed(
-                    executor,
-                    state,
-                    worklist,
-                    completed_paths,
-                    selector,
-                    concrete_in_offset,
-                    out_offset.clone(),
-                    &out_size,
-                )?
-            {
-                return Ok(outcome);
-            }
-
-            if to == CHEATCODE_ADDRESS
-                && let Some(concrete_in_offset) = concrete_in_offset
-                && let Some(outcome) = self.bound_cheatcode_if_needed(
-                    state,
-                    worklist,
-                    selector,
-                    concrete_in_offset,
-                    out_offset.clone(),
-                    &out_size,
-                )?
-            {
-                return Ok(outcome);
-            }
-
-            if to == CHEATCODE_ADDRESS
-                && let Some(input_offset) = input_offset
-                && let Some(outcome) = self.branch_cheatcode_argument_check_if_needed(
-                    executor,
-                    state,
-                    worklist,
-                    selector,
-                    scratch_input.as_ref(),
-                    input_offset,
-                    &out_offset,
-                    &out_size,
-                )?
-            {
-                return Ok(outcome);
-            }
-
-            let caller_memory =
-                scratch_input.map(|scratch| std::mem::replace(&mut state.memory, scratch));
-            let (in_offset, concrete_in_offset) = if caller_memory.is_some() {
-                (SymExpr::zero(&mut self.cx), Some(0))
-            } else {
-                (in_offset, concrete_in_offset)
-            };
-            let outcome = if to == CHEATCODE_ADDRESS {
-                self.handle_foundry_cheatcode(
-                    executor,
-                    state,
-                    selector,
-                    &in_offset,
-                    &in_size_word,
-                    in_size,
-                )
-            } else if to == SYMBOLIC_VM_COMPAT_ADDRESS {
-                self.handle_symbolic_vm_cheatcode(
-                    executor,
-                    state,
-                    selector,
-                    concrete_in_offset.expect("symbolic vm input offset is concrete"),
-                )
-                .inspect(|outcome| {
-                    if let CheatcodeOutcome::ContinueData(ret) = outcome {
-                        state.svm_returns.push(ret.clone());
-                    }
-                })
-            } else {
-                Err(SymbolicError::Unsupported("symbolic cheatcode address"))
-            };
-            if let Some(memory) = caller_memory {
-                state.memory = memory;
-            }
-            let return_data = match outcome? {
-                CheatcodeOutcome::Continue(ret) => SymReturnData::from_words(&mut self.cx, ret),
-                CheatcodeOutcome::ContinueData(ret) => ret,
-                CheatcodeOutcome::Revert(ret) => {
-                    revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, ret)?;
+                let (in_size_word, in_size, has_symbolic_in_size) = in_size.parts(&mut self.cx);
+                let has_symbolic_input_offset = in_offset.as_const().is_none();
+                let concrete_in_offset = if has_symbolic_input_offset {
+                    None
+                } else {
+                    Some(in_offset.as_usize_or("symbolic cheatcode CALL input offset")?)
+                };
+                // Forge fails a cheatcode call whose calldata its ABI decoder rejects.
+                let concrete_input = concrete_in_offset
+                    .filter(|_| to == CHEATCODE_ADDRESS && !has_symbolic_in_size)
+                    .and_then(|offset| {
+                        state.memory.read_concrete(&mut self.cx, offset, in_size).ok()
+                    });
+                if let Some(input) = &concrete_input
+                    && let Err(error) = decode_cheatcode_call(input)
+                {
+                    let return_data = error_string_return_data(&mut self.cx, &error.to_string());
+                    revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, return_data)?;
                     return Ok(StepOutcome::Continue);
                 }
-                CheatcodeOutcome::Failure => return Ok(StepOutcome::Failure),
-                CheatcodeOutcome::Fork { mut passing, revert } => {
-                    // The cheatcode only read memory, so the passing branch gets the caller's.
-                    passing.memory = state.memory.clone();
-                    let empty = SymReturnData::empty(&mut self.cx);
-                    complete_cheatcode_call(
+                if in_size < 4 {
+                    return Err(SymbolicError::Unsupported("short cheatcode CALL"));
+                }
+                // After an allocation of symbolic size the input offset is symbolic, but the input
+                // is still the `in_size` bytes there: read them with the offset bounds.
+                let symbolic_offset_input = has_symbolic_input_offset.then(|| {
+                    let minimum_offset = state.lower_bound_usize(&in_offset);
+                    let maximum_offset = state.upper_bound_usize(&mut self.cx, &in_offset);
+                    state.memory.read_bytes_offset_with_bounds(
                         &mut self.cx,
-                        &mut passing,
+                        in_offset.clone(),
+                        in_size,
+                        minimum_offset,
+                        maximum_offset,
+                    )
+                });
+                let selector = if let Some(input) = &symbolic_offset_input {
+                    let selector = input.right_aligned_word(&mut self.cx, 0, 4);
+                    self.constrained_word_with_solver(state, &selector)?
+                        .map(|selector| selector.to_be_bytes::<32>()[28..].try_into().unwrap())
+                        .ok_or(SymbolicError::Unsupported("symbolic cheatcode selector"))?
+                } else {
+                    state
+                        .memory
+                        .read_concrete(
+                            &mut self.cx,
+                            concrete_in_offset
+                                .expect("ordinary cheatcode input offset is concrete"),
+                            4,
+                        )?
+                        .try_into()
+                        .map_err(|_| SymbolicError::Unsupported("symbolic cheatcode selector"))?
+                };
+                let full_word_array_assertion =
+                    to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
+                // These handlers prove that a symbolic input size holds their arguments, so a
+                // shorter input, which Forge rejects, is not assumed away.
+                let proves_input_size = full_word_array_assertion
+                    || (to == CHEATCODE_ADDRESS && selector == labelCall::SELECTOR);
+                let min_size = if to == CHEATCODE_ADDRESS {
+                    foundry_cheatcode_min_input_size(selector)
+                } else {
+                    symbolic_vm_cheatcode_min_input_size(selector)
+                };
+                if has_symbolic_in_size {
+                    let min_size = min_size
+                        .ok_or(SymbolicError::Unsupported("symbolic cheatcode CALL input size"))?;
+                    if min_size > in_size {
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic cheatcode CALL input size",
+                        ));
+                    }
+                    // Forge reverts a call too short to decode, so a shorter size is not assumed
+                    // away.
+                    if !proves_input_size
+                        && !self.proves_expr_at_least(state, &in_size_word, min_size)?
+                    {
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic cheatcode CALL input size",
+                        ));
+                    }
+                } else if concrete_input.is_none() && !full_word_array_assertion {
+                    // The decoder needs concrete bytes at a concrete offset. Without it, never read
+                    // arguments past the input, which Forge rejects as too short to decode, and at
+                    // a symbolic offset only accept an input known to hold every argument.
+                    if min_size.is_some_and(|min_size| in_size < min_size) {
+                        return Err(SymbolicError::Unsupported("short cheatcode CALL"));
+                    }
+                    if has_symbolic_input_offset && min_size.is_none() {
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic cheatcode CALL input offset",
+                        ));
+                    }
+                }
+
+                // The handlers decode the input from memory at a concrete offset. The callee cannot
+                // see the caller's memory, so an input read at a symbolic offset is decoded from a
+                // scratch memory that holds it at offset 0; the array assertions read the offset.
+                let scratch_input =
+                    symbolic_offset_input.filter(|_| !full_word_array_assertion).map(|input| {
+                        let mut scratch = SymMemory::default();
+                        scratch.store_bytes(&mut self.cx, 0, input);
+                        scratch
+                    });
+                let input_offset =
+                    if scratch_input.is_some() { Some(0) } else { concrete_in_offset };
+
+                if to == CHEATCODE_ADDRESS
+                    && let Some(input_offset) = input_offset
+                    && let Some(outcome) = self.branch_assume_cheatcode_if_needed(
+                        state,
+                        worklist,
+                        selector,
+                        scratch_input.as_ref(),
+                        input_offset,
                         out_offset.clone(),
                         &out_size,
-                        empty,
-                    )?;
-                    worklist.push_back(*passing);
-                    match revert {
-                        Some(ret) => {
-                            revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, ret)?;
-                            return Ok(StepOutcome::Continue);
-                        }
-                        None => SymReturnData::from_words(&mut self.cx, Vec::new()),
-                    }
+                    )?
+                {
+                    return Ok(outcome);
                 }
-                CheatcodeOutcome::Choices(choices) => {
-                    let mut choices = choices.into_iter();
-                    let (constraints, return_data) = choices.next().expect("nonempty choices");
-                    // Only `svm.createCalldata` returns choices, and replay answers it on each
-                    // path with that path's own return data.
-                    for (choice_constraints, choice_return_data) in choices {
-                        let mut choice = state.clone();
-                        choice.constraints.extend(choice_constraints);
-                        choice.svm_returns.push(choice_return_data.clone());
+
+                if to == CHEATCODE_ADDRESS
+                    && let Some(concrete_in_offset) = concrete_in_offset
+                    && let Some(outcome) = self.branch_accesses_cheatcode_if_needed(
+                        state,
+                        worklist,
+                        selector,
+                        concrete_in_offset,
+                        out_offset.clone(),
+                        &out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+
+                if to == CHEATCODE_ADDRESS
+                    && let Some(concrete_in_offset) = concrete_in_offset
+                    && let Some(outcome) = self.deploy_code_cheatcode_if_needed(
+                        executor,
+                        state,
+                        worklist,
+                        used_paths,
+                        selector,
+                        concrete_in_offset,
+                        out_offset.clone(),
+                        &out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+
+                if to == CHEATCODE_ADDRESS
+                    && let Some(concrete_in_offset) = concrete_in_offset
+                    && let Some(outcome) = self.bound_cheatcode_if_needed(
+                        state,
+                        worklist,
+                        selector,
+                        concrete_in_offset,
+                        out_offset.clone(),
+                        &out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+
+                if to == CHEATCODE_ADDRESS
+                    && let Some(input_offset) = input_offset
+                    && let Some(outcome) = self.branch_cheatcode_argument_check_if_needed(
+                        executor,
+                        state,
+                        worklist,
+                        selector,
+                        scratch_input.as_ref(),
+                        input_offset,
+                        &out_offset,
+                        &out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+
+                let caller_memory =
+                    scratch_input.map(|scratch| std::mem::replace(&mut state.memory, scratch));
+                let (in_offset, concrete_in_offset) = if caller_memory.is_some() {
+                    (SymExpr::zero(&mut self.cx), Some(0))
+                } else {
+                    (in_offset, concrete_in_offset)
+                };
+                let outcome = if to == CHEATCODE_ADDRESS {
+                    self.handle_foundry_cheatcode(
+                        executor,
+                        state,
+                        selector,
+                        &in_offset,
+                        &in_size_word,
+                        in_size,
+                    )
+                } else if to == SYMBOLIC_VM_COMPAT_ADDRESS {
+                    self.handle_symbolic_vm_cheatcode(
+                        executor,
+                        state,
+                        selector,
+                        concrete_in_offset.expect("symbolic vm input offset is concrete"),
+                    )
+                    .inspect(|outcome| {
+                        if let CheatcodeOutcome::ContinueData(ret) = outcome {
+                            state.svm_returns.push(ret.clone());
+                        }
+                    })
+                } else {
+                    Err(SymbolicError::Unsupported("symbolic cheatcode address"))
+                };
+                if let Some(memory) = caller_memory {
+                    state.memory = memory;
+                }
+                let return_data = match outcome? {
+                    CheatcodeOutcome::Continue(ret) => SymReturnData::from_words(&mut self.cx, ret),
+                    CheatcodeOutcome::ContinueData(ret) => ret,
+                    CheatcodeOutcome::Revert(ret) => {
+                        revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, ret)?;
+                        return Ok(StepOutcome::Continue);
+                    }
+                    CheatcodeOutcome::Failure => return Ok(StepOutcome::Failure),
+                    CheatcodeOutcome::Fork { mut passing, revert } => {
+                        // The cheatcode only read memory, so the passing branch gets the caller's.
+                        passing.memory = state.memory.clone();
+                        let empty = SymReturnData::empty(&mut self.cx);
                         complete_cheatcode_call(
                             &mut self.cx,
-                            &mut choice,
+                            &mut passing,
                             out_offset.clone(),
                             &out_size,
-                            choice_return_data,
+                            empty,
                         )?;
-                        worklist.push_back(choice);
+                        worklist.push_back(*passing);
+                        match revert {
+                            Some(ret) => {
+                                revert_cheatcode_call(
+                                    &mut self.cx,
+                                    state,
+                                    out_offset,
+                                    &out_size,
+                                    ret,
+                                )?;
+                                return Ok(StepOutcome::Continue);
+                            }
+                            None => SymReturnData::from_words(&mut self.cx, Vec::new()),
+                        }
                     }
-                    state.constraints.extend(constraints);
-                    state.svm_returns.push(return_data.clone());
-                    return_data
-                }
-            };
+                    CheatcodeOutcome::Choices(choices) => {
+                        let mut choices = choices.into_iter();
+                        let (constraints, return_data) = choices.next().expect("nonempty choices");
+                        // Only `svm.createCalldata` returns choices, and replay answers it on each
+                        // path with that path's own return data.
+                        for (choice_constraints, choice_return_data) in choices {
+                            let mut choice = state.clone();
+                            choice.constraints.extend(choice_constraints);
+                            choice.svm_returns.push(choice_return_data.clone());
+                            complete_cheatcode_call(
+                                &mut self.cx,
+                                &mut choice,
+                                out_offset.clone(),
+                                &out_size,
+                                choice_return_data,
+                            )?;
+                            worklist.push_back(choice);
+                        }
+                        state.constraints.extend(constraints);
+                        state.svm_returns.push(return_data.clone());
+                        return_data
+                    }
+                };
 
-            state.return_data = return_data;
-            state.copy_call_output_offset(&mut self.cx, out_offset, &out_size)?;
-            state.stack.push(SymExpr::one(&mut self.cx))?;
-            return Ok(StepOutcome::Continue);
+                state.return_data = return_data;
+                state.copy_call_output_offset(&mut self.cx, out_offset, &out_size)?;
+                state.stack.push(SymExpr::one(&mut self.cx))?;
+                Ok(StepOutcome::Continue)
+            })();
+            let mut recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if recorded_split.is_none()
+                && matches!(result, Err(SymbolicError::Unsupported(_)))
+                && let Some(pre_state) = cheatcode_pre_state
+            {
+                recorded_split = self.split_call_input_ite_word(
+                    pre_state,
+                    &fallback_in_offset,
+                    &fallback_in_size,
+                );
+            }
+            if let Some(cond) = recorded_split
+                && let Some(pre_state) = cheatcode_pre_state
+                && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+            {
+                self.deferred_incomplete = prev_deferred;
+                self.deadline = prev_deadline;
+                self.solver.set_deadline(prev_deadline);
+                self.stateless_retry_safe = prev_stateless_retry_safe;
+                worklist.truncate(prev_worklist_len);
+                self.fork_current_step_on_condition(pre_state, worklist, cond);
+                return Ok(StepOutcome::Forked);
+            }
+            return result;
         }
 
         if to == HARDHAT_CONSOLE_ADDRESS {
@@ -1573,7 +1719,7 @@ impl SymbolicExecutor {
             child.origin_word = origin_word;
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
-        let outcomes = self.execute_external_call(executor, child, &child_code, completed_paths)?;
+        let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;
         if outcomes.is_empty() {
             return Ok(StepOutcome::AssumeRejected);
         }
@@ -1960,7 +2106,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
-        completed_paths: &mut usize,
+        used_paths: usize,
         kind: CallKind,
         target: SymExpr,
         value: SymExpr,
@@ -2201,9 +2347,10 @@ impl SymbolicExecutor {
                     executor,
                     &mut branch,
                     &mut branch_worklist,
-                    completed_paths,
+                    used_paths.saturating_add(parents.len()),
                     kind,
                     to,
+                    None,
                     None,
                     value.clone(),
                     gas.clone(),
@@ -2290,7 +2437,7 @@ impl SymbolicExecutor {
                     match_branches = self.split_branches_on(match_branches, condition)?;
                 }
                 if out.len() + match_branches.len() > self.config.path_width() as usize {
-                    return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                    return Err(SymbolicError::CallPathLimit);
                 }
                 out.extend(match_branches);
             }
@@ -2333,7 +2480,7 @@ impl SymbolicExecutor {
                 (false, false) => {}
             }
             if next.len() > self.config.path_width() as usize {
-                return Err(SymbolicError::Unsupported("symbolic path limit exceeded"));
+                return Err(SymbolicError::CallPathLimit);
             }
         }
         Ok(next)
@@ -2427,7 +2574,7 @@ impl SymbolicExecutor {
         let mut mocks = (0..state.call_mocks.len()).collect::<Vec<_>>();
         mocks.sort_by_key(|idx| {
             let (len, has_value) = state.call_mocks[*idx].specificity();
-            (std::cmp::Reverse(len), std::cmp::Reverse(has_value), *idx)
+            (std::cmp::Reverse(len), std::cmp::Reverse(has_value), std::cmp::Reverse(*idx))
         });
         for idx in mocks {
             if let Some(condition) =

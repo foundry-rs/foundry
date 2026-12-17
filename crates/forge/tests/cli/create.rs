@@ -2,7 +2,7 @@
 
 use crate::{
     constants::*,
-    utils::{tempo_linked_keystore, tempo_two_of_three_account},
+    utils::{generate_large_runtime_contract, tempo_linked_keystore, tempo_two_of_three_account},
 };
 use alloy_consensus::Transaction;
 use alloy_network::ReceiptResponse;
@@ -24,6 +24,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
+use tempo_alloy::chainspec::constants::gas::TEMPO_T7_BASE_FEE_CAP;
 
 #[forgetest]
 fn create_rejects_unsupported_remote_sponsor(cmd: _) {
@@ -394,6 +395,37 @@ async fn create_resolves_tempo_expires_before_broadcast(prj: _, cmd: _) {
     assert!(stdout.contains("Deployed to:"), "{stdout}");
 }
 
+// Tempo deployments pay no tip unless asked to, and `maxFeePerGas`, which Tempo reserves from the
+// fee token up front, stops at the base-fee cap plus the tip that is sent.
+#[forgetest_init]
+async fn create_pays_no_tempo_tip_by_default(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_chain_id(Some(42431u64))).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+    let cap = u128::from(TEMPO_T7_BASE_FEE_CAP);
+
+    // The genesis header carries the fixed T1 base fee; later blocks follow TIP-1067 and their
+    // base fees stay above half the cap for a few blocks, so the base-fee buffer is the cap.
+    api.evm_mine(None).await.unwrap();
+    for (args, tip) in [(&[][..], 0), (&["--priority-gas-price", "5"][..], 5)] {
+        let output = cmd
+            .forge_fuse()
+            .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+            .args(["--rpc-url", &rpc, "--private-key", &pk, "--broadcast", "--json"])
+            .args(args)
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let output: Value = serde_json::from_str(output.trim()).unwrap();
+        let hash = output["transactionHash"].as_str().unwrap().parse().unwrap();
+        let tx = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
+        assert_eq!((tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()), (cap + tip, Some(tip)));
+    }
+}
+
 #[forgetest_init]
 async fn create_broadcasts_with_local_tempo_sponsor(prj: _, cmd: _) {
     prj.initialize_default_contracts();
@@ -462,8 +494,8 @@ async fn create_rejects_tempo_access_key_before_broadcast(prj: _, cmd: _) {
     assert!(stderr.contains("Tempo access-key transactions cannot use CREATE"), "{stderr}");
 }
 
-// Tempo rejects keychain transactions whose first call is a CREATE, so a configurable access key
-// cannot deploy.
+// Tempo rejects keychain transactions whose first call is a CREATE, so neither a configurable
+// access key nor a session, which signs with an access key, can deploy.
 #[forgetest]
 async fn create_rejects_configurable_access_key(cmd: _) {
     cmd.args(["create", "src/Counter.sol:Counter", "--rpc-url", "http://127.0.0.1:1"])
@@ -472,6 +504,32 @@ async fn create_rejects_configurable_access_key(cmd: _) {
         .assert_failure()
         .stderr_eq(str![[r#"
 Error: --tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["create", "src/Counter.sol:Counter", "--rpc-url", "http://127.0.0.1:1"])
+        .args(["--tempo.session", &format!("0x{}", "11".repeat(32)), "--broadcast"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --tempo.session/TEMPO_SESSION_ID cannot deploy: Tempo access keys cannot sign CREATE
+
+"#]]);
+}
+
+// `--curl` would print the configurable account lookup instead of deploying from the account.
+#[forgetest]
+async fn create_rejects_configurable_account_with_curl(cmd: _) {
+    cmd.args(["create", "src/Counter.sol:Counter", "--rpc-url", "http://127.0.0.1:1"])
+        .args(["--chain", "42431", "--curl", "--broadcast"])
+        .args([
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        ])
+        .args(["--tempo.configurable-account", "0x1111111111111111111111111111111111111111"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: Tempo configurable accounts cannot be combined with --curl
 
 "#]]);
 }
@@ -898,4 +956,21 @@ async fn create_json_warns_about_absolute_metadata_paths(prj: _, cmd: _) {
 Warning: Solidity metadata contains absolute filesystem paths that may reveal information about your local system when published. Review the metadata before sharing or verifying these artifacts.
 
 "#]]);
+}
+
+// Foundry knows no hardfork schedule for a local Tempo chain, so the 30M transaction cap that keeps
+// a gas estimate margin sendable comes from the node. Anvil lifts the cap by default, so the test
+// checks the gas limit sent rather than a rejection.
+#[forgetest]
+async fn create_caps_gas_margin_on_unscheduled_tempo_chain(prj: _, cmd: _) {
+    prj.add_source("LargeRuntime.sol", &generate_large_runtime_contract(24_000));
+    let (_api, handle) = spawn(NodeConfig::test_tempo().with_gas_limit(Some(500_000_000))).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    let pk = hex::encode(wallet.credential().to_bytes());
+    cmd.args(["create", "src/LargeRuntime.sol:LargeRuntime", "--json", "--rpc-url"])
+        .arg(handle.http_endpoint())
+        .args(["--private-key", &pk, "--gas-estimate-multiplier", "130"]);
+    let output: Value = serde_json::from_str(&cmd.assert_success().get_output().stdout_lossy())
+        .expect("forge create prints the transaction as JSON");
+    assert_eq!(output["transaction"]["gas"], "0x1c9c380");
 }

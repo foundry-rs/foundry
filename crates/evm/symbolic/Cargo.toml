@@ -41,6 +41,12 @@ thiserror.workspace = true
 tracing.workspace = true
 wait-timeout.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes"] }
+
 [features]
 default = ["optimism"]
 base = ["foundry-evm/base"]

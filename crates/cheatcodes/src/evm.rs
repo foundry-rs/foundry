@@ -10,7 +10,7 @@ use alloy_primitives::{
     Address, B256, Bytes, U256, b256, hex, keccak256,
     map::{AddressMap, AddressSet, B256Map, HashMap},
 };
-use alloy_rlp::Decodable;
+use alloy_rlp::decode_exact;
 use alloy_sol_types::{SolCall, SolValue};
 use evm2::{
     EvmFeatures, SpecId,
@@ -740,11 +740,14 @@ impl Cheatcode for rollCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { newHeight } = self;
         let current_height = ccx.block_number();
-        if ccx.spec().into() >= SpecId::PRAGUE && *newHeight > current_height {
+        if ccx.spec().into() >= SpecId::PRAGUE
+            && *newHeight > current_height
+            && has_eip2935_history(ccx.evm.state_mut())?
+        {
             let mut block_number = forward_fill_start(current_height, *newHeight);
             while block_number < *newHeight {
                 let block_hash = Host::block_hash(ccx.evm, &block_number).unwrap_or_default();
-                set_eip2935_blockhash(ccx.evm.state_mut(), block_number, block_hash)?;
+                write_eip2935_blockhash(ccx.evm.state_mut(), block_number, block_hash)?;
                 block_number += U256::ONE;
             }
         }
@@ -793,6 +796,17 @@ impl Cheatcode for txGasPriceCall {
         // price. See `EnvOverrides`.
         let fork_id = ccx.active_fork_id();
         ccx.state.env_overrides.update(fork_id, |o| o.gas_price = Some(gas_price));
+        Ok(Default::default())
+    }
+}
+
+impl Cheatcode for nextCallGasPriceCall {
+    fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
+        let Self { newGasPrice } = self;
+        ensure!(*newGasPrice <= U256::from(u64::MAX), "gas price must be less than 2^64");
+        // The call sets the gas price that a configured `gas_price` sets, as invariant campaigns
+        // do for their fuzzed gas prices, so `vm.txGasPrice` overrides still take precedence.
+        ccx.state.set_next_call_gas_price(ccx.depth(), newGasPrice.saturating_to());
         Ok(Default::default())
     }
 }
@@ -1372,7 +1386,7 @@ impl Cheatcode for broadcastRawTransactionCall {
         ccx: &mut CheatsCtxt<'_, '_, FEN>,
         executor: &mut dyn CheatcodesExecutor<FEN>,
     ) -> Result {
-        let tx = TxEnvelopeFor::<FEN>::decode(&mut self.data.as_ref())
+        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.data)
             .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
 
         let sender =
@@ -1475,7 +1489,7 @@ impl Cheatcode for executeTransactionCall {
         }
 
         // Decode the RLP-encoded signed transaction.
-        let tx = TxEnvelopeFor::<FEN>::decode(&mut self.rawTx.as_ref())
+        let tx = decode_exact::<TxEnvelopeFor<FEN>>(&self.rawTx)
             .map_err(|err| fmt_err!("failed to decode RLP-encoded transaction: {err}"))?;
 
         ensure!(
@@ -1980,9 +1994,26 @@ fn set_eip2935_blockhash(
     block_number: U256,
     block_hash: B256,
 ) -> Result<()> {
-    if state.account(&HISTORY_STORAGE_ADDRESS)?.code_hash() != keccak256(&HISTORY_STORAGE_CODE) {
-        return Ok(());
+    if has_eip2935_history(state)? {
+        write_eip2935_blockhash(state, block_number, block_hash)?;
     }
+    Ok(())
+}
+
+/// Returns whether the EIP-2935 history contract is deployed.
+fn has_eip2935_history(state: &mut State<'_>) -> Result<bool> {
+    Ok(state.account(&HISTORY_STORAGE_ADDRESS)?.code_hash() == keccak256(&HISTORY_STORAGE_CODE))
+}
+
+/// Writes `block_hash` to the EIP-2935 history storage without checking that the history contract
+/// is deployed.
+///
+/// Writes do not warm the history account or slot.
+fn write_eip2935_blockhash(
+    state: &mut State<'_>,
+    block_number: U256,
+    block_hash: B256,
+) -> Result<()> {
     state
         .storage_slot(&HISTORY_STORAGE_ADDRESS, history_storage_slot(block_number))
         .map_err(|e| {

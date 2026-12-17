@@ -168,6 +168,7 @@ fn erc7201_state_diff_with_compiler_profiles(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "test/Profiled.t.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,

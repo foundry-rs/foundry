@@ -50,6 +50,8 @@ pub struct CheatsConfig {
     pub isolate: bool,
     /// How the evm was configured by the user
     pub evm_opts: EvmOpts,
+    /// The user-configured verbosity level, including `-v` flags.
+    pub verbosity: u8,
     /// Address labels from config
     pub labels: AddressHashMap<String>,
     /// Artifacts which are guaranteed to be fresh (either recompiled or cached).
@@ -110,6 +112,7 @@ impl CheatsConfig {
             broadcast: config.root.clone().join(&config.broadcast),
             isolate: config.isolate,
             evm_opts,
+            verbosity: config.verbosity,
             labels,
             available_artifacts,
             artifact_lookup,
@@ -275,6 +278,7 @@ impl Default for CheatsConfig {
             broadcast: Default::default(),
             isolate: Config::default().isolate,
             evm_opts: Default::default(),
+            verbosity: 0,
             labels: Default::default(),
             available_artifacts: Default::default(),
             artifact_lookup: Default::default(),

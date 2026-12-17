@@ -6,9 +6,9 @@ use crate::{
 };
 use alloy_primitives::keccak256;
 use figment::{
-    Error, Metadata, Profile, Provider,
-    providers::Env,
-    value::{Dict, Map},
+    Error, Figment, Metadata, Profile, Provider,
+    providers::{Env, Serialized},
+    value::{Dict, Map, Value},
 };
 use heck::ToKebabCase;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -42,6 +42,31 @@ impl Provider for EtherscanEnvProvider {
         }
 
         Ok(Map::from([(Config::selected_profile(), dict)]))
+    }
+}
+
+/// A [Provider] for `FOUNDRY_ETHERSCAN_API_KEY` that routes each non-empty variable by its own
+/// value: a table configures the explorer alias `api_key`, and any other value sets
+/// `etherscan_api_key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FoundryEtherscanEnvProvider;
+
+impl Provider for FoundryEtherscanEnvProvider {
+    fn metadata(&self) -> Metadata {
+        Env::prefixed("FOUNDRY_").metadata()
+    }
+
+    fn data(&self) -> Result<Map<Profile, Dict>, Error> {
+        // Zipmerge like `Env`, so case variants of the variable merge their tables field by field.
+        let mut figment = Figment::new();
+        let env = Env::prefixed("FOUNDRY_").only(&["ETHERSCAN_API_KEY"]).ignore_empty(true);
+        for (_, value) in env.iter() {
+            let value = value.parse::<Value>().expect("infallible");
+            let key =
+                if value.as_dict().is_some() { "etherscan.api_key" } else { "etherscan_api_key" };
+            figment = figment.zipmerge(Serialized::global(key, value));
+        }
+        figment.data()
     }
 }
 

@@ -308,6 +308,7 @@ fn fold_outputs(outputs: Vec<InvariantWorkerOutput>) -> Result<InvariantFuzzTest
     let mut metrics = HashMap::default();
     let mut failed_corpus_replays = 0;
     let mut optimization_best = None;
+    let mut optimization_preflight_errors = HashMap::new();
 
     for InvariantWorkerOutput { plan, result } in outputs {
         if plan.worker_id == 0 {
@@ -331,6 +332,16 @@ fn fold_outputs(outputs: Vec<InvariantWorkerOutput>) -> Result<InvariantFuzzTest
             result.optimization_best_value,
             result.optimization_best_sequence,
         );
+        for (invariant, error) in result.optimization_preflight_errors {
+            optimization_preflight_errors.entry(invariant).or_insert(error);
+        }
+    }
+    // An optimization invariant that reverted in its initial state fails only if no evaluation
+    // produced a value.
+    if optimization_best.is_none() {
+        for (invariant, error) in optimization_preflight_errors {
+            errors.entry(invariant).or_insert(error);
+        }
     }
     let (optimization_best_value, optimization_best_sequence) =
         optimization_best.map(|(value, sequence)| (Some(value), sequence)).unwrap_or_default();
@@ -489,6 +500,8 @@ mod tests {
                 target: Address::repeat_byte(sender.wrapping_add(1)),
                 calldata: Bytes::from(vec![0, 0, 0, sender]),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         }
     }

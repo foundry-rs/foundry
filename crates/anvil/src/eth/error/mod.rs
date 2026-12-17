@@ -11,6 +11,9 @@ use anvil_rpc::{
     response::ResponseResult,
 };
 use evm2::{interpreter::InstrStop, registry::HandlerError};
+use foundry_common::provider::runtime_transport::{
+    http_error_status, is_transient_transport_error,
+};
 use foundry_evm_core::decode::RevertDecoder;
 use foundry_fork_db::DatabaseError;
 use serde::Serialize;
@@ -83,6 +86,12 @@ pub enum BlockchainError {
     /// Thrown when replaying a mined block requires a parent state that is no longer stored.
     #[error("historical state needed to replay block {0} is not available")]
     HistoricalStateUnavailable(u64),
+    /// Thrown when the state of an existing block is no longer stored.
+    #[error("historical state for block {0} is not available")]
+    StateUnavailable(u64),
+    /// Thrown when replaying a mined transaction no longer reproduces its mined success or failure.
+    #[error("replay of transaction {0} does not match its mined result")]
+    ReplayMismatch(B256),
     #[error("Trie error: {0}")]
     TrieError(String),
     #[error("{0}")]
@@ -159,6 +168,38 @@ pub enum BlockchainError {
     FilterNotFound,
 }
 
+impl BlockchainError {
+    /// Whether a fork request failed in transport, so the same request may succeed later.
+    pub(crate) fn is_fork_transport_error(&self) -> bool {
+        self.fork_request_error().is_some_and(is_transient_transport_error)
+    }
+
+    /// Replaces a fork request that failed with an HTTP error by its status, since the response
+    /// body may echo the fork URL, including an API key.
+    pub(crate) fn redact_fork_request(self) -> Self {
+        match self.fork_request_error().and_then(http_error_status) {
+            Some(status) => Self::Message(format!("fork request failed with HTTP {status}")),
+            None => self,
+        }
+    }
+
+    /// The error of a failed fork request.
+    pub(crate) fn fork_request_error(&self) -> Option<&TransportError> {
+        let Self::DatabaseError(
+            DatabaseError::GetAccount(_, err)
+            | DatabaseError::GetStorage(_, _, err)
+            | DatabaseError::GetBlockHash(_, err)
+            | DatabaseError::GetFullBlock(_, err)
+            | DatabaseError::GetTransaction(_, err)
+            | DatabaseError::AnyRequest(err),
+        ) = self
+        else {
+            return None;
+        };
+        err.downcast_ref()
+    }
+}
+
 impl From<eyre::Report> for BlockchainError {
     fn from(err: eyre::Report) -> Self {
         Self::Message(err.to_string())
@@ -227,6 +268,13 @@ impl From<HandlerError> for BlockchainError {
                         TempoInvalidTransaction::CollectFeePreTx(
                             FeePaymentError::InsufficientFeeTokenBalance { .. },
                         ) => Self::InvalidTransaction(InvalidTransactionError::InsufficientFunds),
+                        // A passed validBefore makes the transaction invalid, so the miner drops
+                        // it from the pool instead of retrying it in every block.
+                        TempoInvalidTransaction::ValidBefore { .. } => {
+                            Self::InvalidTransaction(InvalidTransactionError::Rejected(format!(
+                                "tempo transaction error: {err}"
+                            )))
+                        }
                         err => Self::Message(format!("tempo transaction error: {err}")),
                     };
                 }
@@ -407,11 +455,8 @@ impl From<HandlerError> for InvalidTransactionError {
             HandlerError::GasLimitMoreThanBlock { .. } => {
                 Self::GasTooHigh(ErrDetail { detail: String::from("CallerGasLimitMoreThanBlock") })
             }
-            HandlerError::IntrinsicGasTooLow { .. } => {
-                Self::GasTooHigh(ErrDetail { detail: String::from("CallGasCostMoreThanGasLimit") })
-            }
-            HandlerError::GasLimitBelowFloor { .. } => {
-                Self::GasTooHigh(ErrDetail { detail: String::from("GasFloorMoreThanGasLimit") })
+            HandlerError::IntrinsicGasTooLow { .. } | HandlerError::GasLimitBelowFloor { .. } => {
+                Self::GasTooLow
             }
             HandlerError::RejectCallerWithCode => Self::SenderNoEOA,
             HandlerError::InsufficientFunds { .. } => Self::InsufficientFunds,
@@ -591,7 +636,9 @@ fn blockchain_error_to_rpc_result(err: BlockchainError) -> ResponseResult {
             data: None,
         },
         err @ BlockchainError::DataUnavailable => RpcError::internal_error_with(err.to_string()),
-        err @ BlockchainError::HistoricalStateUnavailable(_) => RpcError {
+        err @ (BlockchainError::HistoricalStateUnavailable(_)
+        | BlockchainError::StateUnavailable(_)
+        | BlockchainError::ReplayMismatch(_)) => RpcError {
             code: ErrorCode::ServerError(-32000),
             message: err.to_string().into(),
             data: None,

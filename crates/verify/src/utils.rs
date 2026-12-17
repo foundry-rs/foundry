@@ -1,4 +1,5 @@
 use crate::{bytecode::VerifyBytecodeArgs, types::VerificationType};
+use alloy_consensus::BlockHeader;
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_network::{AnyNetwork, AnyRpcBlock, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, ChainId, TxKind, U256};
@@ -385,6 +386,7 @@ where
             context.chain().id(),
             context.networks(),
         );
+        fork.pin_block_hardfork(block.header().timestamp(), block.header().mix_hash());
     }
     fork.resolve_spec(fork_config, None);
     fork.extend_precompile_labels(fork_config);

@@ -61,17 +61,11 @@ impl Mutator for AssemblyMutator {
     fn generate_mutants(&self, context: &MutationContext<'_>) -> Result<Vec<Mutant>> {
         let yul_expr = context.yul_expr.ok_or_else(|| eyre::eyre!("No Yul expression"))?;
 
-        let call = match &yul_expr.kind {
-            yul::ExprKind::Call(call) => call,
-            _ => return Ok(vec![]),
-        };
+        let yul::ExprKind::Call(call) = &yul_expr.kind else { return Ok(vec![]) };
 
         let opcode_name = call.name.as_str();
 
-        let alternatives = match self.get_mutations(opcode_name) {
-            Some(alts) => alts,
-            None => return Ok(vec![]),
-        };
+        let Some(alternatives) = self.get_mutations(opcode_name) else { return Ok(vec![]) };
 
         let original = context.original_text();
         if original.is_empty() {

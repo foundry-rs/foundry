@@ -44,7 +44,7 @@ base-evm2 = { workspace = true, optional = true }
 monad-evm2 = { workspace = true, optional = true }
 tempo-evm.workspace = true
 tempo-hardfork.workspace = true
-tempo-precompiles.workspace = true
+tempo-precompiles = { workspace = true, features = ["serde"] }
 
 # Tempo consensus certificate primitives.
 commonware-codec.workspace = true
@@ -136,6 +136,7 @@ ctrlc = { version = "3", optional = true }
 fdlimit = { version = "0.3", optional = true }
 
 [dev-dependencies]
+ephyra.workspace = true
 alloy-provider = { workspace = true, features = ["txpool-api"] }
 alloy-pubsub.workspace = true
 rand.workspace = true

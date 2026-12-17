@@ -214,7 +214,8 @@ pub(super) async fn collect_fork(
     assert_eq!(provider.get_code_at(account).number(3).await.unwrap(), deployed_bytecode);
     let original = record(&provider, 3, Some(account)).await;
     let absent = provider.get_proof(remote, vec![B256::ZERO]).number(3).await.unwrap();
-    assert!(absent.is_empty());
+    assert!(absent.balance.is_zero() && absent.nonce == 0);
+    assert_eq!((absent.code_hash, absent.storage_hash), (B256::ZERO, B256::ZERO));
     assert_eq!(absent.storage_proof[0].value, U256::ZERO);
 
     // Newly cached upstream state must not rewrite a certified partial trie.

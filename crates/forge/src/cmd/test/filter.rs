@@ -4,13 +4,20 @@ use foundry_common::{
     TestFilter, TestFunctionKind,
     fs::{canonicalize_path, normalize_path},
 };
-use foundry_compilers::{FileFilter, ProjectPathsConfig};
+use foundry_compilers::{
+    ArtifactId, FileFilter, ProjectPathsConfig, compilers::multi::MultiCompilerParser,
+    resolver::GraphEdges,
+};
 use foundry_config::{Config, filter::GlobMatcher};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
 };
+
+pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
 /// A failed test persisted for `forge test --rerun`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -26,6 +33,28 @@ pub struct RerunFailure {
 pub struct RerunFailures {
     pub version: u8,
     pub failures: Vec<RerunFailure>,
+}
+
+/// Follow reverse imports through intermediate roots, nearest first.
+fn input_importers<'a>(
+    graph: &'a GraphEdges<MultiCompilerParser>,
+    file: &Path,
+    job: (&'a Version, &'a str),
+) -> impl Iterator<Item = (&'a Path, usize)> {
+    let start = graph.contains(file).then(|| (graph.node_path(graph.node_id(file)), 0));
+    let mut queue = VecDeque::from_iter(start);
+    let mut seen = HashSet::new();
+    std::iter::from_fn(move || {
+        while let Some((path, depth)) = queue.pop_front() {
+            if seen.insert(path) {
+                queue.extend(graph.importers(path).into_iter().map(|p| (p, depth + 1)));
+                if graph.input_job(graph.node_id(path)) == Some(job) {
+                    return Some((path, depth));
+                }
+            }
+        }
+        None
+    })
 }
 
 /// The filter to use during testing.
@@ -73,10 +102,14 @@ impl FilterArgs {
     pub const fn is_empty(&self) -> bool {
         self.test_pattern.is_none()
             && self.test_pattern_inverse.is_none()
-            && self.contract_pattern.is_none()
-            && self.contract_pattern_inverse.is_none()
+            && !self.has_contract_filter()
             && self.path_pattern.is_none()
             && self.path_pattern_inverse.is_none()
+    }
+
+    /// Returns whether either contract pattern is set.
+    pub(super) const fn has_contract_filter(&self) -> bool {
+        self.contract_pattern.is_some() || self.contract_pattern_inverse.is_some()
     }
 
     /// Merges the set filter globs with the config's values
@@ -103,6 +136,8 @@ impl FilterArgs {
             args_filter: self,
             paths: config.project_paths(),
             rerun_failures: None,
+            selected_scripts: None,
+            has_selection_override: config.has_test_selection_override(),
             external_compiler_roots: config
                 .external_compilers
                 .iter()
@@ -183,6 +218,10 @@ pub struct ProjectPathsAwareFilter {
     args_filter: FilterArgs,
     paths: ProjectPathsConfig,
     rerun_failures: Option<Vec<RerunFailure>>,
+    /// Scripts selected by contract name during discovery, before suffixes can change.
+    selected_scripts: Option<Vec<SelectedScript>>,
+    /// Captured at selection time because tests can change the process environment.
+    pub(super) has_selection_override: bool,
     external_compiler_roots: Vec<PathBuf>,
 }
 
@@ -215,6 +254,52 @@ impl ProjectPathsAwareFilter {
     /// Returns exact contract/test pairs persisted by `forge test --rerun`.
     pub fn rerun_failures(&self) -> Option<&[RerunFailure]> {
         self.rerun_failures.as_deref()
+    }
+
+    /// Script inputs outside both discovery roots are only built directly by coverage.
+    fn script_only(&self, path: &Path) -> bool {
+        self.paths.is_script(path)
+            && !self.paths.is_test(path)
+            && !self.paths.root.join(path).starts_with(&self.paths.sources)
+    }
+
+    /// Compile one input per selected script job. The display name can change when
+    /// other jobs are omitted, so never compile an extra root just to keep a suffix.
+    pub(super) fn retain_script_roots(
+        &mut self,
+        graph: &GraphEdges<MultiCompilerParser>,
+        files: &mut BTreeSet<PathBuf>,
+        mut targets: Vec<ArtifactId>,
+        excluded: &[ArtifactId],
+    ) -> InputVersions {
+        // Select shared roots for multi-job scripts before single builds can reuse them.
+        targets.sort_by(|a, b| {
+            (!a.name.contains('.'), &a.source).cmp(&(!b.name.contains('.'), &b.source))
+        });
+        // A version suffix can come from a different profile. Only constrain versions
+        // when the contract filter excluded another build within this profile.
+        let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
+        self.selected_scripts =
+            self.args().has_contract_filter().then(|| Vec::with_capacity(targets.len()));
+        let mut versions = InputVersions::new();
+        for id in targets {
+            let exact_version = excluded.contains(&script_key(&id));
+            let path = self.paths.root.join(&id.source);
+            let job = (&id.version, id.profile.as_str());
+            let root = input_importers(graph, &path, job)
+                .min_by_key(|(path, depth)| (!files.contains(*path), *depth, *path));
+            // An existing root can switch compilers after filtering. Pin it only if the
+            // selected script would reject a different version.
+            if let Some((root, _)) = root
+                && (files.insert(root.to_owned()) || exact_version)
+            {
+                versions.insert(root.to_owned(), id.version.clone());
+            }
+            if let Some(scripts) = &mut self.selected_scripts {
+                scripts.push(SelectedScript { id, exact_version });
+            }
+        }
+        versions
     }
 
     fn matches_rerun_contract(&self, failure_contract: &str, contract_id: &str) -> bool {
@@ -289,6 +374,19 @@ impl TestFilter for ProjectPathsAwareFilter {
         self.args_filter.matches_contract(contract_name)
     }
 
+    fn matches_artifact(&self, id: &ArtifactId) -> bool {
+        if let Some(targets) = &self.selected_scripts
+            && self.script_only(&id.source)
+        {
+            let key = script_key(id);
+            return targets.iter().any(|target| {
+                script_key(&target.id) == key
+                    && (!target.exact_version || target.id.version == id.version)
+            });
+        }
+        self.matches_contract(&id.name)
+    }
+
     fn matches_path(&self, path: &Path) -> bool {
         let relative_path = path.strip_prefix(&self.paths.root).unwrap_or(path);
         if !self.args_filter.matches_path(relative_path) {
@@ -324,6 +422,16 @@ impl fmt::Display for ProjectPathsAwareFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.args_filter.fmt(f)
     }
+}
+
+#[derive(Clone, Debug)]
+struct SelectedScript {
+    id: ArtifactId,
+    exact_version: bool,
+}
+
+fn script_key(id: &ArtifactId) -> (&Path, &str, &str) {
+    (&id.source, id.name.split('.').next().unwrap_or(&id.name), &id.profile)
 }
 
 #[cfg(test)]

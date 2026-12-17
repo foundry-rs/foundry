@@ -2,8 +2,8 @@
 
 use super::{
     EvmEnv, FoundryEvmExt, FoundryEvmFactory, FoundryEvmNetwork, FoundryExecutionHooks,
-    FoundryTxConversion, FoundryTxResultExt, SendableExt, TransactionRequestFor, TxEnvelopeFor,
-    TxPayload, placeholder_signature,
+    FoundryTxConversion, FoundryTxResultExt, PrecompileStorageAccess, SendableExt,
+    TransactionRequestFor, TxEnvelopeFor, TxPayload, placeholder_signature,
 };
 use crate::{
     constants::{CALLER, SYSTEM_PRECOMPILE_STUB, TEST_CONTRACT_ADDRESS},
@@ -18,7 +18,9 @@ use alloy_network::{
 use alloy_primitives::{Address, Bytes};
 use evm2::{
     Evm, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, TxResult, Version,
-    evm::precompile::PrecompileProvider, registry::TxRegistry,
+    bytecode::Bytecode,
+    evm::{AccountInfo, precompile::PrecompileProvider},
+    registry::TxRegistry,
 };
 use foundry_evm_networks::TEMPO_PRECOMPILE_ADDRESSES;
 use std::sync::Arc;
@@ -30,7 +32,7 @@ use tempo_evm::{
 use tempo_hardfork::TempoHardfork;
 use tempo_precompiles::{
     TempoPrecompiles,
-    storage::{StorageActions, StorageCtx},
+    storage::{StorageAction, StorageActions, StorageCtx},
 };
 
 /// Tempo EVM network.
@@ -41,11 +43,32 @@ pub struct TempoEvmNetwork;
 type TempoNetworkTxEnvelope = TxEnvelopeFor<TempoEvmNetwork>;
 
 impl FoundryEvmExt<TempoTxEnv> for TempoEvmExt {
+    fn for_transaction(&mut self, _tx: &Recovered<TempoTxEnv>) {
+        // Bounds the storage actions retained where no inspector drains them.
+        self.actions.clear();
+    }
+
+    fn for_block(
+        &mut self,
+        _grandparent: &[Recovered<TempoTxEnv>],
+        _parent: &[Recovered<TempoTxEnv>],
+        _current: &[Recovered<TempoTxEnv>],
+        _index: usize,
+    ) {
+        self.actions.clear();
+    }
+
     fn resume_context(&mut self, _ext: Self) {
         // Tempo has no context state: the EVM kind, fee manager and pool flags are the same in
         // every context, and the resolved fee token, key expiry, storage actions and
         // non-creditable slots belong to the running transaction, the last two shared with its
         // precompiles.
+    }
+
+    fn replace_while_executing(&mut self, ext: Self) {
+        // The running EVM's precompiles keep recording into this storage-action recorder.
+        let actions = std::mem::replace(&mut self.actions, StorageActions::disabled());
+        *self = Self { actions, ..ext };
     }
 }
 
@@ -79,6 +102,35 @@ impl FoundryEvmNetwork for TempoEvmNetwork {
 impl FoundryExecutionHooks for TempoEvmTypes {
     fn tx_call_depth_offset(tx: &TempoTxEnv) -> u16 {
         u16::from(tx.is_aa())
+    }
+
+    fn track_precompile_storage_accesses(
+        evm: &Evm<'_, Self>,
+        mut on_access: impl FnMut(PrecompileStorageAccess),
+    ) {
+        let Some(mut actions) = evm.ext().actions.take() else { return };
+        for &action in &actions {
+            let address = action.address();
+            let access = match action {
+                StorageAction::Sload(_, slot, _)
+                | StorageAction::FeeTokenBalanceCheck(_, slot, ..)
+                | StorageAction::FeeAmmLiquidityCheck(slot, ..) => {
+                    PrecompileStorageAccess::Read { address, slot }
+                }
+                StorageAction::Sstore(_, slot, ..)
+                | StorageAction::Sinc(_, slot, ..)
+                | StorageAction::Sdec(_, slot, ..)
+                | StorageAction::FeeAmmSwap(slot, ..) => {
+                    PrecompileStorageAccess::Write { address, slot }
+                }
+                // Account configuration commitments and fee hook markers touch no storage slot.
+                StorageAction::ConfigCommitment(..) | StorageAction::Marker(_) => continue,
+            };
+            on_access(access);
+        }
+        // Returning the buffer spares the next recording precompile a reallocation.
+        actions.clear();
+        evm.ext().actions.replace(actions);
     }
 }
 
@@ -157,6 +209,11 @@ impl FoundryEvmFactory for TempoEvmFactory {
         .with_version(version))
     }
 
+    fn evm_ext(&self, _env: &EvmEnv<TempoEvmTypes>) -> TempoEvmExt {
+        // Precompiles record into this shared recorder for `track_precompile_storage_accesses`.
+        TempoEvmExt { actions: StorageActions::enabled(), ..Default::default() }
+    }
+
     fn tx_registry(
         &self,
         spec: TempoHardfork,
@@ -177,18 +234,26 @@ impl FoundryEvmFactory for TempoEvmFactory {
     }
 
     fn initialize_evm(&self, evm: &mut Evm<'_, TempoEvmTypes>, is_forked: bool) {
-        let result = StorageCtx::enter_evm(evm, || {
-            if is_forked {
-                let mut ctx = StorageCtx;
-                // Precompiles have no on-chain bytecode; seed sentinels so forks do not refetch
-                // them. Failed loads are retried, and surface, on later access.
-                for address in TEMPO_PRECOMPILE_ADDRESSES.iter().chain([&PATH_USD_ADDRESS]) {
-                    let _ = ctx.set_code(*address, Bytes::from_static(SYSTEM_PRECOMPILE_STUB));
+        if is_forked {
+            // On Tempo networks these accounts hold only the sentinel code, with no balance or
+            // nonce (Anvil's Tempo genesis sets nonce 1, which execution does not read), so they
+            // are seeded without fetching each one from the fork; their storage still reads from
+            // the fork. PathUSD is in every Tempo genesis, unlike later tokens.
+            let sentinel = Bytecode::new_legacy(Bytes::from_static(SYSTEM_PRECOMPILE_STUB));
+            let db = evm.overlay_db_mut();
+            for address in TEMPO_PRECOMPILE_ADDRESSES.iter().chain([&PATH_USD_ADDRESS]) {
+                // An account cached as absent is seeded too, so the precompile has code.
+                if !matches!(db.cache.accounts.get(address), Some(Some(_))) {
+                    db.insert_account_info(
+                        address,
+                        AccountInfo::default().with_code(sentinel.clone()),
+                    );
                 }
-                Ok(())
-            } else {
-                initialize_tempo_test_genesis_inner(TEST_CONTRACT_ADDRESS, CALLER)
             }
+            return;
+        }
+        let result = StorageCtx::enter_evm(evm, || {
+            initialize_tempo_test_genesis_inner(TEST_CONTRACT_ADDRESS, CALLER)
         });
         result.expect("tempo genesis initialization failed");
         evm.state_mut().commit_transaction();

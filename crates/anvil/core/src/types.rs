@@ -112,3 +112,21 @@ pub struct TempoTokenMint {
     #[serde(deserialize_with = "deserialize_number")]
     pub amount: U256,
 }
+
+/// Whether a transaction is known to the node, as reported by `base_transactionStatus`.
+#[cfg(feature = "base")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BaseTransactionStatus {
+    /// The transaction is neither in the pool nor mined.
+    Unknown,
+    /// The transaction is in the pool or mined.
+    Known,
+}
+
+/// The response of `base_transactionStatus`.
+#[cfg(feature = "base")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseTransactionStatusResponse {
+    /// The status of the queried transaction.
+    pub status: BaseTransactionStatus,
+}

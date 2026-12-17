@@ -83,7 +83,7 @@ pub struct MakeTxArgs {
     ///
     /// Gas estimation models the largest owner quorum the account accepts (at most eight
     /// approvals), each a maximum-size WebAuthn signature. An account that is not registered yet
-    /// needs `--gas-limit`, since only its owners know its configuration.
+    /// needs `--tempo.config` to estimate registration gas, or an explicit `--gas-limit`.
     #[arg(long = "tempo.digest", requires_all = ["raw_unsigned", "from"])]
     tempo_digest: bool,
 
@@ -133,7 +133,7 @@ impl MakeTxArgs {
             "--tempo.configurable-access-key cannot deploy: Tempo access keys cannot sign CREATE"
         );
 
-        let (network, signer, access_key) =
+        let (network, _, signer, access_key) =
             tempo::resolve_transaction_network_and_signer(&self.tx.tempo, &self.eth).await?;
         eyre::ensure!(
             !self.tempo_digest || network.is_tempo(),
@@ -236,12 +236,14 @@ impl MakeTxArgs {
             || ethsign
             || signature.is_some()
         {
-            // Only local owners can sign the keychain signature of a configurable access key.
-            eyre::ensure!(
-                tx.tempo.configurable_access_key.is_none(),
-                "--tempo.configurable-access-key cannot be combined with --raw-unsigned, \
-                 --ethsign, --signature or a Tempo access key"
-            );
+            let mut options = tx.tempo.clone();
+            if tempo_digest {
+                options.configurable.config = None;
+            }
+            tempo::ensure_no_configurable_account(
+                &options,
+                "--raw-unsigned, --ethsign, --signature or a Tempo access key",
+            )?;
             None
         } else {
             tempo::resolve_configurable_account::<N>(&tx.tempo, &config, &eth.wallet, &mut signer)
@@ -305,9 +307,7 @@ impl MakeTxArgs {
             // Use zero address as placeholder for unsigned transactions
             let from = eth.wallet.from.unwrap_or(Address::ZERO);
             let digest_version = if tempo_digest {
-                let (version, spec) =
-                    configurable_account::digest_context(&eth, from, tx.gas_limit.is_some())
-                        .await?;
+                let (version, spec) = configurable_account::digest_context(&eth, from, &tx).await?;
                 // A `0x05` signature only signs Tempo transactions.
                 if tx_builder.tx_mut().nonce_key().is_none() {
                     tx_builder.tx_mut().set_nonce_key(U256::ZERO);

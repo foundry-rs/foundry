@@ -61,6 +61,26 @@ fn tx_to_request_json(cmd: _) {
 "#]]);
 }
 
+// Tests that `v` is the RPC value, not `27` plus the parity.
+#[casttest]
+fn tx_field_v(cmd: _) {
+    let rpc = next_http_rpc_endpoint();
+
+    // <https://etherscan.io/tx/0x44f2aaa351460c074f2cb1e5a9e28cbc7d83f33e425101d2de14331c7b7ec31e>
+    cmd.args([
+        "tx",
+        "0x44f2aaa351460c074f2cb1e5a9e28cbc7d83f33e425101d2de14331c7b7ec31e",
+        "v",
+        "--rpc-url",
+        rpc.as_str(),
+    ])
+    .assert_success()
+    .stdout_eq(str![[r#"
+37
+
+"#]]);
+}
+
 // <https://github.com/foundry-rs/foundry/issues/10740>
 #[cfg(feature = "optimism")]
 #[casttest]
@@ -172,6 +192,46 @@ fn cast_decode_tx_tempo(cmd: _) {
 #[casttest]
 fn cast_decode_tx_invalid(cmd: _) {
     cmd.args(["decode-tx", "0xinvalid"]).assert_failure();
+}
+
+// Test decode-tx and classify reject raw transactions with trailing bytes.
+#[casttest]
+fn cast_raw_tx_commands_reject_trailing_bytes(cmd: _) {
+    let tx = "0x02f8b1018223e48374667184147d0df48301388094dac17f958d2ee523a2206206994597c13d831ec780b844a9059cbb000000000000000000000000594bd0e0c83d619e375459f0f9b85a17cb8391b400000000000000000000000000000000000000000000000000000000295d9980c080a0704a930876b48fc99cbee17597dc6660c82cd4de5d6f4ace58fe0fcf3bbcb942a07c94560ed0850c9b8e9ab5f3c50902113decea95db3a6bac7c76edd11b7138aa";
+    let trailing = format!("{tx}ff");
+
+    cmd.args(["decode-tx", &trailing]).assert_failure().stderr_eq(str![[r#"
+Error: unexpected length
+
+"#]]);
+
+    cmd.cast_fuse().args(["classify", &trailing]).assert_failure().stderr_eq(str![[r#"
+Error: failed to decode raw transaction
+
+Context:
+- unexpected length
+
+"#]]);
+}
+
+// Test classify applies the payment-lane rules of `--hardfork`: from T15 a TIP-20 transfer may
+// carry up to 32 bytes after its arguments, such as an attribution tag.
+#[casttest]
+fn cast_classify_applies_hardfork_rules(cmd: _) {
+    // A `transfer(0x01, 1)` call to AlphaUSD followed by 32 `0xab` bytes.
+    let tx = "0x02f8cd0180808504a817c800830186a09420c000000000000000000000000000000000000180b864a9059cbb00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001ababababababababababababababababababababababababababababababababc001a0050bb5eb9c94ff59c5fb2c053a1ff0b1cebe5d8f7344579ecabf904a458886baa0713f0766d8ba252c76adff7e01f09a19d9f1f1d62b4590632fa580ab6a8675e4";
+
+    cmd.args(["classify", "--hardfork", "t14", tx]).assert_success().stdout_eq(str![[r#"
+{"lane":"general","payment":false,"reason":"not_payment_lane"}
+
+"#]]);
+
+    cmd.cast_fuse().args(["classify", "--hardfork", "t15", tx]).assert_success().stdout_eq(str![[
+        r#"
+{"lane":"payment","payment":true}
+
+"#
+    ]]);
 }
 
 // Test decode-tx auto-detects the Tempo network from the `0x76` type byte without `--network`,

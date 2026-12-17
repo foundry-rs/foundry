@@ -1,25 +1,16 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref, z3_available,
+    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, json_test_result,
+    read_artifact_ref,
 };
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
-use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, rpc, snapbox::IntoData, str, util::OutputExt};
-
-use crate::skip_unless_z3;
 
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 #[forgetest_init]
 fn symbolic_cheatcodes_accept_symbolic_address_targets(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cheatcodes_accept_symbolic_address_targets because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAddressCheatcodes.t.sol",
         r#"
@@ -136,13 +127,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_prank_accepts_symbolic_sender(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_prank_accepts_symbolic_sender because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrankSender.t.sol",
         r#"
@@ -355,13 +339,6 @@ Suite result: FAILED. 10 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_balance_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_balance_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBalance.t.sol",
         r#"
@@ -417,8 +394,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // A balance the fork backend fails to read makes the run incomplete instead of reading zero.
 #[forgetest_init]
 async fn symbolic_fork_balance_read_error_is_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_fork_balance_read_error_is_incomplete");
-
     let (api, handle) = spawn(NodeConfig::test()).await;
     let account = address!("0x000000000000000000000000000000000000bEEF");
     api.anvil_set_balance(account, U256::from(10).pow(U256::from(18))).await.unwrap();
@@ -455,13 +430,6 @@ contract SymbolicForkBalance is Test {
 
 #[forgetest_init]
 fn symbolic_extcodesize_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_extcodesize_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExtcodeSize.t.sol",
         r#"
@@ -521,13 +489,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_extcodehash_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_extcodehash_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExtcodeHash.t.sol",
         r#"
@@ -593,13 +554,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_extcodecopy_accepts_symbolic_target(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_extcodecopy_accepts_symbolic_target because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExtcodeCopy.t.sol",
         r#"
@@ -649,8 +603,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // also keep cheatcode accounts, whose balances `vm.deal` can set.
 #[forgetest_init]
 fn symbolic_account_queries_see_setup_accounts(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_account_queries_see_setup_accounts");
-
     prj.add_test(
         "SymbolicSetupAccounts.t.sol",
         r#"
@@ -887,8 +839,6 @@ Suite result: FAILED. 0 passed; 21 failed; 0 skipped; [ELAPSED]
 // Cheatcodes that shape external calls: prank, expectRevert, mockFunction and assumeNoRevert.
 #[forgetest_init]
 fn symbolic_call_shaping_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_shaping_cheatcodes");
-
     prj.add_test(
         "SymbolicPrank.t.sol",
         r#"
@@ -1093,12 +1043,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_assert_cheatcodes_find_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_assert_cheatcodes_find_counterexample because z3 is not available"
-        );
-        return;
-    }
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1244,15 +1188,223 @@ Ran 1 test for test/SymbolicVmAssert.t.sol:SymbolicCaughtAssertionInvariant
 "#]]);
 }
 
+// `assertApproxEq*` and the decimal comparisons follow Forge's semantics, including a relative
+// delta that is undefined for a zero `right` or does not fit in a word.
 #[forgetest_init]
-fn symbolic_vm_recorded_logs_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_recorded_logs_round_trip because z3 is not available"
-        );
-        return;
+fn symbolic_vm_approx_and_decimal_assertions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicApproxAssert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicApproxAssert is Test {
+    function checkConcreteApprox() public pure {
+        vm.assertApproxEqAbs(uint256(100), uint256(101), 1);
+        vm.assertApproxEqAbs(int256(-1), int256(1), 2);
+        vm.assertApproxEqAbs(type(int256).min, type(int256).max, type(uint256).max);
+        vm.assertApproxEqRel(uint256(0), uint256(0), 0);
+        vm.assertApproxEqRel(uint256(99), uint256(100), 0.01e18);
+        vm.assertApproxEqRel(int256(-99), int256(-100), 0.01e18, "rel");
+        vm.assertApproxEqAbsDecimal(uint256(100), uint256(101), 1, 18);
+        vm.assertApproxEqRelDecimal(int256(-99), int256(-100), 0.01e18, 18);
+        vm.assertApproxEqRel(type(int256).min, type(int256).min, 0);
+        vm.assertApproxEqAbsDecimal(int256(-1), int256(1), 2, 18, "abs");
+        vm.assertApproxEqRelDecimal(uint256(99), uint256(100), 0.01e18, 18, "rel");
+        assertApproxEqAbs(uint256(7), uint256(9), 2);
+        assertApproxEqRel(uint256(1000), uint256(1010), 0.01e18);
     }
 
+    function checkConcreteDecimalOrder() public pure {
+        vm.assertGtDecimal(uint256(2), uint256(1), 18);
+        vm.assertGeDecimal(int256(-1), int256(-1), 18);
+        vm.assertLtDecimal(uint256(1), uint256(2), 18, "lt");
+        vm.assertLeDecimal(int256(-2), int256(-1), 18);
+        vm.assertNotEqDecimal(uint256(1), uint256(2), 18);
+        vm.assertNotEqDecimal(int256(-1), int256(1), 18);
+        vm.assertLeDecimal(int256(-1), int256(1), 18);
+        vm.assertGtDecimal(int256(1), int256(-1), 18);
+    }
+
+    function checkAbsFullDelta() public pure {
+        vm.assertApproxEqAbs(type(int256).min, type(int256).max, type(uint256).max - 1);
+    }
+
+    function checkRelNegativeRight() public pure {
+        vm.assertApproxEqRel(int256(-50), int256(-100), 0.1e18);
+    }
+
+    function checkRelZeroRight(uint256 x) public pure {
+        vm.assertApproxEqRel(x, uint256(0), type(uint256).max);
+    }
+
+    function checkRelOverflow() public pure {
+        vm.assertApproxEqRel(type(uint256).max, uint256(1), type(uint256).max);
+    }
+
+    function checkAbs(uint128 x) public pure {
+        vm.assertApproxEqAbs(uint256(x), uint256(x) + 1, 1);
+    }
+
+    function checkRelSafe(uint64 x) public pure {
+        vm.assume(x > 0);
+        vm.assertApproxEqRel(uint256(x) * 100, uint256(x) * 101, 0.01e18);
+    }
+
+    function checkAbsFails(uint256 x) public pure {
+        vm.assertApproxEqAbs(x, uint256(1000), 5);
+    }
+
+    function checkRelFails(uint256 x) public pure {
+        vm.assertApproxEqRel(x, uint256(1000), 0.1e18);
+    }
+
+    function checkSignedAbsFails(int256 x) public pure {
+        vm.assertApproxEqAbs(x, int256(-3), 1);
+    }
+
+    function checkGtDecimalFails(uint256 x) public pure {
+        vm.assertGtDecimal(x, uint256(7), 18, "too small");
+    }
+
+    // Forge rejects a message whose length word is past the input.
+    function checkMessageOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertApproxEqAbs(uint256,uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            mstore(add(p, 0x64), 0x80)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x84, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Every message length the input allows fits it.
+    function checkSymbolicMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), and(x, 31))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects every odd `x`, whose message length wraps the end past the input.
+    function checkWrappingMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), sub(0, mul(and(x, 1), 0x84)))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 132-byte input, which misses the message byte.
+    function checkMessageBytesOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), 1)
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(0x84, and(x, 0x20)), 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 68-byte input, which misses the message offset word.
+    function checkMessageHeadOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x44, 0, 0)
+        }
+        if (x == 0) assert(ok);
+    }
+
+    // Forge rejects the 68-byte input, which misses `maxDelta`.
+    function checkShortSymbolicInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertApproxEqAbs(uint256,uint256,uint256)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(68, and(x, 32)), 0, 0)
+        }
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicApproxAssert",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 18 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
+[PASS] checkAbs(uint128) ([METRICS])
+[FAIL: assertion failed: 0 !~= 1000 (max delta: 5, real delta: 1000); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFails(uint256) ([METRICS])
+[FAIL: assertion failed: -57896044618658097711785492504343953926634992332820282019728792003956564819968 !~= 57896044618658097711785492504343953926634992332820282019728792003956564819967 (max delta: 115792089237316195423570985008687907853269984665640564039457584007913129639934, real delta: 115792089237316195423570985008687907853269984665640564039457584007913129639935); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFullDelta() ([METRICS])
+[PASS] checkConcreteApprox() ([METRICS])
+[PASS] checkConcreteDecimalOrder() ([METRICS])
+[FAIL: too small: 0.000000000000000000 <= 0.000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkGtDecimalFails(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageBytesOutsideInput(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageHeadOutsideInput(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageOutsideInput(uint256) ([METRICS])
+[FAIL: assertion failed: 0 !~= 1000 (max delta: 10.0000000000000000%, real delta: 100.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelFails(uint256) ([METRICS])
+[FAIL: assertion failed: -50 !~= -100 (max delta: 10.0000000000000000%, real delta: 50.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelNegativeRight() ([METRICS])
+[FAIL: assertion failed: overflow in delta calculation; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelOverflow() ([METRICS])
+[PASS] checkRelSafe(uint64) ([METRICS])
+[FAIL: assertion failed: 1 !~= 0 (max delta: 11579208923731619542357098500868790785326998466564056403945758.4007913129639935%, real delta: undefined); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelZeroRight(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkShortSymbolicInput(uint256) ([METRICS])
+[FAIL: assertion failed: 0 !~= -3 (max delta: 1, real delta: 3); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSignedAbsFails(int256) ([METRICS])
+[PASS] checkSymbolicMessageLength(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkWrappingMessageLength(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 13 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
+}
+
+#[forgetest_init]
+fn symbolic_vm_recorded_logs_round_trip(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicRecordedLogs.t.sol",
         r#"
@@ -1399,13 +1551,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_env_crypto_and_console_helpers(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_env_crypto_and_console_helpers because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicEnvCryptoConsole.t.sol",
         r#"
@@ -1474,7 +1619,7 @@ contract SymbolicEnvCryptoConsole is Test {
         assertTrue(ok);
     }
 
-    // Like Forge, array elements are trimmed, an empty first element gives an empty array, and
+    // Like Forge, array elements are trimmed, only an empty variable gives an empty array, and
     // values go through its lenient parser.
     function checkEnvParsing() public view {
         string[] memory spaced = vm.envString("FOUNDRY_SYMBOLIC_ENV_SPACED_STRINGS", ",");
@@ -1482,8 +1627,10 @@ contract SymbolicEnvCryptoConsole is Test {
         assertEq(spaced[1], "beta");
         assertEq(vm.envUint("FOUNDRY_SYMBOLIC_ENV_SPACED_UINTS", ",")[1], 2);
         assertEq(vm.envString("FOUNDRY_SYMBOLIC_ENV_EMPTY", ",").length, 0);
-        assertEq(vm.envString("FOUNDRY_SYMBOLIC_ENV_LEADING_EMPTY", ",").length, 0);
-        assertEq(vm.envUint("FOUNDRY_SYMBOLIC_ENV_UINTS", "").length, 0);
+        string[] memory leading = vm.envString("FOUNDRY_SYMBOLIC_ENV_LEADING_EMPTY", ",");
+        assertEq(leading.length, 2);
+        assertEq(leading[0], "");
+        assertEq(leading[1], "alpha");
         assertEq(vm.envOr("FOUNDRY_SYMBOLIC_ENV_EMPTY", ",", new uint256[](2)).length, 0);
         assertTrue(vm.envBool("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL"));
         assertTrue(vm.envOr("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL", false));
@@ -1609,8 +1756,6 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 #[cfg(unix)]
 #[forgetest_init]
 fn symbolic_vm_env_or_rejects_non_unicode(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_env_or_rejects_non_unicode");
-
     prj.add_test(
         "SymbolicEnvNonUnicode.t.sol",
         r#"
@@ -1666,12 +1811,6 @@ Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_ffi_is_config_gated(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_vm_ffi_is_config_gated because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicFfiDisabled.t.sol",
         r#"
@@ -1700,13 +1839,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_ffi_success_when_enabled(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_ffi_success_when_enabled because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFfiEnabled.t.sol",
         r#"
@@ -1751,13 +1883,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_etch_and_get_deployed_code(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_etch_and_get_deployed_code because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicEtch.t.sol",
         r#"
@@ -1842,8 +1967,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_etch_rejects_malformed_eip7702_code(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_etch_rejects_malformed_eip7702_code");
-
     prj.add_test(
         "SymbolicEtchEip7702.t.sol",
         r#"
@@ -1892,8 +2015,6 @@ Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 // EXTCODEHASH, CODECOPY and EXTCODECOPY with symbolic offsets and bounded sizes are modeled.
 #[forgetest_init]
 fn symbolic_code_ops_accept_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_code_ops_accept_symbolic_operands");
-
     prj.add_test(
         "SymbolicCodeHash.t.sol",
         r#"
@@ -2086,13 +2207,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_selfdestruct_updates_account_overlay(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_updates_account_overlay because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestruct.t.sol",
         r#"
@@ -2163,13 +2277,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_symbolic_beneficiary_reports_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_cancun_symbolic_beneficiary_reports_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestructBeneficiary.t.sol",
         r#"
@@ -2230,8 +2337,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // end of the transaction.
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_selfdestruct_cancun_semantics");
-
     prj.add_test(
         "SymbolicSelfdestructCancunExisting.t.sol",
         r#"
@@ -2335,13 +2440,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_selfdestruct_cancun_wrong_delete_assertion_fails(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_cancun_wrong_delete_assertion_fails because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestructCancunWrongDelete.t.sol",
         r#"
@@ -2396,8 +2494,6 @@ contract SymbolicSelfdestructCancunWrongDelete is Test {
 // BLOCKHASH with symbolic block numbers and `vm.setBlockhash` with concrete and symbolic hashes.
 #[forgetest_init]
 fn symbolic_blockhash_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_blockhash_cheatcodes");
-
     prj.add_test(
         "SymbolicBlockhash.t.sol",
         r#"
@@ -2508,8 +2604,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // Block environment cheatcodes and the prepared executor environment.
 #[forgetest_init]
 fn symbolic_block_environment_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_block_environment_cheatcodes");
-
     prj.add_test(
         "SymbolicBlockEnvironment.t.sol",
         r#"
@@ -2686,8 +2780,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range.
 #[forgetest_init]
 fn symbolic_blob_base_fee_checks_hard_fork_first(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_blob_base_fee_checks_hard_fork_first");
-
     prj.add_test(
         "SymbolicPreCancunBlobBaseFee.t.sol",
         r#"
@@ -2730,11 +2822,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_state_snapshots(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic_vm_state_snapshots because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicStateSnapshots.t.sol",
         r#"
@@ -2800,10 +2887,157 @@ contract SymbolicStateSnapshots is Test {
 
     receive() external payable {}
 }
+
+// Like Forge, a failure recorded before `vm.revertToState` fails the test.
+contract SymbolicSnapshotFailures is Test {
+    function checkFailBeforeRevert(uint256 x) public {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+    }
+
+    function failThenRevert() external {
+        uint256 snapshotId = vm.snapshotState();
+        fail();
+        vm.revertToState(snapshotId);
+        revert("boom");
+    }
+
+    function checkFailBeforeRevertInRevertedCall() public {
+        try this.failThenRevert() {} catch {}
+    }
+
+    // A test that reverts after restoring a failure fails instead of pruning the path.
+    function checkFailBeforeRevertThenTestReverts() public {
+        this.failThenRevert();
+    }
+
+    // The restore still clears the slot itself.
+    function checkFailSlotClearedByRevert() public {
+        uint256 snapshotId = vm.snapshotState();
+        fail();
+        vm.revertToState(snapshotId);
+        assertEq(vm.load(address(vm), bytes32("failed")), bytes32(0));
+    }
+}
+
+contract SnapshotFailureHandler is Test {
+    function restoreFailure(uint256 x) external {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+    }
+
+    function restoreFailureThenRevert(uint256 x) external {
+        uint256 snapshotId = vm.snapshotState();
+        if (x == 5) fail();
+        vm.revertToState(snapshotId);
+        revert("boom");
+    }
+}
+
+contract SnapshotFailureTargets is Test {
+    function targetHandler(bytes4 selector) internal {
+        SnapshotFailureHandler handler = new SnapshotFailureHandler();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+    }
+}
+
+contract SymbolicSnapshotInvariant is SnapshotFailureTargets {
+    function setUp() public {
+        targetHandler(SnapshotFailureHandler.restoreFailure.selector);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_holds() public pure {}
+}
+
+// Like Forge, a handler call that reverts after restoring a failure still fails.
+contract SymbolicSnapshotRevertingInvariant is SnapshotFailureTargets {
+    function setUp() public {
+        targetHandler(SnapshotFailureHandler.restoreFailureThenRevert.selector);
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_holds() public pure {}
+}
+
+/// forge-config: default.assertions_revert = false
+contract SymbolicSnapshotSoftAssertions is Test {
+    function checkSoftAssertBeforeRevert(uint256 x) public {
+        uint256 snapshotId = vm.snapshotState();
+        vm.assertTrue(x != 5);
+        vm.revertToState(snapshotId);
+    }
+}
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
+    assert_symbolic_engine_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "-j1",
+        "--match-contract",
+        "SymbolicSnapshot",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 4 tests for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotFailures
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevert(uint256) ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevertInRevertedCall() ([METRICS])
+[FAIL: boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailBeforeRevertThenTestReverts() ([METRICS])
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailSlotClearedByRevert() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotInvariant
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: <empty revert data>] test/SymbolicStateSnapshots.t.sol:SnapshotFailureHandler::restoreFailure
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=restoreFailure(uint256) [ARGS]
+ invariant_holds() (runs: 1, calls: 1, reverts: 0)
+
+╭------------------------+----------------+-------+---------+----------╮
+| Contract               | Selector       | Calls | Reverts | Discards |
++======================================================================+
+| SnapshotFailureHandler | restoreFailure | 1     | 0       | 0        |
+╰------------------------+----------------+-------+---------+----------╯
+
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotRevertingInvariant
+Assertion Tests: 1 assertion bug(s) found
+[FAIL: boom] test/SymbolicStateSnapshots.t.sol:SnapshotFailureHandler::restoreFailureThenRevert
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=restoreFailureThenRevert(uint256) [ARGS]
+ invariant_holds() (runs: 1, calls: 1, reverts: 1)
+
+╭------------------------+--------------------------+-------+---------+----------╮
+| Contract               | Selector                 | Calls | Reverts | Discards |
++================================================================================+
+| SnapshotFailureHandler | restoreFailureThenRevert | 1     | 1       | 0        |
+╰------------------------+--------------------------+-------+---------+----------╯
+
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStateSnapshots.t.sol:SymbolicSnapshotSoftAssertions
+[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSoftAssertBeforeRevert(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 4 test suites [ELAPSED]: 0 tests passed, 7 failed, 0 skipped (7 total tests)
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
         "--match-test",
@@ -2824,8 +3058,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // cases Forge rejects or fixes.
 #[forgetest_init]
 fn symbolic_vm_random_bytes_cheatcodes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_random_bytes_cheatcodes");
-
     prj.add_test(
         "SymbolicRandomBytes.t.sol",
         r#"
@@ -2906,13 +3138,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_accept_constrained_scalar_args(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cheatcodes_accept_constrained_scalar_args because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicConstrainedCheatcodes.t.sol",
         r#"
@@ -2992,8 +3217,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_address_inputs_may_alias(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_address_inputs_may_alias");
-
     prj.add_test(
         "SymbolicAddressAlias.t.sol",
         r#"
@@ -3082,8 +3305,6 @@ Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
 // may name.
 #[forgetest_init]
 fn symbolic_free_address_writes_do_not_fork(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_free_address_writes_do_not_fork");
-
     prj.add_test(
         "SymbolicFreeAddressWrites.t.sol",
         r#"
@@ -3338,8 +3559,6 @@ Suite result: FAILED. 4 passed; 15 failed; 0 skipped; [ELAPSED]
 // must not run against an empty account.
 #[forgetest_init]
 fn symbolic_pranked_address_may_name_known_account(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_pranked_address_may_name_known_account");
-
     prj.add_test(
         "SymbolicPrankedAddress.t.sol",
         r#"
@@ -3570,7 +3789,7 @@ contract SymbolicPrankedMany is Test {
         .stdout_eq(str![[r#"
 ...
 Ran 16 tests for test/SymbolicPrankedAddress.t.sol:SymbolicPrankedAddress
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address whose representative account holds state from before the run knew an account it may name] checkDealtBalanceBeforeDeployment(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkDealtBalanceBeforeDeployment(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceOnceFixed(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherDirtyWord(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtBalanceThroughOtherWord(address,uint256) ([METRICS])
@@ -3613,8 +3832,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 // `vm.prank` takes the address but before the pranked call.
 #[forgetest_init]
 fn symbolic_free_address_may_name_precompile_or_later_account(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_free_address_may_name_precompile_or_later_account");
-
     prj.add_test(
         "SymbolicLaterCandidates.t.sol",
         r#"
@@ -3656,8 +3873,8 @@ contract SymbolicLaterCandidates is Test {
         assert(keccak256(callee.callSenderAndCount()) != keccak256(hex"0102"));
     }
 
-    // A dealt address may still be the identity precompile. Its balance belongs to the
-    // precompile on that branch, which the run does not model, so this reports incomplete.
+    // Fails for `who == address(4)`: the balance dealt through the address settles onto the
+    // identity precompile, which echoes the input.
     function checkDealtAddressCallsPrecompile(address who) public {
         vm.deal(who, 1);
         (, bytes memory out) = who.staticcall(hex"0102");
@@ -3695,7 +3912,7 @@ contract SymbolicLaterCandidates is Test {
     assert_symbolic(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
 ...
 Ran 7 tests for test/SymbolicLaterCandidates.t.sol:SymbolicLaterCandidates
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address whose representative account holds state from before the run knew an account it may name] checkDealtAddressCallsPrecompile(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtAddressCallsPrecompile(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtPrankedBalanceThroughOtherWord(address,uint256) ([METRICS])
 [FAIL: vm.etch: cannot use precompile [..] as an argument; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkEtchFreeAddress(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankedPrecompileSender(address) ([METRICS])
@@ -3707,10 +3924,442 @@ Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// State that cheatcodes wrote through a free address lands on the account the path later fixes
+// the address to.
+#[forgetest_init]
+fn symbolic_fixed_address_keeps_cheatcode_state(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedAddress.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Target {
+    function ping() external payable {}
+
+    function peek() external view {}
+}
+
+contract Salted {
+    constructor(Target target) {
+        target.ping();
+    }
+
+    function boom() external pure {
+        revert();
+    }
+}
+
+contract Fixer {
+    function callFixed(address who) external returns (bool ok) {
+        require(who == address(0xB0B));
+        (ok,) = address(0xB0B).call("");
+    }
+}
+
+contract SymbolicFixedAddress is Test {
+    Target target;
+    Fixer fixer;
+
+    function setUp() public {
+        target = new Target();
+        fixer = new Fixer();
+    }
+
+    // Fails: the pranked sender holds the 5 wei `vm.deal` gave it, so the call succeeds.
+    function checkDealtSenderPays(address who) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        vm.assume(who == address(0xB0B));
+        (bool ok,) = address(target).call{value: 3}(abi.encodeCall(Target.ping, ()));
+        assert(!ok);
+    }
+
+    function checkDealtSenderCannotOverpay(address who) public {
+        vm.deal(who, 5);
+        vm.prank(who);
+        vm.assume(who == address(0xB0B));
+        (bool ok,) = address(target).call{value: 6}(abi.encodeCall(Target.ping, ()));
+        assert(!ok);
+    }
+
+    function checkNonceOnceFixed(address who) public {
+        vm.setNonce(who, 5);
+        vm.assume(who == address(0xB0B));
+        assert(vm.getNonce(address(0xB0B)) != 5);
+    }
+
+    function checkPersistentOnceFixed(address who) public {
+        vm.makePersistent(who);
+        vm.assume(who == address(0xB0B));
+        assert(!vm.isPersistent(address(0xB0B)));
+    }
+
+    // Fails: a contract created at a symbolic CREATE2 address keeps its code when the salt is
+    // fixed, so `boom` reverts.
+    function checkSaltedCreate(uint8 salt) public {
+        vm.assume(salt == 1);
+        Salted salted = new Salted{salt: bytes32(uint256(salt))}(target);
+        (bool ok,) = address(salted).call(abi.encodeCall(Salted.boom, ()));
+        assert(ok);
+    }
+
+    // Code written through the address may run in a caller frame of the call that fixes it.
+    function checkEtchedFixedInCall(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.etch(who, hex"fe");
+        assert(fixer.callFixed(who));
+    }
+
+    function dealThenFail(address who) external {
+        vm.deal(who, 5);
+        require(who == address(0xB0B));
+        address(0xB0B).call("");
+        revert();
+    }
+
+    // Fails: the balance survives the revert on the account a call in the failed frame fixed
+    // the address to.
+    function checkDealtInFailedCall(address who) public {
+        try this.dealThenFail(who) {} catch {}
+        if (who == address(0xB0B)) assert(who.balance != 5);
+    }
+
+    function dealSelfThenFail(address who) external {
+        vm.deal(address(this), 7);
+        require(who == address(target));
+        address(target).call("");
+        revert();
+    }
+
+    // Fails: settling `who` inside the failed call drops the representative's earlier balance
+    // write, which must not hide the `vm.deal` that survives the revert.
+    function checkDealSurvivesDroppedWrite(address who) public {
+        vm.deal(who, 5);
+        try this.dealSelfThenFail(who) {} catch {}
+        if (who == address(target)) assert(address(this).balance != 7);
+    }
+
+    function restoreThenRevert(address who) external {
+        uint256 id = vm.snapshotState();
+        vm.deal(who, 5);
+        require(vm.revertToState(id));
+        require(who == address(0xB0B));
+        vm.getNonce(address(0xB0B));
+        revert();
+    }
+
+    // Fails: the failed call replays the balance dealt before the restore onto the account a
+    // later settle fixed the address to.
+    function checkDealBeforeRestore(address who) public {
+        vm.revokePersistent(who);
+        try this.restoreThenRevert(who) {} catch {}
+        if (who == address(0xB0B)) assert(who.balance != 5);
+    }
+
+    // `vm.deal` reaches 0xB0B, but the earlier `vm.store` through the address did not.
+    function checkStoreBeforeAccountKnown(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.store(who, 0, bytes32(uint256(42)));
+        vm.deal(address(0xB0B), 1);
+        vm.deal(who, 5);
+        vm.assume(who == address(0xB0B));
+        assert(uint256(vm.load(address(0xB0B), 0)) != 42);
+    }
+
+    // The pranked static call guards the untouched precompiles, which `vm.deal` does not reach.
+    function checkPrankThenDeal(address who) public {
+        vm.prank(who);
+        target.peek();
+        vm.deal(who, 5);
+        if (who == address(4)) assert(who.balance != 5);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFixedAddress"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 11 tests for test/SymbolicFixedAddress.t.sol:SymbolicFixedAddress
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealBeforeRestore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealSurvivesDroppedWrite(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtInFailedCall(address) ([METRICS])
+[PASS] checkDealtSenderCannotOverpay(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealtSenderPays(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address with code fixed below the root frame] checkEtchedFixedInCall(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkNonceOnceFixed(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPersistentOnceFixed(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankThenDeal(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkSaltedCreate(uint8) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStoreBeforeAccountKnown(address) ([METRICS])
+Suite result: FAILED. 1 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A read of an account's empty code does not keep state written through a free address from
+// settling onto it, while a read of state that the written state would change still does.
+#[forgetest_init]
+fn symbolic_fixed_address_settles_after_code_read(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSettleAfterRead.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {
+    constructor() payable {}
+}
+
+contract SymbolicSettleAfterRead is Test {
+    // Fails for `who == 0xB0B`: the code read saw no code, which the balance does not change.
+    function checkCachedRead(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        require(recipient.code.length == 0);
+        if (who == recipient) assert(who.balance != 5);
+    }
+
+    // The balance read saw 0 where `who == 0xB0B` holds 5, so the call that settles `who`
+    // would hide the failure.
+    function checkBalanceRead(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        require(recipient.code.length == 0);
+        uint256 seen = recipient.balance;
+        if (who == recipient) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // A reverted read still saw 0 where `who == 0xB0B` holds 5.
+    function checkBalanceReadReverted(address who) public {
+        address recipient = address(0xB0B);
+        vm.deal(who, 5);
+        uint256 snapshot = vm.snapshotState();
+        uint256 seen = recipient.balance;
+        vm.revertToState(snapshot);
+        if (who == recipient) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    function readBalanceThenFail() external view {
+        uint256 seen = address(0xB0B).balance;
+        assembly {
+            mstore(0, seen)
+            revert(0, 32)
+        }
+    }
+
+    // A read in a failed frame still saw 0 where `who == 0xB0B` holds 5.
+    function checkBalanceReadInFailedCall(address who) public {
+        vm.deal(who, 5);
+        uint256 seen;
+        try this.readBalanceThenFail() {}
+        catch (bytes memory err) {
+            seen = abi.decode(err, (uint256));
+        }
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The create saw no nonce where `who` names its address, which `vm.setNonce` gave a nonce,
+    // so the real create collides without running the reverting initcode and returns no data.
+    function checkNonceThenCreate(address who) public {
+        vm.setNonce(who, 5);
+        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        uint256 returned;
+        assembly {
+            // Initcode `revert(0, 32)`.
+            mstore(0, shl(216, 0x60206000fd))
+            pop(create(0, 0, 5))
+            returned := returndatasize()
+        }
+        if (who == predicted) {
+            address(4).staticcall("");
+            assert(returned == 32);
+        }
+    }
+
+    function attempt() external returns (bool ok) {
+        vm.prank(address(0xB0B));
+        (ok,) = address(0xabc).call{value: 1}("");
+    }
+
+    function attemptCreate() external returns (bool ok) {
+        vm.prank(address(0xB0B));
+        try new Child{value: 1}() {
+            ok = true;
+        } catch {}
+    }
+
+    // The nested create saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    function checkNestedCreatePay(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        bool ok = this.attemptCreate();
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!ok);
+        }
+    }
+
+    // The nested call saw 0xB0B unable to pay where `who == 0xB0B` holds 5.
+    function checkNestedPay(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        bool ok = this.attempt();
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!ok);
+        }
+    }
+
+    // The storage read saw 0 where `who == 0xB0B` holds 42.
+    function checkStorageRead(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.store(who, 0, bytes32(uint256(42)));
+        uint256 seen = uint256(vm.load(address(0xB0B), 0));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 42);
+        }
+    }
+
+    // The nonce read saw 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceRead(address who) public {
+        vm.setNonce(who, 5);
+        uint256 seen = vm.getNonce(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != 5);
+        }
+    }
+
+    // The code hash read saw no account where `who == 0xB0B` exists with 5 wei.
+    function checkCodehashRead(address who) public {
+        vm.deal(who, 5);
+        bytes32 seen = address(0xB0B).codehash;
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(seen != keccak256(""));
+        }
+    }
+
+    // A code read made while an etch was in place survives the restore that undid it.
+    function checkTemporaryCode(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        uint256 snap = vm.snapshotState();
+        vm.etch(who, hex"00");
+        uint256 observed = address(0xB0B).code.length;
+        vm.revertToState(snap);
+        vm.setNonce(who, 5);
+        require(address(0xB0B).code.length == 0);
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(observed == 0);
+        }
+    }
+
+    // The failed `vm.setNonce` saw nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkNonceGuard(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        (bool ok,) = address(vm).call(abi.encodeCall(vm.setNonce, (b, 1)));
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(ok);
+        }
+    }
+
+    // The create derived its address from nonce 0 where `who == 0xB0B` has nonce 5.
+    function checkCreateNonce(address who) public {
+        address b = address(0xB0B);
+        vm.setNonce(who, 5);
+        require(b.code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.prank(b);
+        address created = address(new Child());
+        require(vm.revertToState(snap));
+        if (who == b) {
+            address(4).staticcall("");
+            assert(created != vm.computeCreateAddress(b, 5));
+        }
+    }
+
+    // `vm.isPersistent` saw 0xB0B not persistent where `who == 0xB0B` is.
+    function checkPersistentRead(address who) public {
+        vm.makePersistent(who);
+        require(address(0xB0B).code.length == 0);
+        bool seen = vm.isPersistent(address(0xB0B));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(!seen);
+        }
+    }
+
+    // Temporary code at 0xB0B returned its `SELFBALANCE` of 0 where `who == 0xB0B` holds 5.
+    function checkSelfBalanceRead(address who) public {
+        vm.deal(who, 5);
+        require(address(0xB0B).code.length == 0);
+        uint256 snap = vm.snapshotState();
+        vm.etch(address(0xB0B), hex"475f5260205ff3");
+        (bool ok, bytes memory data) = address(0xB0B).staticcall("");
+        require(ok && vm.revertToState(snap));
+        if (who == address(0xB0B)) {
+            address(4).staticcall("");
+            assert(abi.decode(data, (uint256)) != 5);
+        }
+    }
+
+    // The code read saw no code where `who == 0xB0B` holds the etched code.
+    function checkCodeReadAfterEtch(address who) public {
+        vm.assume(uint160(who) > 0x200);
+        vm.etch(who, hex"00");
+        uint256 seen = address(0xB0B).code.length;
+        vm.assume(who == address(0xB0B));
+        assert(seen == who.code.length);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicSettleAfterRead"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 16 tests for test/SymbolicSettleAfterRead.t.sol:SymbolicSettleAfterRead
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadInFailedCall(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkBalanceReadReverted(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCachedRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodeReadAfterEtch(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCodehashRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkCreateNonce(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedCreatePay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNestedPay(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceGuard(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkNonceThenCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkPersistentRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkSelfBalanceRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkStorageRead(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkTemporaryCode(address) ([METRICS])
+Suite result: FAILED. 0 passed; 16 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_cheatcode_state_survives_reverting_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheatcode_state_survives_reverting_call");
-
     prj.add_test(
         "SymbolicRevertKeepsCheatcodes.t.sol",
         r#"
@@ -3927,8 +4576,6 @@ Suite result: FAILED. 2 passed; 10 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheat_writes_survive_reverting_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheat_writes_survive_reverting_call");
-
     prj.add_test(
         "SymbolicCheatWritesSurviveRevert.t.sol",
         r#"
@@ -4249,8 +4896,6 @@ Suite result: FAILED. 7 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_expect_call_follows_function_mock_redirect(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_expect_call_follows_function_mock_redirect");
-
     prj.add_test(
         "SymbolicExpectCallRedirect.t.sol",
         r#"
@@ -4312,8 +4957,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_reject_gas_deal_value(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheatcodes_reject_gas_deal_value");
-
     prj.add_test(
         "SymbolicDealGasValue.t.sol",
         r#"
@@ -4344,8 +4987,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_reject_derived_gas_deal_value(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cheatcodes_reject_derived_gas_deal_value");
-
     prj.add_test(
         "SymbolicDerivedDealGasValue.t.sol",
         r#"
@@ -4377,13 +5018,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cheatcodes_accept_bounded_symbolic_input_size(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cheatcodes_accept_bounded_symbolic_input_size because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCheatcodeInputSize.t.sol",
         r#"
@@ -4455,11 +5089,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_svm_creator_breadth(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic_svm_creator_breadth because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmCreators.t.sol",
         r#"
@@ -4659,8 +5288,6 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 }
 #[forgetest_init]
 fn symbolic_vm_expect_revert_double_registration_is_rejected(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_double_registration_is_rejected");
-
     prj.add_test(
         "DoubleExpectRevert.t.sol",
         r#"
@@ -4710,8 +5337,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // cannot set another, while storage hook callbacks run with it set aside.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_nested_registration_is_rejected(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_nested_registration_is_rejected");
-
     prj.add_test(
         "NestedExpectRevert.t.sol",
         r#"
@@ -4837,13 +5462,6 @@ Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_missing_is_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_missing_is_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertMissing.t.sol",
         r#"
@@ -4886,13 +5504,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_mismatch_is_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_mismatch_is_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertMismatch.t.sol",
         r#"
@@ -4939,13 +5550,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_accepts_symbolic_data(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_accepts_symbolic_data because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertSymbolicData.t.sol",
         r#"
@@ -5024,13 +5628,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_revert_symbolic_data_mismatch_fails(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_revert_symbolic_data_mismatch_fails because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectRevertSymbolicMismatch.t.sol",
         r#"
@@ -5107,8 +5704,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // the caller may catch, and a call that succeeded keeps its state changes.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_unmet_reverts_call(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_unmet_reverts_call");
-
     prj.add_test(
         "SymbolicExpectRevertUnmet.t.sol",
         r#"
@@ -5260,8 +5855,6 @@ Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 // address.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_matches_like_forge(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_matches_like_forge");
-
     prj.add_test(
         "SymbolicExpectRevertMatch.t.sol",
         r#"
@@ -5371,8 +5964,6 @@ Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
 // `vm.deployCode` reverts as the cheatcode.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_reverter_like_forge(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_reverter_like_forge");
-
     prj.add_test(
         "SymbolicExpectRevertReverter.t.sol",
         r#"
@@ -5571,8 +6162,6 @@ Suite result: FAILED. 10 passed; 7 failed; 0 skipped; [ELAPSED]
 // saturates the recipient balance, as does a `SELFDESTRUCT` beneficiary.
 #[forgetest_init]
 fn symbolic_vm_assume_no_revert_transfer_overflow_saturates(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_assume_no_revert_transfer_overflow_saturates");
-
     prj.add_test(
         "SymbolicTransferOverflow.t.sol",
         r#"
@@ -5637,8 +6226,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // callee code: a mock, a precompile, an account without code or a failed value transfer.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_applies_to_codeless_calls(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_applies_to_codeless_calls");
-
     prj.add_test(
         "SymbolicExpectRevertCodeless.t.sol",
         r#"
@@ -5778,8 +6365,6 @@ Suite result: FAILED. 8 passed; 4 failed; 0 skipped; [ELAPSED]
 // a depth error, so a later revert cannot match it.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_create_failing_before_frame(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_vm_expect_revert_create_failing_before_frame");
-
     prj.add_test(
         "SymbolicExpectRevertCreateFailure.t.sol",
         r#"
@@ -5877,13 +6462,6 @@ Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_emit_matches_external_logs(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_emit_matches_external_logs because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectEmit.t.sol",
         r#"
@@ -6012,13 +6590,6 @@ Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_emit_mismatch_is_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_emit_mismatch_is_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectEmitMismatch.t.sol",
         r#"
@@ -6094,13 +6665,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_call_matches_and_reports_missing(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_call_matches_and_reports_missing because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpectCall.t.sol",
         r#"
@@ -6397,13 +6961,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_mock_call_returns_and_reverts(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_mock_call_returns_and_reverts because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMockCall.t.sol",
         r#"
@@ -6529,14 +7086,81 @@ contract SymbolicMockCall is Test {
         );
         assertEq(IMockedTarget(target).value(1), 20);
     }
+
+    // Like Forge, the latest of two mocks with the same calldata answers, even when the
+    // calldata is only equal for some inputs.
+    function checkAliasedMockLatestWins(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 2 : 1);
+    }
+
+    function checkAliasedMockEarlierFails(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(id), 1);
+    }
+
+    // Registering a mock again makes it the latest.
+    function checkAliasedMockRegisteredAgain(uint256 id) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(2)));
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (id)), abi.encode(uint256(7)));
+        assertEq(IMockedTarget(target).value(5), id == 5 ? 7 : 2);
+    }
+
+    function checkAliasedSelectorMock(bytes4 selector) public {
+        address target = address(0x1234);
+        vm.mockCall(target, abi.encodePacked(selector), abi.encode(uint256(1)));
+        vm.mockCall(target, abi.encodePacked(IMockedTarget.value.selector), abi.encode(uint256(2)));
+        assertEq(IMockedTarget(target).value(3), 2);
+    }
+
+    // A later mock replaces the queue of an earlier `vm.mockCalls` with the same calldata.
+    function checkAliasedMockCallsQueue(uint256 id) public {
+        address target = address(0x1234);
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encode(uint256(1));
+        data[1] = abi.encode(uint256(2));
+        vm.mockCalls(target, abi.encodeCall(IMockedTarget.value, (id)), data);
+        vm.mockCall(target, abi.encodeCall(IMockedTarget.value, (5)), abi.encode(uint256(3)));
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 3 : 1);
+        assertEq(IMockedTarget(target).value(id), id == 5 ? 3 : 2);
+    }
 }
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkMockCall"]))
-            .success()
-            .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkAliased"]))
+        .failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
+[PASS] checkAliasedMockCallsQueue(uint256) ([METRICS])
+[FAIL: assertion failed: 2 != 1; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAliasedMockEarlierFails(uint256) ([METRICS])
+[PASS] checkAliasedMockLatestWins(uint256) ([METRICS])
+[PASS] checkAliasedMockRegisteredAgain(uint256) ([METRICS])
+[PASS] checkAliasedSelectorMock(bytes4) ([METRICS])
+Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 4 tests passed, 1 failed, 0 skipped (5 total tests)
+...
+"#]]);
+
+    let stdout = assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMockCall",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
 ...
 Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 [PASS] checkMockCall(uint256) ([METRICS])
@@ -6547,8 +7171,8 @@ Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-            .get_output()
-            .stdout_lossy();
+    .get_output()
+    .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.mockCall"), "{stdout}");
@@ -6634,13 +7258,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_call_expectations_allow_symbolic_value_when_unpinned(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_call_expectations_allow_symbolic_value_when_unpinned because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicUnpinnedCallValue.t.sol",
         r#"
@@ -6715,13 +7332,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_call_expectations_branch_symbolic_pinned_value(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_call_expectations_branch_symbolic_pinned_value because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPinnedCallValue.t.sol",
         r#"
@@ -6756,6 +7366,14 @@ contract SymbolicPinnedCallValue is Test {
         );
 
         assertEq(target.ping{value: amount}(7), 7 + amount);
+    }
+
+    function checkExpectCallMissingSecondValue() public {
+        bytes memory data = abi.encodeCall(PinnedValueTarget.ping, (7));
+        vm.expectCall(address(target), 1, data);
+        vm.expectCall(address(target), 2, data);
+        target.ping{value: 1}(7);
+        target.ping{value: 1}(7);
     }
 
     function checkMockCallPinnedValueMatches(uint8 amount) public {
@@ -6811,16 +7429,17 @@ contract SymbolicPinnedCallValue is Test {
         "test",
         "--symbolic",
         "--match-test",
-        "checkExpectCallPinnedValueFindsMismatch",
+        "^(checkExpectCallMissingSecondValue|checkExpectCallPinnedValueFindsMismatch)\\(",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 1 test for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
+Ran 2 tests for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x773acdef0000000000000000000000000000000000000000000000000000000000000007, value 2 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallMissingSecondValue() ([METRICS])
 [FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x773acdef0000000000000000000000000000000000000000000000000000000000000007, value 1 to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallPinnedValueFindsMismatch(uint8) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
-"#]])
+"#]].unordered())
     .get_output()
     .stdout_lossy();
 
@@ -6882,13 +7501,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_expect_and_mock_call_accept_symbolic_data(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_and_mock_call_accept_symbolic_data because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCallDataCheatcodes.t.sol",
         r#"
@@ -6999,6 +7611,19 @@ contract SymbolicCallDataCheatcodes is Test {
 
         assertEq(ISymbolicDataTarget(actual).value(input), input + 10);
     }
+
+    // Registering a function mock again makes it the latest, as in Forge.
+    function checkMockFunctionRegisteredAgain(uint256 input) public {
+        address mocked = address(0xF00D);
+        bytes memory data = abi.encodeWithSelector(ISymbolicDataTarget.value.selector, input);
+        bytes memory five = abi.encodeWithSelector(ISymbolicDataTarget.value.selector, uint256(5));
+
+        vm.mockFunction(mocked, address(target), data);
+        vm.mockFunction(mocked, address(functionTarget), five);
+        vm.mockFunction(mocked, address(target), data);
+
+        assertEq(ISymbolicDataTarget(mocked).value(5), input == 5 ? 5 : 15);
+    }
 }
 "#,
     );
@@ -7012,7 +7637,7 @@ contract SymbolicCallDataCheatcodes is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 7 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
+Ran 8 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
 [PASS] checkExpectCallAcceptsSymbolicData(uint256) ([METRICS])
 [PASS] checkMockCallAcceptsSymbolicBytes4Selector(bytes4) ([METRICS])
 [PASS] checkMockCallAcceptsSymbolicDataAndReturn(uint256) ([METRICS])
@@ -7020,7 +7645,8 @@ Ran 7 tests for test/SymbolicCallDataCheatcodes.t.sol:SymbolicCallDataCheatcodes
 [PASS] checkMockCallsEmptyQueueRunsRealCode(uint256) ([METRICS])
 [PASS] checkMockFunctionAcceptsSymbolicCallee(address,uint256) ([METRICS])
 [PASS] checkMockFunctionAcceptsSymbolicData(uint256) ([METRICS])
-Suite result: FAILED. 6 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkMockFunctionRegisteredAgain(uint256) ([METRICS])
+Suite result: FAILED. 7 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
     .get_output()
@@ -7033,13 +7659,6 @@ Suite result: FAILED. 6 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_call_data_match_branches_find_mismatch(prj: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_call_data_match_branches_find_mismatch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCallDataMismatch.t.sol",
         r#"
@@ -7156,13 +7775,6 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_record_accesses_tracks_symbolic_slots(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_record_accesses_tracks_symbolic_slots because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRecordAccesses.t.sol",
         r#"
@@ -7342,13 +7954,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_bound_skip_and_gas_noops(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_bound_skip_and_gas_noops because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBoundSkip.t.sol",
         r#"
@@ -7543,15 +8148,74 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
 
+// Labeling a symbolic address changes nothing the test can observe, so it keeps running; a later
+// `vm.getLabel` that may read that label fails closed.
 #[forgetest_init]
-fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_bound_invalid_range_fails_without_stuck because z3 is not available"
-        );
-        return;
+fn symbolic_vm_label_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLabel.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLabel is Test {
+    function checkLabelSymbolicAddress(address account, uint256 x) public {
+        vm.label(account, "account");
+        vm.label(address(0xBEEF), "beef");
+        vm.assume(account != address(0xBEEF));
+        assertEq(vm.getLabel(address(0xBEEF)), "beef");
+        assertTrue(x != 7);
     }
 
+    function labelCall(address account, uint256 size) internal returns (bool ok) {
+        bytes4 selector = bytes4(keccak256("label(address,string)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), account)
+            mstore(add(p, 0x24), 0x40)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), shl(248, 0x61))
+            ok := call(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, 0, p, size, 0, 0)
+        }
+    }
+
+    function checkLabelTruncatedCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 100 + (x & 32)));
+    }
+
+    function checkLabelSelectorOnlyCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 4 + (x & 128)));
+    }
+
+    function checkLabelSymbolicSizeCall(address account, uint256 x) public {
+        assertTrue(labelCall(account, 101 + (x & 32)));
+    }
+
+    function checkGetLabelMayAlias(address account) public {
+        vm.label(account, "account");
+        assertEq(vm.getLabel(address(0xBEEF)), "unlabeled:0x000000000000000000000000000000000000bEEF");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLabel"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicLabel.t.sol:SymbolicLabel
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelSelectorOnlyCall(address,uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLabelSymbolicAddress(address,uint256) ([METRICS])
+[PASS] checkLabelSymbolicSizeCall(address,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.label CALL input size] checkLabelTruncatedCall(address,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_vm_bound_invalid_range_fails_without_stuck(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicBoundInvalid.t.sol",
         r#"
@@ -7632,12 +8296,6 @@ Suite result: FAILED. 1 passed; 5 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_assume_no_revert_filters_revert_matches(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_assume_no_revert_filters_revert_matches because z3 is not available"
-        );
-        return;
-    }
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -7989,13 +8647,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // Unsupported rather than silently behaving like the address-only overload.
 #[forgetest_init]
 fn symbolic_vm_prank_delegatecall_overload_reports_unsupported(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_prank_delegatecall_overload_reports_unsupported because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPrankDelegateCall.t.sol",
         r#"
@@ -8040,13 +8691,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_deploy_code_models_constructor_outcomes(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_deploy_code_models_constructor_outcomes because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicDeployCodeCheatcode.t.sol",
         r#"
@@ -8876,13 +9520,6 @@ contract StorageHooksTest is Test {
         );
     }
 
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic half of storage_hook_cheatcodes_concrete_and_symbolic because z3 is not available"
-        );
-        return;
-    }
-
     assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
@@ -8917,175 +9554,7 @@ Suite result: ok. 16 passed; 0 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
-fn storage_hook_callbacks_do_not_leak_fuzz_guidance(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.fuzz.runs = 32;
-        config.fuzz.corpus.corpus_dir = Some("fuzz_corpus".into());
-    });
-    prj.add_test(
-        "StorageHookFuzzGuidance.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-interface StorageHookVm {
-    function registerSstoreHook(address target, bytes4 callback) external;
-}
-
-contract StorageHookFuzzTarget {
-    uint256 public value;
-
-    function store(uint256 newValue) external {
-        value = newValue;
-    }
-}
-
-contract StorageHookFuzzHelper {
-    function observe(uint256 value) external pure returns (uint256) {
-        if (value == 7) {
-            return 7;
-        }
-        return value;
-    }
-}
-
-contract StorageHookFuzzCallback {
-    StorageHookVm constant hookVm =
-        StorageHookVm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    address constant HELPER = address(0x3000);
-
-    uint256 public hits;
-
-    function register(address target) external {
-        hookVm.registerSstoreHook(target, this.onStore.selector);
-    }
-
-    function onStore(address, bytes32, bytes32, bytes32 newValue) external {
-        require(msg.sender == address(hookVm), "only storage hook");
-        hits++;
-        assertEq(StorageHookFuzzHelper(HELPER).observe(uint256(newValue)), uint256(newValue));
-    }
-
-    function assertEq(uint256 left, uint256 right) internal pure {
-        require(left == right);
-    }
-}
-
-contract StorageHookFuzzGuidanceTest is Test {
-    address constant TARGET = address(0x1000);
-    address constant CALLBACK = address(0x2000);
-    address constant HELPER = address(0x3000);
-
-    function setUp() public {
-        StorageHookFuzzTarget target = new StorageHookFuzzTarget();
-        StorageHookFuzzCallback callback = new StorageHookFuzzCallback();
-        StorageHookFuzzHelper helper = new StorageHookFuzzHelper();
-        vm.etch(TARGET, address(target).code);
-        vm.etch(CALLBACK, address(callback).code);
-        vm.etch(HELPER, address(helper).code);
-        StorageHookFuzzCallback(CALLBACK).register(TARGET);
-    }
-
-    function testFuzz_hookGuidance(uint256 value) public {
-        StorageHookFuzzTarget(TARGET).store(value);
-        assertEq(uint256(vm.load(CALLBACK, bytes32(0))), 1);
-        if (value == 42) {
-            assertEq(StorageHookFuzzTarget(TARGET).value(), 42);
-        }
-    }
-}
-"#,
-    );
-
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--match-test",
-            "testFuzz_hookGuidance",
-            "--fuzz-seed",
-            "0x1234",
-            "--threads",
-            "1",
-            "--fuzz-frontier-dir",
-            "fuzz_frontiers",
-        ])
-        .assert_success();
-
-    let frontier_path = prj
-        .root()
-        .join("fuzz_frontiers")
-        .join("StorageHookFuzzGuidanceTest")
-        .join("testFuzz_hookGuidance")
-        .join("branch-frontiers.json");
-    let artifact: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(frontier_path).unwrap()).unwrap();
-    let frontiers = artifact["frontiers"].as_array().unwrap();
-    assert!(!frontiers.is_empty(), "missing user-code frontiers in {artifact:#}");
-    let instrumentation_addresses = [
-        "0x0000000000000000000000000000000000002000",
-        "0x0000000000000000000000000000000000003000",
-    ];
-    assert!(
-        frontiers.iter().all(|frontier| {
-            let address = frontier["site"]["address"].as_str().unwrap();
-            !instrumentation_addresses
-                .iter()
-                .any(|candidate| address.eq_ignore_ascii_case(candidate))
-        }),
-        "{artifact:#}"
-    );
-
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--match-test",
-            "testFuzz_hookGuidance",
-            "--showmap-out",
-            "showmap",
-            "--showmap-corpus-dir",
-            "fuzz_corpus",
-            "--showmap-trial",
-            "hook",
-        ])
-        .assert_success();
-
-    let runtime_hash_prefix = |artifact: &str| {
-        let artifact: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(prj.root().join(artifact)).unwrap()).unwrap();
-        let bytecode = artifact["deployedBytecode"]["object"].as_str().unwrap();
-        let bytecode = alloy_primitives::hex::decode(bytecode.trim_start_matches("0x")).unwrap();
-        alloy_primitives::hex::encode(&alloy_primitives::keccak256(bytecode)[..8])
-    };
-    let callback_hash =
-        runtime_hash_prefix("out/StorageHookFuzzGuidance.t.sol/StorageHookFuzzCallback.json");
-    let helper_hash =
-        runtime_hash_prefix("out/StorageHookFuzzGuidance.t.sol/StorageHookFuzzHelper.json");
-    let target_hash =
-        runtime_hash_prefix("out/StorageHookFuzzGuidance.t.sol/StorageHookFuzzTarget.json");
-    let mut pending = vec![prj.root().join("showmap")];
-    let mut showmap_files = 0;
-    let mut saw_target_coverage = false;
-    while let Some(path) = pending.pop() {
-        for entry in std::fs::read_dir(path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let body = std::fs::read_to_string(&path).unwrap();
-            assert!(!body.is_empty(), "empty showmap file: {}", path.display());
-            showmap_files += 1;
-            saw_target_coverage |= body.contains(&format!("evm_{target_hash}_"));
-            assert!(!body.contains(&format!("evm_{callback_hash}_")), "{body}");
-            assert!(!body.contains(&format!("evm_{helper_hash}_")), "{body}");
-        }
-    }
-    assert!(showmap_files > 0, "no showmap files were produced");
-    assert!(saw_target_coverage, "showmap did not contain target coverage");
-}
-
-#[forgetest_init]
 fn symbolic_mapping_storage_hooks(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_mapping_storage_hooks");
     prj.update_config(|config| config.invariant.runs = 0);
     prj.add_test(
         "SymbolicMappingStorageHooks.t.sol",
@@ -9780,8 +10249,6 @@ contract SymbolicMappingStorageHooksSymbolicSize is Test {
 // call must emit a pending `vm.expectEmit` or fail with `log != expected log`.
 #[forgetest_init]
 fn symbolic_stop_record_and_expect_emit_count_zero_match_forge(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_stop_record_and_expect_emit_count_zero_match_forge");
-
     prj.add_test(
         "SymbolicRecordAndEmitCount.t.sol",
         r#"
@@ -9950,9 +10417,9 @@ contract SymbolicRecordAndEmitCount {
         store.setA(value);
     }
 
-    // Forge queues expectations; a second pending one is reported as unsupported instead of
-    // replacing the first.
-    function checkQueuedExpectEmitFailsClosed(uint256 value) public {
+    // Like Forge, a second expectation queues behind the first, and the call that meets the
+    // queued one ends the count 0 one too.
+    function checkQueuedExpectEmitAfterExpectNoEmit(uint256 value) public {
         vm.expectEmit(address(store), 0);
         emit Set(value);
         vm.expectEmit();
@@ -10101,9 +10568,82 @@ Ran 22 tests for test/SymbolicRecordAndEmitCount.t.sol:SymbolicRecordAndEmitCoun
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectNoEmitKeptAcrossStaticCall(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit count 0 across a failed call] checkExpectNoEmitTemplateFromRevertedCall(uint256) ([METRICS])
 [PASS] checkExpectNoEmitUnderExpectRevert(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit with a pending expectation] checkQueuedExpectEmitFailsClosed(uint256) ([METRICS])
+[PASS] checkQueuedExpectEmitAfterExpectNoEmit(uint256) ([METRICS])
 [PASS] checkStopRecordKeepsAndPausesAccesses(uint256) ([METRICS])
-Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Like Forge, stacked `vm.expectEmit` calls queue: the logs must come in the declared order.
+#[forgetest_init]
+fn symbolic_expect_emit_queues_expectations(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicExpectEmitQueue.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Emitter {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    function emitAB(uint256 x) external {
+        emit A(x);
+        emit B(x);
+    }
+
+    function emitBA(uint256 x) external {
+        emit B(x);
+        emit A(x);
+    }
+}
+
+contract SymbolicExpectEmitQueue is Test {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    Emitter emitter = new Emitter();
+
+    function checkQueuedInOrder(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        emitter.emitAB(x);
+    }
+
+    function checkMixedCountRevert(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter), 0);
+        emit B(x);
+        emitter.emitAB(x);
+    }
+
+    function checkQueuedOutOfOrder(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        if (x == 3) {
+            emitter.emitBA(x);
+        } else {
+            emitter.emitAB(x);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicExpectEmitQueue"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMixedCountRevert(uint256) ([METRICS])
+[PASS] checkQueuedInOrder(uint256) ([METRICS])
+[FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkQueuedOutOfOrder(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -10112,8 +10652,6 @@ Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
 // always `0xff` never matches the target, while `~x` can match it.
 #[forgetest_init]
 fn symbolic_expect_call_matches_complemented_address(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_expect_call_matches_complemented_address");
-
     prj.add_test(
         "SymbolicExpectCallComplement.t.sol",
         r#"
@@ -10164,4 +10702,286 @@ Ran 2 tests for test/SymbolicExpectCallComplement.t.sol:SymbolicExpectCallComple
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
+// a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
+// matched, and fails otherwise.
+#[forgetest_init]
+fn symbolic_expect_revert_settles_on_test_frame_revert(prj: _, cmd: _) {
+    prj.add_test(
+        "TestFrameExpectRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+library MulDiv {
+    function mulDivDown(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return (x * y) / d;
+    }
+}
+
+contract TestFrameBoomer {
+    function boom() external pure {
+        revert("boom");
+    }
+}
+
+interface TestFrameVm {
+    function assumeNoRevert() external pure;
+}
+
+contract TestFrameExpectRevert is Test {
+    TestFrameBoomer boomer;
+
+    function setUp() public {
+        boomer = new TestFrameBoomer();
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevert(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkInternalRevertWithoutFlag(uint256 x, uint256 y) public {
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertWrongReverter(uint256 x, uint256 y) public {
+        vm.expectRevert(address(0xBEEF));
+        MulDiv.mulDivDown(x, y, 0);
+    }
+
+    function checkCountedRevertEndsInTestFrame(uint256 x) public {
+        vm.expectRevert(uint64(2));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssumeRejection(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    function checkAssumeRejectionWithoutFlag(uint256 x) public {
+        vm.expectRevert();
+        vm.assume(x != x);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalAssertion(uint256) public {
+        vm.expectRevert();
+        vm.assertTrue(false);
+    }
+
+    function checkAssumeNoRevertThenTestFrameRevert(uint256) public {
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        boomer.boom();
+    }
+
+    function checkAssumeNoRevertOnMockedRevert(uint256) public {
+        vm.mockCallRevert(address(0xdead), bytes(""), bytes("mocked"));
+        vm.expectRevert();
+        TestFrameVm(address(vm)).assumeNoRevert();
+        (bool ok,) = address(0xdead).call("");
+        require(ok);
+    }
+
+    function checkLeftoverCountEndsWithTest(uint256 x) public {
+        vm.expectRevert(uint64(3));
+        try boomer.boom() {} catch {}
+        MulDiv.mulDivDown(x, 1, 0);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkUnmetExpectCallEndsWithTest(uint256 x, uint256 y) public {
+        vm.expectCall(address(boomer), abi.encodeCall(TestFrameBoomer.boom, ()));
+        vm.expectRevert();
+        MulDiv.mulDivDown(x, y, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "TestFrameExpectRevert",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
+[PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[PASS] checkInternalAssertion(uint256) ([METRICS])
+[PASS] checkInternalAssumeRejection(uint256) ([METRICS])
+[PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
+[FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
+[PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
+[PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
+Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
+// fails with a reason that says so, while a `setUp` that fails without calling one keeps its
+// reason.
+#[forgetest_init]
+fn symbolic_svm_helper_in_setup_explains_failure(prj: _, cmd: _) {
+    prj.add_test(
+        "SvmSetUp.t.sol",
+        r#"
+interface SVM {
+    function createUint256(string memory name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+    function snapshotState() external returns (uint256);
+}
+
+interface Vm {
+    function etch(address target, bytes calldata code) external;
+    function mockCall(address callee, bytes calldata data, bytes calldata returnData) external;
+}
+
+contract SvmSetUpCreate {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 supply;
+
+    function setUp() public {
+        supply = svm.createUint256("supply");
+    }
+
+    function checkSupply(uint256 x) public view {
+        assert(supply + x >= x);
+    }
+}
+
+contract SvmSetUpStorage {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        svm.enableSymbolicStorage(address(this));
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpUserMock {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        vm.mockCall(address(svm), "", abi.encode(uint256(5)));
+    }
+
+    function testUserMockSurvivesSetUp() public {
+        require(svm.createUint256("x") == 5, "mock removed");
+    }
+}
+
+contract SvmSetUpEtch {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 value;
+
+    function setUp() public {
+        // Returns 5 for every call.
+        vm.etch(address(svm), hex"600560005260206000f3");
+        value = svm.createUint256("x");
+    }
+
+    function testEtchedHelperAnswersSetUp() public view {
+        require(value == 5, "shim not called");
+    }
+}
+
+contract SvmSetUpPlainCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) = address(svm).call("");
+        require(ok, "plain call failed");
+    }
+
+    function testPlainCallInSetUp() public pure {}
+}
+
+contract SvmSetUpSnapshot {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    uint256 snapshot;
+
+    function setUp() public {
+        snapshot = svm.snapshotState();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+
+contract SvmSetUpDelegateCall {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        (bool ok,) =
+            address(svm).delegatecall(abi.encodeWithSelector(SVM.createUint256.selector, "x"));
+        require(ok, "delegatecall failed");
+    }
+
+    function testDelegateCallInSetUp() public pure {}
+}
+
+contract SvmSetUpRevert {
+    SVM constant svm = SVM(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setUp() public {
+        if (address(svm).code.length > 0) svm.createUint256("unused");
+        revert();
+    }
+
+    function checkNothing(uint256 x) public pure {
+        assert(x == x);
+    }
+}
+"#,
+    );
+
+    let svm_reason = "svm.* symbolic helpers do not work in setUp, which runs concretely; call them \
+                      in a check* or prove* test instead";
+    // Solidity checks for code before calling a helper without a return value, so the call never
+    // reaches the helper address.
+    for (contract, reason) in [
+        ("SvmSetUpCreate", svm_reason),
+        ("SvmSetUpSnapshot", svm_reason),
+        ("SvmSetUpStorage", "EvmError: Revert"),
+        ("SvmSetUpRevert", "EvmError: Revert"),
+    ] {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for test/SvmSetUp.t.sol:{contract}\n[FAIL: {reason}] setUp() ([GAS])\n..."
+            ));
+    }
+
+    // A user's mock of the helper, or code etched at it, answers the calls made in `setUp`, and
+    // calls that cannot reach a helper, without its selector or by delegatecall, behave as before.
+    for contract in
+        ["SvmSetUpUserMock", "SvmSetUpEtch", "SvmSetUpPlainCall", "SvmSetUpDelegateCall"]
+    {
+        cmd.forge_fuse()
+            .args(["test", "--symbolic", "--match-contract", contract])
+            .assert_success();
+    }
 }

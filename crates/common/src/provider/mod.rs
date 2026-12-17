@@ -9,17 +9,19 @@ use crate::{
     ALCHEMY_FREE_TIER_CUPS, REQUEST_TIMEOUT,
     provider::{curl_transport::CurlTransport, runtime_transport::RuntimeTransportBuilder},
 };
-use alloy_chains::NamedChain;
+use alloy_chains::{Chain, NamedChain};
 use alloy_json_rpc::{RequestPacket, ResponsePacket};
 use alloy_network::{Network, NetworkWallet};
 use alloy_provider::{
-    Identity, ProviderBuilder as AlloyProviderBuilder, RootProvider,
+    Identity, Provider, ProviderBuilder as AlloyProviderBuilder, RootProvider,
     fillers::{FillProvider, JoinFill, RecommendedFillers, WalletFiller},
     network::{AnyNetwork, EthereumWallet},
 };
 use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_transport::{
-    TransportError, TransportFut, layers::RetryBackoffLayer, utils::guess_local_url,
+    TransportError, TransportFut,
+    layers::{RateLimitRetryPolicy, RetryBackoffLayer, RetryPolicy},
+    utils::guess_local_url,
 };
 use eyre::{Result, WrapErr};
 use foundry_config::Config;
@@ -47,6 +49,15 @@ const DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME: Duration = Duration::from_secs(3);
 /// The factor to scale the block time by to get the poll interval.
 const POLL_INTERVAL_BLOCK_TIME_SCALE_FACTOR: f32 = 0.6;
 
+/// The lowest poll interval picked from a chain's block time.
+///
+/// `forge script` waits on up to 10 receipts at once and each wait polls on its own, so the
+/// interval multiplies its request rate. Of the alloy-chains block time hints, this only raises
+/// those under about 417ms, for example the Arbitrum family's 260ms (156ms scaled) and Monad's
+/// 400ms (240ms scaled). BSC's 450ms and Tempo's 500ms still poll at 270ms and 300ms. An explicit
+/// `--poll-interval` is in whole seconds, so it never reaches this floor.
+const MIN_REMOTE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Helper type alias for a retry provider
 pub type RetryProvider<N = AnyNetwork> = RootProvider<N>;
 
@@ -59,8 +70,11 @@ pub type RetryProviderWithSigner<N = AnyNetwork, W = EthereumWallet> = FillProvi
 
 /// A round-robin transport that distributes requests across multiple transports.
 ///
-/// Each request is sent to exactly one transport, rotating through the list.
-/// Failover on error is handled by the retry layer above this service.
+/// Each request starts at the next transport in the rotation. When a transport fails to deliver
+/// it, the request moves on to the following one, and the last error is returned once every
+/// transport has failed. Responses and client errors (4xx other than 429) that carry a JSON-RPC
+/// error code are returned as they arrive.
+/// Since a failed request may have reached its endpoint, use it only for idempotent requests.
 #[derive(Clone)]
 pub struct RoundRobinService<S> {
     transports: Arc<Vec<S>>,
@@ -101,9 +115,45 @@ where
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let transports = self.transports.clone();
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % transports.len();
-        let mut transport = transports[idx].clone();
-        transport.call(req)
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % transports.len();
+        Box::pin(async move {
+            let mut last_error = None;
+            for offset in 0..transports.len() {
+                let idx = (start + offset) % transports.len();
+                let mut transport = transports[idx].clone();
+                match transport.call(req.clone()).await {
+                    Ok(response) => return Ok(response),
+                    // An endpoint that rejected the request with a JSON-RPC error delivered it,
+                    // unless it is rate limited or failing itself.
+                    Err(error)
+                        if json_rpc_error_code(&error).is_some()
+                            && error
+                                .as_transport_err()
+                                .and_then(|error| error.as_http_error())
+                                .is_none_or(|error| error.status < 500 && error.status != 429) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        // The error can echo the endpoint's URL, so log only its HTTP status.
+                        let status = error
+                            .as_transport_err()
+                            .and_then(|error| error.as_http_error())
+                            .map(|error| error.status);
+                        debug!(target: "provider", idx, ?status, "transport failed, trying the next one");
+                        // Keep a retryable error over a later one that isn't, so the retry layer
+                        // still backs off when every endpoint fails.
+                        let policy = RateLimitRetryPolicy::default();
+                        if last_error.as_ref().is_none_or(|last| {
+                            !policy.should_retry(last) || policy.should_retry(&error)
+                        }) {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(last_error.expect("RoundRobinService has at least one transport"))
+        })
     }
 }
 
@@ -410,15 +460,7 @@ impl<N: Network> ProviderBuilder<N> {
         let client = ClientBuilder::default().layer(retry_layer).transport(transport, is_local);
 
         if !is_local {
-            client.set_poll_interval(
-                chain
-                    .average_blocktime_hint()
-                    // we cap the poll interval because if not provided, chain would default to
-                    // mainnet
-                    .map(|hint| hint.min(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME))
-                    .unwrap_or(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME)
-                    .mul_f32(POLL_INTERVAL_BLOCK_TIME_SCALE_FACTOR),
-            );
+            client.set_poll_interval(remote_poll_interval(chain.into()));
         }
 
         Ok(client)
@@ -428,10 +470,10 @@ impl<N: Network> ProviderBuilder<N> {
 impl<N: Network> ProviderBuilder<N> {
     /// Constructs a `RetryProvider` backed by multiple URLs using round-robin load balancing.
     ///
-    /// Each request is sent to exactly one transport, rotating through the list via
-    /// [`RoundRobinService`]. There is no health scoring or endpoint deprioritization.
-    /// On failure, the `RetryBackoffLayer` retries the request, which naturally hits
-    /// the next transport in the rotation.
+    /// Each request starts at the next transport in the rotation via [`RoundRobinService`] and
+    /// moves on to the following ones when a transport fails to deliver it. There is no health
+    /// scoring or endpoint deprioritization. The `RetryBackoffLayer` above retries rate-limited
+    /// or temporarily unavailable requests with backoff.
     pub fn build_fallback(self, urls: Vec<String>) -> Result<RetryProvider<N>> {
         let Self {
             chain,
@@ -481,13 +523,7 @@ impl<N: Network> ProviderBuilder<N> {
         let client = ClientBuilder::default().layer(retry_layer).transport(round_robin, is_local);
 
         if !is_local {
-            client.set_poll_interval(
-                chain
-                    .average_blocktime_hint()
-                    .map(|hint| hint.min(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME))
-                    .unwrap_or(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME)
-                    .mul_f32(POLL_INTERVAL_BLOCK_TIME_SCALE_FACTOR),
-            );
+            client.set_poll_interval(remote_poll_interval(chain.into()));
         }
 
         let provider =
@@ -647,11 +683,35 @@ pub fn get_http_provider(builder: impl AsRef<str>) -> RetryProvider {
 /// Constructs a provider, retaining Alloy's default polling interval for local URLs.
 ///
 /// For non-local URLs, the polling interval is 60% of the chain's average block time hint, capped
-/// at 3 seconds before scaling (at most 1.8 seconds). If no hint is available, 3 seconds is used
-/// before scaling.
+/// at 3 seconds before scaling (at most 1.8 seconds) and at least 250 milliseconds. If no hint is
+/// available, 3 seconds is used before scaling.
 #[inline]
 pub fn try_get_http_provider(builder: impl AsRef<str>) -> Result<RetryProvider> {
     ProviderBuilder::new(builder.as_ref()).build()
+}
+
+/// Sets a remote `provider`'s receipt and block polling interval for `chain_id`.
+///
+/// [`ProviderBuilder`] picks the interval from its chain, which is mainnet unless
+/// [`ProviderBuilder::from_config`] found one in the config, so a provider for a faster chain polls
+/// too slowly until this runs. Call it once the chain ID is known, unless the user chose an
+/// interval. Local endpoints keep Alloy's default.
+pub fn set_chain_poll_interval<N: Network>(provider: &impl Provider<N>, chain_id: u64) {
+    let client = provider.client();
+    if !client.is_local() {
+        client.set_poll_interval(remote_poll_interval(Chain::from_id(chain_id)));
+    }
+}
+
+/// Returns 60% of `chain`'s block time hint, or of 3 seconds when the hint is missing or longer,
+/// and at least [`MIN_REMOTE_POLL_INTERVAL`].
+fn remote_poll_interval(chain: Chain) -> Duration {
+    chain
+        .average_blocktime_hint()
+        .map(|hint| hint.min(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME))
+        .unwrap_or(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME)
+        .mul_f32(POLL_INTERVAL_BLOCK_TIME_SCALE_FACTOR)
+        .max(MIN_REMOTE_POLL_INTERVAL)
 }
 
 #[cfg(not(windows))]
@@ -679,7 +739,8 @@ fn resolve_path(path: &Path) -> Result<PathBuf, ()> {
 
 #[cfg(test)]
 mod tests {
-    use alloy_json_rpc::ErrorPayload;
+    use alloy_json_rpc::{ErrorPayload, Id, Request};
+    use alloy_transport::TransportErrorKind;
 
     use super::*;
 
@@ -819,5 +880,93 @@ mod tests {
         assert_eq!(builder.url.unwrap().as_str(), "http://sequence.example/");
         assert_eq!(builder.timeout, Duration::from_secs(7));
         assert_eq!(builder.chain, NamedChain::Mainnet);
+    }
+
+    #[test]
+    fn chain_poll_interval_follows_the_detected_chain() {
+        let remote = ProviderBuilder::<AnyNetwork>::new("https://rpc.example").build().unwrap();
+        assert_eq!(remote.client().poll_interval(), Duration::from_millis(1800));
+        set_chain_poll_interval(&remote, NamedChain::Tempo as u64);
+        assert_eq!(remote.client().poll_interval(), Duration::from_millis(300));
+        // Arbitrum's 260ms hint scales to 156ms, below the floor.
+        set_chain_poll_interval(&remote, NamedChain::Arbitrum as u64);
+        assert_eq!(remote.client().poll_interval(), Duration::from_millis(250));
+
+        let local = ProviderBuilder::<AnyNetwork>::new("http://localhost:8545").build().unwrap();
+        let default = local.client().poll_interval();
+        set_chain_poll_interval(&local, NamedChain::Tempo as u64);
+        assert_eq!(local.client().poll_interval(), default);
+    }
+
+    #[tokio::test]
+    async fn round_robin_fails_over_until_an_endpoint_answers() {
+        // A transport that counts its calls and fails, with an HTTP status and a JSON-RPC error
+        // body, a gateway's error for 401, or without either.
+        fn endpoint(
+            status: Option<u16>,
+            calls: Arc<AtomicUsize>,
+        ) -> impl Service<
+            RequestPacket,
+            Response = ResponsePacket,
+            Error = TransportError,
+            Future = TransportFut<'static>,
+        > + Clone
+        + Send
+        + Sync
+        + 'static {
+            tower::service_fn(move |_: RequestPacket| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    Err(match status {
+                        // A gateway's own error, which is not a JSON-RPC response.
+                        Some(401) => TransportErrorKind::http_error(
+                            401,
+                            r#"{"status":401,"code":401,"title":"Unauthorized"}"#.to_string(),
+                        ),
+                        Some(status) => TransportErrorKind::http_error(
+                            status,
+                            format!(
+                                r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":-{status},"message":"no"}}}}"#
+                            ),
+                        ),
+                        None => TransportErrorKind::custom_str("refused"),
+                    })
+                }) as TransportFut<'static>
+            })
+        }
+
+        let request = RequestPacket::Single(
+            Request::new("eth_chainId", Id::Number(0), ()).serialize().unwrap(),
+        );
+
+        // The first request fails over to the rejecting endpoint, and the second starts there and
+        // keeps its error code without trying the refusing endpoint.
+        let refused_calls = Arc::new(AtomicUsize::new(0));
+        let mut service = RoundRobinService::new(vec![
+            endpoint(None, refused_calls.clone()),
+            endpoint(Some(403), Arc::new(AtomicUsize::new(0))),
+        ]);
+        for _ in 0..2 {
+            let error = service.call(request.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), Some(-403));
+        }
+        assert_eq!(refused_calls.load(Ordering::Relaxed), 1);
+
+        // A server error moves on even with a JSON-RPC error body, and so does a gateway error.
+        for status in [500, 401] {
+            let mut service = RoundRobinService::new(vec![
+                endpoint(Some(status), Arc::new(AtomicUsize::new(0))),
+                endpoint(Some(403), Arc::new(AtomicUsize::new(0))),
+            ]);
+            let error = service.call(request.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), Some(-403), "status {status}");
+        }
+
+        // A rate limit outlives a later connection error, so the retry layer backs off.
+        let mut service = RoundRobinService::new(vec![
+            endpoint(Some(429), Arc::new(AtomicUsize::new(0))),
+            endpoint(None, Arc::new(AtomicUsize::new(0))),
+        ]);
+        assert_eq!(service.call(request).await.unwrap_err().error_code(), Some(-429));
     }
 }

@@ -9,7 +9,10 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_signer::Signer;
 use clap::Args;
 use eyre::Result;
-use foundry_cli::{json::print_scalar, utils::parse_ether_value};
+use foundry_cli::{
+    json::print_scalar,
+    utils::{parse_ether_value, parse_uint},
+};
 use foundry_common::abi::{encode_function_args, get_func};
 use foundry_wallets::WalletOpts;
 use reqwest::Method;
@@ -44,15 +47,15 @@ pub struct ProposeArgs {
     operation: SafeOperation,
 
     /// Safe transaction gas.
-    #[arg(long, default_value = "0")]
+    #[arg(long, default_value = "0", value_parser = parse_uint::<U256>)]
     safe_tx_gas: U256,
 
     /// Base gas reimbursed by the Safe.
-    #[arg(long, default_value = "0")]
+    #[arg(long, default_value = "0", value_parser = parse_uint::<U256>)]
     base_gas: U256,
 
     /// Gas price reimbursed by the Safe.
-    #[arg(long, default_value = "0")]
+    #[arg(long, default_value = "0", value_parser = parse_uint::<U256>)]
     gas_price: U256,
 
     /// Token used for gas reimbursement.
@@ -64,7 +67,7 @@ pub struct ProposeArgs {
     refund_receiver: Address,
 
     /// Safe nonce. Defaults to the next queued Transaction Service nonce.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     nonce: Option<U256>,
 
     /// Optional origin shown by Safe clients.

@@ -1,6 +1,6 @@
 use crate::{
     CallTrace, CallTraceArena, CallTraceNode, DecodedCallData, DecodedCallLog, DecodedCallTrace,
-    DecodedTraceStep,
+    DecodedTraceStep, TransientStorage,
     debug::DebugTraceIdentifier,
     erc8021,
     identifier::{IdentifiedAddress, LocalTraceIdentifier, SignaturesIdentifier, TraceIdentifier},
@@ -908,12 +908,19 @@ impl CallTraceDecoder {
         // Suffixed calldata must start with the exact ABI encoding of the function inputs, so
         // packed calldata isn't decoded as a function with fewer inputs. Cheatcode calls are
         // always decoded to redact sensitive inputs.
-        if trace.address != CHEATCODE_ADDRESS
-            && let Some(args) = suffixed_abi_args(&trace.data)
+        let suffixed_args =
+            if trace.address == CHEATCODE_ADDRESS { None } else { suffixed_abi_args(&trace.data) };
+        if let Some(args) = suffixed_args
+            && let Some(func) = functions.iter().find(|func| is_abi_encoded_input(func, args))
         {
-            return functions
-                .iter()
-                .find(|func| is_abi_encoded_input(func, args))
+            return std::slice::from_ref(func);
+        }
+
+        // Calldata that isn't plain ABI may come from a clone proxy, and without its immutable args
+        // it must be exactly the ABI encoding of the function inputs.
+        if suffixed_args.is_some() || !is_abi_call_data(&trace.data) {
+            return immutable_args_call_args(trace)
+                .and_then(|args| functions.iter().find(|func| is_abi_encoded_input(func, args)))
                 .map_or(&[], std::slice::from_ref);
         }
 
@@ -1034,34 +1041,40 @@ impl CallTraceDecoder {
     /// Populates the traces with decoded data by mutating the
     /// [CallTrace] in place. See [CallTraceDecoder::decode_function] and
     /// [CallTraceDecoder::decode_event] for more details.
-    pub async fn populate_traces(&self, traces: &mut Vec<CallTraceNode>) {
+    pub async fn populate_traces(&self, traces: &mut [CallTraceNode]) {
+        self.populate_traces_with_transient(traces, &TransientStorage::new()).await;
+    }
+
+    pub(super) async fn populate_traces_with_transient(
+        &self,
+        traces: &mut [CallTraceNode],
+        transient_storage: &TransientStorage,
+    ) {
         for node in traces {
             if !self.opcodes.is_empty() {
-                for step in &mut node.trace.steps {
+                let mut accesses =
+                    transient_storage.get(&node.idx).into_iter().flatten().peekable();
+                for (step_idx, step) in node.trace.steps.iter_mut().enumerate() {
+                    let transient = accesses.next_if(|change| change.step_idx == step_idx);
                     if step.decoded().is_some() || !self.opcodes.contains(&step.op) {
                         continue;
                     }
-                    let res = match &step.storage_change {
-                        Some(change) if step.op == OpCode::SSTORE => {
-                            if let Some(had_value) = change.had_value {
-                                format!(
-                                    "[{}] {} {:#x}: {:#x} → {:#x}",
-                                    step.gas_cost, step.op, change.key, had_value, change.value
-                                )
-                            } else {
-                                format!(
-                                    "[{}] {} {:#x} → ({:#x})",
-                                    step.gas_cost, step.op, change.key, change.value
-                                )
-                            }
+                    let data = step
+                        .storage_change
+                        .as_ref()
+                        .map(|c| (c.key, c.had_value, c.value))
+                        .or_else(|| transient.map(|c| (c.key, c.had_value, c.value)));
+                    let op = step.op;
+                    let gas = step.gas_cost;
+                    let res = match data {
+                        Some((key, Some(before), value))
+                            if matches!(op, OpCode::SSTORE | OpCode::TSTORE) =>
+                        {
+                            format!("[{gas}] {op} {key:#x}: {before:#x} → {value:#x}")
                         }
-                        Some(change) => format!(
-                            "[{}] {} {:#x} → ({:#x})",
-                            step.gas_cost, step.op, change.key, change.value
-                        ),
-                        None => format!("[{}] {}", step.gas_cost, step.op),
+                        Some((key, _, value)) => format!("[{gas}] {op} {key:#x} → ({value:#x})"),
+                        None => format!("[{gas}] {op}"),
                     };
-
                     *step.decoded_mut() = DecodedTraceStep::Line(res);
                 }
             }
@@ -1142,7 +1155,7 @@ impl CallTraceDecoder {
             };
         }
 
-        if is_abi_call_data(cdata) {
+        if is_abi_call_data(cdata) || immutable_args_call_args(trace).is_some() {
             let selector = Selector::from_slice(&cdata[..SELECTOR_LEN]);
             let mut identified_functions = Vec::new();
             let functions = match self.functions_for_selector(trace.address, &selector) {
@@ -1435,9 +1448,10 @@ impl CallTraceDecoder {
             | "signKeychainAdmin"
             | "signConfigurableAccount"
             | "signKeychainConfigurableAccount"
+            | "signTypedData"
                 if !matches!(
                     func.inputs.first().map(|input| input.ty.as_str()),
-                    Some("bytes32" | "address")
+                    Some("bytes32" | "address" | "string")
                 ) =>
             {
                 // Fail closed: when the arguments of a key-taking cheatcode cannot be
@@ -1940,6 +1954,19 @@ fn suffixed_abi_args(data: &[u8]) -> Option<&[u8]> {
     (args.starts_with(&[0; 12]) && suffix.iter().any(|byte| *byte != 0)).then_some(args)
 }
 
+/// Returns the ABI-shaped arguments of a delegate call without the immutable args that a
+/// `ClonesWithImmutableArgs` proxy appends to the calldata: the packed args, then their length in 2
+/// big-endian bytes. Cheatcode calls are skipped, so their sensitive inputs stay redacted.
+fn immutable_args_call_args(trace: &CallTrace) -> Option<&[u8]> {
+    if !trace.kind.is_delegate() || trace.address == CHEATCODE_ADDRESS {
+        return None;
+    }
+    let (data, len) = trace.data.split_last_chunk::<2>()?;
+    let args = data.get(SELECTOR_LEN..)?;
+    let args = &args[..args.len().checked_sub(usize::from(u16::from_be_bytes(*len)))?];
+    is_abi_data(args).then_some(args)
+}
+
 /// Returns `true` if `args` is exactly the ABI encoding of the function inputs.
 fn is_abi_encoded_input(func: &Function, args: &[u8]) -> bool {
     func.abi_decode_input(args)
@@ -2238,6 +2265,53 @@ mod tests {
         // Should return only the function that can decode the calldata (func1)
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+
+        // A delegate call whose last bytes read as a clone args length keeps the function that
+        // matches the complete calldata, also with a router tag or a dirty address word.
+        let mut data = trace.data.to_vec();
+        *data.last_mut().unwrap() = 0x3e;
+        let tagged = [&trace.data[..], &[0, 0, 0, 0x42]].concat();
+        let mut dirty = data.clone();
+        dirty[SELECTOR_LEN + 32] = 1;
+        for data in [data, tagged, dirty] {
+            let trace =
+                CallTrace { kind: CallKind::DelegateCall, data: data.into(), ..trace.clone() };
+            let result = decoder.select_contract_function(&functions, &trace);
+            assert_eq!(result[0].signature(), "transferFrom(address,address,uint256)");
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_clone_calls_without_immutable_args() {
+        let increment = Function::parse("increment()").unwrap();
+        let set_number = Function::parse("setNumber(uint256)").unwrap();
+        let mut decoder = CallTraceDecoder::new().clone();
+        decoder.push_function(increment.clone());
+        decoder.push_function(set_number.clone());
+
+        // A clone appends its packed immutable args, here an address and a word, then their
+        // length.
+        let increment = [&increment.selector()[..], &[0x11; 20], &[0, 20]].concat();
+        let set_number = [
+            &set_number.selector()[..],
+            &U256::from(5).to_be_bytes::<32>()[..],
+            &[0x22; 32],
+            &[0, 32],
+        ]
+        .concat();
+        for (data, signature, args) in
+            [(increment, "increment()", vec![]), (set_number, "setNumber(uint256)", vec!["5"])]
+        {
+            let trace = CallTrace {
+                kind: CallKind::DelegateCall,
+                address: Address::repeat_byte(0x12),
+                data: data.into(),
+                ..Default::default()
+            };
+            let call_data = decoder.decode_function(&trace).await.call_data.unwrap();
+            assert_eq!(call_data.signature, signature);
+            assert_eq!(call_data.args, args);
+        }
     }
 
     #[test]
@@ -2691,6 +2765,26 @@ mod tests {
 
         let expect_revert_runtime_data = expected_revert_bytes4.clone();
 
+        let typed_data_json = r#"{"types":{"EIP712Domain":[]},"primaryType":"EIP712Domain","domain":{},"message":{}}"#;
+        let sign_typed_data_pk_data = Function::parse("signTypedData(uint256,string)")
+            .unwrap()
+            .abi_encode_input(&[
+                DynSolValue::Uint(alloy_primitives::U256::from(1), 256),
+                DynSolValue::String(typed_data_json.to_string()),
+            ])
+            .unwrap();
+        let sign_typed_data_data = Function::parse("signTypedData(string)")
+            .unwrap()
+            .abi_encode_input(&[DynSolValue::String(typed_data_json.to_string())])
+            .unwrap();
+        let sign_typed_data_signer_data = Function::parse("signTypedData(address,string)")
+            .unwrap()
+            .abi_encode_input(&[
+                DynSolValue::Address(Address::repeat_byte(0x11)),
+                DynSolValue::String(typed_data_json.to_string()),
+            ])
+            .unwrap();
+
         // [function_signature, data, expected]
         let cheatcode_input_test_cases = vec![
             // Should decode the expected revert payload, not full cheatcode calldata:
@@ -2869,6 +2963,15 @@ mod tests {
                         .to_string(),
                 ]),
             ),
+            (
+                "signTypedData(uint256,string)",
+                sign_typed_data_pk_data,
+                Some(vec!["\"<pk>\"".to_string(), format!("{typed_data_json:?}")]),
+            ),
+            // Ignore: `private key` is not passed, typed data is signed by the script signer.
+            ("signTypedData(string)", sign_typed_data_data, None),
+            // Ignore: `signer` is a public address.
+            ("signTypedData(address,string)", sign_typed_data_signer_data, None),
             (
                 "signWithNonceUnsafe(uint256,bytes32,uint256)",
                 hex!(
@@ -3380,6 +3483,17 @@ mod tests {
         data.push(0xff);
         let decoded = decoder.decode_function(&cheatcode_trace(data)).await;
         let call_data = decoded.call_data.expect("malformed calldata must not fall back to raw");
+        assert_eq!(call_data.signature, "sign(uint256,bytes32)");
+        assert!(!call_data.args.join(",").contains(pk_hex));
+
+        // A delegate call whose last bytes read as a clone args length keeps the redaction, also
+        // with a colliding function that matches the calldata without those args.
+        let mut clone_decoder = decoder.clone();
+        clone_decoder.push_function(Function::parse("probe1fd46aa4(uint256)").unwrap());
+        let data = [call.abi_encode(), vec![0, 0x20]].concat();
+        let trace = CallTrace { kind: CallKind::DelegateCall, ..cheatcode_trace(data) };
+        let decoded = clone_decoder.decode_function(&trace).await;
+        let call_data = decoded.call_data.expect("clone-shaped calldata must not fall back to raw");
         assert_eq!(call_data.signature, "sign(uint256,bytes32)");
         assert!(!call_data.args.join(",").contains(pk_hex));
 
@@ -4083,11 +4197,17 @@ mod tests {
             idx: 1,
             ..Default::default()
         });
+        // OUSD is a TIP20 precompile too, though not every genesis deploys it.
+        arena.nodes_mut().push(CallTraceNode {
+            trace: CallTrace { address: OUSD_ADDRESS, depth: 1, ..Default::default() },
+            idx: 2,
+            ..Default::default()
+        });
 
         let mut identifier = RecordingIdentifier { queried: Vec::new() };
         decoder.identify_addresses(&arena, &mut identifier);
 
-        // On a Tempo chain, the Tempo precompile should be filtered out.
+        // On a Tempo chain, the Tempo precompiles should be filtered out.
         assert_eq!(identifier.queried, vec![regular_addr]);
     }
 
@@ -4642,6 +4762,7 @@ mod tests {
         let account = address!("0x0000000000000000000000000000000000000abc");
         let owner = address!("0x0000000000000000000000000000000000000def");
         let owners = vec![IConfigurableAccount::ConfigurableAccountOwner { owner, weight: 2 }];
+        let owners_arg = format!("[ConfigurableAccountOwner({{ owner: {owner}, weight: 2 }})]");
         let hash = B256::repeat_byte(0x22);
 
         let update = IConfigurableAccount::updateConfigCall {
@@ -4674,9 +4795,12 @@ mod tests {
         assert_eq!(
             call_data.args,
             [
-                format!("(0x{}, 3, 1, [({owner}, 2)])", "0".repeat(64)),
+                format!(
+                    "ConfigurableAccountConfig({{ salt: 0x{}, version: 3, threshold: 1, owners: {owners_arg} }})",
+                    "0".repeat(64)
+                ),
                 "2".to_string(),
-                format!("[({owner}, 2)]"),
+                owners_arg.clone(),
             ]
         );
         assert_eq!(decoded.return_data.as_deref(), Some("UnauthorizedConfigurableAccountCaller()"));
@@ -4757,7 +4881,7 @@ mod tests {
             assert_eq!(decoded.name.as_deref(), Some(name));
             let params = decoded.params.expect("event params should decode");
             assert_eq!(params[0], ("account".to_string(), account.to_string()));
-            assert_eq!(params.last().unwrap(), &("owners".to_string(), format!("[({owner}, 2)]")));
+            assert_eq!(params.last().unwrap(), &("owners".to_string(), owners_arg.clone()));
         }
     }
 

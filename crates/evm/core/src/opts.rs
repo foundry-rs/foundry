@@ -1070,9 +1070,7 @@ impl EvmOpts {
         self.ensure_expected_fork_endpoint(&identity)?;
         self.ensure_inferred_execution_profile(&identity)?;
 
-        let block = if let Some(block) = block {
-            block
-        } else {
+        let Some(block) = block else {
             let block_number_message = match target {
                 BlockNumberOrTag::Number(block_number) => {
                     format!("block number: {block_number}")
@@ -1236,7 +1234,12 @@ impl EvmOpts {
             evm_opts.fork_block_number_is_inferred = fork_block_number.is_some();
         }
 
-        Some(CreateFork { url, enable_caching, evm_opts })
+        Some(CreateFork {
+            url,
+            enable_caching,
+            cache_dir: config.rpc_storage_caching.path.clone(),
+            evm_opts,
+        })
     }
 
     /// Returns the gas limit to use

@@ -1,5 +1,8 @@
 //! Configuration specific to the `forge soldeer` command and the `forge_soldeer` package
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 pub use soldeer_core::config::SoldeerConfig;
 use std::collections::BTreeMap;
 
@@ -48,9 +51,36 @@ impl AsRef<Self> for SoldeerDependencyConfig {
 /// `dep = { version = "1.1", url = "https://my-dependency" }`
 /// or
 /// `dep = "1.1"`
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum SoldeerDependencyValue {
     Map(MapDependency),
     Str(String),
+}
+
+// Implemented by hand so an invalid entry is reported with the reason, for example a missing
+// `version`, instead of serde's "data did not match any variant of untagged enum".
+impl<'de> Deserialize<'de> for SoldeerDependencyValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = SoldeerDependencyValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a version string or a table with a `version` key")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(SoldeerDependencyValue::Str(value.to_string()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                MapDependency::deserialize(MapAccessDeserializer::new(map))
+                    .map(SoldeerDependencyValue::Map)
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
+    }
 }

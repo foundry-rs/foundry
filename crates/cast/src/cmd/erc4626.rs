@@ -17,6 +17,7 @@ use foundry_cli::{
         JsonError, JsonMessage, print_json_success, print_json_success_with_warnings, print_scalar,
     },
     opts::RpcOpts,
+    utils::parse_uint,
 };
 use foundry_common::{provider::RetryProvider, shell};
 use serde::Serialize;
@@ -300,6 +301,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of underlying assets.
+        #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
         /// The block height to query at.
@@ -332,6 +334,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of vault shares.
+        #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
         /// The block height to query at.
@@ -396,6 +399,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of underlying assets.
+        #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
         /// The block height to query at.
@@ -429,6 +433,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of underlying assets.
+        #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
         /// The receiver of the resulting vault shares.
@@ -497,6 +502,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of vault shares.
+        #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
         /// The block height to query at.
@@ -531,6 +537,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of vault shares.
+        #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
         /// The receiver of the resulting vault shares.
@@ -598,6 +605,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of underlying assets.
+        #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
         /// The block height to query at.
@@ -630,6 +638,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of underlying assets.
+        #[arg(value_parser = parse_uint::<U256>)]
         assets: U256,
 
         /// The receiver of the withdrawn assets.
@@ -702,6 +711,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of vault shares.
+        #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
         /// The block height to query at.
@@ -734,6 +744,7 @@ pub enum Erc4626Subcommand {
         vault: NameOrAddress,
 
         /// The amount of vault shares.
+        #[arg(value_parser = parse_uint::<U256>)]
         shares: U256,
 
         /// The receiver of the redeemed assets.

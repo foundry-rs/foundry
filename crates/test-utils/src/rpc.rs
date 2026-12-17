@@ -371,6 +371,22 @@ pub async fn spawn_rpc_proxy_rejecting_method_when_enabled(
     (proxy, enabled)
 }
 
+/// Spawns an RPC proxy that answers `method` with a plain HTTP 502, as an unreachable gateway
+/// does, while the returned switch is enabled.
+pub async fn spawn_rpc_proxy_failing_method_when_enabled(
+    endpoint: String,
+    method: &'static str,
+) -> (String, Arc<AtomicBool>) {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let fails = enabled.clone();
+    let proxy = spawn_rpc_proxy_failing_requests(endpoint, true, move |request| {
+        fails.load(Ordering::SeqCst)
+            && request.get("method").and_then(Value::as_str) == Some(method)
+    })
+    .await;
+    (proxy, enabled)
+}
+
 /// Spawns an RPC proxy that forwards `successful_calls` requests to `method`, then rejects later
 /// requests while the returned switch is enabled.
 pub async fn spawn_rpc_proxy_rejecting_method_after_when_enabled(
@@ -444,6 +460,48 @@ pub async fn spawn_rpc_proxy_method_error(
         message,
     )
     .await
+}
+
+/// Spawns an RPC proxy that answers only the request to `method` numbered `rejected_call`, counting
+/// from zero, with the JSON-RPC error `code` and `message`, and forwards all other requests.
+pub async fn spawn_rpc_proxy_method_error_once(
+    endpoint: String,
+    method: &'static str,
+    rejected_call: usize,
+    code: i64,
+    message: &'static str,
+) -> String {
+    spawn_rpc_proxy_rejecting_method(
+        endpoint,
+        method,
+        RpcMethodRejection::Only(rejected_call),
+        StatusCode::OK,
+        code,
+        message,
+    )
+    .await
+}
+
+/// Spawns an RPC proxy that forwards `successful_calls` requests to `method`, then answers later
+/// requests with the JSON-RPC error `code` and `message` while the returned switch is enabled.
+pub async fn spawn_rpc_proxy_method_error_after_when_enabled(
+    endpoint: String,
+    method: &'static str,
+    successful_calls: usize,
+    code: i64,
+    message: &'static str,
+) -> (String, Arc<AtomicBool>) {
+    let enabled = Arc::new(AtomicBool::new(true));
+    let proxy = spawn_rpc_proxy_rejecting_method(
+        endpoint,
+        method,
+        RpcMethodRejection::AfterWhenEnabled(successful_calls, enabled.clone()),
+        StatusCode::OK,
+        code,
+        message,
+    )
+    .await;
+    (proxy, enabled)
 }
 
 /// Spawns an RPC proxy that answers `method` with `result` instead of forwarding it upstream.
@@ -741,33 +799,66 @@ pub async fn spawn_rpc_proxy_blocking_first_submission(
 /// Spawns an RPC proxy that answers every account read of `account` with a JSON-RPC error and
 /// forwards all other requests.
 pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address) -> String {
+    spawn_rpc_proxy_failing_requests(endpoint, false, move |request| {
+        reads_account(request, account)
+    })
+    .await
+}
+
+/// Spawns an RPC proxy that answers every account read of `account` with a plain HTTP 502, as an
+/// unreachable gateway does, while the returned switch is enabled, and forwards all other
+/// requests.
+pub async fn spawn_rpc_proxy_unreachable_account(
+    endpoint: String,
+    account: Address,
+) -> (String, Arc<AtomicBool>) {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let fails = enabled.clone();
+    let proxy = spawn_rpc_proxy_failing_requests(endpoint, true, move |request| {
+        fails.load(Ordering::SeqCst) && reads_account(request, account)
+    })
+    .await;
+    (proxy, enabled)
+}
+
+/// Whether `request` reads the account state of `account`.
+fn reads_account(request: &Value, account: Address) -> bool {
+    matches!(
+        request.get("method").and_then(Value::as_str),
+        Some("eth_getAccountInfo" | "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode")
+    ) && request
+        .pointer("/params/0")
+        .and_then(Value::as_str)
+        .and_then(|address| address.parse::<Address>().ok())
+        == Some(account)
+}
+
+/// Spawns an RPC proxy that fails the requests matched by `fails`, with a plain HTTP 502 if
+/// `bad_gateway` is set and a JSON-RPC error otherwise, and forwards all other requests.
+async fn spawn_rpc_proxy_failing_requests(
+    endpoint: String,
+    bad_gateway: bool,
+    fails: impl Fn(&Value) -> bool + Clone + Send + Sync + 'static,
+) -> String {
     let client = reqwest::Client::new();
     let router = Router::new().route(
         "/",
         post(move |Json(request): Json<Value>| {
             let client = client.clone();
             let endpoint = endpoint.clone();
+            let fails = fails.clone();
             async move {
-                let reads_account = matches!(
-                    request.get("method").and_then(Value::as_str),
-                    Some(
-                        "eth_getAccountInfo"
-                            | "eth_getBalance"
-                            | "eth_getTransactionCount"
-                            | "eth_getCode"
-                    )
-                ) && request
-                    .pointer("/params/0")
-                    .and_then(Value::as_str)
-                    .and_then(|address| address.parse::<Address>().ok())
-                    == Some(account);
-                if reads_account {
+                if fails(&request) {
+                    if bad_gateway {
+                        return (StatusCode::BAD_GATEWAY, "bad gateway").into_response();
+                    }
                     let id = request.get("id").cloned().unwrap_or(Value::Null);
                     return Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32000, "message": "account unavailable" },
-                    }));
+                    }))
+                    .into_response();
                 }
                 let response = client
                     .post(endpoint)
@@ -778,7 +869,7 @@ pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address)
                     .json::<Value>()
                     .await
                     .unwrap();
-                Json(response)
+                Json(response).into_response()
             }
         }),
     );
@@ -788,12 +879,86 @@ pub async fn spawn_rpc_proxy_failing_account(endpoint: String, account: Address)
     format!("http://{address}")
 }
 
+/// Spawns an RPC proxy in front of anvil whose pool, like reth's for an EIP-7702 delegated sender,
+/// holds one transaction at a time.
+///
+/// `eth_sendRawTransaction` is rejected with a JSON-RPC error while the pool holds a transaction,
+/// and a transaction that would wait behind a nonce gap is dropped and rejected. All other requests
+/// are forwarded. The returned counter tracks the rejections.
+pub async fn spawn_rpc_proxy_one_pooled_transaction(
+    endpoint: String,
+) -> (String, Arc<AtomicUsize>) {
+    let client = reqwest::Client::new();
+    let submissions = Arc::new(tokio::sync::Mutex::new(()));
+    let rejections = Arc::new(AtomicUsize::new(0));
+    let proxy_rejections = rejections.clone();
+    let router = Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let client = client.clone();
+            let endpoint = endpoint.clone();
+            let submissions = submissions.clone();
+            let rejections = proxy_rejections.clone();
+            async move {
+                let send = async |request: &Value| {
+                    client
+                        .post(&endpoint)
+                        .json(request)
+                        .send()
+                        .await
+                        .unwrap()
+                        .json::<Value>()
+                        .await
+                        .unwrap()
+                };
+                let call = async |method: &str, params: Value| {
+                    send(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
+                        .await
+                };
+                let pooled = async |queue: &str| {
+                    let content = call("txpool_content", json!([])).await;
+                    !content["result"][queue].as_object().unwrap().is_empty()
+                };
+                let reject = |message: &str| {
+                    rejections.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": request.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32000, "message": message },
+                    }))
+                };
+
+                if request.get("method").and_then(Value::as_str) != Some("eth_sendRawTransaction") {
+                    return Json(send(&request).await);
+                }
+                let _submission = submissions.lock().await;
+                if pooled("pending").await || pooled("queued").await {
+                    return reject("in-flight transaction limit reached for delegated accounts");
+                }
+                let response = send(&request).await;
+                if let Some(hash) = response.get("result")
+                    && pooled("queued").await
+                {
+                    call("anvil_dropTransaction", json!([hash])).await;
+                    return reject("gapped-nonce tx from delegated accounts");
+                }
+                Json(response)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{address}"), rejections)
+}
+
 #[derive(Clone)]
 enum RpcMethodRejection {
     Before(usize),
     After(usize),
     Enabled(Arc<AtomicBool>),
     AfterWhenEnabled(usize, Arc<AtomicBool>),
+    Only(usize),
 }
 
 impl RpcMethodRejection {
@@ -805,6 +970,7 @@ impl RpcMethodRejection {
             Self::AfterWhenEnabled(successful_calls, enabled) => {
                 call >= *successful_calls && enabled.load(Ordering::SeqCst)
             }
+            Self::Only(rejected_call) => call == *rejected_call,
         }
     }
 }

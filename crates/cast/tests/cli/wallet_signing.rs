@@ -21,6 +21,43 @@ fn wallet_sign_json(cmd: _) {
 "#]]);
 }
 
+// tests that `cast wallet sign` signs for `--from` or `ETH_FROM` only when it is the signer's
+// address
+#[casttest]
+fn wallet_sign_from_must_match_key(cmd: _) {
+    let pk = "0x0000000000000000000000000000000000000000000000000000000000000001";
+    let sign = ["wallet", "sign", "--private-key", pk, "test", "--from"];
+    cmd.args(sign).arg("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf").assert_success().stdout_eq(
+        str![[r#"
+0xfe28833983d6faa0715c7e8c3873c725ddab6fa5bf84d40e780676e463e6bea20fc6aea97dc273a98eb26b0914e224c8dd5c615ceaab69ddddcf9b0ae3de0e371c
+
+"#]],
+    );
+    cmd.cast_fuse().env("ETH_FROM", "0x0000000000000000000000000000000000000001");
+    cmd.args(&sign[..5])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: sender 0x0000000000000000000000000000000000000001 (--from or ETH_FROM) is not the signer 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf; unset ETH_FROM or pass --from 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf to sign as the signer, or --tempo.configurable-account 0x0000000000000000000000000000000000000001 to sign as that Tempo configurable account
+
+"#]]);
+    // `--p256` rejects `--tempo.configurable-account`, so only the signer is suggested.
+    cmd.cast_fuse().env("ETH_FROM", "0x0000000000000000000000000000000000000001");
+    cmd.args([
+        "wallet",
+        "sign",
+        "--no-hash",
+        "--p256",
+        &B256::ZERO.to_string(),
+        "--private-key",
+        pk,
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: sender 0x0000000000000000000000000000000000000001 (--from or ETH_FROM) is not the signer 0xD3A9F047ad43D7E2e4e7e491f1fE2E657A2651b6; unset ETH_FROM or pass --from 0xD3A9F047ad43D7E2e4e7e491f1fE2E657A2651b6 to sign as the signer
+
+"#]]);
+}
+
 // tests that `cast wallet sign -v --json` wraps verbose output in envelope
 #[casttest]
 fn wallet_sign_json_verbose(cmd: _) {
@@ -385,6 +422,45 @@ Warning: Chain ID 0 creates an EIP-7702 authorization that is valid on every cha
 Continue anyway? [y/N] Aborted.
 
 "#]]);
+}
+
+// tests that `cast wallet sign-auth` uses the configured chain over the RPC's, and `--chain` over
+// both.
+#[casttest]
+async fn wallet_sign_auth_configured_chain(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    prj.update_config(|config| config.chain = Some(1.into()));
+    let args = [
+        "wallet",
+        "sign-auth",
+        "--private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--nonce",
+        "100",
+        "--rpc-url",
+        &endpoint,
+        "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+    ];
+
+    // Same authorization as `wallet_sign_auth` signs with `--chain 1`.
+    cmd.args(args).assert_success().stdout_eq(str![[r#"
+0xf85a01947e5f4552091a69125d5dfcb7b8c2659029395bdf6401a0ad489ee0314497c3f06567f3080a46a63908edc1c7cdf2ac2d609ca911212086a065a6ba951c8748dd8634740fe498efb61770097d99ff5fdcb9a863b62ea899f6
+
+"#]]);
+
+    let output = cmd
+        .cast_fuse()
+        .args(args)
+        .args(["--chain", "10"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+    let bytes = hex::decode(output.strip_prefix("0x").unwrap()).unwrap();
+    let auth = alloy_eips::eip7702::SignedAuthorization::decode(&mut bytes.as_slice()).unwrap();
+    assert_eq!(*auth.chain_id(), U256::from(10));
 }
 
 // tests that `cast wallet sign-auth --self-broadcast` uses nonce + 1

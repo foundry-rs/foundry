@@ -84,6 +84,7 @@ impl ListArgs {
             .aws(self.aws || self.all)
             .gcp(self.gcp || (self.all && gcp_env_vars_set()))
             .turnkey(self.turnkey || self.all)
+            .azure(false)
             .interactives(0)
             .interactive(false)
             .browser(Default::default())

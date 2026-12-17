@@ -276,9 +276,11 @@ impl FoundryTransactionRequest {
             Ok(FoundryTypedTx::Tempo(
                 tx_req.build_aa().map_err(|e| Self::Tempo(Box::new(e.into_value())))?,
             ))
-        } else if self.as_ref().has_eip4844_fields() && self.blob_sidecar().is_none() {
-            // if request has eip4844 fields but no blob sidecar (neither eip4844 nor eip7594
-            // format), try to build to eip4844 without sidecar
+        } else if self.preferred_type().is_eip4844() && self.blob_sidecar().is_none() {
+            // if request prefers eip4844 but has no blob sidecar (neither eip4844 nor eip7594
+            // format), try to build to eip4844 without sidecar. Follow `preferred_type` rather
+            // than `has_eip4844_fields` so a lone `max_fee_per_blob_gas` keeps the type that
+            // `missing_keys` validated.
             self.into_inner()
                 .build_4844_without_sidecar()
                 .map_err(|e| Self::Ethereum(e.into_value()))
@@ -826,6 +828,7 @@ impl TransactionBuilder4844 for FoundryTransactionRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::TxEip4844Variant;
     use alloy_primitives::{B256, Bytes, Signature};
     use tempo_primitives::{
         TempoSignature, TempoTransaction,
@@ -868,6 +871,23 @@ mod tests {
 
         assert!(req.is_ethereum());
         assert!(matches!(req.build_unsigned(), Ok(FoundryTypedTx::Eip1559(_))));
+    }
+
+    #[test]
+    fn test_routing_blob_fee_without_blobs() {
+        // A lone `max_fee_per_blob_gas` does not make a request EIP-4844.
+        let tx = default_tx_req().with_max_fee_per_blob_gas(1);
+        let req: FoundryTransactionRequest = WithOtherFields::new(tx).try_into().unwrap();
+        assert!(matches!(req.build_unsigned(), Ok(FoundryTypedTx::Eip1559(_))));
+
+        // Blob hashes still build an EIP-4844 transaction without a sidecar.
+        let mut tx = default_tx_req().with_max_fee_per_blob_gas(1);
+        tx.blob_versioned_hashes = Some(vec![B256::repeat_byte(1)]);
+        let req: FoundryTransactionRequest = WithOtherFields::new(tx).try_into().unwrap();
+        assert!(matches!(
+            req.build_unsigned(),
+            Ok(FoundryTypedTx::Eip4844(TxEip4844Variant::TxEip4844(_)))
+        ));
     }
 
     #[test]

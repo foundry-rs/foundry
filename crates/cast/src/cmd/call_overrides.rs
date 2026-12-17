@@ -9,6 +9,7 @@ use alloy_rpc_types::{
 };
 use clap::Args;
 use eyre::Result;
+use foundry_cli::utils::parse_uint;
 use regex::Regex;
 use std::{str::FromStr, sync::LazyLock};
 
@@ -92,7 +93,7 @@ impl CallOverrideOpts {
 
         let mut builder = StateOverridesBuilder::default();
         for (addr, balance) in address_value_overrides(&self.balance_overrides)? {
-            builder = builder.with_balance(addr.parse()?, balance.parse()?);
+            builder = builder.with_balance(addr.parse()?, parse_uint(balance)?);
         }
         for (addr, nonce) in address_value_overrides(&self.nonce_overrides)? {
             builder = builder.with_nonce(addr.parse()?, nonce.parse()?);
@@ -143,7 +144,7 @@ fn address_slot_value_overrides(
         let captures = OVERRIDE_PATTERN.captures(s).ok_or_else(|| {
             eyre::eyre!("Invalid override {s}. Expected <address>:<slot>:<value>")
         })?;
-        let (slot, value): (U256, U256) = (captures[2].parse()?, captures[3].parse()?);
+        let (slot, value): (U256, U256) = (parse_uint(&captures[2])?, parse_uint(&captures[3])?);
         parsed.entry(captures[1].parse()?).or_default().insert(slot.into(), value.into());
     }
     Ok(parsed)
@@ -211,6 +212,17 @@ mod tests {
             args.overrides.get_state_overrides().unwrap_err().to_string(),
             "Invalid override invalid_value. Expected <address>:<slot>:<value>"
         );
+        let addr = "0x0000000000000000000000000000000000000001";
+        for (flag, value) in [
+            ("--override-balance", format!("{addr}:0x")),
+            ("--override-state", format!("{addr}:_:1")),
+        ] {
+            let args = TestArgs::parse_from(["foundry-cli", flag, &value]);
+            assert_eq!(
+                args.overrides.get_state_overrides().unwrap_err().to_string(),
+                "cannot parse integer from empty string"
+            );
+        }
     }
 
     #[test]

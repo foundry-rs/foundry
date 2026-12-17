@@ -5,20 +5,25 @@ use alloy_eips::{
     BlockNumberOrTag,
     eip7691::BLOB_GASPRICE_UPDATE_FRACTION_PECTRA as BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE,
 };
-use alloy_network::{ReceiptResponse, TransactionBuilder};
+use alloy_network::{ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, U256, Uint, address, b256, bytes, utils::Unit};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
     BlockId, TransactionRequest,
     state::{AccountOverride, EvmOverrides, StateOverride},
+    trace::parity::Action,
 };
 use alloy_serde::WithOtherFields;
 use anvil::{
     NodeConfig,
-    eth::backend::{db::SerializableState, env::BlobExcessGasAndPrice},
+    eth::{
+        EthApi,
+        backend::{db::SerializableState, env::BlobExcessGasAndPrice},
+    },
     spawn,
 };
 use foundry_evm_hardforks::EthereumHardfork;
+use foundry_primitives::FoundryNetwork;
 use foundry_test_utils::rpc::next_http_archive_rpc_url;
 use serde_json::{Value, json};
 use std::{str::FromStr, time::Duration};
@@ -123,6 +128,37 @@ async fn test_load_state_continues_saved_timeline() {
         new_head_timestamp >= saved_head_timestamp,
         "block after load_state went back in time: {new_head_timestamp} < {saved_head_timestamp}"
     );
+}
+
+// A node restarted from a saved head in the past resumes at the wall clock, while loading
+// state into a running node, or a dump without a head, keeps the chain's timeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_load_state_past_head_resumes_at_wall_clock_on_restart() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let config = || NodeConfig::test().with_genesis_timestamp(Some(now - 7200));
+    let latest_timestamp = async |api: &EthApi<FoundryNetwork>| {
+        api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap().header.timestamp
+    };
+    let (api, _handle) = spawn(config()).await;
+    api.evm_set_next_block_timestamp(now - 3600).unwrap();
+    api.mine_one().await.unwrap();
+    let state = api.serialized_state(false).await.unwrap();
+
+    assert!(api.anvil_load_state(serde_json::to_vec(&state).unwrap().into()).await.unwrap());
+    api.mine_one().await.unwrap();
+    assert!(latest_timestamp(&api).await < now - 3000);
+
+    let mut headless = state.clone();
+    headless.block = None;
+    let (api, _handle) = spawn(config().with_init_state(Some(headless))).await;
+    api.mine_one().await.unwrap();
+    assert!(latest_timestamp(&api).await < now - 3000);
+
+    let before_load =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let (api, _handle) = spawn(NodeConfig::test().with_init_state(Some(state))).await;
+    api.mine_one().await.unwrap();
+    assert!(latest_timestamp(&api).await >= before_load);
 }
 
 // Loading a state whose head has the same number as the fork block must keep the fork time
@@ -564,6 +600,21 @@ async fn can_load_existing_state() {
 
     let block_number = api.block_number().unwrap();
     assert_eq!(block_number, Uint::from(2));
+
+    // The dump has no historical states to replay its transactions, so the traces it saved answer
+    // trace requests. The saved trace has a gas limit of 1, which a replay does not report.
+    let hash = b256!("0xf8d5fb22350f52ae8c30cd7f6969eb73de849c8dc010f4215d4c5c24824fe2b3");
+    let traces = api.trace_transaction(hash).await.unwrap().unwrap();
+    let [trace] = &traces[..] else { panic!("expected one trace: {traces:?}") };
+    let Action::Call(call) = &trace.trace.action else { panic!("expected a call: {trace:?}") };
+    assert_eq!(call.gas, 1);
+    assert_eq!(api.trace_block(BlockNumberOrTag::Number(1)).await.unwrap(), traces);
+
+    // A new dump keeps the saved traces.
+    let state = api.anvil_dump_state(None).await.unwrap();
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    assert_eq!(api.trace_transaction(hash).await.unwrap().unwrap(), traces);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -821,6 +872,19 @@ async fn state_dump_is_deterministic() {
         spawn(NodeConfig::test().with_genesis_timestamp(timestamp.into())).await;
     assert!(loaded_api.anvil_load_state(dump.clone()).await.unwrap());
     assert_eq!(dump, loaded_api.anvil_dump_state(Some(true)).await.unwrap());
+}
+
+// Released versions require `traces` in every transaction of a dump.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_dump_writes_traces_for_older_versions() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let accounts = handle.dev_accounts().collect::<Vec<_>>();
+    let tx = TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::ONE);
+    let provider = handle.http_provider();
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+
+    let state = serde_json::to_value(api.serialized_state(false).await.unwrap()).unwrap();
+    assert_eq!(state["transactions"][0]["info"]["traces"], json!([]));
 }
 
 // <https://github.com/foundry-rs/foundry/issues/9053>
@@ -1573,6 +1637,28 @@ async fn test_backward_compatibility_state_dump_deserialization_v1_2() {
     // Verify contract code is preserved.
     let contract_code = provider.get_code_at(contract_addr).await.unwrap();
     assert!(!contract_code.is_empty());
+
+    // After a reload without historical states, the new block 2 cannot be traced. Otterscan
+    // searches skip it and still find the saved traces of block 1. The creator lookup cannot skip
+    // it, because block 2 may hold a newer deployment.
+    let tx =
+        TransactionRequest::default().from(deployer_addr).to(Address::random()).value(U256::ONE);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    let state = api.anvil_dump_state(None).await.unwrap();
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    assert!(api.anvil_load_state(state).await.unwrap());
+    let create_hash = b256!("0x9e4846328caa09cbe8086d11b7e115adf70390e79ff203d8e5f37785c2a890be");
+    let before = api.ots_search_transactions_before(deployer_addr, 0, 10).await.unwrap();
+    assert_eq!(before.txs.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>(), [create_hash]);
+    assert!(before.last_page);
+    let after = api.ots_search_transactions_after(deployer_addr, 0, 10).await.unwrap();
+    assert_eq!(after.txs, before.txs);
+    assert!(after.last_page);
+    let after = api.ots_search_transactions_after(deployer_addr, 1, 10).await.unwrap();
+    assert!(after.txs.is_empty());
+    assert!(!after.last_page);
+    let err = api.ots_get_contract_creator(contract_addr).await.unwrap_err();
+    assert_eq!(err.to_string(), "historical state needed to replay block 2 is not available");
 }
 
 // Ensures the BLOCKHASH opcode sees the real hashes of loaded blocks after
@@ -1676,11 +1762,104 @@ async fn assert_pruned_interval_history(seconds: u64, configured: bool) {
     let account = handle.dev_accounts().next().unwrap();
     let latest = provider.get_balance(account).await.unwrap();
     assert_eq!(provider.get_balance(account).block_id((best - 8).into()).await.unwrap(), latest);
+    let message = format!("historical state for block {} is not available", best - 9);
     let error = provider.get_balance(account).block_id((best - 9).into()).await.unwrap_err();
     let error = error.as_error_resp().unwrap();
-    assert_eq!(error.code, -32602);
-    assert_eq!(
-        error.message,
-        format!("BlockOutOfRangeError: block height is {best} but requested was {}", best - 9)
-    );
+    assert_eq!((error.code, error.message.as_ref()), (-32000, message.as_str()));
+    let tx = WithOtherFields::new(TransactionRequest::default().with_to(account));
+    let error = provider.call(tx).block((best - 9).into()).await.unwrap_err();
+    let error = error.as_error_resp().unwrap();
+    assert_eq!((error.code, error.message.as_ref()), (-32000, message.as_str()));
+}
+
+// The node's `--gas-limit` and `--disable-block-gas-limit` replace the gas limit saved in a state,
+// on startup, at runtime and after reverting to the loaded head, while a revert restores a runtime
+// change made before its snapshot; without them, on a fork too, the saved limit is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_state_keeps_configured_gas_limit_fork() {
+    async fn pending_gas_limit(api: &EthApi<FoundryNetwork>) -> u64 {
+        api.block_by_number(BlockNumberOrTag::Pending).await.unwrap().unwrap().header.gas_limit
+    }
+
+    let saved_gas_limit = 25_000_000;
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    api.evm_set_block_gas_limit(U256::from(saved_gas_limit)).unwrap();
+    api.mine_one().await.unwrap();
+    let state = api.serialized_state(false).await.unwrap();
+    let dump = api.anvil_dump_state(None).await.unwrap();
+
+    let (api, _handle) = spawn(NodeConfig::test().with_init_state(Some(state.clone()))).await;
+    assert_eq!(pending_gas_limit(&api).await, saved_gas_limit);
+
+    let config = NodeConfig::test().with_gas_limit(Some(100_000_000));
+    let (api, _handle) = spawn(config.clone().with_init_state(Some(state.clone()))).await;
+    assert_eq!(pending_gas_limit(&api).await, 100_000_000);
+    // Reverting to the loaded head rebuilds the block env from its saved header.
+    let snapshot = api.evm_snapshot().await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(api.evm_revert(snapshot).await.unwrap());
+    assert_eq!(pending_gas_limit(&api).await, 100_000_000);
+    // Reverting restores the limit in effect at the snapshot, which a runtime change set.
+    api.evm_set_block_gas_limit(U256::from(50_000_000)).unwrap();
+    api.mine_one().await.unwrap();
+    let snapshot = api.evm_snapshot().await.unwrap();
+    api.evm_set_block_gas_limit(U256::from(60_000_000)).unwrap();
+    api.mine_one().await.unwrap();
+    assert!(api.evm_revert(snapshot).await.unwrap());
+    assert_eq!(pending_gas_limit(&api).await, 50_000_000);
+    let (api, _handle) = spawn(config).await;
+    api.anvil_load_state(dump).await.unwrap();
+    assert_eq!(pending_gas_limit(&api).await, 100_000_000);
+
+    // A transaction above the saved limit is mined.
+    let config = NodeConfig::test().disable_block_gas_limit(true);
+    let (api, handle) = spawn(config.with_init_state(Some(state))).await;
+    assert_eq!(pending_gas_limit(&api).await, u64::MAX);
+    let from = handle.dev_accounts().next().unwrap();
+    let tx = TransactionRequest::default()
+        .with_from(from)
+        .with_to(Address::with_last_byte(1))
+        .with_gas_limit(40_000_000);
+    let receipt = handle
+        .http_provider()
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+
+    // A fork node takes `gas_limit` from the fork block, which is not a configured limit.
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let fork = || NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()));
+    let (api, _handle) = spawn(fork()).await;
+    api.evm_set_block_gas_limit(U256::from(saved_gas_limit)).unwrap();
+    api.mine_one().await.unwrap();
+    let state = api.serialized_state(false).await.unwrap();
+    let (api, _handle) = spawn(fork().with_init_state(Some(state.clone()))).await;
+    assert_eq!(pending_gas_limit(&api).await, saved_gas_limit);
+    let config = fork().with_gas_limit(Some(100_000_000));
+    let (api, _handle) = spawn(config.with_init_state(Some(state))).await;
+    assert_eq!(pending_gas_limit(&api).await, 100_000_000);
+}
+
+// Code that starts with the EIP-7702 magic but is not a valid delegation, such as code deployed
+// before London or a mistyped delegation, is kept as legacy code.
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_malformed_delegation_code() {
+    let code = bytes!("ef0100000000000000000000000000000000000000000000000000000000000000000001");
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let loaded = address!("0000000000000000000000000000000000007701");
+    let mut state = serde_json::to_value(api.serialized_state(false).await.unwrap()).unwrap();
+    state["accounts"][loaded.to_string()] =
+        json!({ "nonce": 0, "balance": "0x0", "code": code, "storage": {} });
+    assert!(api.anvil_load_state(serde_json::to_vec(&state).unwrap().into()).await.unwrap());
+    assert_eq!(provider.get_code_at(loaded).await.unwrap(), code);
+
+    let set = address!("0000000000000000000000000000000000007702");
+    api.anvil_set_code(set, code.clone()).await.unwrap();
+    assert_eq!(provider.get_code_at(set).await.unwrap(), code);
 }

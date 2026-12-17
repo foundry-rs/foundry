@@ -6,7 +6,6 @@ use alloy_json_abi::{Error, Event, Function, Param};
 use alloy_primitives::{Address, LogData, hex};
 use eyre::{Context, ContextCompat, Result};
 use foundry_block_explorers::{Client, contract::ContractMetadata, errors::EtherscanError};
-use std::pin::Pin;
 
 pub fn encode_args<I, S>(inputs: &[Param], args: I) -> Result<Vec<DynSolValue>>
 where
@@ -177,7 +176,7 @@ pub async fn get_funcs_etherscan(
     } else {
         Client::new(chain, etherscan_api_key)?
     };
-    let source = find_source(client, contract).await?;
+    let (_, source) = find_source(client, contract).await?;
     let metadata = source.items.first().wrap_err("etherscan returned empty metadata")?;
 
     let mut abi = metadata.abi()?;
@@ -185,41 +184,38 @@ pub async fn get_funcs_etherscan(
 }
 
 /// If the code at `address` is a proxy, recurse until we find the implementation.
-pub fn find_source(
-    client: Client,
-    address: Address,
-) -> Pin<Box<dyn Future<Output = Result<ContractMetadata>>>> {
-    Box::pin(async move {
-        trace!(%address, "find Etherscan source");
-        let source = client.contract_source_code(address).await?;
-        let metadata = source.items.first().wrap_err("Etherscan returned no data")?;
-        // `Proxy: 1` can still come with an empty `Implementation` (unresolved/unverified);
-        // treat that like "not a proxy" instead of panicking on `.unwrap()`.
-        let implementation = if metadata.proxy == 0 { None } else { metadata.implementation };
-        if let Some(implementation) = implementation {
-            sh_println!(
-                "Contract at {address} is a proxy, trying to fetch source at {implementation}..."
-            )?;
-            match find_source(client, implementation).await {
-                impl_source @ Ok(_) => impl_source,
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<EtherscanError>(),
-                        Some(EtherscanError::ContractCodeNotVerified(address)) if *address == implementation
-                    ) =>
-                {
-                    error!(%e);
-                    Ok(source)
-                }
-                Err(e) => Err(e),
+///
+/// Returns the source together with the address it was fetched from.
+pub async fn find_source(client: Client, address: Address) -> Result<(Address, ContractMetadata)> {
+    trace!(%address, "find Etherscan source");
+    let source = client.contract_source_code(address).await?;
+    let metadata = source.items.first().wrap_err("Etherscan returned no data")?;
+    // `Proxy: 1` can still come with an empty `Implementation` (unresolved/unverified);
+    // treat that like "not a proxy" instead of panicking on `.unwrap()`.
+    let implementation = if metadata.proxy == 0 { None } else { metadata.implementation };
+    if let Some(implementation) = implementation {
+        sh_println!(
+            "Contract at {address} is a proxy, trying to fetch source at {implementation}..."
+        )?;
+        match Box::pin(find_source(client, implementation)).await {
+            impl_source @ Ok(_) => impl_source,
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<EtherscanError>(),
+                    Some(EtherscanError::ContractCodeNotVerified(address)) if *address == implementation
+                ) =>
+            {
+                error!(%e);
+                Ok((address, source))
             }
-        } else {
-            if metadata.proxy != 0 {
-                error!(%address, "Etherscan reports this contract as a proxy but returned no implementation address");
-            }
-            Ok(source)
+            Err(e) => Err(e),
         }
-    })
+    } else {
+        if metadata.proxy != 0 {
+            error!(%address, "Etherscan reports this contract as a proxy but returned no implementation address");
+        }
+        Ok((address, source))
+    }
 }
 
 /// Helper function to coerce a value to a [DynSolValue] given a type string

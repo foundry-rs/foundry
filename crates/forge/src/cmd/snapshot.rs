@@ -9,8 +9,10 @@ use comfy_table::{
 use eyre::{Context, Result};
 use foundry_cli::utils::STATIC_FUZZ_SEED;
 use foundry_common::shell;
+use itertools::Itertools;
 use regex::Regex;
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     fs,
     io::{self, BufRead},
@@ -23,7 +25,16 @@ use yansi::Paint;
 /// A regex that matches a basic snapshot entry like
 /// `Test:testDeposit() (gas: 58804)`
 pub static RE_BASIC_SNAPSHOT_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<file>(.*?)):(?P<sig>(\w+)\s*\((.*?)\))\s*\(((gas:)?\s*(?P<gas>\d+)|(runs:\s*(?P<runs>\d+),\s*μ:\s*(?P<avg>\d+),\s*~:\s*(?P<med>\d+))|(runs:\s*(?P<invruns>\d+),\s*calls:\s*(?P<calls>\d+),\s*reverts:\s*(?P<reverts>\d+)))\)").unwrap()
+    Regex::new(concat!(
+        r"(?P<file>.*):(?P<sig>(\w+)\s*\((.*?)\))\s*\((",
+        r"(gas:)?\s*(?P<gas>\d+)",
+        r"|(runs:\s*(?P<runs>\d+),\s*μ:\s*(?P<avg>\d+),\s*~:\s*(?P<med>\d+))",
+        r"|(runs:\s*(?P<invruns>\d+),\s*calls:\s*(?P<calls>\d+),\s*reverts:\s*(?P<reverts>\d+))",
+        r"|best:\s*(?P<best>-?\d+),\s*runs:\s*(?P<opt_runs>\d+),\s*calls:\s*(?P<opt_calls>\d+)",
+        // Older snapshots included failed corpus replays, which are no longer written.
+        r")(,\s*failed corpus replays:\s*\d+)?\)",
+    ))
+    .unwrap()
 });
 
 /// CLI arguments for `forge snapshot`.
@@ -33,7 +44,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with = "snap",
+        conflicts_with_all = ["snap", "list", "debug", "mutate"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -46,7 +57,7 @@ pub struct GasSnapshotArgs {
     ///
     /// By default, the comparison is done with .gas-snapshot.
     #[arg(
-        conflicts_with = "diff",
+        conflicts_with_all = ["diff", "list", "debug", "mutate"],
         long,
         value_hint = ValueHint::FilePath,
         value_name = "SNAPSHOT_FILE",
@@ -107,6 +118,10 @@ impl GasSnapshotArgs {
         }
 
         let outcome = self.test.compile_and_run().await?;
+        // Listing, debugging, and mutation testing leave no gas measurements to snapshot.
+        if self.test.list || self.test.debug || self.test.mutate.is_some() {
+            return Ok(());
+        }
         if !shell::is_quiet()
             && !outcome.allow_failure
             && self.diff.is_none()
@@ -119,16 +134,24 @@ impl GasSnapshotArgs {
             )?;
         }
         outcome.ensure_ok(false)?;
-        let tests = self.config.apply(outcome);
+        let baseline = if let Some(path) = self.diff.as_ref().or(self.check.as_ref()) {
+            read_gas_snapshot(path.as_ref().unwrap_or(&self.snap))?
+        } else {
+            GasSnapshot::default()
+        };
+        // Check for an empty run before --min and --max can filter out measured tests.
+        if outcome.tests().next().is_none() {
+            if self.diff.is_some() || self.check.is_some() {
+                eyre::bail!("cannot compare gas snapshots: no tests were executed");
+            }
+            return Ok(());
+        }
+        let tests = self.config.apply(outcome, &baseline);
 
-        if let Some(path) = self.diff {
-            let snap = path.as_ref().unwrap_or(&self.snap);
-            let snaps = read_gas_snapshot(snap)?;
-            diff(tests, snaps, self.diff_sort.unwrap_or_default())?;
-        } else if let Some(path) = self.check {
-            let snap = path.as_ref().unwrap_or(&self.snap);
-            let snaps = read_gas_snapshot(snap)?;
-            let code = if check(tests, snaps, self.tolerance) { 0 } else { 1 };
+        if self.diff.is_some() {
+            diff(tests, &baseline, self.diff_sort.unwrap_or_default())?;
+        } else if self.check.is_some() {
+            let code = if check(tests, &baseline, self.tolerance) { 0 } else { 1 };
             std::process::exit(code)
         } else {
             if matches!(self.format, Some(Format::Table)) {
@@ -207,17 +230,49 @@ impl GasSnapshotConfig {
         true
     }
 
-    fn apply(&self, outcome: TestOutcome) -> Vec<SuiteTestResult> {
-        let mut tests = outcome
+    fn apply(&self, outcome: TestOutcome, baseline: &GasSnapshot) -> Vec<GasSnapshotEntry> {
+        let tests = outcome
             .into_tests()
             .filter(|test| self.is_in_gas_range(test.gas_used()))
             .flat_map(expand_invariant_snapshot_entries)
-            .collect::<Vec<_>>();
+            .collect_vec();
+        let counts =
+            tests.iter().map(|test| (test.contract_name(), test.signature.as_str())).counts();
+        let mut tests = tests
+            .iter()
+            .map(|test| {
+                let short = test.contract_name();
+                // Keep qualified keys on one line and distinguish literal percent escapes.
+                let qualified = if test.artifact_id.contains(['%', '\n']) {
+                    Cow::Owned(test.artifact_id.replace('%', "%25").replace('\n', "%0A"))
+                } else {
+                    Cow::Borrowed(test.artifact_id.as_str())
+                };
+                // A filtered run can contain just one of the qualified entries in the baseline.
+                let contract_name = if counts[&(short, test.signature.as_str())] > 1
+                    || baseline
+                        .get(qualified.as_ref())
+                        .is_some_and(|suite| suite.contains_key(&test.signature))
+                {
+                    qualified.into_owned()
+                } else {
+                    short.to_owned()
+                };
+                let mut gas_used = test.result.kind.report();
+                // Failed corpus replays depend on the local corpus, so they are not snapshotted.
+                if let TestKindReport::Fuzz { failed_corpus_replays, .. }
+                | TestKindReport::Invariant { failed_corpus_replays, .. } = &mut gas_used
+                {
+                    *failed_corpus_replays = 0;
+                }
+                GasSnapshotEntry { contract_name, signature: test.signature.clone(), gas_used }
+            })
+            .collect_vec();
 
         if self.asc {
-            tests.sort_by_key(|a| a.gas_used());
+            tests.sort_by_key(|a| a.gas_used.gas());
         } else if self.desc {
-            tests.sort_by_key(|b| std::cmp::Reverse(b.gas_used()))
+            tests.sort_by_key(|b| std::cmp::Reverse(b.gas_used.gas()))
         }
 
         tests
@@ -247,8 +302,10 @@ fn expand_invariant_snapshot_entries(test: SuiteTestResult) -> Vec<SuiteTestResu
 ///   `<signature>(gas:? 40181)` for normal tests
 ///   `<signature>(runs: 256, μ: 40181, ~: 40181)` for fuzz tests
 ///   `<signature>(runs: 256, calls: 40181, reverts: 40181)` for invariant tests
+///   `<signature>(best: -2, runs: 1, calls: 2)` for optimization invariant tests
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GasSnapshotEntry {
+    /// The artifact ID when the contract name and signature collide, otherwise the contract name.
     pub contract_name: String,
     pub signature: String,
     pub gas_used: TestKindReport,
@@ -287,6 +344,14 @@ impl FromStr for GasSnapshotEntry {
                 mean_gas: parse_snapshot_value(avg.as_str(), "mean gas")?,
                 failed_corpus_replays: 0,
             }
+        } else if let Some(best) = cap.name("best") {
+            TestKindReport::Invariant {
+                runs: parse_snapshot_value(&cap["opt_runs"], "runs")?,
+                calls: parse_snapshot_value(&cap["opt_calls"], "calls")?,
+                reverts: 0,
+                failed_corpus_replays: 0,
+                optimization_best_value: Some(parse_snapshot_value(best.as_str(), "best")?),
+            }
         } else {
             let runs = cap
                 .name("invruns")
@@ -314,10 +379,12 @@ fn parse_snapshot_value<T: FromStr>(value: &str, field: &str) -> Result<T, Strin
     value.parse().map_err(|_| format!("invalid {field} value `{value}` in gas snapshot"))
 }
 
-/// Reads a list of gas snapshot entries from a gas snapshot file.
-fn read_gas_snapshot(path: impl AsRef<Path>) -> Result<Vec<GasSnapshotEntry>> {
+type GasSnapshot = HashMap<String, HashMap<String, TestKindReport>>;
+
+/// Reads gas snapshot entries from a gas snapshot file.
+fn read_gas_snapshot(path: impl AsRef<Path>) -> Result<GasSnapshot> {
     let path = path.as_ref();
-    let mut entries = Vec::new();
+    let mut entries = GasSnapshot::default();
     for (line_number, line) in io::BufReader::new(
         fs::File::open(path)
             .wrap_err(format!("failed to read snapshot file \"{}\"", path.display()))?,
@@ -337,22 +404,26 @@ fn read_gas_snapshot(path: impl AsRef<Path>) -> Result<Vec<GasSnapshotEntry>> {
                     path.display()
                 )
             })?;
-        entries.push(entry);
+        let previous =
+            entries.entry(entry.contract_name).or_default().insert(entry.signature, entry.gas_used);
+        eyre::ensure!(
+            previous.is_none(),
+            "duplicate entry in snapshot file \"{}\" at line {line_number}; regenerate it with `forge snapshot`",
+            path.display()
+        );
     }
     Ok(entries)
 }
 
 /// Writes a series of tests to a gas snapshot file after sorting them.
 fn write_to_gas_snapshot_file(
-    tests: &[SuiteTestResult],
+    tests: &[GasSnapshotEntry],
     path: impl AsRef<Path>,
     _format: Option<Format>,
 ) -> Result<()> {
     let mut reports = tests
         .iter()
-        .map(|test| {
-            format!("{}:{} {}", test.contract_name(), test.signature, test.result.kind.report())
-        })
+        .map(|test| format!("{}:{} {}", test.contract_name, test.signature, test.gas_used))
         .collect::<Vec<_>>();
 
     // sort all reports
@@ -362,7 +433,7 @@ fn write_to_gas_snapshot_file(
     Ok(fs::write(path, content)?)
 }
 
-fn build_gas_snapshot_table(tests: &[SuiteTestResult]) -> Table {
+fn build_gas_snapshot_table(tests: &[GasSnapshotEntry]) -> Table {
     let mut table = Table::new();
     if shell::is_markdown() {
         table.load_style(ASCII_MARKDOWN);
@@ -378,9 +449,9 @@ fn build_gas_snapshot_table(tests: &[SuiteTestResult]) -> Table {
 
     for test in tests {
         let mut row = Row::new();
-        row.add_cell(Cell::new(test.contract_name()));
+        row.add_cell(Cell::new(&test.contract_name));
         row.add_cell(Cell::new(&test.signature));
-        row.add_cell(Cell::new(test.result.kind.report()));
+        row.add_cell(Cell::new(&test.gas_used));
         table.add_row(row);
     }
 
@@ -422,25 +493,21 @@ impl GasSnapshotDiff {
 /// Compares the set of tests with an existing gas snapshot.
 ///
 /// Returns true all tests match
-fn check(
-    tests: Vec<SuiteTestResult>,
-    snaps: Vec<GasSnapshotEntry>,
-    tolerance: Option<u32>,
-) -> bool {
-    let snaps = snaps
-        .into_iter()
-        .map(|s| ((s.contract_name, s.signature), s.gas_used))
-        .collect::<HashMap<_, _>>();
+fn check(tests: Vec<GasSnapshotEntry>, snaps: &GasSnapshot, tolerance: Option<u32>) -> bool {
     let mut has_diff = false;
     for test in tests {
         if let Some(target_gas) =
-            snaps.get(&(test.contract_name().to_string(), test.signature.clone())).cloned()
+            snaps.get(&test.contract_name).and_then(|suite| suite.get(&test.signature))
         {
-            let source_gas = test.result.kind.report();
+            // Rows without gas, such as invariant campaigns, have nothing to compare.
+            if !test.gas_used.has_gas() && !target_gas.has_gas() {
+                continue;
+            }
+            let source_gas = test.gas_used;
             if !within_tolerance(source_gas.gas(), target_gas.gas(), tolerance) {
                 let _ = sh_eprintln!(
                     "Diff in \"{}::{}\": consumed \"{}\" gas, expected \"{}\" gas ",
-                    test.contract_name(),
+                    test.contract_name,
                     test.signature,
                     source_gas,
                     target_gas
@@ -450,7 +517,7 @@ fn check(
         } else {
             let _ = sh_eprintln!(
                 "No matching snapshot entry found for \"{}::{}\" in snapshot file",
-                test.contract_name(),
+                test.contract_name,
                 test.signature
             );
             has_diff = true;
@@ -461,29 +528,29 @@ fn check(
 
 /// Compare the set of tests with an existing gas snapshot.
 fn diff(
-    tests: Vec<SuiteTestResult>,
-    snaps: Vec<GasSnapshotEntry>,
+    tests: Vec<GasSnapshotEntry>,
+    snaps: &GasSnapshot,
     sort_order: DiffSortOrder,
 ) -> Result<()> {
-    let snaps = snaps
-        .into_iter()
-        .map(|s| ((s.contract_name, s.signature), s.gas_used))
-        .collect::<HashMap<_, _>>();
     let mut diffs = Vec::with_capacity(tests.len());
     let mut new_tests = Vec::new();
 
     for test in tests {
         if let Some(target_gas_used) =
-            snaps.get(&(test.contract_name().to_string(), test.signature.clone())).cloned()
+            snaps.get(&test.contract_name).and_then(|suite| suite.get(&test.signature))
         {
+            // Rows without gas, such as invariant campaigns, have nothing to compare.
+            if !test.gas_used.has_gas() && !target_gas_used.has_gas() {
+                continue;
+            }
             diffs.push(GasSnapshotDiff {
-                source_gas_used: test.result.kind.report(),
-                signature: format!("{}::{}", test.contract_name(), test.signature),
-                target_gas_used,
+                source_gas_used: test.gas_used,
+                signature: format!("{}::{}", test.contract_name, test.signature),
+                target_gas_used: target_gas_used.clone(),
             });
         } else {
             // Track new tests
-            new_tests.push(format!("{}::{}", test.contract_name(), test.signature));
+            new_tests.push(format!("{}::{}", test.contract_name, test.signature));
         }
     }
 
@@ -627,6 +694,7 @@ fn within_tolerance(source_gas: u64, target_gas: u64, tolerance_pct: Option<u32>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::I256;
 
     #[test]
     fn test_tolerance() {
@@ -645,12 +713,12 @@ mod tests {
 
     #[test]
     fn can_parse_basic_gas_snapshot_entry() {
-        let s = "Test:deposit() (gas: 7222)";
+        let s = "test/a:b(c)/Test.t.sol:Test:deposit() (gas: 7222)";
         let entry = GasSnapshotEntry::from_str(s).unwrap();
         assert_eq!(
             entry,
             GasSnapshotEntry {
-                contract_name: "Test".to_string(),
+                contract_name: "test/a:b(c)/Test.t.sol:Test".to_string(),
                 signature: "deposit()".to_string(),
                 gas_used: TestKindReport::Unit { gas: 7222 }
             }
@@ -714,6 +782,48 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn can_parse_legacy_failed_corpus_replays() {
+        let fuzz = "Test:fuzz(uint256) (runs: 256, μ: 100, ~: 90, failed corpus replays: 1)";
+        assert_eq!(
+            GasSnapshotEntry::from_str(fuzz).unwrap().gas_used,
+            TestKindReport::Fuzz {
+                runs: 256,
+                mean_gas: 100,
+                median_gas: 90,
+                failed_corpus_replays: 0
+            }
+        );
+        let invariant =
+            "Test:invariant() (runs: 32, calls: 640, reverts: 3, failed corpus replays: 2)";
+        assert_eq!(
+            GasSnapshotEntry::from_str(invariant).unwrap().gas_used,
+            TestKindReport::Invariant {
+                runs: 32,
+                calls: 640,
+                reverts: 3,
+                failed_corpus_replays: 0,
+                optimization_best_value: None,
+            }
+        );
+    }
+
+    #[test]
+    fn round_trips_optimization_invariant_snapshot() {
+        for best in [I256::MIN, I256::ZERO, I256::MAX] {
+            let report = TestKindReport::Invariant {
+                runs: 1,
+                calls: 2,
+                reverts: 0,
+                failed_corpus_replays: 0,
+                optimization_best_value: Some(best),
+            };
+            let entry =
+                format!("Test:invariant_score() {report}").parse::<GasSnapshotEntry>().unwrap();
+            assert_eq!(entry.gas_used, report);
+        }
     }
 
     #[test]

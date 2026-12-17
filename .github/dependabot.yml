@@ -1,7 +1,7 @@
 version: 2
 multi-ecosystem-groups:
   code-weekly:
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     schedule:
       interval: weekly
       day: monday
@@ -15,6 +15,8 @@ updates:
     ignore:
       - dependency-name: "@types/vscode"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    # The update-dependabot-bundles workflow regenerates the embedded client
+    # in code-weekly PRs, which matches the branch name.
     multi-ecosystem-group: code-weekly
     cooldown:
       default-days: 7
@@ -43,3 +45,10 @@ updates:
       ci-weekly:
         patterns:
           - '*'
+  # Browser wallet app bundled into foundry-wallets.
+  - package-ecosystem: npm
+    directory: /crates/wallets/src/wallet_browser/app/src
+    patterns: ["*"]
+    multi-ecosystem-group: code-weekly
+    cooldown:
+      default-days: 7

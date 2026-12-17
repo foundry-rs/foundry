@@ -1,7 +1,10 @@
 //! CLI tests for send commands.
 
 use super::*;
+use foundry_evm::core::tempo::ALPHA_USD_ADDRESS;
+use foundry_test_utils::{TestProject, assert_data_eq};
 use std::{process::Stdio, time::Duration};
+use tokio::io::AsyncBufReadExt;
 
 #[casttest]
 async fn send_rejects_invalid_eip1559_fees_before_access_list(cmd: _) {
@@ -249,6 +252,34 @@ Paying gas in AlphaUSD (0x20C0000000000000000000000000000000000001)
 }
 
 #[casttest]
+async fn batch_send_print_sponsor_hash_does_not_broadcast(cmd: _) {
+    let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let wallet = handle.dev_wallets().next().unwrap();
+    let pk = hex::encode_prefixed(wallet.credential().to_bytes());
+    let nonce = provider.get_transaction_count(wallet.address()).await.unwrap();
+
+    cmd.args([
+        "batch-send",
+        "--call",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--private-key",
+        &pk,
+        "--tempo.print-sponsor-hash",
+        "--rpc-url",
+        &handle.http_endpoint(),
+    ])
+    .assert_failure()
+    .stdout_eq(str![""])
+    .stderr_eq(str![[r#"
+Error: sponsored batch transactions are not supported by cast batch-send; remove the Tempo sponsor options
+
+"#]]);
+
+    assert_eq!(provider.get_transaction_count(wallet.address()).await.unwrap(), nonce);
+}
+
+#[casttest]
 async fn send_eip7702_multiple_auth(cmd: _) {
     let (_api, handle) =
         anvil::spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))).await;
@@ -368,6 +399,27 @@ async fn send_sync(cmd: _) {
     assert!(output.contains("transactionHash"));
     assert!(output.contains("blockNumber"));
     assert!(output.contains("gasUsed"));
+}
+
+#[casttest]
+fn send_rejects_zero_poll_interval(cmd: _) {
+    let error = str![[r#"
+error: invalid value '0' for '--poll-interval <POLL_INTERVAL>': 0 is not in 1..=18446744073709551
+
+For more information, try '--help'.
+
+"#]];
+    for args in [&["send"][..], &["safe", "create"], &["safe", "execute"]] {
+        cmd.cast_fuse()
+            .args(args)
+            .args(["--poll-interval", "0"])
+            .assert_failure()
+            .stderr_eq(error.clone());
+    }
+
+    cmd.cast_fuse().arg("send");
+    cmd.env("ETH_POLL_INTERVAL", "0");
+    cmd.assert_failure().stderr_eq(error);
 }
 
 // A send that times out names the hash of the transaction it sent, which is still pending.
@@ -850,4 +902,212 @@ async fn publish_raw_transaction(cmd: _) {
         .args(["publish", &raw, "--async", "--rpc-url", &handle.http_endpoint()])
         .assert_success()
         .stdout_eq(format!("{hash}\n"));
+}
+
+// A browser wallet signs standard EVM transactions, so on Tempo a call and a CREATE reach the
+// wallet page without Tempo fields. The sender's stored fee token is left to the protocol.
+#[casttest]
+async fn send_browser_tempo_requests_are_generic_evm(prj: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let from = handle.dev_accounts().next().unwrap();
+    api.anvil_set_fee_token(from, ALPHA_USD_ADDRESS).await.unwrap();
+
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let call = browser_wallet_request(&prj, &rpc, from, &["send"], &[to, "0x"]).await.unwrap();
+    assert_data_eq!(
+        call.to_string(),
+        str![[r#"
+{
+  "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "to": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+  "maxFeePerGas": "[..]",
+  "maxPriorityFeePerGas": "[..]",
+  "gas": "[..]",
+  "input": "0x",
+  "data": "0x",
+  "nonce": "0x0",
+  "chainId": "0x7a69",
+  "type": "0x2"
+}
+"#]]
+        .is_json()
+    );
+
+    let create =
+        browser_wallet_request(&prj, &rpc, from, &["send"], &["--create", "0x00"]).await.unwrap();
+    assert_data_eq!(
+        create.to_string(),
+        str![[r#"
+{
+  "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "maxFeePerGas": "[..]",
+  "maxPriorityFeePerGas": "[..]",
+  "gas": "[..]",
+  "input": "0x00",
+  "data": "0x00",
+  "nonce": "0x0",
+  "chainId": "0x7a69",
+  "type": "0x2"
+}
+"#]]
+        .is_json()
+    );
+}
+
+// A browser wallet cannot carry a sponsor's signature, and a permit is signed before its
+// transaction is built, so these fail before the wallet is asked to sign anything.
+#[casttest]
+fn browser_rejects_tempo_options_before_signing(cmd: _) {
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let sig = format!("0x{}1b", "11".repeat(64));
+    let sponsor = ["--tempo.sponsor", to, "--tempo.sponsor-sig", &sig];
+    let permit = ["erc20", "permit", to, to, "1", "--deadline", "1", "--broadcast"];
+    let sponsor_error = "--tempo.sponsor cannot be combined with --browser: browser wallets sign \
+                         standard EVM transactions, which a sponsor cannot pay for";
+    let tempo_error = "Tempo transaction options cannot be combined with --browser: browser \
+                       wallets sign standard EVM transactions";
+    for (args, error) in [
+        ([&["send", to, "0x"][..], &sponsor].concat(), sponsor_error),
+        ([&permit[..], &sponsor].concat(), tempo_error),
+        ([&permit[..], &["--tempo.fee-token", to]].concat(), tempo_error),
+        ([&permit[..], &["--tempo.nonce-key", "0"]].concat(), tempo_error),
+    ] {
+        cmd.cast_fuse()
+            .args(args)
+            .args(["--browser", "--browser-disable-open", "--rpc-url", "http://127.0.0.1:1"])
+            .assert_failure()
+            .stderr_eq(format!("Error: {error}\n"));
+    }
+}
+
+// A browser wallet drops Tempo transaction fields, so a send or keychain change that would be a
+// Tempo transaction fails before the wallet sees it, even with a zero nonce key or `--legacy`.
+#[casttest]
+async fn browser_rejects_tempo_transactions(prj: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let from = handle.dev_accounts().next().unwrap();
+    let to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let legacy = ["--legacy", "--tempo.valid-before", "99999999999", "--gas-limit", "100000"];
+    for (command, args) in [
+        (&["send", to, "0x"][..], &["--tempo.nonce-key", "0"][..]),
+        (&["send", to, "0x"], &legacy),
+        (&["keychain", "revoke", to], &["--tempo.nonce-key", "2", "--gas-limit", "100000"]),
+    ] {
+        let error = browser_wallet_request(&prj, &rpc, from, command, args).await.unwrap_err();
+        assert_data_eq!(
+            error,
+            str![[r#"
+Waiting for wallet connection...
+Wallet connected: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Chain ID: 31337
+Error: Tempo transaction options cannot be combined with --browser: browser wallets sign standard EVM transactions
+
+"#]]
+        );
+    }
+}
+
+/// Runs `cast <command> <args> --browser` as the wallet page does with `from` connected, and
+/// returns the transaction request the page receives, or cast's remaining stderr when it exits
+/// before asking the page. The page rejects the request, so nothing is sent.
+async fn browser_wallet_request(
+    prj: &TestProject,
+    rpc: &str,
+    from: Address,
+    command: &[&str],
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
+    let flow = browser_wallet_flow(prj, rpc, from, command, args);
+    tokio::time::timeout(Duration::from_secs(120), flow)
+        .await
+        .expect("browser wallet flow timed out")
+}
+
+async fn browser_wallet_flow(
+    prj: &TestProject,
+    rpc: &str,
+    from: Address,
+    command: &[&str],
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut child = tokio::process::Command::from(prj.cast_bin())
+        .env("FOUNDRY_NETWORK", "tempo")
+        .args(command)
+        .args(["--rpc-url", rpc, "--browser", "--browser-disable-open"])
+        .args(["--browser-port", &port.to_string()])
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut output = String::new();
+    let token = loop {
+        let Some(line) = stderr.next_line().await.unwrap() else {
+            panic!("cast exited before serving the page:\n{output}");
+        };
+        if let Some((_, token)) = line.split_once("#token=") {
+            break token.split_whitespace().next().unwrap().to_string();
+        }
+        output.push_str(&line);
+        output.push('\n');
+    };
+
+    let api = format!("http://127.0.0.1:{port}/api");
+    let client = reqwest::Client::builder()
+        .default_headers(reqwest::header::HeaderMap::from_iter([(
+            reqwest::header::HeaderName::from_static("x-session-token"),
+            token.parse().unwrap(),
+        )]))
+        .build()
+        .unwrap();
+    let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap());
+    let chain_id = provider.get_chain_id().await.unwrap();
+    client
+        .post(format!("{api}/connection"))
+        .json(&json!({ "address": from, "chainId": chain_id }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let request = async {
+        loop {
+            let response = client.get(format!("{api}/transaction/request")).send().await;
+            if let Ok(response) = response
+                && let Ok(response) = response.json::<serde_json::Value>().await
+                && response["status"] == "ok"
+            {
+                break response["data"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let pending = tokio::select! {
+        pending = request => pending,
+        _ = child.wait() => {
+            let mut output = String::new();
+            while let Ok(Some(line)) = stderr.next_line().await {
+                output.push_str(&line);
+                output.push('\n');
+            }
+            return Err(output);
+        }
+    };
+
+    client
+        .post(format!("{api}/transaction/response"))
+        .json(&json!({ "id": pending["id"], "hash": null, "error": "rejected" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    Ok(pending["request"].clone())
 }

@@ -148,7 +148,7 @@ impl<'ast> State<'_, 'ast> {
         );
 
         if self.print_span_if_disabled(span) {
-            if !self.print_trailing_comment(span.hi(), None) {
+            if !self.print_trailing_comment(span.hi(), None) && !self.is_bol_or_only_ind() {
                 self.print_sep(Separator::Hardbreak);
             }
             return;
@@ -710,7 +710,17 @@ impl<'ast> State<'_, 'ast> {
                         self.s.offset(-self.ind);
                         self.print_comments(body_span.lo(), CommentConfig::skip_ws());
                     } else {
-                        self.zerobreak();
+                        // A trailing line comment moves to its own line, where it is isolated on
+                        // the next run, so break explicitly and let it be
+                        // printed as isolated.
+                        if cmnt.style.is_trailing()
+                            && matches!(cmnt.kind, ast::CommentKind::Line)
+                            && !cmnt.is_doc
+                        {
+                            self.hardbreak();
+                        } else {
+                            self.zerobreak();
+                        }
                         self.s.offset(-self.ind);
                         self.print_comments(body_span.lo(), CommentConfig::skip_ws());
                         self.s.offset(-self.ind);
@@ -1668,7 +1678,7 @@ impl<'ast> State<'_, 'ast> {
         // Handle assignment (`+=`, etc.) vs binary ops (`+`, `*`, etc.).
         let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()));
         if is_assign {
-            if no_trailing_comment {
+            if no_trailing_comment && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo()) {
                 self.nbsp();
             }
             self.word(bin_op.kind.to_str());
@@ -1681,6 +1691,7 @@ impl<'ast> State<'_, 'ast> {
                         CommentConfig::skip_ws().mixed_no_break().mixed_prev_space(),
                     )
                     .is_none_or(|cmnt| cmnt.is_mixed())
+                && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo())
             {
                 if !self.config.pow_no_space || !matches!(bin_op.kind, ast::BinOpKind::Pow) {
                     self.space_if_not_bol();
@@ -1701,6 +1712,14 @@ impl<'ast> State<'_, 'ast> {
             self.peek_comment_before(rhs.span.lo()).is_some_and(|cmnt| cmnt.style.is_mixed());
         if rhs_has_mixed_comment {
             self.ibox(0);
+            // Glue the comments to the RHS: a break after them would leave them at the end of the
+            // operator's line, which turns them into trailing comments on the next run. The
+            // never-break stops `wrap_comments` from splitting them.
+            self.print_comments(
+                rhs.span.lo(),
+                CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+            );
+            self.neverbreak();
             self.print_expr(rhs);
             self.end();
         } else {
@@ -1712,6 +1731,16 @@ impl<'ast> State<'_, 'ast> {
             self.binary_expr = prev_chain;
             self.end();
         }
+    }
+
+    /// Prints a trailing comment that directly follows an operator before the operator, as it is
+    /// printed when the operator ends the line. Otherwise the comment ends up after the operator
+    /// on the operand's line, and the next run moves it. A disabled comment stays in place, as it
+    /// is copied verbatim with the code it disables.
+    fn print_op_trailing_comment(&mut self, op: Span, rhs_lo: BytePos) -> bool {
+        self.peek_comment_between(op.hi(), rhs_lo).is_some_and(|cmnt| {
+            cmnt.style.is_trailing() && !self.inline_config.is_disabled(cmnt.span)
+        }) && self.print_trailing_comment(op.hi(), Some(rhs_lo))
     }
 
     /// Prints an indexing expression.
@@ -1822,10 +1851,12 @@ impl<'ast> State<'_, 'ast> {
         let print_sub_expr = |this: &mut Self, span_lo, prefix, expr: &'ast ast::Expr<'ast>| {
             match prefix {
                 Some(prefix) => {
-                    if this.peek_comment_before(span_lo).is_some() {
+                    // A trailing comment places its own space before it, and the space below
+                    // follows the comments, so neither may be doubled here.
+                    if this.peek_comment_before(span_lo).is_some_and(|c| !c.style.is_trailing()) {
                         this.space();
                     }
-                    this.print_comments(span_lo, CommentConfig::skip_ws());
+                    this.print_comments(span_lo, CommentConfig::skip_ws().mixed_no_break_post());
                     this.end();
                     if !this.is_bol_or_only_ind() {
                         this.space();
@@ -2449,9 +2480,13 @@ impl<'ast> State<'_, 'ast> {
 
         if let Some(expr) = expr {
             let is_simple = matches!(expr.kind, ast::ExprKind::Lit(..) | ast::ExprKind::Ident(..));
-            let allow_break = overflows && fits_alone;
-
             self.return_bin_expr = is_binary_expr(&expr.kind);
+            // Let a commented operator chain choose its own breaks. Moving a comment across an
+            // operator can change the flattened source width on the next formatting pass.
+            let allow_break = overflows
+                && fits_alone
+                && !(self.return_bin_expr
+                    && self.peek_comment_between(expr.span.lo(), expr.span.hi()).is_some());
             self.s.ibox(if is_simple || allow_break { self.ind } else { 0 });
 
             self.print_word("return");
@@ -2607,6 +2642,22 @@ impl<'ast> State<'_, 'ast> {
     ) {
         if !self.handle_span(cond.span.until(then.span), true) {
             self.print_if_cond("if", cond, then.span.lo());
+            // The condition leaves the cursor past the start of the body. When only whitespace
+            // follows `)`, move the cursor back after it so the separator below checks that
+            // whitespace, not the first byte of a disabled line inside the body. Skip it when `)`
+            // is disabled, or when the body starts a disabled line it does not end with.
+            let body_lo = then.span.lo();
+            if self.cursor.enabled
+                && let Some(gap) = self.snippet(Span::new(cond.span.hi(), body_lo))
+                && gap.trim() == ")"
+                && let Some(close) = gap.find(')')
+                && let close = cond.span.hi() + BytePos(close as u32)
+                && !self.inline_config.is_disabled(Span::new(close, close + BytePos(1)))
+                && (!self.inline_config.is_disabled(Span::new(body_lo, body_lo + BytePos(1)))
+                    || self.inline_config.is_disabled(then.span))
+            {
+                self.cursor.pos = close + BytePos(1);
+            }
             // if empty block without comments, ensure braces are inlined
             if let ast::StmtKind::Block(block) = &then.kind
                 && block.is_empty()

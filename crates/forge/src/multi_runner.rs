@@ -13,7 +13,7 @@ use crate::{
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::{Address, Bytes, ChainId, U256};
 use eyre::Result;
-use foundry_cli::opts::configure_pcx_from_compile_output;
+use foundry_cli::{opts::configure_pcx_from_compile_output, utils::FoundryPathExt};
 use foundry_common::{
     ContractsByArtifact, ContractsByArtifactBuilder, EmptyTestFilter, LIBRARY_DEPLOYER,
     TestFunctionKind, external_compiler::external_artifact_is_test_eligible, get_contract_name,
@@ -45,7 +45,7 @@ use std::{
     borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::{Deref, DerefMut},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
@@ -151,7 +151,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
         let matcher = self.test_function_matcher();
         self.contracts
             .iter()
-            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_contract(&id.name))
+            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_artifact(id))
             .flat_map(move |(id, c)| {
                 matcher.test_functions(id.identifier(), &c.abi, |_, _, kind| kind.is_any_test())
             })
@@ -494,6 +494,8 @@ pub struct TestRunnerConfig<FEN: FoundryEvmNetwork> {
     pub decode_internal: InternalTraceMode,
     /// Whether to record every opcode step without debugger snapshots.
     pub record_all_steps: bool,
+    /// Whether state diffs record every opcode step, for outputs that show all of them.
+    pub state_diff_all_steps: bool,
     /// Whether to enable call isolation.
     pub isolation: bool,
     /// Whether to exit early on test failure or if test run interrupted.
@@ -535,8 +537,8 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
         );
         self.spec_id = self.evm_env.spec;
         self.isolation = config.isolate;
-        // `line_coverage`, `debug`, `decode_internal` and `record_all_steps` are Forge-specific
-        // and not present in the config.
+        // `line_coverage`, `debug`, `decode_internal`, `record_all_steps` and
+        // `state_diff_all_steps` are Forge-specific and not present in the config.
         // TODO: `self.evm_opts` and `self.evm_env` are only partially reconfigured.
         self.evm_opts.always_use_create_2_factory = config.always_use_create_2_factory;
         self.evm_opts.no_fork_bal = config.no_fork_bal;
@@ -617,6 +619,7 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
             .with_decode_internal(self.decode_internal)
             .with_all_steps(self.record_all_steps)
             .with_verbosity(self.config.tracing.verbosity.max(self.evm_opts.verbosity))
+            .with_state_diff_all_steps(self.state_diff_all_steps)
     }
 }
 
@@ -641,6 +644,8 @@ pub struct MultiContractRunnerBuilder {
     pub decode_internal: InternalTraceMode,
     /// Whether to record every opcode step without debugger snapshots.
     pub record_all_steps: bool,
+    /// Whether state diffs record every opcode step, for outputs that show all of them.
+    pub state_diff_all_steps: bool,
     /// Whether to enable call isolation
     pub isolation: bool,
     /// Whether to exit early on test failure.
@@ -685,6 +690,7 @@ impl MultiContractRunnerBuilder {
             isolation: false,
             decode_internal: Default::default(),
             record_all_steps: false,
+            state_diff_all_steps: false,
             fail_fast: false,
             multi_network: Default::default(),
             showmap: None,
@@ -756,6 +762,11 @@ impl MultiContractRunnerBuilder {
 
     pub const fn set_record_all_steps(mut self, enable: bool) -> Self {
         self.record_all_steps = enable;
+        self
+    }
+
+    pub const fn set_state_diff_all_steps(mut self, enable: bool) -> Self {
+        self.state_diff_all_steps = enable;
         self
     }
 
@@ -996,6 +1007,7 @@ impl MultiContractRunnerBuilder {
                 debug: self.debug,
                 decode_internal: self.decode_internal,
                 record_all_steps: self.record_all_steps,
+                state_diff_all_steps: self.state_diff_all_steps,
                 inline_config,
                 isolation: self.isolation,
                 early_exit: EarlyExit::new(self.fail_fast),
@@ -1031,13 +1043,22 @@ impl<'a> TestFunctionMatcher<'a> {
     }
 
     fn symbolic_tests_enabled(&self, contract_id: &str) -> bool {
+        let inline = |default| {
+            self.inline_config.contract_symbolic_enabled(&self.config.profile, contract_id, default)
+        };
         self.symbolic_artifact_replay.is_some_and(|artifact| {
             artifact.artifact.kind == SymbolicCounterexampleArtifactKind::SingleCall
-        }) || self.inline_config.contract_symbolic_enabled(
-            &self.config.profile,
-            contract_id,
-            self.config.symbolic.enabled,
-        )
+        }) || inline(false)
+            || (self.is_test_source(contract_id) && inline(self.config.symbolic.enabled))
+    }
+
+    /// Returns whether the source of `contract_id`, a `path:Name` whose path is root-relative when
+    /// under the root, is a test file or in the test directory. Production contracts
+    /// often have `check*` functions that are not tests.
+    fn is_test_source(&self, contract_id: &str) -> bool {
+        let path = Path::new(contract_id.rsplit_once(':').map_or(contract_id, |(path, _)| path));
+        path.is_sol_test()
+            || self.config.root.join(path).starts_with(self.config.root.join(&self.config.test))
     }
 
     pub(crate) fn test_function_kind(
@@ -1130,7 +1151,7 @@ impl<'a> TestFunctionMatcher<'a> {
     ) -> bool {
         external_artifact_is_test_eligible(&id.build_id)
             && filter.matches_path(&id.source)
-            && filter.matches_contract(&id.name)
+            && filter.matches_artifact(id)
             && self.matching_test_functions(filter, id, abi).next().is_some()
     }
 }
@@ -1161,6 +1182,24 @@ mod tests {
         let generated_abi =
             abi_with_functions(&[&format!("{SYMBOLIC_REGRESSION_MARKER}()"), "test_fails()"]);
         assert!(is_generated_symbolic_regression_contract(&generated_abi));
+    }
+
+    #[test]
+    fn symbolic_tests_only_in_test_sources() {
+        let enabled = |test: &str, contract_id: &str| {
+            let mut config = Config { root: "/work/project".into(), ..Default::default() };
+            config.test = test.into();
+            config.symbolic.enabled = true;
+            let inline_config = InlineConfig::new();
+            TestFunctionMatcher::new(&config, &inline_config, None)
+                .symbolic_tests_enabled(contract_id)
+        };
+        assert!(!enabled("/work/project/test", "src/Vault.sol:Vault"));
+        assert!(enabled("/work/project/test", "test/utils/Checks.sol:Checks"));
+        assert!(enabled("/work/project/test", "src/Vault.t.sol:VaultTest"));
+        // A test directory above the root holds the root-relative sources.
+        assert!(enabled("/work", "src/LocalChecks.sol:LocalChecks"));
+        assert!(!enabled("/work/other", "src/LocalChecks.sol:LocalChecks"));
     }
 
     #[test]

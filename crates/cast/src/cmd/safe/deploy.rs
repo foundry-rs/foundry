@@ -6,13 +6,14 @@ use super::{
     rpc_provider,
     transaction::SafeSendOpts,
 };
+use crate::tx::poll_interval_parser;
 use alloy_network::Ethereum;
 use alloy_primitives::{Address, Bytes, U256, keccak256, map::AddressHashSet};
 use alloy_provider::Provider;
 use alloy_sol_types::{SolCall, SolEvent};
 use clap::Args;
 use eyre::{Context, Result, ensure};
-use foundry_cli::json::print_scalar;
+use foundry_cli::{json::print_scalar, utils::parse_uint};
 use foundry_common::sh_status;
 
 /// CLI arguments for `cast safe create`.
@@ -27,7 +28,7 @@ pub struct CreateArgs {
     threshold: Option<usize>,
 
     /// CREATE2 salt nonce. Defaults to Safe Protocol Kit's chain-specific nonce.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_uint::<U256>)]
     salt_nonce: Option<U256>,
 
     /// Safe singleton address. Defaults to the canonical v1.4.1 deployment.
@@ -55,7 +56,7 @@ pub struct CreateArgs {
     timeout: Option<u64>,
 
     /// Polling interval for the deployment receipt, in seconds.
-    #[arg(long, env = "ETH_POLL_INTERVAL")]
+    #[arg(long, env = "ETH_POLL_INTERVAL", value_parser = poll_interval_parser())]
     poll_interval: Option<u64>,
 
     #[command(flatten)]

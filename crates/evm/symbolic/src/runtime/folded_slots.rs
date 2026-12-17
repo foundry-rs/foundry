@@ -9,15 +9,33 @@
 //! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
 //! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
 //! the literals and immediates, so it is searched only when the run accesses a large constant slot
-//! that the contract's code pushes, and only the match is recorded. A registered preimage is a
-//! real one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967
-//! and ERC-7201 roots, stay fixed slots.
+//! that the contract's code pushes, or compares a mapping entry rooted at one, as
+//! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
+//! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
+//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
+//! proxy slots are never searched, and each contract skips its own ERC-7201 namespace members. An
+//! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
+//! still be searched.
 
 use super::*;
-use foundry_common::slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING};
+use foundry_common::{
+    constants::{EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT},
+    namespaced_storage::unscoped_type_id,
+    slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING},
+};
 use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
+
+/// Maximum number of hashes spent per run on the constant roots of compared mapping chains, kept
+/// apart from [`MAX_NESTED_MAPPING_HASHES`] so that a root cannot exhaust the search of constant
+/// slots. A walk hashes every pair of candidate keys, so this covers one walk over about 1400 keys,
+/// such as those of an optimized OpenZeppelin Governor; the roots compared in a run share it.
+const MAX_ROOT_MAPPING_HASHES: usize = 1 << 21;
+
+/// Maximum number of slots recorded for one in-place namespace member. The remaining slots of a
+/// larger variable, such as a large fixed-size array, are still searched.
+const MAX_NAMESPACE_SLOTS_PER_VARIABLE: u64 = 1 << 10;
 
 /// Candidate keys and storage layouts of the deployed contracts, kept to resolve the nested level
 /// of a folded mapping slot on demand.
@@ -26,13 +44,22 @@ pub(crate) struct FoldedSlots {
     contracts: Vec<FoldedContract>,
     /// Slots already searched for a nested preimage.
     searched: HashSet<U256>,
+    /// Mapping roots already searched for a nested preimage.
+    searched_roots: HashSet<U256>,
     nested_hashes: usize,
+    /// Hashes spent on compared mapping roots in this run.
+    root_hashes: usize,
+    /// Whether a registered contract declares a mapping nested three levels deep, the only kind
+    /// whose entries can be rooted at a folded nested mapping root.
+    has_three_level_mapping: bool,
 }
 
 struct FoldedContract {
     layout: Arc<StorageLayout>,
     keys: Vec<U256>,
     constants: HashSet<U256>,
+    /// Fixed storage slots occupied by ERC-7201 namespace members.
+    namespace_slots: HashSet<U256>,
 }
 
 impl FoldedSlots {
@@ -96,21 +123,39 @@ impl FoldedSlots {
                         return folded;
                     }
                 }
-                folded.contracts.push(FoldedContract { layout: layout.clone(), keys, constants });
+                let namespace_slots = namespace_slots(layout);
+                folded.has_three_level_mapping |= layout
+                    .storage
+                    .iter()
+                    .any(|entry| has_nested_mapping(layout, &entry.storage_type, 3));
+                folded.contracts.push(FoldedContract {
+                    layout: layout.clone(),
+                    keys,
+                    constants,
+                    namespace_slots,
+                });
             }
         }
         folded
+    }
+
+    /// Returns whether a registered contract declares a mapping nested three levels deep.
+    pub(crate) const fn has_three_level_mapping(&self) -> bool {
+        self.has_three_level_mapping
     }
 
     /// Records the preimage of `slot` when it is a folded entry of a nested mapping,
     /// `keccak(inner . keccak(outer . root))` plus a struct offset below `2^64`, of a contract
     /// whose code pushes `slot`. The code, not the storage account, decides the layout, so this
     /// also covers a proxy that delegates to the contract. Each constant slot is searched once, so
-    /// a run that never accesses such a slot pays nothing for the key product.
+    /// a run that never accesses such a slot pays nothing for the key product. A `mapping_root`
+    /// slot, the constant root of a compared mapping chain, is only searched in variables whose
+    /// nested level holds a mapping.
     pub(crate) fn resolve_nested(
         &mut self,
         cx: &mut SymCx,
         slot: U256,
+        mapping_root: bool,
         deadline: Option<Instant>,
     ) -> bool {
         let max_offset = U256::ONE << STORAGE_LAYOUT_OFFSET_BITS;
@@ -120,16 +165,29 @@ impl FoldedSlots {
         let high = slot >> 128usize;
         if high.is_zero()
             || high == U256::MAX >> 128
+            || is_eip1967_slot(slot)
             || self.searched.contains(&slot)
+            || (mapping_root && self.searched_roots.contains(&slot))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
         {
             return true;
         }
-        let nested_hashes = &mut self.nested_hashes;
+        let (hashes, max_hashes) = if mapping_root {
+            (&mut self.root_hashes, MAX_ROOT_MAPPING_HASHES)
+        } else {
+            (&mut self.nested_hashes, MAX_NESTED_MAPPING_HASHES)
+        };
         let mut found = false;
-        'search: for contract in self.contracts.iter().filter(|c| c.constants.contains(&slot)) {
+        'search: for contract in self
+            .contracts
+            .iter()
+            .filter(|c| c.constants.contains(&slot) && !c.namespace_slots.contains(&slot))
+        {
             for entry in &contract.layout.storage {
                 let Ok(root) = entry.slot.parse::<U256>() else { continue };
+                if mapping_root && !has_nested_mapping(&contract.layout, &entry.storage_type, 3) {
+                    continue;
+                }
                 let completed = walk_mapping_slots(
                     cx,
                     &contract.layout,
@@ -138,10 +196,10 @@ impl FoldedSlots {
                     &contract.keys,
                     2,
                     &mut |cx, key, base| {
-                        if *nested_hashes >= MAX_NESTED_MAPPING_HASHES || past_deadline(deadline) {
+                        if *hashes >= max_hashes || past_deadline(deadline) {
                             return None;
                         }
-                        *nested_hashes += 1;
+                        *hashes += 1;
                         let (hash, bytes) = mapping_preimage(key, base);
                         if slot.wrapping_sub(hash) < max_offset {
                             record_preimage_bytes(cx, hash, &bytes);
@@ -159,9 +217,45 @@ impl FoldedSlots {
                 }
             }
         }
-        self.searched.insert(slot);
+        if mapping_root { &mut self.searched_roots } else { &mut self.searched }.insert(slot);
         true
     }
+}
+
+/// Returns whether `slot` is an EIP-1967 proxy slot, `keccak256(label) - 1`. No storage layout
+/// declares it, since proxies access it through a constant. A folded nested mapping entry equal to
+/// it would need a near-preimage of the label's hash, which the preimage-resistance assumption
+/// already excludes. Every call through a proxy reads the implementation slot and UUPS
+/// implementations push it, so searching it would spend the nested budget on the contracts with the
+/// most constants.
+fn is_eip1967_slot(slot: U256) -> bool {
+    [EIP1967_IMPLEMENTATION_SLOT, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT]
+        .iter()
+        .any(|known| U256::from_be_bytes(known.0) == slot)
+}
+
+/// Returns the slots occupied by ERC-7201 namespace members: every slot of an in-place variable, up
+/// to [`MAX_NAMESPACE_SLOTS_PER_VARIABLE`], and the head slot of a mapping, dynamic array, `bytes`
+/// or `string`. Entries hashed off a head slot are not declared slots.
+fn namespace_slots(layout: &StorageLayout) -> HashSet<U256> {
+    let mut slots = HashSet::default();
+    for entry in &layout.storage {
+        // Foundry scopes the type IDs of entries added from an ERC-7201 storage annotation.
+        if unscoped_type_id(&entry.storage_type) == entry.storage_type {
+            continue;
+        }
+        let Ok(slot) = entry.slot.parse::<U256>() else { continue };
+        let words = layout
+            .types
+            .get(&entry.storage_type)
+            .filter(|ty| ty.encoding == ENCODING_INPLACE)
+            .and_then(|ty| ty.number_of_bytes.parse::<u64>().ok())
+            .map_or(1, |bytes| bytes.div_ceil(32).clamp(1, MAX_NAMESPACE_SLOTS_PER_VARIABLE));
+        for word in 0..words {
+            slots.insert(slot.wrapping_add(U256::from(word)));
+        }
+    }
+    slots
 }
 
 fn past_deadline(deadline: Option<Instant>) -> bool {
@@ -266,4 +360,22 @@ fn record_mapping_preimage(cx: &mut SymCx, key: U256, slot: U256) -> U256 {
 fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8; 64]) {
     let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
     cx.record_concrete_keccak_preimage(hash, preimage);
+}
+
+/// Returns whether `type_id` holds a mapping `depth` mapping levels deep, through struct members.
+fn has_nested_mapping(layout: &StorageLayout, type_id: &str, depth: usize) -> bool {
+    let Some(ty) = layout.types.get(type_id) else { return false };
+    if ty.encoding == ENCODING_MAPPING {
+        depth <= 1
+            || ty.value.as_deref().is_some_and(|value| has_nested_mapping(layout, value, depth - 1))
+    } else if ty.encoding == ENCODING_INPLACE
+        && let Some(members) = ty
+            .other
+            .get("members")
+            .and_then(|members| serde_json::from_value::<Vec<Storage>>(members.clone()).ok())
+    {
+        members.iter().any(|member| has_nested_mapping(layout, &member.storage_type, depth))
+    } else {
+        false
+    }
 }

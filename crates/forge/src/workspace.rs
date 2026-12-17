@@ -662,10 +662,7 @@ fn process_nested_lib_dir(
         return Ok(());
     }
 
-    let entries = match fs::read_dir(nested_lib) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
-    };
+    let Ok(entries) = fs::read_dir(nested_lib) else { return Ok(()) };
 
     for entry in entries.flatten() {
         // Use file_type() (does not follow symlinks) so a symlinked entry in a

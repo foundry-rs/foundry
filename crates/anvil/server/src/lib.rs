@@ -17,7 +17,10 @@ use axum::{
     http::{HeaderValue, Method, header},
     routing::{MethodRouter, post},
 };
-use serde::de::DeserializeOwned;
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, value::MapDeserializer},
+};
 use std::fmt;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -150,12 +153,14 @@ pub trait RpcHandler: Clone + Send + Sync + 'static {
             // Log with redacted sensitive parameters
             trace!(target: "rpc", id = ?id, method = ?method, params = ?redact_params(&method, &params), "received method call");
 
-            let call = serde_json::json!({
-                "method": &method,
-                "params": params
-            });
+            // Deserialize from borrowed parts, so `params` stays available for error reports
+            // without a deep copy.
+            let method_value = serde_json::Value::String(method.clone());
+            let call = MapDeserializer::<_, serde_json::Error>::new(
+                [("method", &method_value), ("params", &params)].into_iter(),
+            );
 
-            match serde_json::from_value::<Self::Request>(call) {
+            match Self::Request::deserialize(call) {
                 Ok(req) => {
                     let result = self.on_request(req).await;
                     if let ResponseResult::Error(error) = &result {

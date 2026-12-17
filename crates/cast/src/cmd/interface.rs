@@ -12,7 +12,6 @@ use foundry_cli::{
     utils::{LoadConfig, fetch_abi_from_etherscan},
 };
 use foundry_common::{
-    ContractsByArtifact,
     compile::{PathOrContractInfo, ProjectCompiler, compile_abi_project},
     find_target_path, fs, shell,
 };
@@ -38,7 +37,7 @@ pub struct InterfaceArgs {
     name: Option<String>,
 
     /// Solidity pragma version.
-    #[arg(long, short, default_value = "^0.8.4", value_name = "VERSION")]
+    #[arg(long, short, default_value = ">=0.8.4 <0.10.0", value_name = "VERSION")]
     pragma: String,
 
     /// The path to the output file.
@@ -214,8 +213,9 @@ fn load_abi_from_artifact(path_or_contract: &str) -> Result<(JsonAbi, String)> {
     let target_path = find_target_path(&project, &contract)?;
     let output = compile_abi_project(&mut project, compiler.files([target_path.clone()]))?;
 
-    let (abi, name) = ContractsByArtifact::from(output)
-        .find_abi_by_name_or_src_path(contract.name().unwrap_or(&target_path.to_string_lossy()))
-        .ok_or_else(|| eyre::eyre!("Failed to fetch lossless ABI"))?;
-    Ok((abi, contract.name().unwrap_or(&name).to_string()))
+    output
+        .into_artifacts_with_files()
+        .filter(|(path, name, _)| path == &target_path && contract.name().is_none_or(|n| n == name))
+        .find_map(|(_, name, artifact)| Some((artifact.abi?, name)))
+        .ok_or_else(|| eyre::eyre!("Failed to fetch lossless ABI"))
 }

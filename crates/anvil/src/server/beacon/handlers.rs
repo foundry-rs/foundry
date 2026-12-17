@@ -39,9 +39,14 @@ pub async fn handle_get_blobs<N: Network>(
     Path(block_id): Path<String>,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
-    // Parse block_id from path parameter
-    let Ok(block_id) = BlockId::from_str(&block_id) else {
-        return BeaconError::invalid_block_id(block_id).into_response();
+    // The Beacon API calls the latest and earliest blocks `head` and `genesis`.
+    let block_id = match block_id.as_str() {
+        "head" => BlockId::latest(),
+        "genesis" => BlockId::earliest(),
+        id => match BlockId::from_str(id) {
+            Ok(id) => id,
+            Err(_) => return BeaconError::invalid_block_id(id).into_response(),
+        },
     };
 
     // Parse versioned hashes from query parameters. Supports repeated keys, the spec's array

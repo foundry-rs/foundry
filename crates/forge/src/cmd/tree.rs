@@ -3,7 +3,7 @@ use eyre::Result;
 use foundry_cli::{opts::ProjectPathOpts, utils::LoadConfig};
 use foundry_compilers::{
     Graph,
-    resolver::{Charset, TreeOptions},
+    resolver::{Charset, TreeOptions, print},
 };
 
 /// CLI arguments for `forge tree`.
@@ -30,7 +30,8 @@ impl TreeArgs {
         let config = self.load_config_with_dependencies()?;
         let graph = <Graph>::resolve(&config.project_paths())?;
         let opts = TreeOptions { charset: self.charset, no_dedupe: self.no_dedupe };
-        graph.print_with_options(opts);
+        // `Graph::print_with_options` panics when the write fails, for example on a closed pipe.
+        print(&graph, &opts, &mut std::io::stdout().lock())?;
 
         Ok(())
     }

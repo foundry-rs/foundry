@@ -971,13 +971,17 @@ pub fn replace_inline_links(
                 }
 
                 // Unresolved {Ident}, emit as inline code to avoid MDX treating it as a
-                // JS expression. Strip backticks to avoid breaking the fence.
-                let safe_name = lookup_name.replace('`', "'");
-                write!(out, "`{safe_name}`").unwrap();
-                i += end;
-                continue;
+                // JS expression. Strip backticks to avoid breaking the fence. A stray backtick
+                // before it can still pair with the opening one and leave the name as plain
+                // text, so a name that would be MDX syntax there is escaped below instead.
+                if !lookup_name.contains(['<', '{']) {
+                    let safe_name = lookup_name.replace('`', "'");
+                    write!(out, "`{safe_name}`").unwrap();
+                    i += end;
+                    continue;
+                }
             }
-            // Bare `{` with no matching `}`, escape it.
+            // Bare `{` with no matching `}` or no safe rendering, escape it.
             out.push_str("&#123;");
             i += 1;
             continue;

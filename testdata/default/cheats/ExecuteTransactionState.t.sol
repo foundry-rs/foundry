@@ -53,6 +53,14 @@ contract ExecuteTransactionStateTest is Test {
         if (revertParent) revert("parent reverted");
     }
 
+    function test_raw_transactions_reject_trailing_bytes() public {
+        bytes memory raw = bytes.concat(RAW_TX, hex"ff");
+        vm._expectCheatcodeRevert("failed to decode RLP-encoded transaction: unexpected length");
+        vm.executeTransaction(raw);
+        vm._expectCheatcodeRevert("failed to decode RLP-encoded transaction: unexpected length");
+        vm.broadcastRawTransaction(raw);
+    }
+
     function executeRawTx() external {
         vm.executeTransaction(RAW_TX);
     }

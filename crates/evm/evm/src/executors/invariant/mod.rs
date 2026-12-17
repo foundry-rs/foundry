@@ -12,7 +12,7 @@ use crate::{
         },
         fuzz::{
             FuzzBranchFrontier, FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact,
-            merge_frontiers, write_frontier_artifact,
+            input_to_state_patches, merge_frontiers, write_frontier_artifact,
         },
         worker_seed,
     },
@@ -51,6 +51,7 @@ use foundry_evm_fuzz::{
         ArtifactFilters, FuzzRunIdentifiedContracts, InvariantContract, RandomCallGenerator,
         SenderFilters, TargetedContract, TargetedContracts,
     },
+    sequence::WordPatch,
     strategies::{EvmFuzzState, FuzzState, TxGenerator, override_call_strat},
 };
 use foundry_evm_traces::{CallTraceArena, SparsedTraceArena};
@@ -492,6 +493,8 @@ struct InvariantTestData {
     // Only used when invariant function returns int256.
     optimization_best_value: Option<I256>,
     optimization_best_sequence: Vec<BasicTxDetails>,
+    // Optimization mode: initial-state failures, reported only if the campaign finds no value.
+    optimization_preflight_errors: Map<String, InvariantFuzzError>,
 }
 
 /// Contains invariant test data.
@@ -524,6 +527,7 @@ impl InvariantTest {
             branch_runner,
             optimization_best_value: None,
             optimization_best_sequence: vec![],
+            optimization_preflight_errors: Map::new(),
         };
         Self { fuzz_state, targeted_contracts, test_data }
     }
@@ -628,6 +632,8 @@ struct InvariantTestRun<FEN: FoundryEvmNetwork> {
     inputs: Vec<BasicTxDetails>,
     // Per-call EVM comparison operands (parallel to `inputs`), captured for I2S corpus mutation.
     cmp_seq: Vec<Vec<crate::inspectors::CmpOperands>>,
+    // Per-call argument words measured to flip a comparison (parallel to `cmp_seq`).
+    patch_seq: Vec<Vec<WordPatch>>,
     // Current invariant run executor.
     executor: Executor<FEN>,
     // Invariant run stat reports (eg. gas usage).
@@ -656,6 +662,8 @@ struct InvariantTestRun<FEN: FoundryEvmNetwork> {
 struct RecordedCallSequence {
     inputs: Vec<BasicTxDetails>,
     cmp_seq: Vec<Vec<crate::inspectors::CmpOperands>>,
+    /// Per-call argument words measured to flip a comparison, recorded only for corpus feedback.
+    patch_seq: Vec<Vec<WordPatch>>,
 }
 
 /// Immutable state selected once for a logical invariant campaign and cloned into each worker.
@@ -683,9 +691,12 @@ impl<FEN: FoundryEvmNetwork> InvariantTestRun<FEN> {
         inputs.push(first_input);
         let mut cmp_seq = Vec::with_capacity(prefix.len() + depth);
         cmp_seq.resize_with(prefix.len(), Vec::new);
+        let mut patch_seq = Vec::with_capacity(prefix.len() + depth);
+        patch_seq.resize_with(prefix.len(), Vec::new);
         Self {
             inputs,
             cmp_seq,
+            patch_seq,
             executor,
             fuzz_runs: Vec::with_capacity(depth),
             created_contracts: vec![],
@@ -711,6 +722,8 @@ impl<FEN: FoundryEvmNetwork> InvariantTestRun<FEN> {
         self.inputs.shrink_to_fit();
         self.cmp_seq.clear();
         self.cmp_seq.shrink_to_fit();
+        self.patch_seq.clear();
+        self.patch_seq.shrink_to_fit();
     }
 }
 
@@ -835,16 +848,18 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             invariant_worker_collects_evm_cmp_log(&self.config, 0, actual_worker_count),
         );
         let dynamic = self.dynamic_target_ctx();
+        let replay_target = ReplayTarget {
+            stateless: None,
+            fuzzed_contracts: Some(&replay_targets),
+            dynamic: Some(&dynamic),
+            senders: Some(&campaign_seed.sender_filters),
+        };
         let mut corpus_seed = WorkerCorpusSeed::load_from_disk(
             &self.config.corpus,
             None,
             Some(&corpus_replay_executor),
-            ReplayTarget {
-                stateless: None,
-                fuzzed_contracts: Some(&replay_targets),
-                dynamic: Some(&dynamic),
-                senders: Some(&campaign_seed.sender_filters),
-            },
+            replay_target,
+            self.config.corpus.mutates_evm_comparisons().then_some(actual_worker_count),
         )?;
         if invariant_contract.is_optimization()
             && let Some(best_value) = corpus_seed.optimization_best_value
@@ -1051,6 +1066,10 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // The campaign deadline must not cancel the initial invariant check, or an initial-state
         // failure is dropped. `prepare_worker` installs it right after that check.
         executor.inspector_mut().set_early_exit(campaign_state.early_exit().clone());
+        // Workers run on separate threads, so each gets its own copy of the active context's code.
+        if worker_count > 1 {
+            executor.backend_mut().unshare_code();
+        }
 
         let (mut invariant_test, mut corpus_manager) = Self::prepare_worker(
             &mut executor,
@@ -1158,6 +1177,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             .then(|| RecordedCallSequence {
                 inputs: start.prefix.to_vec(),
                 cmp_seq: vec![Vec::new(); start.prefix.len()],
+                // Frontier recording reads only the comparisons.
+                patch_seq: Vec::new(),
             });
 
             // Create current invariant run data.
@@ -1183,6 +1204,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             }
 
             let mut call_cmp_values = Vec::new();
+            let mut call_patches = Vec::new();
             let mut call_new_coverage = false;
             let mut run_reverts = 0u64;
             let mut coverage_prefix_len = 0;
@@ -1255,6 +1277,36 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 .then(|| error::snapshot_edge_fingerprint(call_result))
                                 .flatten();
                             call_new_coverage = corpus_manager.merge_edge_coverage(call_result);
+                            // The call is not committed yet, so its shifted runs see the same
+                            // pre-state. Calls rejected by `vm.assume` are popped, so they are
+                            // not solved. With `call_override`, shifted runs would pick random
+                            // callbacks from the shared call generator, so they are skipped.
+                            call_patches.clear();
+                            if call_new_coverage
+                                && !discarded
+                                && collect_corpus_cmp
+                                && config.corpus.mutates_evm_comparisons()
+                                && current_run
+                                    .executor
+                                    .inspector()
+                                    .fuzzer
+                                    .as_ref()
+                                    .is_none_or(|fuzzer| fuzzer.call_generator.is_none())
+                                && let Some(function) = invariant_test
+                                    .targeted_contracts
+                                    .targets()
+                                    .fuzzed_artifacts(current_tx)
+                                    .1
+                                    .cloned()
+                            {
+                                call_patches = input_to_state_patches(
+                                    &current_run.executor,
+                                    current_tx,
+                                    &function,
+                                    &call_cmp_values,
+                                    true,
+                                );
+                            }
                             if call_new_coverage {
                                 current_run.new_coverage = true;
                             }
@@ -1323,16 +1375,23 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                         corpus_run
                                             .cmp_seq
                                             .push(std::mem::take(&mut call_cmp_values));
+                                        corpus_run
+                                            .patch_seq
+                                            .push(std::mem::take(&mut call_patches));
                                     }
                                 } else if result.reverted && !preserve_revert && call_new_coverage {
                                     let mut cmp_seq = std::mem::take(&mut current_run.cmp_seq);
                                     cmp_seq.push(std::mem::take(&mut call_cmp_values));
+                                    let mut patch_seq = std::mem::take(&mut current_run.patch_seq);
+                                    patch_seq.push(std::mem::take(&mut call_patches));
                                     corpus_run = Some(RecordedCallSequence {
                                         inputs: current_run.inputs.clone(),
                                         cmp_seq,
+                                        patch_seq,
                                     });
                                 } else if !result.reverted || preserve_revert {
                                     current_run.cmp_seq.push(std::mem::take(&mut call_cmp_values));
+                                    current_run.patch_seq.push(std::mem::take(&mut call_patches));
                                 }
                                 if call_new_coverage {
                                     coverage_prefix_len = corpus_run
@@ -1399,12 +1458,15 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                     handler_target,
                                     handler_selector,
                                     assertion_failure,
+                                    should_check,
                                     pre_merge_edges_hash,
                                 )
                                 .map_err(|error| eyre!(error.to_string()))?;
                                 run_cancelled = outcome.cancelled;
                                 outcome.continues
                             } else {
+                                // Sample handler calls between invariant checks too.
+                                current_run.run_traces.extend(result.traces);
                                 true
                             };
 
@@ -1558,14 +1620,19 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             let mut corpus_cmp_seq = corpus_run
                 .as_ref()
                 .map_or(current_run.cmp_seq.as_slice(), |history| history.cmp_seq.as_slice());
+            let mut corpus_patch_seq = corpus_run
+                .as_ref()
+                .map_or(current_run.patch_seq.as_slice(), |history| history.patch_seq.as_slice());
             if current_run.new_coverage && !invariant_contract.is_optimization() {
                 corpus_inputs = &corpus_inputs[..coverage_prefix_len];
                 corpus_cmp_seq = &corpus_cmp_seq[..coverage_prefix_len];
+                corpus_patch_seq = &corpus_patch_seq[..coverage_prefix_len];
             }
             if worker_count > 1 {
                 corpus_manager.process_inputs_for_campaign(
                     corpus_inputs,
                     corpus_cmp_seq,
+                    corpus_patch_seq,
                     current_run.new_coverage,
                     optimization,
                 );
@@ -1573,6 +1640,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 corpus_manager.process_inputs(
                     corpus_inputs,
                     corpus_cmp_seq,
+                    corpus_patch_seq,
                     current_run.new_coverage,
                     optimization,
                 );
@@ -1700,7 +1768,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             invariant_test;
         let reverts = result.failures.reverts;
         let (errors, handler_errors) = result.failures.partition();
-        let worker_result = InvariantFuzzTestResult::new(
+        let mut worker_result = InvariantFuzzTestResult::new(
             errors,
             handler_errors,
             result.runs,
@@ -1715,6 +1783,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             result.optimization_best_value,
             result.optimization_best_sequence,
         );
+        worker_result.optimization_preflight_errors = result.optimization_preflight_errors;
         drop(corpus_manager);
         let reported_plan = if campaign_state.is_timed_campaign() {
             InvariantWorkerPlan { runs, ..plan }
@@ -1825,18 +1894,25 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // We'll assert the invariant in its initial state, and if it fails, we'll
         // already know if we can early exit the invariant run.
         // This does not count as a fuzz run. It will just register the revert.
+        // An optimization invariant may revert before the campaign reaches a scorable state, so
+        // its preflight failure is kept aside and only reported if the campaign finds no score.
         let mut failures = InvariantFailures::new();
         // Seed disk-recovered handler bugs so live counters reflect them from tick 0.
         for (&(addr, sel), err) in &campaign_seed.initial_handler_failures {
             failures.seed_handler_failure(addr, sel, err.clone());
         }
+        let mut optimization_preflight_failures = InvariantFailures::new();
         invariant_preflight_check(
             invariant_contract,
             config,
             &targeted_contracts,
             executor,
             &[],
-            &mut failures,
+            if invariant_contract.is_optimization() {
+                &mut optimization_preflight_failures
+            } else {
+                &mut failures
+            },
         )?;
         executor.inspector_mut().set_execution_cancellation(cancellation);
         if let Some(fuzzer) = executor.inspector_mut().fuzzer.as_mut() {
@@ -1906,6 +1982,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 
         let mut invariant_test =
             InvariantTest::new(fuzz_state, targeted_contracts, failures, runner.clone());
+        invariant_test.test_data.optimization_preflight_errors =
+            optimization_preflight_failures.partition().0;
 
         // Seed invariant test with previously persisted optimization state,
         // but only if the current invariant is in optimization mode. Persisted optimization state
@@ -2557,7 +2635,13 @@ mod tests {
             warp: Some(U256::from(10)),
             roll: Some(U256::from(5)),
             sender: Address::ZERO,
-            call_details: CallDetails { target, calldata: Bytes::new(), value: None },
+            call_details: CallDetails {
+                target,
+                calldata: Bytes::new(),
+                value: None,
+                gas_price: None,
+                gas_starvation: None,
+            },
         };
         let mut state = (executor, tx);
         let campaign = FuzzCampaign::new(FuzzCampaignMode::Invariant {

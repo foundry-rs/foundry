@@ -532,6 +532,8 @@ mod tests {
                 target: Address::with_last_byte(2),
                 calldata: Bytes::from_static(&[1, 2, 3, 4]),
                 value: Some(U256::from(7)),
+                gas_price: None,
+                gas_starvation: None,
             },
         };
         let cmp = CmpOperands {
@@ -621,6 +623,8 @@ mod tests {
                 target: Address::with_last_byte(2),
                 calldata: Bytes::from_static(&[1, 2, 3, 4]),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         };
         let cmp = CmpOperands {
@@ -650,6 +654,8 @@ mod tests {
                 target: Address::with_last_byte(2),
                 calldata: Bytes::from_static(&[1, 2, 3, 4]),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         };
         let first = CmpOperands {
@@ -750,6 +756,8 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::from_static(&[1, 2, 3, 4]),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         };
         let cmp = CmpOperands {

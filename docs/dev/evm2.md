@@ -18,8 +18,9 @@ execution contracts live in Rustdoc next to their owners:
   the cheatcodes step; the inspector stack's `inspector_config` combines it with the other
   inspectors' needs.
 
-revm does not execute anything. Foundry's own code uses `revm` only for the block environment that
-RPC fork cache metadata serializes. The `base` feature, which release builds enable, still links
+revm does not execute anything, and no Foundry crate depends on it. The
+[block environment](../../crates/evm/core/src/fork/block_env.rs) that RPC fork caches and Anvil
+state dumps serialize only keeps REVM's serde layout so existing files stay valid. The `base` feature, which release builds enable, still links
 revm 43 and alloy-evm 0.39 through `base-evm2` and the Base crates it depends on.
 
 ## User-visible output changes

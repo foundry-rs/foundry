@@ -42,7 +42,7 @@ use foundry_cli::{
     utils::{TraceResult, init_progress},
 };
 use foundry_common::{
-    SYSTEM_TRANSACTION_TYPE, is_known_system_sender,
+    SYSTEM_TRANSACTION_TYPE, is_known_system_transaction,
     provider::{ProviderBuilder, RetryProvider},
     shell,
 };
@@ -441,6 +441,7 @@ impl RunArgs {
             arena: call_frame_to_arena(&frame, root_create_address),
             ignored: Default::default(),
             diagnostics: Default::default(),
+            transient_storage: Default::default(),
             debug_steps: None,
         };
         let result = TraceResult {
@@ -569,6 +570,7 @@ impl RunArgs {
         let mut parent_beacon_block_root = None;
         if let Some(block) = &block {
             fork.evm_env.block = block_env_from_header::<TypesFor<FEN>>(block.header());
+            fork.pin_block_hardfork(block.header().timestamp(), block.header().mix_hash());
             parent_beacon_block_root = block.header().parent_beacon_block_root();
 
             // Unless explicitly configured, resolve the correct spec for the block using the same
@@ -752,7 +754,8 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
             } else {
                 InternalTraceMode::None
             })
-            .with_state_changes(self.tracing.verbosity > 4);
+            .with_state_changes(self.tracing.verbosity > 4)
+            .with_state_diff_all_steps(shell::is_json());
         self.executor.set_trace_requirements(requirements);
         self.executor.set_trace_printer(self.args.trace_printer);
 
@@ -1015,7 +1018,7 @@ impl PreparedRun<MonadEvmNetwork> {
 }
 
 fn is_system_transaction(tx: &AnyRpcTransaction) -> bool {
-    is_known_system_sender(tx.from()) || tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE)
+    is_known_system_transaction(tx) || tx.transaction_type() == Some(SYSTEM_TRANSACTION_TYPE)
 }
 
 fn is_arbos_internal_transaction(tx: &AnyRpcTransaction) -> bool {

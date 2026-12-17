@@ -1,5 +1,4 @@
 use super::{assert_relevant_lines, assert_symbolic_witness, json_test_result, read_artifact_ref};
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
 // ---------------------------------------------------------------------------
@@ -12,8 +11,6 @@ use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 // failing prefix and minimization has nothing left to shrink.
 #[forgetest_init]
 fn echidna_flags_parity(prj: _, cmd: _) {
-    skip_unless_z3!("echidna_flags_parity");
-
     prj.add_test(
         "EchidnaFlagsParity.t.sol",
         r#"
@@ -110,8 +107,6 @@ contract EchidnaFlagsParity is Test {
 // sequence to shrink.
 #[forgetest_init]
 fn echidna_revert_magic_args_parity(prj: _, cmd: _) {
-    skip_unless_z3!("echidna_revert_magic_args_parity");
-
     prj.add_test(
         "EchidnaRevertParity.t.sol",
         r#"
@@ -213,8 +208,6 @@ invariant_no_revert()
 // Echidna shrinks to one address element: `[0x123456]`.
 #[forgetest_init]
 fn echidna_dynamic_address_array_parity(prj: _, cmd: _) {
-    skip_unless_z3!("echidna_dynamic_address_array_parity");
-
     prj.add_test(
         "EchidnaDarrayParity.t.sol",
         r#"
@@ -274,8 +267,6 @@ args=[[0x0000000000000000000000000000000000123456]]
 // 16; Foundry also zeroes irrelevant suffix bytes.
 #[forgetest_init]
 fn echidna_bytes_mutation_parity(prj: _, cmd: _) {
-    skip_unless_z3!("echidna_bytes_mutation_parity");
-
     prj.add_test(
         "EchidnaBytesMutationParity.t.sol",
         r#"
@@ -330,8 +321,6 @@ args=[0x6162630000000000000000000000000000]
 // Echidna shrinks the value-bearing call to value 129.
 #[forgetest_init]
 fn echidna_payable_value_parity(prj: _, cmd: _) {
-    skip_unless_z3!("echidna_payable_value_parity");
-
     prj.add_test(
         "EchidnaPayableParity.t.sol",
         r#"
@@ -424,8 +413,6 @@ invariant_payable_zero()
 // Mirrors Echidna's `--test-mode overflow` on a buggy add.
 #[forgetest_init]
 fn echidna_overflow_unchecked_add(prj: _, cmd: _) {
-    skip_unless_z3!("echidna_overflow_unchecked_add");
-
     prj.add_test(
         "EchidnaOverflowParity.t.sol",
         r#"

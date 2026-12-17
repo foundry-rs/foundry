@@ -91,12 +91,24 @@ impl SymBoolExpr {
             };
         }
 
+        if matches!(op, SymCmpOp::Ult | SymCmpOp::Ugt | SymCmpOp::Ule | SymCmpOp::Uge) {
+            // `(a ^ ite(c, a ^ b, 0)) <= a => ite(c, b, a) <= a`, deferred from XOR simplification.
+            if let Some(left) = left.branchless_select_with_arm(cx, &right) {
+                return Self::cmp(cx, op, left, right);
+            }
+            if let Some(right) = right.branchless_select_with_arm(cx, &left) {
+                return Self::cmp(cx, op, left, right);
+            }
+        }
+
         match op {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)
                     .or_else(|| Self::ite_eq_arm(cx, &right, &left))
                     .or_else(|| Self::keccak_eq_known_preimage(cx, &left, &right))
                     .or_else(|| Self::keccak_eq_known_preimage(cx, &right, &left))
+                    .or_else(|| Self::address_keccak_eq(cx, &left, &right))
+                    .or_else(|| Self::address_keccak_eq(cx, &right, &left))
                 {
                     return condition;
                 }
@@ -157,13 +169,7 @@ impl SymBoolExpr {
                         // `keccak(a) == keccak(b) => len(a) == len(b) && bytes(a) == bytes(b)`.
                         let mut conditions =
                             vec![Self::eq(cx, left_len.clone(), right_len.clone())];
-                        conditions.extend(
-                            left_bytes
-                                .iter()
-                                .cloned()
-                                .zip(right_bytes.iter().cloned())
-                                .map(|(left, right)| Self::eq(cx, left, right)),
-                        );
+                        conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
                         Self::and(cx, conditions)
                     }
                     (
@@ -404,14 +410,68 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, false));
         }
         // `keccak(a) == keccak(b) => bytes(a) == bytes(b)`.
-        let conditions = bytes
-            .get(..preimage.len())?
-            .iter()
-            .cloned()
-            .zip(preimage.iter().cloned())
-            .map(|(byte, expected)| Self::eq(cx, byte, expected))
-            .collect();
+        let conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
         Some(Self::and(cx, conditions))
+    }
+
+    /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
+    /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
+    /// preimage, which may compare by its own preimage in turn. Since a preimage may hold a hash
+    /// many times, which compares it as many times, that nesting is bounded in depth and in the
+    /// words one comparison and those it nests compare; past either bound, bytes compare one by
+    /// one.
+    fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
+        const MAX_WORD_EQ_DEPTH: usize = 4;
+        const WORD_EQ_BUDGET: usize = 32;
+        if cx.word_eq_depth == 0 {
+            cx.word_eq_budget = WORD_EQ_BUDGET;
+        }
+        let words = cx.word_eq_depth < MAX_WORD_EQ_DEPTH;
+        cx.word_eq_depth += 1;
+        let mut conditions = Vec::new();
+        let mut index = 0;
+        while index < left.len() {
+            if words
+                && cx.word_eq_budget > 0
+                && left[index] != right[index]
+                && let Some(left) = SymExpr::word_of_bytes(cx, &left[index..])
+                && let Some(right) = SymExpr::word_of_bytes(cx, &right[index..])
+            {
+                cx.word_eq_budget -= 1;
+                conditions.push(Self::eq(cx, left, right));
+                index += 32;
+            } else {
+                conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
+                index += 1;
+            }
+        }
+        cx.word_eq_depth -= 1;
+        conditions
+    }
+
+    /// Compares a word that keeps the low 160 bits of a Keccak hash, such as a CREATE2 address,
+    /// with another such word or a constant.
+    ///
+    /// Assuming no collisions in those bits either, it equals another such word only when the
+    /// hashes are equal, and the address of a hash with a recorded concrete preimage only when
+    /// the preimages are. No hash has 96 leading zero bits in its address, so a constant below
+    /// `2^64` is never such an address. Other constants, such as an address `setUp` deployed to,
+    /// are left to the solver.
+    fn address_keccak_eq(cx: &mut SymCx, address: &SymExpr, other: &SymExpr) -> Option<Self> {
+        let hash = address.address_keccak()?.clone();
+        if let Some(other) = other.address_keccak() {
+            // `keccak(a) & mask == keccak(b) & mask => keccak(a) == keccak(b)`.
+            return Some(Self::eq(cx, hash, other.clone()));
+        }
+        let other = other.as_const()?;
+        if other < U256::ONE << 64 || other >= U256::ONE << 160 {
+            // `keccak(a) & mask == c => false` for a `c` no hash address takes.
+            return Some(Self::constant(cx, false));
+        }
+        // `keccak(a) & mask == keccak(b) & mask => keccak(a) == keccak(b)` for a known `b`.
+        let known = cx.concrete_keccak_with_address(other)?;
+        let known = SymExpr::constant(cx, known);
+        Some(Self::eq(cx, hash, known))
     }
 
     /// Computes a conservative upper bound for the unfolded Boolean result without interning it.
@@ -548,7 +608,36 @@ impl SymBoolExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| expr.contains_udiv())
+        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+    }
+
+    /// Returns whether a conjunct or negated conjunct equates a variable with a nonzero constant,
+    /// which the solver passes substitute on a path that assumes it. Each distinct node is
+    /// visited once, so shared subconditions do not make the walk exponential.
+    pub(crate) fn equates_var_with_nonzero_const(&self) -> bool {
+        let mut visited = HashSet::<&Self>::default();
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            if !visited.insert(expr) {
+                continue;
+            }
+            match expr.kind() {
+                SymBoolExprKind::Const(_) => {}
+                SymBoolExprKind::Not(value) => pending.push(value),
+                SymBoolExprKind::And(values) => pending.extend(values.iter()),
+                SymBoolExprKind::Cmp(op, left, right) => {
+                    if *op == SymCmpOp::Eq
+                        && [(left, right), (right, left)].into_iter().any(|(var, value)| {
+                            matches!(var.kind(), SymExprKind::Var(_))
+                                && value.as_const().is_some_and(|value| !value.is_zero())
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn implies_unsigned_less_or_equal(

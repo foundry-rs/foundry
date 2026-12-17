@@ -2,16 +2,22 @@ use super::interface::load_abi_from_file;
 use alloy_consensus::Transaction;
 use alloy_dyn_abi::{DynSolType, Specifier};
 use alloy_json_abi::{Constructor, JsonAbi};
-use alloy_primitives::{Address, Bytes};
+use alloy_network::{AnyRpcTransaction, TransactionResponse};
+use alloy_primitives::{Address, B256, Bytes, U64};
 use alloy_provider::{Provider, ext::TraceApi};
 use alloy_rpc_types::trace::parity::{Action, CreateAction, CreateOutput, TraceOutput};
 use clap::Parser;
 use eyre::{OptionExt, Result, eyre};
+use foundry_block_explorers::{
+    ResponseData, contract::ContractCreationData, errors::EtherscanError,
+};
 use foundry_cli::{
     opts::{EtherscanOpts, RpcOpts},
     utils::{self, LoadConfig, fetch_abi_from_etherscan},
 };
-use foundry_config::Config;
+use foundry_common::SYSTEM_TRANSACTION_TYPE;
+use foundry_config::{Config, ResolvedEtherscanConfig};
+use serde::Deserialize;
 
 foundry_config::impl_figment_convert!(CreationCodeArgs, etherscan, rpc);
 
@@ -158,30 +164,41 @@ pub(crate) fn constructor_args_offset(constructor: &Constructor, bytecode: &[u8]
     Ok(offset)
 }
 
-/// Connects to the configured RPC, pins `config.chain` to it, and fetches the creation code of
-/// `contract` using its Etherscan creation transaction.
+/// Fetches the init code indexed for `contract`, or resolves it from its creation transaction.
 pub(crate) async fn fetch_creation_code(config: &mut Config, contract: Address) -> Result<Bytes> {
     let provider = utils::get_provider(config)?;
     let chain = provider.get_chain_id().await?.into();
     config.chain = Some(chain);
 
-    let client = config
+    let explorer = config
         .get_etherscan_config_with_chain(Some(chain))?
-        .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?
-        .into_client_with_no_proxy(config.eth_rpc_no_proxy)?;
-    let creation_tx_hash = client.contract_creation_data(contract).await?.transaction_hash;
-    let tx_data = provider
-        .get_transaction_by_hash(creation_tx_hash)
-        .await?
-        .ok_or_eyre("Could not find creation tx data.")?;
-
-    if tx_data.to().is_none() {
-        // Contract was created using a standard transaction.
-        return Ok(tx_data.input().clone());
+        .ok_or_else(|| eyre!("No Etherscan API key configured for chain {chain}"))?;
+    let creation = fetch_explorer_creation(explorer, config.eth_rpc_no_proxy, contract).await?;
+    if let Some(code) =
+        creation.creation_bytecode.as_str().and_then(|hex| hex.parse::<Bytes>().ok())
+        && !code.is_empty()
+    {
+        return Ok(code);
     }
 
-    // Contract was created using a factory pattern or create2: extract the init code from the
-    // creation trace.
+    let creation_tx_hash = creation.data.transaction_hash;
+    if let Some(tx) = provider.get_transaction_by_hash(creation_tx_hash).await?
+        && tx.is_create()
+    {
+        // Ethereum CREATE addresses can be derived even after the receipt has been pruned.
+        let address = if let Some(envelope) = tx.as_envelope() {
+            Some(tx.from().create(envelope.nonce()))
+        } else if let Ok(Some(receipt)) = provider.get_transaction_receipt(creation_tx_hash).await {
+            receipt.contract_address.filter(|_| receipt.to.is_none())
+        } else {
+            op_deposit_create_address(&tx)
+        };
+        if address == Some(contract) {
+            return Ok(tx.input().clone());
+        }
+    }
+
+    // A constructor or factory can create other contracts in the same transaction.
     let traces = provider
         .trace_transaction(creation_tx_hash)
         .await
@@ -197,6 +214,79 @@ pub(crate) async fn fetch_creation_code(config: &mut Config, contract: Address) 
         })
         .last()
         .ok_or_else(|| eyre!("Could not find contract creation trace."))
+}
+
+/// Derives the address of a creation deposit when its RPC response identifies the execution nonce.
+fn op_deposit_create_address(tx: &AnyRpcTransaction) -> Option<Address> {
+    let deposit = &tx.as_ref().as_unknown()?.inner;
+    let fields = deposit.fields();
+    if deposit.ty.0 != SYSTEM_TRANSACTION_TYPE
+        || fields.try_get_deserialized::<B256>("sourceHash").is_err()
+    {
+        return None;
+    }
+
+    // OP RPCs can report zero for an unknown nonce. A Canyon receipt version identifies
+    // a receipt-derived nonce, including a genuine zero.
+    let nonce = fields.try_get_deserialized::<U64>("nonce").ok()?;
+    if nonce.is_zero()
+        && fields.try_get_deserialized::<U64>("depositReceiptVersion").ok()? != U64::from(1)
+    {
+        return None;
+    }
+    Some(tx.from().create(nonce.to()))
+}
+
+/// The address-specific init code is optional on Etherscan-compatible explorers.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExplorerCreation {
+    #[serde(flatten)]
+    data: ContractCreationData,
+    #[serde(default)]
+    creation_bytecode: serde_json::Value,
+}
+
+/// Reads the bytecode and transaction hash from the same getcontractcreation response.
+async fn fetch_explorer_creation(
+    explorer: ResolvedEtherscanConfig,
+    no_proxy: bool,
+    contract: Address,
+) -> Result<ExplorerCreation, EtherscanError> {
+    let mut client = reqwest::Client::builder();
+    if no_proxy {
+        client = client.no_proxy();
+    }
+    let mut request = client
+        .build()?
+        .get(explorer.api_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .query(&[("module", "contract"), ("action", "getcontractcreation")])
+        .query(&[("contractaddresses", contract)]);
+    if !explorer.key.is_empty() {
+        request = request.query(&[("apikey", explorer.key)]);
+    }
+    let response = request
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<ResponseData<Vec<ExplorerCreation>>>()
+        .await?;
+    match response {
+        ResponseData::Success(response) if response.status == "1" => response
+            .result
+            .into_iter()
+            .find(|record| record.data.contract_address == contract)
+            .ok_or(EtherscanError::ContractNotFound(contract)),
+        ResponseData::Success(response) => Err(EtherscanError::ErrorResponse {
+            status: response.status,
+            message: response.message,
+            result: None,
+        }),
+        ResponseData::Error { status, message, result } => {
+            Err(EtherscanError::ErrorResponse { status, message, result })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +396,23 @@ mod tests {
                 err.to_string(),
                 "Invalid creation bytecode length: have 31 bytes, need at least 32 for 1 constructor inputs"
             );
+        }
+    }
+
+    #[test]
+    fn op_deposit_zero_nonce_requires_receipt_metadata() {
+        let sender = Address::repeat_byte(1);
+        for (nonce, version, expected) in [
+            (Some("0x0"), None, None),
+            (None, Some("0x1"), None),
+            (Some("0x0"), Some("0x1"), Some(sender.create(0))),
+        ] {
+            let tx = serde_json::from_value(serde_json::json!({
+                "type": "0x7e", "hash": B256::ZERO, "from": sender, "to": null,
+                "sourceHash": B256::ZERO, "nonce": nonce, "depositReceiptVersion": version,
+            }))
+            .unwrap();
+            assert_eq!(op_deposit_create_address(&tx), expected);
         }
     }
 }
