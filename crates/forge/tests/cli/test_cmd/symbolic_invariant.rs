@@ -3292,3 +3292,62 @@ contract SymbolicShrinkDeadline is Test {
     // The stalled candidate must not replace a failure confirmed before the deadline.
     assert_ne!(failure["counterexample"]["Sequence"][1][0]["args"], "1001", "{result}");
 }
+
+// A handler call that leaves `vm.expectCall` unmet is a revert, as in concrete invariant campaigns
+// without `fail_on_revert`, so the campaign goes on to find the real counterexample.
+#[forgetest_init]
+fn symbolic_invariant_handler_unmet_expect_call_is_revert(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicHandlerUnmetExpectCall.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ExpectTarget {
+    function ping() external {}
+}
+
+contract ExpectHandler is Test {
+    ExpectTarget public target = new ExpectTarget();
+    uint256 public count;
+
+    function expectPing() external {
+        vm.expectCall(address(target), abi.encodeCall(ExpectTarget.ping, ()));
+    }
+
+    // Targets run in name order, so this one runs after the handler that leaves the expectation.
+    function zBump() external {
+        count++;
+    }
+}
+
+contract SymbolicHandlerUnmetExpectCall is Test {
+    ExpectHandler handler;
+
+    function setUp() public {
+        handler = new ExpectHandler();
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_countZero() public view {
+        assertEq(handler.count(), 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-test", "invariant_countZero"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_countZero()");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
