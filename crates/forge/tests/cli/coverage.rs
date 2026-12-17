@@ -5773,7 +5773,7 @@ Warning: excluding executed [..] code from coverage: it resembles `src/Target.so
 
 #[forgetest]
 fn coverage_bytecode_report(prj: _, cmd: _) {
-    prj.add_source(
+    let source = prj.add_source(
         "Counter.sol",
         "contract Counter { function get() public pure returns (uint256) { return 42; } }",
     );
@@ -5791,9 +5791,10 @@ contract CounterTest {
     );
     cmd.args(["coverage", "--report=bytecode"]).assert_success();
     // The deployed code's hits, over its own listing: the creation code is a separate report.
-    let asm = fs::read_to_string(prj.root().join("bytecode-coverage/Counter.asm")).unwrap();
+    let asm_path = prj.root().join("bytecode-coverage/Counter.asm");
+    let asm = fs::read_to_string(&asm_path).unwrap();
     assert_data_eq!(
-        asm,
+        asm.as_str(),
         str![[r#"
 [001] 00000000: PUSH1 0x80                     // src/Counter.sol: 3:1-3:81 (71-151)
 [001] 00000002: PUSH1 0x40                     // src/Counter.sol: 3:1-3:81 (71-151)
@@ -5813,10 +5814,10 @@ contract CounterTest {
 ...
 "#]]
     );
-    let creation =
-        fs::read_to_string(prj.root().join("bytecode-coverage/Counter.creation.asm")).unwrap();
+    let creation_path = prj.root().join("bytecode-coverage/Counter.creation.asm");
+    let creation = fs::read_to_string(&creation_path).unwrap();
     assert_data_eq!(
-        creation,
+        creation.as_str(),
         str![[r#"
 ...
 [001] 0000000e: JUMPDEST                       // src/Counter.sol: 3:1-3:81 (71-151)
@@ -5831,6 +5832,12 @@ contract CounterTest {
 ...
 "#]]
     );
+
+    let crlf = fs::read_to_string(&source).unwrap().replace('\n', "\r\n");
+    fs::write(&source, crlf).unwrap();
+    cmd.forge_fuse().args(["coverage", "--report=bytecode"]).assert_success();
+    assert_data_eq!(fs::read_to_string(&asm_path).unwrap(), asm);
+    assert_data_eq!(fs::read_to_string(&creation_path).unwrap(), creation);
 }
 
 // Contracts that share a name get one bytecode listing each, under their source path.
