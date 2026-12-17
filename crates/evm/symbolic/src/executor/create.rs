@@ -13,6 +13,9 @@ impl SymbolicExecutor {
             state.return_data = SymReturnData::empty(&mut self.cx);
             return Ok(StepOutcome::ExceptionalHalt);
         }
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+        }
 
         // A free pranked creator and origin first fork over the accounts the run knows now.
         let pranked_words = self.pranked_words(executor, state, Vec::new());

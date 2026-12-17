@@ -2313,7 +2313,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     ) -> SymbolicRunInput<'f> {
         SymbolicRunInput {
             executor: ExecutorView::new(self.executor.as_ref())
-                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals),
+                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals)
+                .with_legacy_failed_target(
+                    self.executor.legacy_assertions().then_some(self.address),
+                ),
             target: self.address,
             sender,
             function: func,
@@ -4847,6 +4850,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 &sender_filters,
                 &targeted,
                 &symbolic_targets,
+                evm.executor.legacy_assertions(),
             );
 
             let mut symbolic_invariant_config = invariant_config.clone();
@@ -6740,7 +6744,11 @@ fn symbolic_invariant_unsupported_domain_reason(
     sender_filters: &SenderFilters,
     targets: &FuzzRunIdentifiedContracts,
     symbolic_targets: &[SymbolicInvariantTarget],
+    legacy_assertions: bool,
 ) -> Option<&'static str> {
+    if legacy_assertions {
+        return Some("symbolic execution does not model the legacy_assertions failed() call");
+    }
     if sender_filters.targeted.is_empty() {
         return Some("symbolic invariant execution requires explicit target senders");
     }

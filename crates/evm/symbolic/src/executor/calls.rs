@@ -1123,6 +1123,17 @@ impl SymbolicExecutor {
                         .try_into()
                         .map_err(|_| SymbolicError::Unsupported("symbolic cheatcode selector"))?
                 };
+                // Forge calls `failed()` with the cheatcode state from before the test, so only
+                // cheatcodes that read none of it answer there as they do on this path.
+                if state.world.in_legacy_failed_call()
+                    && (compatibility_cheatcode
+                        || !VmCalls::name_by_selector(selector).is_some_and(|name| {
+                            matches!(name, "load" | "assume" | "skip" | "bound")
+                                || name.starts_with("assert")
+                        }))
+                {
+                    return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                }
                 let full_word_array_assertion =
                     to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
                 // These handlers prove that a symbolic input size holds their arguments, so a
@@ -1373,6 +1384,12 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Forked);
             }
             return result;
+        }
+
+        // A call from Forge's `failed()` would see the cheatcode state `setUp` and the test left,
+        // such as pranks, broadcasts, mocks, and expectations, which is not modeled here.
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
 
         if to == HARDHAT_CONSOLE_ADDRESS {
@@ -2116,6 +2133,9 @@ impl SymbolicExecutor {
         out_offset: SymExpr,
         out_size: BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
+        }
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
         candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
         if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
