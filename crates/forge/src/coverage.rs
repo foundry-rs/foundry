@@ -452,7 +452,7 @@ impl CoverageReporter for DebugReporter {
 
     fn report(&mut self, report: &CoverageReport) -> eyre::Result<()> {
         for (path, items) in report.items_by_file() {
-            let src = fs::read_to_string(path)?;
+            let src = Source::read(path)?.content;
             sh_println!("{}:", path.display())?;
             for item in items {
                 sh_println!("- {}", item.fmt_with_source(Some(&src)))?;

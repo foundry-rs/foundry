@@ -5840,6 +5840,52 @@ contract CounterTest {
     assert_data_eq!(fs::read_to_string(&creation_path).unwrap(), creation);
 }
 
+// Debug report snippets come from compiler byte offsets, so CRLF sources must not shift them.
+#[forgetest]
+fn coverage_debug_report_crlf(prj: _, cmd: _) {
+    let source = prj.add_source(
+        "Counter.sol",
+        r#"
+contract Counter {
+    function get(uint256 x) public pure returns (uint256) {
+        if (x > 1) {
+            return 42;
+        }
+        return 7;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Counter.t.sol",
+        r#"
+import "src/Counter.sol";
+
+contract CounterTest {
+    function testGet() public {
+        require(new Counter().get(2) == 42);
+    }
+}
+"#,
+    );
+    let crlf = fs::read_to_string(&source).unwrap().replace('\n', "\r\n");
+    fs::write(&source, crlf).unwrap();
+    cmd.args(["coverage", "--report=debug"]).assert_success().stdout_eq(str![[r#"
+...
+src/Counter.sol:
+- Line (location: (source ID: 0, lines: 5..11, bytes: 95..228), hits: 1) -> "function get(uint256 x) public p[..]"
+- Function "get" (location: (source ID: 0, lines: 5..11, bytes: 95..228), hits: 1) -> "function get(uint256 x) public p[..]"
+- Statement (location: (source ID: 0, lines: 6..7, bytes: 163..168), hits: 1) -> "x > 1"
+- Line (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Branch (branch: 0, path: 0) (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Line (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
+- Statement (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
+- Line (location: (source ID: 0, lines: 9..10, bytes: 213..221), hits: 0) -> "return 7"
+- Statement (location: (source ID: 0, lines: 9..10, bytes: 213..221), hits: 0) -> "return 7"
+...
+"#]]);
+}
+
 // Contracts that share a name get one bytecode listing each, under their source path.
 #[forgetest]
 fn coverage_bytecode_report_same_name(prj: _, cmd: _) {
