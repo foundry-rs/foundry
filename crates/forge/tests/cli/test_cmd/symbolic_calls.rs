@@ -1,17 +1,8 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, z3_available};
-use crate::skip_unless_z3;
-use foundry_common::sh_eprintln;
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 #[forgetest_init]
 fn symbolic_call_contains_invalid_child_halt(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_call_contains_invalid_child_halt because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvalidChildCall.t.sol",
         r#"
@@ -46,8 +37,6 @@ contract SymbolicInvalidChildCall {
 // and a callee that hits INVALID after a call reverts with no data.
 #[forgetest_init]
 fn symbolic_stopped_callee_returns_no_data(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_stopped_callee_returns_no_data");
-
     prj.add_test(
         "SymbolicStoppedCallee.t.sol",
         r#"
@@ -125,13 +114,6 @@ contract SymbolicStoppedCallee is Test {
 
 #[forgetest_init]
 fn symbolic_assume_no_revert_does_not_prune_invalid_child_halt(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_assume_no_revert_does_not_prune_invalid_child_halt because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAssumeNoRevertInvalidChild.t.sol",
         r#"
@@ -190,8 +172,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // CALLDATALOAD and CALLDATACOPY with symbolic offsets, destination and size are modeled.
 #[forgetest_init]
 fn symbolic_calldata_ops_accept_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_calldata_ops_accept_symbolic_operands");
-
     prj.add_test(
         "SymbolicCalldataLoad.t.sol",
         r#"
@@ -347,8 +327,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // CALL with a symbolic input offset and bounded symbolic input and output sizes is modeled.
 #[forgetest_init]
 fn symbolic_call_accepts_symbolic_memory_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_accepts_symbolic_memory_operands");
-
     prj.add_test(
         "SymbolicCallInputOffset.t.sol",
         r#"
@@ -496,13 +474,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_executes_typed_external_call(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_executes_typed_external_call because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExternalCall.t.sol",
         r#"
@@ -544,13 +515,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_executes_low_level_external_call(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_executes_low_level_external_call because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicLowLevelCall.t.sol",
         r#"
@@ -596,13 +560,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_external_call_with_symbolic_selector_finds_backdoor(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_symbolic_selector_finds_backdoor because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelectorBackdoor.t.sol",
         r#"
@@ -657,13 +614,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_external_call_with_symbolic_target_finds_backdoor(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_symbolic_target_finds_backdoor because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicTargetBackdoor.t.sol",
         r#"
@@ -725,13 +675,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_call_target_explores_mock_mismatch(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_call_target_explores_mock_mismatch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicTargetMockMismatch.t.sol",
         r#"
@@ -803,8 +746,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // counterexample picks the failing target and inputs and replays.
 #[forgetest_init]
 fn symbolic_call_target_failure_keeps_candidate_state(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_target_failure_keeps_candidate_state");
-
     prj.add_test(
         "SymbolicTargetFailureState.t.sol",
         r#"
@@ -868,8 +809,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Call targets: known and symbolic targets, unknown selectors and failing callees.
 #[forgetest_init]
 fn symbolic_call_targets_and_dispatch(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_targets_and_dispatch");
-
     prj.add_test(
         "SymbolicTargetDefaultAuto.t.sol",
         r#"
@@ -1040,13 +979,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_external_call_with_unbounded_symbolic_target_requires_config(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_unbounded_symbolic_target_requires_config because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicTargetDefaultOff.t.sol",
         r#"
@@ -1072,13 +1004,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_external_call_with_empty_unknown_target_is_modeled(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_empty_unknown_target_is_modeled because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicUnboundedTarget.t.sol",
         r#"
@@ -1130,13 +1055,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_svm_create_bytes4_can_drive_selector_dispatch(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_svm_create_bytes4_can_drive_selector_dispatch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmBytes4Selector.t.sol",
         r#"
@@ -1193,13 +1111,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_svm_create_calldata_follows_contract_abi(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_svm_create_calldata_follows_contract_abi because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmCreateCalldata.t.sol",
         r#"
@@ -1340,8 +1251,6 @@ Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 // STATICCALL and DELEGATECALL context rules.
 #[forgetest_init]
 fn symbolic_call_context_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_context_semantics");
-
     prj.add_test(
         "SymbolicStaticCall.t.sol",
         r#"
@@ -1538,8 +1447,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // CALL with concrete and insufficient symbolic value.
 #[forgetest_init]
 fn symbolic_call_value_transfers(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_value_transfers");
-
     prj.add_test(
         "SymbolicValueCall.t.sol",
         r#"
@@ -1629,13 +1536,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_call_accepts_symbolic_value(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_call_accepts_symbolic_value because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicValueCall.t.sol",
         r#"
@@ -1697,13 +1597,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_callcode_accepts_symbolic_value(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_callcode_accepts_symbolic_value because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCallcodeValue.t.sol",
         r#"
@@ -1842,8 +1735,6 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 // call or create that ran it fails instead of the symbolic run stopping.
 #[forgetest_init]
 fn symbolic_invalid_opcode_halts_frame(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invalid_opcode_halts_frame");
-
     prj.add_test(
         "SymbolicInvalidOpcode.t.sol",
         &r#"
@@ -1940,8 +1831,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 // the depth counts from the first frame of the transaction or `vm.deployCode` constructor.
 #[forgetest_init]
 fn symbolic_call_depth_limit_stops_recursion(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_depth_limit_stops_recursion");
-
     prj.add_test(
         "SymbolicCallDepth.t.sol",
         r#"
@@ -2203,8 +2092,6 @@ Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
 // account's context, one hop only, as in the concrete EVM.
 #[forgetest_init]
 fn symbolic_call_runs_eip7702_delegate_code(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_runs_eip7702_delegate_code");
-
     prj.add_test(
         "SymbolicEip7702Delegation.t.sol",
         r#"
@@ -2465,8 +2352,6 @@ Suite result: FAILED. 9 passed; 4 failed; 0 skipped; [ELAPSED]
 // Nested external calls enforce the path budget without inflating completed top-level path counts.
 #[forgetest_init]
 fn symbolic_nested_calls_count_paths_only_at_top_level(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_nested_calls_count_paths_only_at_top_level");
-
     prj.add_test(
         "SymbolicNestedPathCount.t.sol",
         r#"

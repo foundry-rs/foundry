@@ -5,7 +5,7 @@ use foundry_compilers::{
     utils::read_json_file,
 };
 use foundry_config::SolcReq;
-use foundry_test_utils::{TestProject, cargo_profile_dir, snapbox::IntoData};
+use foundry_test_utils::{TestProject, cargo_profile_dir, snapbox::IntoData, util::SOLC_VERSION};
 use serde_json::json;
 use std::{fs, path::Path, process::Command};
 
@@ -1621,4 +1621,52 @@ Bindings have been generated to [..]
     assert_eq!(fs::read(prj.cache()).unwrap(), cache);
     let binding = fs::read_to_string(prj.artifacts().join("bindings/src/foo.rs")).unwrap();
     assert_binding_bytecode(&binding, &artifact);
+}
+
+// `forge bind --skip-build` resolves each file to its cached build: the Solar build of `--use
+// solar`, and the solc release of a file restricted to solc releases, which isn't a candidate for a
+// file with the same pragma built by the configured compiler.
+#[forgetest]
+fn bind_skip_build_keeps_restricted_releases_apart(prj: _, cmd: _) {
+    prj.add_source("A.sol", "pragma solidity ^0.8.0; contract A {}");
+    let solar = prj.ensure_foundry_bin("solar");
+    cmd.args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build"]).assert_success();
+
+    prj.add_source("A.sol", &format!("pragma solidity ={SOLC_VERSION}; contract A {{}}"));
+    prj.add_source("B.sol", &format!("pragma solidity ={SOLC_VERSION}; contract B {{}}"));
+    prj.update_config(|config| {
+        config.solc = Some(SolcReq::Version(SOLC_VERSION.parse().unwrap()));
+        config.compilation_restrictions =
+            serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": "solc" }])).unwrap();
+    });
+    cmd.forge_fuse().arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+
+    // A file built by `--use solar` keeps its build when a restriction uses the same Solar.
+    prj.add_source("A.sol", "pragma solidity ^0.8.0; contract A {}");
+    prj.add_source("B.sol", "pragma solidity ^0.8.0; contract B {}");
+    prj.update_config(|config| {
+        config.solc = None;
+        config.compilation_restrictions =
+            serde_json::from_value(json!([{ "paths": "src/B.sol", "compiler": solar }])).unwrap();
+    });
+    cmd.forge_fuse().args(["build", "--use"]).arg(&solar).assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
+    // Another compiler for the project's files doesn't accept their Solar builds.
+    cmd.forge_fuse()
+        .args(["bind", "--skip-build", "--overwrite", "--use", SOLC_VERSION])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: No cached artifact for [..]/src/A.sol:A with compiler [..] and profile `default`; run `forge build` first
+
+"#]]);
+
+    // A library that only a file restricted to Solar imports doesn't make Solar a candidate for
+    // the other files.
+    prj.add_lib("L.sol", "pragma solidity ^0.8.0; contract L {}");
+    prj.add_source("Other.sol", "pragma solidity ^0.8.0; contract Other {}");
+    prj.add_source("B.sol", "pragma solidity ^0.8.0; import \"../lib/L.sol\"; contract B is L {}");
+    cmd.forge_fuse().arg("build").assert_success();
+    cmd.forge_fuse().args(["bind", "--skip-build", "--overwrite"]).assert_success();
 }

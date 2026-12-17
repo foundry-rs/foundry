@@ -58,10 +58,11 @@ use foundry_evm_networks::{NetworkConfigs, arbitrum};
 use foundry_primitives::{FoundryNetwork, FoundryReceiptEnvelope};
 use foundry_test_utils::rpc::{
     self, next_http_rpc_endpoint, next_rpc_endpoint, spawn_rpc_proxy_canned_method,
+    spawn_rpc_proxy_failing_account, spawn_rpc_proxy_failing_method_when_enabled,
     spawn_rpc_proxy_internal_error_after, spawn_rpc_proxy_mapping_method,
     spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
     spawn_rpc_proxy_rejecting_method_when_enabled,
-    spawn_rpc_proxy_retyping_first_block_transaction,
+    spawn_rpc_proxy_retyping_first_block_transaction, spawn_rpc_proxy_unreachable_account,
 };
 use futures::{
     StreamExt,
@@ -1134,12 +1135,20 @@ async fn test_fork_transaction_hash_replay_applies_source_beacon_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
+async fn test_fork_transaction_hash_replay_without_beacon_root() {
     // Scroll's l2geth applies EIP-2935 but never EIP-4788, and its headers carry no beacon root.
-    // Canonical Ethereum headers that lack the root must still fail the replay.
+    // Polygon and Arbitrum have no beacon chain either. Chains that implement EIP-4788, such as
+    // Ethereum and Gnosis, must still fail the replay when the root is missing.
     const HISTORY_BUFFER_LENGTH: u64 = 8191;
-    let timestamp = EthereumHardfork::Prague.mainnet_activation_timestamp().unwrap() + 100;
-    for chain in [NamedChain::Scroll, NamedChain::Mainnet] {
+    // Arbitrum One activates Prague after Ethereum, so start after both to apply EIP-2935.
+    let timestamp = alloy_hardforks::arbitrum::mainnet::ARBITRUM_ONE_PRAGUE_TIMESTAMP + 100;
+    for chain in [
+        NamedChain::Scroll,
+        NamedChain::Polygon,
+        NamedChain::Arbitrum,
+        NamedChain::Mainnet,
+        NamedChain::Gnosis,
+    ] {
         let (origin_api, origin) = spawn(
             NodeConfig::test()
                 .with_chain_id(Some(chain as u64))
@@ -1196,9 +1205,9 @@ async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
             .with_hardfork(Some(EthereumHardfork::Prague.into()))
             .with_no_storage_caching(true)
             .with_no_mining(true);
-        if chain == NamedChain::Mainnet {
+        if matches!(chain, NamedChain::Mainnet | NamedChain::Gnosis) {
             let Err(error) = try_spawn(config).await else {
-                panic!("expected missing beacon root to fail the Ethereum replay")
+                panic!("expected missing beacon root to fail the {chain:?} replay")
             };
             assert!(format!("{error:?}").contains("missing parent beacon block root"), "{error:?}");
             continue;
@@ -1509,6 +1518,39 @@ async fn test_fork_reset_to_memory_rebuilds_complete_block_environment() {
         env.block_env.blob_excess_gas_and_price,
         default_block_env.blob_excess_gas_and_price
     );
+}
+
+// Post-Merge headers must have zero difficulty, including the first block after forking.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_post_merge_headers_have_zero_difficulty() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    let mine_origin = async |prevrandao: B256| {
+        origin_api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
+        origin_api.mine_one().await.unwrap();
+        let block = origin_api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        assert_eq!(block.header.mix_hash, Some(prevrandao));
+        assert_eq!(block.header.difficulty, U256::ZERO);
+    };
+    mine_origin(B256::repeat_byte(0x42)).await;
+    let (api, _handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
+
+    for reset in [false, true] {
+        if reset {
+            mine_origin(B256::repeat_byte(0x43)).await;
+            api.anvil_reset(Some(Forking {
+                json_rpc_url: Some(origin_handle.http_endpoint()),
+                block_number: None,
+            }))
+            .await
+            .unwrap();
+        }
+        let pending = api.block_by_number(BlockNumberOrTag::Pending).await.unwrap().unwrap();
+        assert_eq!(pending.header.difficulty, U256::ZERO, "pending, reset {reset}");
+        api.mine_one().await.unwrap();
+        let mined = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        assert_eq!(mined.header.difficulty, U256::ZERO, "mined, reset {reset}");
+    }
 }
 
 // `debug_getRawReceipts` must serve pre-fork blocks from the upstream provider.
@@ -6491,4 +6533,159 @@ async fn test_fork_debug_get_raw_header_and_block_pre_fork() {
             fork.client().request::<_, Bytes>(method, (BlockId::number(3),)).await.unwrap_err();
         assert_eq!(err.as_error_resp().unwrap().code, -32001, "{method}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_retries_after_upstream_storage_error() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let (fork_url, reject_storage) =
+        spawn_rpc_proxy_failing_method_when_enabled(origin.http_endpoint(), "eth_getStorageAt")
+            .await;
+    let (_api, handle) = spawn(
+        NodeConfig::test()
+            .with_eth_rpc_url(Some(fork_url))
+            .with_hardfork(Some(EthereumHardfork::Prague.into())),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    // Mining reads the EIP-2935 history storage upstream, so the block fails while it's rejected.
+    reject_storage.store(true, Ordering::SeqCst);
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(Address::random())
+        .value(U256::from(1))
+        .nonce(nonce)
+        .gas_limit(21_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+
+    reject_storage.store(false, Ordering::SeqCst);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("automine did not retry the failed block");
+    assert!(receipt.status());
+    assert_eq!(receipt.block_number, Some(block_number + 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_retries_tx_after_upstream_account_error() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let to = Address::random();
+    let (fork_url, fail_account) =
+        spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    fail_account.store(true, Ordering::SeqCst);
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .value(U256::from(1))
+        .nonce(nonce)
+        .gas_limit(21_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+    // A block whose only transaction is deferred is retried rather than mined empty.
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+    // Manual mining still mines the block.
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number + 1);
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+
+    fail_account.store(false, Ordering::SeqCst);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("automine did not retry the skipped transaction");
+    assert!(receipt.status());
+    assert_eq!(receipt.block_number, Some(block_number + 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_drops_unrelated_invalid_tx_after_deferred_fork_error() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let to = Address::random();
+    let (fork_url, fail_account) =
+        spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (from, other) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let transfer = |from, to, tip| {
+        WithOtherFields::new(
+            TransactionRequest::default()
+                .from(from)
+                .to(to)
+                .value(U256::from(1))
+                .gas_limit(21_000)
+                .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+                .max_priority_fee_per_gas(tip),
+        )
+    };
+    // The higher tip orders the deferred transaction first.
+    let deferred = *provider.send_transaction(transfer(from, to, 2)).await.unwrap().tx_hash();
+    let _ = provider.send_transaction(transfer(other, from, 1)).await.unwrap();
+    // The unrelated sender is drained after admission, so its transaction is invalid.
+    api.anvil_set_balance(other, U256::ZERO).await.unwrap();
+
+    fail_account.store(true, Ordering::SeqCst);
+    api.evm_mine(None).await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+    assert!(provider.get_transaction_by_hash(deferred).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_skips_tx_when_upstream_rejects_account() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let to = Address::random();
+    let fork_url = spawn_rpc_proxy_failing_account(origin.http_endpoint(), to).await;
+    let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .value(U256::from(1))
+        .nonce(nonce)
+        .gas_limit(21_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let _pending = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // The endpoint answered with an error, which retrying won't change, so the transaction is
+    // left out of one block and not retried.
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number + 1);
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 }

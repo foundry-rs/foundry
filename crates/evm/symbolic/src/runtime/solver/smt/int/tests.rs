@@ -60,9 +60,6 @@ struct Case {
 
 #[test]
 fn int_encoding_matches_bit_vectors_on_random_expressions() {
-    if !z3_available() {
-        return;
-    }
     let (samples, seed) = match std::env::var("SYMBOLIC_INT_DIFFERENTIAL") {
         Ok(samples) => (
             samples.parse().expect("SYMBOLIC_INT_DIFFERENTIAL is a sample count"),
@@ -84,9 +81,6 @@ fn int_encoding_matches_bit_vectors_on_random_expressions() {
 
 #[test]
 fn int_encoding_matches_bit_vectors_on_boundary_operands() {
-    if !z3_available() {
-        return;
-    }
     let mut cx = SymCx::new();
     let (x, y, z) =
         (SymExpr::var(&mut cx, "x"), SymExpr::var(&mut cx, "y"), SymExpr::var(&mut cx, "z"));
@@ -209,18 +203,6 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
         }
     }
     assert_same_values(&mut cx, &cases, "boundary operands");
-}
-
-/// Returns whether z3 can run these tests. Linux CI installs z3, so there a missing z3 fails the
-/// test instead of letting it pass without checking anything.
-fn z3_available() -> bool {
-    let available =
-        Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success());
-    assert!(
-        available || !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some()),
-        "z3 is required for the integer encoding differential tests in Linux CI"
-    );
-    available
 }
 
 /// Evaluates every case under both encodings, in batches of z3 runs, and fails on any difference.

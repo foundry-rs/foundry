@@ -25,13 +25,17 @@ impl CompilerSettings for VyperSettings {
         f(&mut self.output_selection);
     }
 
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.output_selection.is_subset_of(&other.output_selection)
+    }
+
     fn can_use_cached(&self, other: &Self) -> bool {
         let Self {
             evm_version,
             optimize,
             opt_level,
             bytecode_metadata,
-            output_selection,
+            output_selection: _,
             search_paths,
             experimental_codegen,
             debug,
@@ -43,7 +47,7 @@ impl CompilerSettings for VyperSettings {
             && optimize == &other.optimize
             && opt_level == &other.opt_level
             && bytecode_metadata == &other.bytecode_metadata
-            && output_selection.is_subset_of(&other.output_selection)
+            && self.can_use_cached_outputs(other)
             && search_paths == &other.search_paths
             && experimental_codegen == &other.experimental_codegen
             && debug == &other.debug

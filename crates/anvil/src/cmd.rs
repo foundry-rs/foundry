@@ -24,7 +24,7 @@ use rand_08::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use std::{
     net::IpAddr,
     num::NonZeroU64,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, is_separator},
     pin::Pin,
     str::FromStr,
     sync::{
@@ -171,7 +171,8 @@ pub struct NodeArgs {
     /// This is an alias for both --load-state and --dump-state.
     ///
     /// It initializes the chain with the state and block environment stored at the file, if it
-    /// exists, and dumps the chain's state on exit.
+    /// exists, and dumps the chain's state on exit. If the value is an existing directory or ends
+    /// with a path separator, the file is `<VALUE>/state.json`.
     #[arg(
         long,
         value_name = "PATH",
@@ -192,7 +193,8 @@ pub struct NodeArgs {
 
     /// Dump the state and block environment of chain on exit to the given file.
     ///
-    /// If the value is a directory, the state will be written to `<VALUE>/state.json`.
+    /// If the value is an existing directory or ends with a path separator, the state will be
+    /// written to `<VALUE>/state.json`.
     #[arg(long, value_name = "PATH", conflicts_with = "init")]
     pub dump_state: Option<PathBuf>,
 
@@ -848,12 +850,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
         interval: Duration,
         preserve_historical_states: bool,
     ) -> Self {
-        let dump_state = dump_state.map(|mut dump_state| {
-            if dump_state.is_dir() {
-                dump_state = dump_state.join("state.json");
-            }
-            dump_state
-        });
+        let dump_state = dump_state.map(|dump_state| state_file_path(&dump_state));
 
         // periodically flush the state
         let interval = tokio::time::interval_at(Instant::now() + interval, interval);
@@ -947,11 +944,7 @@ impl StateFile {
 
     /// Parse from file but only if it exists
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self, String> {
-        let mut path = path.as_ref().to_path_buf();
-        if path.is_dir() {
-            path = path.join("state.json");
-        }
-        let mut state = Self { path, state: None };
+        let mut state = Self { path: state_file_path(path.as_ref()), state: None };
         if !state.path.exists() {
             return Ok(state);
         }
@@ -1025,6 +1018,14 @@ fn duration_from_secs_f64(s: &str) -> Result<Duration, String> {
     Duration::try_from_secs_f64(s).map_err(|e| e.to_string())
 }
 
+/// Returns the state file for `path`: `<path>/state.json` when `path` is an existing directory or
+/// ends with a path separator, otherwise `path` itself.
+fn state_file_path(path: &Path) -> PathBuf {
+    let names_dir =
+        path.as_os_str().as_encoded_bytes().last().is_some_and(|&b| is_separator(b.into()));
+    if names_dir || path.is_dir() { path.join("state.json") } else { path.to_path_buf() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,6 +1087,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), format!("failed to create dir {parent:?}: {io_err}"));
+    }
+
+    #[tokio::test]
+    async fn dump_state_to_missing_dir_with_trailing_separator() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        for (path, file) in [
+            (dir.path().join("missing/"), dir.path().join("missing").join("state.json")),
+            (dir.path().join("file"), dir.path().join("file")),
+        ] {
+            PeriodicStateDumper::new(api.clone(), Some(path), Duration::from_secs(60), false)
+                .dump()
+                .await;
+            let state = foundry_common::fs::read_json_file::<SerializableState>(&file).unwrap();
+            assert_eq!(state.best_block_number, Some(0));
+        }
+
+        let state = StateFile::parse_path(dir.path().join("other/")).unwrap();
+        assert_eq!(state.path, dir.path().join("other").join("state.json"));
+        assert!(state.state.is_none());
     }
 
     #[cfg(feature = "base")]

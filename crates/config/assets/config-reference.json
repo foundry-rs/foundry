@@ -121,7 +121,7 @@
         "FOUNDRY_CACHE",
         "DAPP_CACHE"
       ],
-      "description": "Whether to cache compiler output so that unchanged sources are not recompiled.\n\nThe cache is stored in `cache_path`. When disabled, every build compiles all sources. The\n`--no-cache` flag disables the cache for one run, and `force` (or `--force`) clears it\nbefore building. The cache is also bypassed while `deny` is `warnings` or `notes`, so that\nwarnings are reported on every build."
+      "description": "Whether to cache compiler output so that unchanged sources are not recompiled.\n\nThe cache is stored in `cache_path`. When disabled, every build compiles and lints all\nsources. The `--no-cache` flag disables the cache for one run, and `force` (or `--force`)\nclears it before building. The compiler cache is also bypassed while `deny` is `warnings`\nor `notes`, so that warnings are reported on every build."
     },
     {
       "key": "cache_path",
@@ -134,7 +134,7 @@
         "DAPP_CACHE_PATH",
         "DAPP_TEST_CACHE_PATH"
       ],
-      "description": "Directory for the compiler cache and other project caches, relative to the project root.\n\nIt holds the compiler cache file (`solidity-files-cache.json`), the `forge coverage` and\nexternal compiler caches, and the sensitive parts of `forge script` broadcast logs, such as\nRPC URLs, which are kept out of `broadcast`. `test_failures_file` and `mutation_dir`\ndefault to paths under `cache` but are set separately, so changing `cache_path` does not\nmove them. The `--cache-path` flag overrides this setting."
+      "description": "Directory for the compiler cache and other project caches, relative to the project root.\n\nIt holds the compiler cache file (`solidity-files-cache.json`), the last lint-on-build\nresult (`lint-cache.json`), which `forge build` replays while the lint inputs are\nunchanged, the `forge coverage` and external compiler caches, and the sensitive parts of\n`forge script` broadcast logs, such as RPC URLs, which are kept out of `broadcast`.\n`test_failures_file` and `mutation_dir` default to paths under `cache` but are set\nseparately, so changing `cache_path` does not move them. The `--cache-path` flag overrides\nthis setting."
     },
     {
       "key": "dynamic_test_linking",
@@ -1154,7 +1154,7 @@
       "env": [
         "FOUNDRY_FUZZ_MUTATION_WEIGHT_CMP"
       ],
-      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
+      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution, or with argument values solved to flip them.\n\nValues are solved for calls that add coverage, by running the call again once for each\n`uint`, `int` or `address` word of its static arguments, up to 16 words, with that word\nchanged by one. A comparison operand that moves by exactly one with the word is then solved\nfor it. These extra calls run only with a corpus directory and EVM edge coverage, and in\ninvariant tests only on the first worker and not with `call_override`.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
     },
     {
       "key": "fuzz.failure_persist_dir",
@@ -1618,7 +1618,7 @@
       "env": [
         "FOUNDRY_INVARIANT_MUTATION_WEIGHT_CMP"
       ],
-      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
+      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution, or with argument values solved to flip them.\n\nValues are solved for calls that add coverage, by running the call again once for each\n`uint`, `int` or `address` word of its static arguments, up to 16 words, with that word\nchanged by one. A comparison operand that moves by exactly one with the word is then solved\nfor it. These extra calls run only with a corpus directory and EVM edge coverage, and in\ninvariant tests only on the first worker and not with `call_override`.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
     },
     {
       "key": "invariant.failure_persist_dir",
@@ -1905,7 +1905,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_INTEGER_ENCODING"
       ],
-      "description": "Whether to race an integer encoding of queries with nonlinear arithmetic against the\nconfigured solver.\n\n- `off`: queries go only to the configured solver.\n- `auto`: a query that multiplies, divides or takes a remainder between symbolic values or\n  uses `addmod` or `mulmod`, and that the integer encoding covers, also goes to z3 on that\n  encoding, which starts first. The first `sat` or `unsat` answer wins and cancels the\n  other solver, after validating any model it returns; when an integer model fails\n  validation and the bit-vector query is `unsat`, the query fails instead. Other queries go\n  only to the configured solver.\n\nThe integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping\noperators reduce modulo `2^256`, so both queries have the same answers and models. Integer\nsolving decides many products and quotients that bit-vector solving times out on. The race\nruns `z3` from `PATH`, is skipped when `z3` is not installed, and is ignored when\n`solver_command` or `solver_portfolio` is set. The `int_encoding_races` and\n`int_encoding_unsat` result counters record how often it ran and decided `unsat`."
+      "description": "Whether to race an integer encoding of queries against the configured solver.\n\n- `off`: queries go only to the configured solver.\n- `auto`: a query that the integer encoding covers also goes to z3 on that encoding. For a\n  query that multiplies, divides or takes a remainder between symbolic values or uses\n  `addmod` or `mulmod`, the integer query starts first; for any other query, it starts only\n  once the bit-vector query has run for a short time without an answer, so a query the\n  configured solver answers quickly never waits for it. The first `sat` or `unsat` answer\n  wins and cancels the other solver, after validating any model it returns; when an integer\n  model fails validation and the bit-vector query is `unsat`, the query fails instead.\n\nThe integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping\noperators reduce modulo `2^256`, so both queries have the same answers and models. Integer\nsolving decides many products and quotients, and some comparisons of differences, that\nbit-vector solving times out on. The race runs `z3` from `PATH`, is skipped when `z3` is\nnot installed, and is ignored when `solver_command` or `solver_portfolio` is set. The\n`int_encoding_races` and `int_encoding_unsat` result counters record how many queries\nraced the integer encoding and how many it decided `unsat`."
     },
     {
       "key": "symbolic.timeout",
@@ -2815,7 +2815,7 @@
       "type": "table",
       "table": true,
       "default": null,
-      "description": "Which chains and RPC endpoints have their fork state cached on disk.\n\nFork data (accounts, storage and block data) is cached per chain and block under\n`~/.foundry/cache/rpc/<chain>/<block>/`, so later runs of the same fork block reuse it\ninstead of fetching it again. A fork is cached only if both `chains` and `endpoints` match\nit. Local development chains (chain IDs 99, 1337 and 31337) are never cached.\n`no_storage_caching` disables caching regardless of this table, and `forge cache clean`\nremoves the cache.\n\n```toml\n[profile.default.rpc_storage_caching]\nchains = [\"mainnet\", \"optimism\"]\nendpoints = \"remote\"\n```"
+      "description": "Which chains and RPC endpoints have their fork state cached on disk.\n\nFork data (accounts, storage and block data) is cached per chain and block under\n`~/.foundry/cache/rpc/<chain>/<block>`, so later runs of the same fork block reuse it\ninstead of fetching it again. A fork is cached only if both `chains` and `endpoints` match\nit. Local development chains (chain IDs 99, 1337 and 31337) are never cached.\n`no_storage_caching` disables caching regardless of this table. `path` stores the cache in\nanother directory, such as one inside the project; `forge cache clean` only removes the\ncache in the default directory.\n\n```toml\n[profile.default.rpc_storage_caching]\nchains = [\"mainnet\", \"optimism\"]\nendpoints = \"remote\"\npath = \"fork-cache\"\n```"
     },
     {
       "key": "rpc_storage_caching.chains",
@@ -2834,6 +2834,14 @@
       "description": "RPC endpoints whose fork state is cached.\n\nValid values:\n\n- `\"all\"`: cache every endpoint.\n- `\"remote\"`: cache endpoints whose URL contains neither `localhost:` nor `127.0.0.1:`.\n- Any other string: a regular expression; endpoints whose URL matches it are cached."
     },
     {
+      "key": "rpc_storage_caching.path",
+      "section": null,
+      "type": "string (path)",
+      "table": false,
+      "default": null,
+      "description": "Directory the fork state is cached in, instead of `~/.foundry/cache/rpc`.\n\nA relative path is resolved against the project root, so the cache of pinned fork blocks\ncan be kept with the project. To commit it, choose a directory that is not ignored, for\nexample not inside `cache/`. A cached block is reused only by forks of the same RPC URL,\nheaders and JWT; a fork from another source fetches the state again and overwrites the\ncached block. `forge cache` only manages the default directory."
+    },
+    {
       "key": "no_storage_caching",
       "section": null,
       "type": "boolean",
@@ -2844,7 +2852,7 @@
         "DAPP_NO_STORAGE_CACHING",
         "DAPP_TEST_NO_STORAGE_CACHING"
       ],
-      "description": "Whether to disable on-disk caching of fork state entirely.\n\nWhen enabled, every account and storage slot is fetched from the endpoint and nothing is\nread from or written to `~/.foundry/cache/rpc`, overriding `rpc_storage_caching`. This also\napplies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork\nblock from an older cache. The `--no-storage-caching` flag enables it for a single run."
+      "description": "Whether to disable on-disk caching of fork state entirely.\n\nWhen enabled, every account and storage slot is fetched from the endpoint and nothing is\nread from or written to the fork cache, overriding `rpc_storage_caching`. This also\napplies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork\nblock from an older cache. The `--no-storage-caching` flag enables it for a single run."
     },
     {
       "key": "no_fork_bal",
@@ -3846,7 +3854,7 @@
         "DAPP_COMPILATION_RESTRICTIONS",
         "DAPP_TEST_COMPILATION_RESTRICTIONS"
       ],
-      "description": "Restrictions on the compiler settings that matching source files may be compiled with.\n\nA restriction applies to the files matched by `paths` and to every file that imports them.\nForge compiles each file with the first settings profile (the main settings, then\n`additional_compiler_profiles` in order) that satisfies all restrictions that apply to it.\nFields:\n\n- `paths` (required): a glob matched against source paths, absolute or relative to the\n  project root, such as `src/Counter.sol`, `src/{Counter,Factory}.sol` or `src/v1/**`.\n- `version`: a solc version requirement with an explicit operator, such as `=0.8.11`,\n  `>=0.8.11` or `>=0.8.11 <0.9.0`; bare versions such as `0.8.11` are rejected.\n- `via_ir`: the required `via_ir` setting.\n- `bytecode_hash`: the required metadata hash method.\n- `optimizer_runs`, or a range with `min_optimizer_runs` and/or `max_optimizer_runs`.\n- `evm_version`, or a range with `min_evm_version` and/or `max_evm_version`.\n\nAn exact value cannot be combined with a minimum or maximum for the same setting. When\nseveral entries match a file, their restrictions are merged; if they conflict, Forge warns\nand keeps the first.\n\n```toml\n[profile.default]\nadditional_compiler_profiles = [{ name = \"via-ir\", via_ir = true }]\ncompilation_restrictions = [\n    { paths = \"test/**\", via_ir = false },\n    { paths = \"src/Counter.sol\", via_ir = true },\n]\n```\n\nBecause restrictions extend to importing files, a test that imports a restricted contract\nmust satisfy the same restrictions unless it deploys the contract without importing it, for\nexample with `vm.deployCode`."
+      "description": "Restrictions on the compiler settings that matching source files may be compiled with.\n\nA restriction applies to the files matched by `paths` and to every file that imports them.\nForge compiles each file with the first settings profile (the main settings, then\n`additional_compiler_profiles` in order) that satisfies all restrictions that apply to it.\nFields:\n\n- `paths` (required): a glob matched against source paths, absolute or relative to the\n  project root, such as `src/Counter.sol`, `src/{Counter,Factory}.sol` or `src/v1/**`.\n- `version`: a solc version requirement with an explicit operator, such as `=0.8.11`,\n  `>=0.8.11` or `>=0.8.11 <0.9.0`; bare versions such as `0.8.11` are rejected.\n- `compiler`: the compiler that builds the matched paths instead of the one set by `solc`\n  or `--use`: `solc` for a solc release selected by version, or any value `solc` takes,\n  such as `solar`, `solar:<version>` or a path. Unlike the other keys, it doesn't extend to\n  importing files: a file builds its imports with its own compiler.\n- `via_ir`: the required `via_ir` setting.\n- `bytecode_hash`: the required metadata hash method.\n- `optimizer_runs`, or a range with `min_optimizer_runs` and/or `max_optimizer_runs`.\n- `evm_version`, or a range with `min_evm_version` and/or `max_evm_version`.\n\nAn exact value cannot be combined with a minimum or maximum for the same setting. When\nseveral entries match a file, their restrictions are merged; if they conflict, Forge warns\nand keeps the first.\n\n```toml\n[profile.default]\nadditional_compiler_profiles = [{ name = \"via-ir\", via_ir = true }]\ncompilation_restrictions = [\n    { paths = \"test/**\", via_ir = false },\n    { paths = \"src/Counter.sol\", via_ir = true },\n]\n```\n\nBecause restrictions extend to importing files, a test that imports a restricted contract\nmust satisfy the same restrictions unless it deploys the contract without importing it, for\nexample with `vm.deployCode`."
     },
     {
       "key": "script_execution_protection",

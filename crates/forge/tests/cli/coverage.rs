@@ -3390,10 +3390,18 @@ contract AContract {
 }
 
 // Solar compiles any enabled optimizer with `-Ogas` or `-Osize`, which folds away the always-true
-// `x == x` condition. `--ir-minimum` has no effect with Solar, so coverage stays unoptimized.
+// `x == x` condition. `--ir-minimum` has no effect with Solar, so coverage stays unoptimized, while
+// sources restricted to solc still get the minimum-optimization IR pipeline.
 #[forgetest]
 fn ir_minimum_ignored_with_solar(prj: _, cmd: _) {
     prj.insert_ds_test();
+    prj.add_test("Old.sol", "pragma solidity =0.7.6; contract Old {}");
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "test/Old.sol", "compiler": "0.7.6" }
+        ]))
+        .unwrap();
+    });
     prj.add_source(
         "AContract.sol",
         r#"
@@ -3442,6 +3450,16 @@ contract AContractTest is DSTest {
 Warning: `--ir-minimum` has no effect with Solar, so coverage runs unoptimized.
 ...
 "#]]);
+
+    let metadata = |artifact: &str| {
+        let artifact = prj.root().join("cache/coverage/artifacts").join(artifact);
+        serde_json::from_str::<Value>(&fs::read_to_string(artifact).unwrap()).unwrap()["metadata"]
+            .take()
+    };
+    let old = metadata("Old.sol/Old.json");
+    assert_eq!(old["compiler"]["version"], "0.7.6+commit.7338295f");
+    assert_eq!(old["settings"]["viaIR"], true);
+    assert_eq!(metadata("AContract.sol/AContract.json")["settings"]["optimizer"]["enabled"], false);
 }
 
 // `--keep-optimizer` keeps the optimizer, which folds away the always-true `x == x` condition.
@@ -5070,6 +5088,7 @@ fn coverage_separates_compiler_builds(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/A.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5430,6 +5449,7 @@ fn coverage_cache_preserves_free_only_builds(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/Free.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5893,6 +5913,7 @@ fn coverage_bytecode_report_profiles(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/ViaIr.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,

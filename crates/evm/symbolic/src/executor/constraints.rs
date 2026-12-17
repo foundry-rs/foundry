@@ -47,6 +47,7 @@ impl SymbolicExecutor {
         let cond = memory.load_word(&mut self.cx, in_offset + 4)?;
         let cond = cond.nonzero_bool(&mut self.cx);
         let accepted = if skip { cond.not(&mut self.cx) } else { cond };
+        let mut skip_payload = None;
         let revert_data = if !skip {
             SymReturnData::from_concrete_bytes(&mut self.cx, MAGIC_ASSUME.to_vec())
         } else if state.call_depth == 0 {
@@ -61,6 +62,7 @@ impl SymbolicExecutor {
                 )?;
                 payload.extend_from_slice(reason.as_bytes());
             }
+            skip_payload = Some(payload.clone());
             SymReturnData::from_concrete_bytes(&mut self.cx, payload)
         } else {
             error_string_return_data(&mut self.cx, "vm.skip: `skip` can only be used at test level")
@@ -71,6 +73,7 @@ impl SymbolicExecutor {
                 complete_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             }
             Some(false) => {
+                state.skip_payloads.extend(skip_payload);
                 revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, revert_data)?;
             }
             None => {
@@ -89,10 +92,12 @@ impl SymbolicExecutor {
                 )?;
                 worklist.push_back(accepted_state);
                 // The rejected branch runs in place: an uncaught revert discards it without a
-                // solver query. A caught one is checked before it calls out or completes.
+                // solver query, and an uncaught skip is checked only when no path succeeds. A
+                // caught one is checked before it calls out or completes.
                 state.constraints.push(accepted.not(&mut self.cx));
                 state.set_corpus_seed_models(rejected_seed_models);
                 state.defer_feasibility_check();
+                state.skip_payloads.extend(skip_payload);
                 revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, revert_data)?;
             }
         }
@@ -140,29 +145,6 @@ impl SymbolicExecutor {
             }
         }
         Ok(low)
-    }
-
-    pub(super) fn assume_expr_at_least(
-        &mut self,
-        state: &mut PathState,
-        expr: &SymExpr,
-        min: usize,
-    ) -> Result<bool, SymbolicError> {
-        let condition =
-            SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Uge, expr, U256::from(min));
-        match condition.as_const() {
-            Some(value) => Ok(value),
-            None => {
-                let mut constraints = state.constraints.clone();
-                constraints.push(condition);
-                if self.is_sat_with_state(state, &constraints)? {
-                    state.constraints = constraints;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-        }
     }
 
     /// Proves that every feasible value is at least `min` without restricting the path.
@@ -284,7 +266,10 @@ impl SymbolicExecutor {
         let value = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
         let min = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
         let max = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 2)?;
-        let (Some(min_word), Some(max_word)) = (min.as_const(), max.as_const()) else {
+        let (Some(min_word), Some(max_word)) = (
+            state.constrained_word(&mut self.cx, &min),
+            state.constrained_word(&mut self.cx, &max),
+        ) else {
             return Err(SymbolicError::Unsupported("symbolic vm.bound range"));
         };
         let order = |a: &U256, b: &U256| {

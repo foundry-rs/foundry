@@ -740,11 +740,14 @@ impl Cheatcode for rollCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { newHeight } = self;
         let current_height = ccx.block_number();
-        if ccx.spec().into() >= SpecId::PRAGUE && *newHeight > current_height {
+        if ccx.spec().into() >= SpecId::PRAGUE
+            && *newHeight > current_height
+            && has_eip2935_history(ccx.evm.state_mut())?
+        {
             let mut block_number = forward_fill_start(current_height, *newHeight);
             while block_number < *newHeight {
                 let block_hash = Host::block_hash(ccx.evm, &block_number).unwrap_or_default();
-                set_eip2935_blockhash(ccx.evm.state_mut(), block_number, block_hash)?;
+                write_eip2935_blockhash(ccx.evm.state_mut(), block_number, block_hash)?;
                 block_number += U256::ONE;
             }
         }
@@ -1991,9 +1994,26 @@ fn set_eip2935_blockhash(
     block_number: U256,
     block_hash: B256,
 ) -> Result<()> {
-    if state.account(&HISTORY_STORAGE_ADDRESS)?.code_hash() != keccak256(&HISTORY_STORAGE_CODE) {
-        return Ok(());
+    if has_eip2935_history(state)? {
+        write_eip2935_blockhash(state, block_number, block_hash)?;
     }
+    Ok(())
+}
+
+/// Returns whether the EIP-2935 history contract is deployed.
+fn has_eip2935_history(state: &mut State<'_>) -> Result<bool> {
+    Ok(state.account(&HISTORY_STORAGE_ADDRESS)?.code_hash() == keccak256(&HISTORY_STORAGE_CODE))
+}
+
+/// Writes `block_hash` to the EIP-2935 history storage without checking that the history contract
+/// is deployed.
+///
+/// Writes do not warm the history account or slot.
+fn write_eip2935_blockhash(
+    state: &mut State<'_>,
+    block_number: U256,
+    block_hash: B256,
+) -> Result<()> {
     state
         .storage_slot(&HISTORY_STORAGE_ADDRESS, history_storage_slot(block_number))
         .map_err(|e| {

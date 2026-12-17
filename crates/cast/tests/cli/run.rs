@@ -690,6 +690,41 @@ async fn cast_run_warns_on_skipped_system_transactions(cmd: _) {
             .assert_success()
             .stderr_eq("Executing previous transactions from the block.\n");
 
+        // HyperEVM system transactions from other senders, such as token credits, are known by
+        // their unsigned zero-price legacy envelope.
+        let hyperevm = spawn_rpc_proxy_mapping_method(
+            endpoint.clone(),
+            "eth_getBlockByNumber",
+            move |_, mut block| {
+                if let Some(txs) = block["transactions"].as_array_mut() {
+                    for tx in txs.iter_mut().filter(|tx| tx["hash"] == json!(system_tx)) {
+                        let credit = tx.as_object_mut().unwrap();
+                        for field in
+                            ["maxFeePerGas", "maxPriorityFeePerGas", "accessList", "yParity"]
+                        {
+                            credit.remove(field);
+                        }
+                        let sender = json!("0x20000000000000000000000000000000000000c5");
+                        credit.extend([
+                            ("type".into(), json!("0x0")),
+                            ("chainId".into(), json!("0x3e7")),
+                            ("gasPrice".into(), json!("0x0")),
+                            ("r".into(), json!("0x1")),
+                            ("s".into(), sender.clone()),
+                            ("v".into(), json!("0x7f2")),
+                            ("from".into(), sender),
+                        ]);
+                    }
+                }
+                block
+            },
+        )
+        .await;
+        cmd.cast_fuse()
+            .args(["run", &target.to_string(), "--rpc-url", &hyperevm, "--no-bal"])
+            .assert_success()
+            .stderr_eq(format!("Executing previous transactions from the block.\n{warning}"));
+
         // ArbOS internal transactions are skipped without a warning on any chain, since Orbit
         // chains are unknown to `alloy-chains`, and even with `--replay-system-txes`, since they
         // cannot be converted for replay.
@@ -713,6 +748,36 @@ async fn cast_run_warns_on_skipped_system_transactions(cmd: _) {
                 .assert_success()
                 .stderr_eq("Executing previous transactions from the block.\n");
         }
+    }
+
+    // Anvil's impersonation placeholder signature is not a HyperEVM system transaction, so these
+    // transfers replay as targets and as the prefix of a later transaction.
+    let (api, handle) = anvil::spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(999u64))
+            .with_base_fee(Some(0))
+            .with_gas_price(Some(0))
+            .with_transaction_order(TransactionOrder::Fifo),
+    )
+    .await;
+    let endpoint = handle.http_endpoint();
+    let provider = handle.http_provider();
+    // `0x…01` also matches the placeholder `s = 1`.
+    let sender = Address::with_last_byte(1);
+    api.anvil_impersonate_account(sender).await.unwrap();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut transfers = Vec::new();
+    for _ in 0..2 {
+        let tx = TransactionRequest::default().with_from(sender).with_to(Address::ZERO);
+        transfers
+            .push(*provider.send_transaction(tx.with_gas_price(0).into()).await.unwrap().tx_hash());
+    }
+    api.mine_one().await.unwrap();
+    for transfer in transfers {
+        cmd.cast_fuse()
+            .args(["run", &transfer.to_string(), "--rpc-url", &endpoint, "--no-bal"])
+            .assert_success()
+            .stderr_eq("Executing previous transactions from the block.\n");
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::Chain;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, fmt::Formatter, str::FromStr};
+use std::{fmt, fmt::Formatter, path::PathBuf, str::FromStr};
 use unit_prefix::NumberPrefix;
 
 /// Settings to configure caching of remote.
@@ -26,6 +26,15 @@ pub struct StorageCachingConfig {
     /// - `"remote"`: cache endpoints whose URL contains neither `localhost:` nor `127.0.0.1:`.
     /// - Any other string: a regular expression; endpoints whose URL matches it are cached.
     pub endpoints: CachedEndpoints,
+    /// Directory the fork state is cached in, instead of `~/.foundry/cache/rpc`.
+    ///
+    /// A relative path is resolved against the project root, so the cache of pinned fork blocks
+    /// can be kept with the project. To commit it, choose a directory that is not ignored, for
+    /// example not inside `cache/`. A cached block is reused only by forks of the same RPC URL,
+    /// headers and JWT; a fork from another source fetches the state again and overwrites the
+    /// cached block. `forge cache` only manages the default directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 impl StorageCachingConfig {
@@ -256,7 +265,11 @@ mod tests {
 
         assert_eq!(
             w.rpc_storage_caching,
-            StorageCachingConfig { chains: CachedChains::All, endpoints: CachedEndpoints::Remote }
+            StorageCachingConfig {
+                chains: CachedChains::All,
+                endpoints: CachedEndpoints::Remote,
+                path: None,
+            }
         );
 
         let s = r#"rpc_storage_caching = { chains = [1, "optimism", 999999], endpoints = "all"}"#;
@@ -271,8 +284,14 @@ mod tests {
                     Chain::from_id(999999)
                 ]),
                 endpoints: CachedEndpoints::All,
+                path: None,
             }
-        )
+        );
+
+        let s = r#"rpc_storage_caching = { chains = "all", endpoints = "all", path = "cache/rpc"}"#;
+        let w: Wrapper = toml::from_str(s).unwrap();
+
+        assert_eq!(w.rpc_storage_caching.path, Some("cache/rpc".into()));
     }
 
     #[test]

@@ -270,6 +270,19 @@ impl TempoOpts {
         self.has_sponsor_submission() || self.sponsor_url.is_some() || self.print_sponsor_hash
     }
 
+    /// Rejects a Tempo sponsor for a `--browser` send, before any signer or wallet starts.
+    ///
+    /// A browser wallet signs a standard EVM transaction, which carries no fee payer signature,
+    /// so the sender would pay the fee instead of the sponsor.
+    pub fn ensure_browser_unsponsored(&self, browser: bool) -> Result<()> {
+        eyre::ensure!(
+            !browser || !self.has_sponsor_submission(),
+            "--tempo.sponsor cannot be combined with --browser: browser wallets sign standard EVM \
+             transactions, which a sponsor cannot pay for"
+        );
+        Ok(())
+    }
+
     /// Resolves sponsor CLI options into a reusable sponsor config for transaction submission.
     pub async fn sponsor_config(&self) -> Result<Option<TempoSponsor>> {
         let Some(sponsor) = self.sponsor else {

@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap as Map},
     fmt::{self, Write},
+    ops::Range,
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -1409,6 +1410,10 @@ pub struct TestResult {
     #[serde(skip)]
     pub gas_report_traces: Vec<Vec<CallTraceArena>>,
 
+    /// Replayed handler traces in `traces` to skip when the campaign supplies gas samples.
+    #[serde(skip)]
+    pub gas_report_skip: Range<usize>,
+
     /// Raw line coverage info
     #[serde(skip)]
     pub line_coverage: Option<HitMaps>,
@@ -2096,6 +2101,11 @@ impl TestKindReport {
             // We return 0 since it's not applicable
             Self::Invariant { .. } | Self::Symbolic { .. } | Self::Replay { .. } => 0,
         }
+    }
+
+    /// Returns whether this report measures gas.
+    pub const fn has_gas(&self) -> bool {
+        matches!(self, Self::Unit { .. } | Self::Fuzz { .. } | Self::Table { .. })
     }
 }
 
