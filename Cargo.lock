@@ -3529,6 +3529,7 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+ "uuid 1.28.0",
  "windows-sys 0.61.2",
  "yansi",
 ]
