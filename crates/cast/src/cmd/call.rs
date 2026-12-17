@@ -725,6 +725,7 @@ impl CallArgs {
             // base fee validation like `eth_call`.
             let (mut evm_env, call_defaults) =
                 executor.prepare_call_env(from, tx_kind, input, value);
+            evm_env.block.gas_limit = executor.evm_env().block.gas_limit;
             let priority_fee = tx.max_priority_fee_per_gas().unwrap_or_default();
             let gas_price = tx.max_fee_per_gas().or(tx.gas_price()).unwrap_or_default();
             if gas_price != 0 || priority_fee != 0 {
