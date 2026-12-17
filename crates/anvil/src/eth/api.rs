@@ -58,7 +58,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
-    map::{AddressSet, B256Set, HashMap, HashSet},
+    map::{AddressMap, AddressSet, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{EMPTY_STRING_CODE, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
@@ -507,10 +507,12 @@ impl<N: Network> EthApi<N> {
         // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
-        // Drop the queued transactions that the new nonce made stale, before the ready ones are
+        // Drop the transactions that the new nonce made stale, before the ready ones are
         // relinked.
         self.pool.prune_account_nonces(&[(address, nonce.saturating_to())].into_iter().collect());
         self.pool.set_sender_nonce(address, nonce.saturating_to());
+        // Pruning a stale transaction may unblock its dependents without announcing them.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -566,6 +568,8 @@ impl<N: Network> EthApi<N> {
             .into());
         }
         self.backend.set_base_fee(basefee.saturating_to());
+        // A lower base fee may make waiting transactions mineable.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -1855,11 +1859,39 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_load_state(&self, buf: Bytes) -> Result<bool> {
         rpc_info!("anvil_loadState");
         let loaded = self.backend.load_state_bytes(buf).await?;
-        #[cfg(feature = "base")]
         if loaded {
+            #[cfg(feature = "base")]
             self.invalidate_base_eip8130_pool();
+            let _mining = self.backend.lock_mining().await;
+            self.prune_pool_to_account_nonces().await;
         }
         Ok(loaded)
+    }
+
+    /// Drops the pooled transactions that the current account nonces made stale and lets the
+    /// miner select the rest again, after the chain state moved without mining them, like a state
+    /// load, reorg or rollback. The caller holds the mining lock.
+    ///
+    /// The state change already took effect, so a sender whose nonce can't be read, e.g. after a
+    /// fork error, is skipped instead of failing the call.
+    async fn prune_pool_to_account_nonces(&self) {
+        let senders = self
+            .pool
+            .ready_transactions()
+            .chain(self.pool.pending_transactions())
+            .map(|tx| *tx.pending_transaction.sender())
+            .collect::<AddressSet>();
+        let mut nonces = AddressMap::default();
+        for sender in senders {
+            match self.backend.current_nonce(sender).await {
+                Ok(nonce) => {
+                    nonces.insert(sender, nonce);
+                }
+                Err(err) => warn!(target: "node", ?sender, ?err, "failed to read nonce for pool"),
+            }
+        }
+        self.pool.prune_account_nonces(&nonces);
+        self.miner.retry_ready_transactions(Duration::ZERO);
     }
 
     async fn block_request(
@@ -2037,6 +2069,7 @@ impl EthApi<FoundryNetwork> {
             self.rollback_block(common_height).await?.ok_or(BlockchainError::BlockNotFound)?;
 
         self.rollback_backend(common_block, &mining_guard).await?;
+        self.prune_pool_to_account_nonces().await;
         Ok(())
     }
 
@@ -5019,6 +5052,7 @@ impl EthApi<FoundryNetwork> {
 
         self.rollback_backend(common_block, &mining_guard).await?;
         self.backend.reorg(depth, block_pool_txs, &replaced_blocks, &mining_guard).await?;
+        self.prune_pool_to_account_nonces().await;
         Ok(())
     }
 
@@ -5483,13 +5517,14 @@ impl EthApi<FoundryNetwork> {
     /// Mines exactly one block while the caller holds the mining lock.
     async fn mine_one_locked(&self, pin_timestamp: bool) -> Result<()> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
-        let outcome = self
+        let mut outcome = self
             .backend
             .mine_block_locked(transactions, pin_timestamp, false)
             .await
             .map_err(BlockchainError::redact_fork_request)?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
+        self.pool.add_expired_transactions(&mut outcome);
         if let Some(delay) = self.pool.on_mined_block(outcome) {
             self.miner.retry_ready_transactions(delay);
         }
@@ -5902,6 +5937,9 @@ impl EthApi<FoundryNetwork> {
             ))
         };
         let incoming_cost = max_fee_charge(incoming)?;
+        // An expired transaction can wait in the pool while its fee cap is too low, but it can
+        // never be included, so it reserves nothing.
+        let now = self.backend.eip8130_pool_timestamp_ms();
         let mut reserved = U256::ZERO;
         for pooled in self.pool.all_transactions() {
             if pooled.provides == replacing_markers {
@@ -5912,7 +5950,9 @@ impl EthApi<FoundryNetwork> {
             else {
                 continue;
             };
-            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer {
+            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer
+                || signed.tx().is_expired_at(now)
+            {
                 continue;
             }
             reserved = reserved.saturating_add(max_fee_charge(signed)?);

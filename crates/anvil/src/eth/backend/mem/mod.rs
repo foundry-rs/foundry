@@ -7511,6 +7511,10 @@ where
                 invalid,
                 not_yet_valid,
                 account_nonces,
+                timestamp: header.timestamp,
+                base_fee: header.base_fee_per_gas.unwrap_or_default(),
+                blob_base_fee: current_excess_blob_gas_and_price
+                    .map_or(0, |blob| blob.blob_gasprice),
             };
 
             (outcome, header, block_hash)
