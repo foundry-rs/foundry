@@ -676,3 +676,164 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 
 "#]]);
 }
+
+#[forgetest]
+fn equivalence_past_end_calldatacopy_zero_fills_clean_and_dirty_memory(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.via_ir = false;
+        config.symbolic.loop_bound = Some(2);
+    });
+    prj.add_source(
+        "Paginator.sol",
+        r#"
+contract Paginator {
+    uint256[] internal items;
+
+    function getSlice(uint256 offset, uint256 limit) external view returns (uint256[] memory page) {
+        uint256 len = items.length;
+        if (offset >= len || limit == 0) {
+            return new uint256[](0);
+        }
+        uint256 count;
+        unchecked {
+            uint256 avail = len - offset;
+            count = limit < avail ? limit : avail;
+        }
+        page = new uint256[](count);
+        for (uint256 i; i < count; ++i) {
+            page[i] = items[offset + i];
+        }
+    }
+}
+
+contract PaginatorAlt {
+    uint256[] internal items;
+
+    function getSlice(uint256 offset, uint256 limit) external view returns (uint256[] memory page) {
+        uint256 len = items.length;
+        if (limit == 0 || offset >= len) {
+            return new uint256[](0);
+        }
+        uint256 avail = len - offset;
+        uint256 count = avail < limit ? avail : limit;
+        page = new uint256[](count);
+        for (uint256 i = 0; i < count; i = i + 1) {
+            page[i] = items[offset + i];
+        }
+    }
+}
+
+contract DirtyZeroFill {
+    function probe(uint256 words) external pure returns (uint256 before, uint256 first, uint256 second) {
+        require(words >= 1 && words <= 1024);
+        assembly {
+            mstore(0x80, 0xdeadbeef)
+            mstore(0xa0, 0x1111)
+            mstore(0xc0, 0x2222)
+            calldatacopy(0xa0, calldatasize(), shl(5, words))
+            before := mload(0x80)
+            first := mload(0xa0)
+            second := mload(0xc0)
+        }
+    }
+}
+
+contract DirtyZeroFillDirect {
+    function probe(uint256 words) external pure returns (uint256 before, uint256 first, uint256 second) {
+        require(words >= 1 && words <= 1024);
+        before = 0xdeadbeef;
+        first = 0;
+        second = words == 1 ? 0x2222 : 0;
+    }
+}
+
+contract DirtyZeroFillStale {
+    function probe(uint256 words) external pure returns (uint256 before, uint256 first, uint256 second) {
+        require(words >= 1 && words <= 1024);
+        before = 0xdeadbeef;
+        first = 0;
+        second = 0x2222;
+    }
+}
+"#,
+    );
+
+    let paginator_legacy = deployed_bytecode(&mut cmd, "Paginator");
+    prj.update_config(|config| {
+        config.via_ir = true;
+    });
+    cmd.forge_fuse().args(["build", "--force"]).assert_success();
+    let paginator = deployed_bytecode(&mut cmd, "Paginator");
+    let paginator_alt = deployed_bytecode(&mut cmd, "PaginatorAlt");
+    let dirty = deployed_bytecode(&mut cmd, "DirtyZeroFill");
+    let dirty_direct = deployed_bytecode(&mut cmd, "DirtyZeroFillDirect");
+    let dirty_stale = deployed_bytecode(&mut cmd, "DirtyZeroFillStale");
+
+    // Legacy `solc` zero-fills `new uint256[](count)` with past-end `CODECOPY`, while `--via-ir`
+    // uses past-end `CALLDATACOPY`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &paginator_legacy,
+            "--code-b",
+            &paginator_alt,
+            "--sig",
+            "getSlice(uint256,uint256)",
+            "--ignore-out-of-gas",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &paginator,
+            "--code-b",
+            &paginator_alt,
+            "--sig",
+            "getSlice(uint256,uint256)",
+            "--ignore-out-of-gas",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &dirty,
+            "--code-b",
+            &dirty_direct,
+            "--sig",
+            "probe(uint256)",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", &dirty, "--code-b", &dirty_stale, "--sig", "probe(uint256)"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x00000000000000000000000000000000000000000000000000000000deadbeef00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x00000000000000000000000000000000000000000000000000000000deadbeef00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002222
+Explored [..]
+
+"#]]);
+}
