@@ -97,6 +97,8 @@ pub struct ExecutorView<'a> {
     /// Cheatcode state that `setUp` left behind, which Forge keeps for the test.
     pub(crate) cheatcodes: Option<&'a CheatcodesCore>,
     pub(crate) pranks: Vec<Prank>,
+    /// Whether `setUp` left a broadcast active.
+    pub(crate) broadcasting: bool,
     pub(crate) accesses: Option<&'a RecordAccess>,
     pub(crate) recording_accesses: bool,
     /// Project artifacts, used to find the storage layouts of deployed contracts.
@@ -250,6 +252,7 @@ impl<'a> ExecutorView<'a> {
                 .collect(),
             cheatcodes: cheats.map(|cheats| &cheats.core),
             pranks: cheats.into_iter().flat_map(|cheats| cheats.pranks.values().copied()).collect(),
+            broadcasting: cheats.is_some_and(|cheats| cheats.broadcast.is_some()),
             accesses: cheats.map(|cheats| &cheats.accesses),
             recording_accesses: cheats.is_some_and(|cheats| cheats.recording_accesses),
             known_contracts: None,

@@ -921,3 +921,35 @@ contract SymbolicLegacyForkBlockhash {
 ...
 "#]]);
 }
+
+#[forgetest_init]
+fn symbolic_setup_broadcast_fails_closed(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSetUpBroadcast.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSetUpBroadcast is Test {
+    function setUp() public {
+        vm.startBroadcast(address(0xA11CE));
+    }
+
+    function who() external view returns (address) {
+        return msg.sender;
+    }
+
+    function checkCaller(uint256 x) public view {
+        assert(this.who() != address(0xA11CE));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicSetUpBroadcast"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic broadcast inherited from setUp] checkCaller(uint256) ([METRICS])
+...
+"#]]);
+}

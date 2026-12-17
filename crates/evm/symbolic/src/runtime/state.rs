@@ -478,6 +478,9 @@ impl PathState {
                 "symbolic vm.expectSafeMemory inherited from setUp",
             ));
         }
+        if executor.broadcasting {
+            return Err(SymbolicError::Unsupported("symbolic broadcast inherited from setUp"));
+        }
         self.persistent_accounts.extend(executor.persistent_accounts.iter().copied());
 
         // Forge applies a `setUp` prank from the test frame, which is depth 1 in the inspector.
