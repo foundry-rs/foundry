@@ -72,6 +72,11 @@ contract BlockTimestamp {
         return currentTime() < deadline; //~WARN: usage of `block.timestamp` in a comparison may be manipulated by validators
     }
 
+    function reassignedParameter(uint256 t) public view returns (bool) {
+        t = block.timestamp;
+        return t >= deadline; //~WARN: usage of `block.timestamp` in a comparison may be manipulated by validators
+    }
+
     // SHOULD PASS:
 
     function assignOnly() public view returns (uint256) {
