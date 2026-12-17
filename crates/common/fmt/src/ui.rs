@@ -1218,12 +1218,10 @@ where
         "parentBeaconBlockRoot" | "parent_beacon_block_root" | "parentBeaconRoot" => {
             Some(block.header().parent_beacon_block_root().pretty())
         }
+        // Typed fields without an arm above (e.g. `withdrawals`) and unknown fields.
         other => {
-            if let Some(value) = block.other_fields().and_then(|fields| fields.get(other)) {
-                let val = EthValue::from(value.clone());
-                return Some(val.pretty());
-            }
-            None
+            let value = serde_json::to_value(block).ok()?.get_mut(other)?.take();
+            Some(EthValue::from(value).pretty())
         }
     }
 }
@@ -1964,6 +1962,16 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
             "uncles": [],
             "withdrawalsRoot": "0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd",
             "parentBeaconBlockRoot": "0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4",
+            "withdrawals": [
+              {
+                "address": "0x2f0496133fa558617b45187c93111896fef0884e",
+                "amount": "0x2aa2fa",
+                "index": "0x4044b56",
+                "validatorIndex": "0x1987b5"
+              }
+            ],
+            "slotNumber": "0x465954",
+            "blockAccessListHash": "0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8",
           }
         );
 
@@ -2043,6 +2051,25 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
             Some("0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4".to_string()),
             get_pretty_block_attr::<Ethereum>(&block, "parentBeaconBlockRoot")
         );
+        let withdrawals = get_pretty_block_attr::<Ethereum>(&block, "withdrawals").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&withdrawals).unwrap(),
+            serde_json::json!([{
+                "address": "0x2f0496133fa558617b45187c93111896fef0884e",
+                "amount": "0x2aa2fa",
+                "index": "0x4044b56",
+                "validatorIndex": "0x1987b5"
+            }])
+        );
+        assert_eq!(
+            Some("4610388".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "slotNumber")
+        );
+        assert_eq!(
+            Some("0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8".to_string()),
+            get_pretty_block_attr::<Ethereum>(&block, "blockAccessListHash")
+        );
+        assert_eq!(None, get_pretty_block_attr::<Ethereum>(&block, "notAField"));
 
         let pretty = pretty_generic_header_response(block.header());
         assert!(pretty.contains("difficulty           1"), "{pretty}");
