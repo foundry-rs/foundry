@@ -290,7 +290,8 @@ fn compile_local_storage_layout(
         }
     }
 
-    let output = compile_full_storage_layout(project, json)?;
+    // JSON keeps the native compile for its AST IDs; otherwise match the build cache.
+    let output = compile_full_storage_layout(project, json, !json && dynamic_test_linking)?;
     Ok(find_unique_artifact(project, output, address_code)?.map(|(_, artifact)| artifact))
 }
 
@@ -370,10 +371,14 @@ fn compile_target_storage_layout(
     ProjectCompiler::new().quiet(true).files([target.source.clone()]).compile(&project)
 }
 
-fn compile_full_storage_layout(project: &Project, quiet: bool) -> Result<ProjectCompileOutput> {
+fn compile_full_storage_layout(
+    project: &Project,
+    quiet: bool,
+    dynamic_test_linking: bool,
+) -> Result<ProjectCompileOutput> {
     let mut project = project.clone();
     add_storage_layout_output(&mut project);
-    ProjectCompiler::new().quiet(quiet).compile(&project)
+    ProjectCompiler::new().quiet(quiet).dynamic_test_linking(dynamic_test_linking).compile(&project)
 }
 
 /// Returns whether two artifact IDs identify the same contract across compiler runs.

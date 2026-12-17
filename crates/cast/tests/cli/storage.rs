@@ -439,14 +439,12 @@ contract Vault {
     for (address, name) in [(proxy, "Proxy"), (implementation, "Vault")] {
         let code = cmd
             .forge_fuse()
-            .args(["inspect", name, "deployedBytecode", "--no-dynamic-test-linking"])
+            .args(["inspect", name, "deployedBytecode"])
             .assert_success()
             .get_output()
             .stdout_lossy();
         api.anvil_set_code(address, Bytes::from_str(code.trim()).unwrap()).await.unwrap();
     }
-    // `cast storage` reuses the build cache.
-    cmd.forge_fuse().arg("build").assert_success();
     let clone_code = format!(
         "0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
         hex::encode(implementation)
@@ -559,12 +557,10 @@ contract Pinned {
     let private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     let bytecode = cmd
         .forge_fuse()
-        .args(["inspect", "Pinned", "bytecode", "--no-dynamic-test-linking"])
+        .args(["inspect", "Pinned", "bytecode"])
         .assert_success()
         .get_output()
         .stdout_lossy();
-    // `cast storage` reuses the build cache.
-    cmd.forge_fuse().arg("build").assert_success();
     let deployment = cmd
         .cast_fuse()
         .args([
@@ -628,12 +624,12 @@ contract Vault {
     let implementation = sender.create(1).to_string();
     let vault = cmd
         .forge_fuse()
-        .args(["inspect", "Vault", "bytecode", "--no-dynamic-test-linking"])
+        .args(["inspect", "Vault", "bytecode"])
         .assert_success()
         .get_output()
         .stdout_lossy();
-    // `cast storage` reuses the build cache.
-    cmd.forge_fuse().arg("build").assert_success();
+    // A `cast storage` without a build cache writes the one the next run reuses.
+    cmd.forge_fuse().arg("clean").assert_success();
     let clone_code = format!(
         "0x3d602d80600a3d3981f3363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
         hex::encode(sender.create(1))
@@ -666,7 +662,9 @@ Error: Provided proxy address has no deployed code and thus no storage layout
         .args(["storage", &clone, "--proxy", &implementation, "--rpc-url", &rpc, "--block", "3"])
         .assert_success()
         .stdout_eq(str![[r#"
-No files changed, compilation skipped
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
 
 ╭---------------+---------+------+--------+-------+---------------------------------------------------+--------------------------------------------------------------------+---------------------╮
 | Name          | Type    | Slot | Offset | Bytes | Value                                             | Hex Value                                                          | Contract            |
