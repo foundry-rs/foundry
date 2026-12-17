@@ -450,7 +450,12 @@ impl ProjectPathsAwareFilter {
             return false;
         };
         if failure_name != contract_name {
-            return false;
+            // A filtered script build can drop a suffix. Keep two explicit suffixes distinct.
+            let shortened = failure_name == original_name(contract_name)
+                || contract_name == original_name(failure_name);
+            if !shortened || !self.paths.is_script(Path::new(contract_path)) {
+                return false;
+            }
         }
 
         let normalize = |path: &str| {

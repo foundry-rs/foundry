@@ -916,6 +916,14 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
     check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
     check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
+    // The filtered run saved the failure as Deploy, without a profile suffix.
+    prj.forge_command().args(["test", "--rerun"]).assert_code(1).stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy[..]
+[FAIL: broken] testDeploy() ([GAS])
+...
+"#]]);
+
     // Separately cached profiles share a display name, but both failures must survive.
     let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
     cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
