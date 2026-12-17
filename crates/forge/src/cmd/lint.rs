@@ -130,7 +130,7 @@ impl LintArgs {
                 "test and script files are only checked by `{}`; \
                  all other lints are skipped for files under the configured `test` and `script` \
                  directories",
-                TEST_AND_SCRIPT_LINTS.join("` and `")
+                TEST_AND_SCRIPT_LINTS.join("`, `")
             )?;
         }
 
