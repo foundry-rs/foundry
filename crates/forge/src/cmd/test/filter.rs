@@ -1,25 +1,20 @@
-use crate::multi_runner::DeployableContracts;
 use alloy_json_abi::Function;
 use clap::Parser;
-use eyre::Result;
 use foundry_common::{
     TestFilter, TestFunctionKind,
     fs::{canonicalize_path, normalize_path},
 };
 use foundry_compilers::{
-    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FileFilter, ProjectCompileOutput,
-    ProjectPathsConfig, compilers::multi::MultiCompilerParser, resolver::GraphEdges,
-    utils::source_name,
+    ArtifactId, FileFilter, ProjectPathsConfig, compilers::multi::MultiCompilerParser,
+    resolver::GraphEdges,
 };
-use foundry_config::{Config, InlineConfig, NatSpec, filter::GlobMatcher};
-use itertools::Itertools;
+use foundry_config::{Config, filter::GlobMatcher};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
@@ -38,23 +33,6 @@ pub struct RerunFailure {
 pub struct RerunFailures {
     pub version: u8,
     pub failures: Vec<RerunFailure>,
-}
-
-/// Display names may include compiler version and profile suffixes.
-fn original_name(suite: &str) -> &str {
-    suite.split('.').next().unwrap_or(suite)
-}
-
-/// Recreate a suite name with the same suffixes as the artifact writer.
-fn suite_name(
-    name: &str,
-    (version, profile): (&Version, &str),
-    with_version: bool,
-    with_profile: bool,
-) -> String {
-    let file =
-        ConfigurableArtifacts::output_file_name(name, version, profile, with_version, with_profile);
-    ConfigurableArtifacts::contract_name(&file).unwrap_or_else(|| name.to_owned())
 }
 
 /// Follow reverse imports through intermediate roots, nearest first.
@@ -159,7 +137,6 @@ impl FilterArgs {
             paths: config.project_paths(),
             rerun_failures: None,
             selected_scripts: None,
-            script_names: HashMap::new(),
             has_selection_override: config.has_test_selection_override(),
             external_compiler_roots: config
                 .external_compilers
@@ -243,8 +220,6 @@ pub struct ProjectPathsAwareFilter {
     rerun_failures: Option<Vec<RerunFailure>>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
     selected_scripts: Option<Vec<ArtifactId>>,
-    /// Artifact paths whose file stems collide across independently cached jobs.
-    script_names: HashMap<PathBuf, String>,
     /// Captured at selection time because tests can change the process environment.
     pub(super) has_selection_override: bool,
     external_compiler_roots: Vec<PathBuf>,
@@ -288,116 +263,6 @@ impl ProjectPathsAwareFilter {
             && !self.paths.root.join(path).starts_with(&self.paths.sources)
     }
 
-    /// An imported script can lose its profile suffix when built on its own.
-    fn matches_script(&self, suite: &str, job: (&Version, &str)) -> bool {
-        let matches = |pattern: &regex::Regex| {
-            pattern.is_match(suite)
-                || pattern.is_match(&suite_name(original_name(suite), job, false, true))
-        };
-        self.args_filter.contract_pattern.as_ref().is_none_or(matches)
-            && !self.args_filter.contract_pattern_inverse.as_ref().is_some_and(matches)
-    }
-
-    /// Match the discovered job even if the filtered build drops a suffix.
-    fn is_script_selected(&self, source: &Path, suite: &str, job: (&Version, &str)) -> bool {
-        self.selected_scripts.as_ref().is_none_or(|targets| {
-            let name = original_name(suite);
-            targets.iter().any(|id| {
-                id.source == source
-                    && original_name(&id.name) == name
-                    && (&id.version, id.profile.as_str()) == job
-            })
-        })
-    }
-
-    /// Separate builds can cache different jobs as `Deploy.json` in different directories.
-    /// Restore the compiler suffixes before the runner groups results by suite name.
-    pub(super) fn resolve_script_names(
-        &mut self,
-        output: &ProjectCompileOutput,
-        inline: &mut Arc<InlineConfig>,
-    ) -> Result<()> {
-        let root = &self.paths.root;
-        self.script_names.clear();
-        let mut aliases = HashMap::<_, Vec<_>>::new();
-        for (path, contracts) in output.cached_artifacts() {
-            let source = source_name(path, root);
-            let absolute = root.join(source);
-            // Coverage strips the root from artifact keys. The graph uses absolute paths.
-            let compiled = output.compiled_artifacts();
-            let compiled = compiled.get(&absolute).or_else(|| compiled.get(source));
-            for (name, cached) in contracts {
-                let fresh =
-                    compiled.and_then(|c| c.get(name)).map(Vec::as_slice).unwrap_or_default();
-                if cached.len() + fresh.len() < 2 {
-                    continue;
-                }
-                let files = fresh.iter().chain(cached);
-                if files.clone().map(|f| f.file.file_stem()).all_unique() {
-                    continue;
-                }
-                if !self.paths.is_script(path) {
-                    break;
-                }
-                let jobs = files
-                    .filter(|file| {
-                        let job = (&file.version, file.profile.as_str());
-                        self.is_script_selected(source, name, job)
-                            && input_importers(output.graph(), &absolute, job).next().is_some()
-                    })
-                    .collect_vec();
-                let versions = !jobs.iter().map(|f| &f.version).all_equal();
-                let profiles = !jobs.iter().map(|f| &f.profile).all_equal();
-                if !versions && !profiles {
-                    continue;
-                }
-                for file in jobs {
-                    let job = (&file.version, file.profile.as_str());
-                    let suite = suite_name(name, job, versions, profiles);
-                    if let Some(old) = ConfigurableArtifacts::contract_name(&file.file)
-                        && old != suite
-                    {
-                        let contract = format!("{}:{old}", source.display());
-                        aliases
-                            .entry(contract)
-                            .or_default()
-                            .push(format!("{}:{suite}", source.display()));
-                        self.script_names.insert(file.file.clone(), suite);
-                    }
-                }
-            }
-        }
-        // Inline config is keyed by the original artifact identifier.
-        if !aliases.is_empty() {
-            for mut spec in NatSpec::parse(output, root) {
-                if let Some(names) = aliases.get(&spec.contract) {
-                    for name in names {
-                        spec.contract.clone_from(name);
-                        Arc::make_mut(inline).insert(&spec)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn resolve_id(&self, mut id: ArtifactId) -> ArtifactId {
-        if let Some(name) = self.script_names.get(&id.path) {
-            id.name.clone_from(name);
-        }
-        id
-    }
-
-    pub(super) fn resolve_suites(&self, contracts: &mut DeployableContracts) {
-        if !self.script_names.is_empty() {
-            let renamed = contracts
-                .extract_if(.., |id, _| self.script_names.contains_key(&id.path))
-                .map(|(id, contract)| (self.resolve_id(id), contract))
-                .collect_vec();
-            contracts.extend(renamed);
-        }
-    }
-
     /// Compile one input per selected script job. The display name can change when
     /// other jobs are omitted, so never compile an extra root just to keep a suffix.
     pub(super) fn retain_script_roots(
@@ -410,7 +275,6 @@ impl ProjectPathsAwareFilter {
         targets.sort_by(|a, b| {
             (!a.name.contains('.'), &a.source).cmp(&(!b.name.contains('.'), &b.source))
         });
-        let by_contract = self.args().has_contract_filter();
         let mut versions = InputVersions::new();
         for target in &targets {
             let path = self.paths.root.join(&target.source);
@@ -419,12 +283,12 @@ impl ProjectPathsAwareFilter {
                 .min_by_key(|(path, depth)| (!files.contains(*path), *depth, *path));
             // Ordinary tests already selected as roots keep normal version resolution.
             if let Some((root, _)) = root
-                && (files.insert(root.to_owned()) || by_contract)
+                && files.insert(root.to_owned())
             {
                 versions.insert(root.to_owned(), target.version.clone());
             }
         }
-        if by_contract {
+        if self.args().has_contract_filter() {
             self.selected_scripts = Some(targets);
         }
         versions
@@ -503,18 +367,21 @@ impl TestFilter for ProjectPathsAwareFilter {
     }
 
     fn matches_artifact(&self, id: &ArtifactId) -> bool {
-        if self.selected_scripts.is_none() && !self.args_filter.has_contract_filter() {
-            return true;
+        if let Some(targets) = &self.selected_scripts
+            && self.script_only(&id.source)
+        {
+            // Filtering can drop a suffix and change the compiler of an existing root.
+            // Only a version-qualified discovery name distinguishes versions within a profile.
+            let name = id.name.split('.').next().unwrap_or(&id.name);
+            return targets.iter().any(|target| {
+                let (contract, suffix) = target.name.split_once('.').unwrap_or((&target.name, ""));
+                target.source == id.source
+                    && target.profile == id.profile
+                    && contract == name
+                    && (suffix.is_empty() || suffix == id.profile || target.version == id.version)
+            });
         }
-        if !self.script_only(&id.source) {
-            return self.matches_contract(&id.name);
-        }
-        let job = (&id.version, id.profile.as_str());
-        if self.selected_scripts.is_some() {
-            self.is_script_selected(&id.source, &id.name, job)
-        } else {
-            self.matches_script(&id.name, job)
-        }
+        self.matches_contract(&id.name)
     }
 
     fn matches_path(&self, path: &Path) -> bool {

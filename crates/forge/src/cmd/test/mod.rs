@@ -1622,8 +1622,7 @@ impl TestArgs {
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
-        let mut inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
-        test_filter.resolve_script_names(&output, &mut inline_config)?;
+        let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
         let paths = test_filter.paths();
@@ -1647,7 +1646,7 @@ impl TestArgs {
                 }
                 // Build imported scripts through their roots to preserve compiler restrictions.
                 if paths.is_script(&id.source) {
-                    let id = test_filter.resolve_id(id.with_stripped_file_prefixes(&config.root));
+                    let id = id.with_stripped_file_prefixes(&config.root);
                     if test_matcher.matches_contract(test_filter, &id, abi)
                         && is_runnable_test_contract(&output, config, &id, artifact, abi)
                     {
@@ -2020,9 +2019,6 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        let mut resolved = filter.clone();
-        resolved.resolve_script_names(output, &mut execution.inline_config)?;
-        let filter = &resolved;
         if self.list {
             return list_from_output(
                 output,
@@ -2045,7 +2041,7 @@ impl TestArgs {
         )?;
         self.warn_skipped_test_suites(output, &config, &execution.inline_config, filter)?;
 
-        let mut filter = resolved;
+        let mut filter = filter.clone();
         self.apply_gas_report_overrides(&mut config, &mut evm_opts);
 
         // Generate a random fuzz seed if none provided, for reproducibility.
@@ -2485,7 +2481,6 @@ impl TestArgs {
         let tracing = &config.tracing;
         let trace_verbosity = tracing.verbosity;
 
-        filter.resolve_suites(&mut runner.contracts);
         let mut num_filtered = runner.matching_test_functions(filter).count();
 
         if !self.opcodes.is_empty() && trace_verbosity < 5 {
@@ -3408,7 +3403,7 @@ fn matching_test_contracts<'a>(
 ) -> impl Iterator<Item = (ArtifactId, &'a ConfigurableContractArtifact, &'a JsonAbi)> + 'a {
     output.artifact_ids().filter_map(move |(id, artifact)| {
         let abi = artifact.abi.as_ref()?;
-        let id = filter.resolve_id(id.with_stripped_file_prefixes(&config.root));
+        let id = id.with_stripped_file_prefixes(&config.root);
         let deployable = abi.constructor.as_ref().is_none_or(|c| c.inputs.is_empty());
         (deployable && matcher.matches_contract(filter, &id, abi)).then_some((id, artifact, abi))
     })

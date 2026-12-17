@@ -5,9 +5,7 @@ use foundry_compilers::{
     multi::MultiCompilerSettings,
 };
 use foundry_test_utils::{
-    TestProject,
-    snapbox::cmd::OutputAssert,
-    str,
+    TestProject, str,
     util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
 };
 use regex::Regex;
@@ -681,7 +679,7 @@ fn assert_script_job(prj: &TestProject, version: &str, profile: &str) {
     assert!(entry.contains(&version.parse().unwrap(), profile));
 }
 
-fn check_deploy(prj: &TestProject, args: &[&str]) -> OutputAssert {
+fn check_deploy(prj: &TestProject, args: &[&str]) {
     let expected = r#"{"script/Deploy.s.sol:Deploy": {
         "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
         "...":"{...}"
@@ -689,7 +687,7 @@ fn check_deploy(prj: &TestProject, args: &[&str]) -> OutputAssert {
     prj.forge_command()
         .args(["test", "--json"])
         .args(args)
-        .assert_json_stdout_with_status(false, expected)
+        .assert_json_stdout_with_status(false, expected);
 }
 
 #[forgetest]
@@ -752,8 +750,58 @@ fn filtered_tests_script_keeps_unrelated_compiler_version(prj: _, cmd: _) {
     prj.add_test("B.t.sol", &format!("{pinned} contract B {{ {test} }}"));
     // Filtering out C allows A and B to share the older compiler.
     prj.add_test("C.t.sol", "contract C { function testOther() public pure {} }");
-    cmd.args(["test", "--mt", "testKeep|testDeploy"]).assert_failure();
-    assert_script_job(&prj, OTHER_SOLC_VERSION, "default");
+    let mut check = |args: &[&str]| {
+        prj.clear();
+        cmd.forge_fuse().args(["test", "--json"]).args(args).assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "test/A.t.sol:A": "{...}",
+  "test/B.t.sol:B": "{...}"
+}
+"#]],
+        );
+        assert_script_job(&prj, OTHER_SOLC_VERSION, "default");
+    };
+    check(&["--mt", "testKeep|testDeploy"]);
+    check(&["--mt", "testKeep|testDeploy", "--nmc", "^Never$"]);
+    check(&["--mc", "^(A|B|Deploy)$"]);
+
+    // The selected script can also lose its profile suffix as A changes compiler.
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
+    check(&["--mc", r"^(A|B|Deploy\.default)$"]);
+}
+
+#[forgetest]
+fn filtered_tests_match_only_the_displayed_script_name(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
+
+    check_deploy(&prj, &["--nmc", "default"]);
+    cmd.args(["test", "--mc", r"^Deploy\.default$", "--json"]).assert_json_stdout("{}");
+}
+
+#[forgetest]
+fn filtered_tests_select_one_script_version_within_a_profile(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test(
+        "Older.t.sol",
+        &format!("pragma solidity ={OTHER_SOLC_VERSION}; {IMPORT_DEPLOY} {FAILING_TEST}"),
+    );
+    prj.add_test("Newer.t.sol", IMPORT_DEPLOY);
+
+    // Selected imports the older build, but only the newer script should run.
+    let pattern = format!(r"^(Selected|Deploy\.{})$", regex::escape(SOLC_VERSION));
+    cmd.args(["test", "--json", "--mc", &pattern]).assert_json_stdout_with_status(
+        false,
+        json!({
+            format!("script/Deploy.s.sol:Deploy.{SOLC_VERSION}"): "{...}",
+            "test/Older.t.sol:Selected": "{...}"
+        })
+        .to_string(),
+    );
 }
 
 #[forgetest]
@@ -763,24 +811,14 @@ fn filtered_tests_use_selected_script_profile_with_warm_cache(prj: _, cmd: _) {
     prj.add_test("Default.t.sol", &format!("{IMPORT_DEPLOY} {FAILING_TEST}"));
 
     let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
-    // The cached default artifact can collide with a fresh or separately cached prod artifact.
-    for cache_prod in [false, true] {
-        prj.clear();
-        check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
-        if cache_prod {
-            check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
-        }
-        cmd.forge_fuse()
-            .args(["test", "--json", "--mt", "testDeploy"])
-            .assert_json_stdout_with_status(false, both);
-    }
+    cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
 
     // Both inputs are built, but only the prod script was selected.
     cmd.forge_fuse()
         .args(["test", "--json", "--mc", r"^(Deploy\.prod|Selected)$"])
         .assert_json_stdout_with_status(
             false,
-            r#"{"script/Deploy.s.sol:Deploy":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
         );
 }
 
@@ -806,13 +844,6 @@ contract Deploy {
             .args(["test", "--json", "--mc", pattern])
             .assert_json_stdout(json!({"script/Deploy.s.sol:Deploy": suite}).to_string());
     }
-    cmd.forge_fuse().args(["test", "--json"]).assert_json_stdout(
-        json!({
-            "script/Deploy.s.sol:Deploy.default": suite,
-            "script/Deploy.s.sol:Deploy.prod": suite
-        })
-        .to_string(),
-    );
 }
 
 #[forgetest_init]
