@@ -11059,6 +11059,46 @@ contract MockCallbackTarget {
     }
 }
 
+interface Svm {
+    function createCalldata(address target) external returns (bytes memory);
+}
+
+contract Bomb {
+    function boom() external {
+        if (msg.sender.code.length != 0) {
+            selfdestruct(payable(msg.sender));
+        }
+    }
+}
+
+contract ConcreteSenderConsumer {
+    address constant VM_ADDRESS = address(uint160(uint256(keccak256("hevm cheat code"))));
+    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setCoinbaseToContractSender() external {
+        if (msg.sender.code.length != 0) {
+            (bool ok,) = VM_ADDRESS.call(abi.encodeWithSignature("coinbase(address)", msg.sender));
+            require(ok);
+        }
+    }
+
+    function calldataForSenderPair(address a, address b) external returns (bytes memory data) {
+        if (msg.sender == a || msg.sender == b) {
+            data = Svm(SVM_ADDRESS).createCalldata(msg.sender);
+        }
+    }
+}
+
+contract SimplePingTarget {
+    uint256 public hits;
+
+    function ping(uint256 x) external {
+        if (x == 42) {
+            hits += 1;
+        }
+    }
+}
+
 contract SymbolicLazyPrankSinglePath is Test {
     LazyPrankTarget target;
     Peer fundedPeer;
@@ -11224,6 +11264,35 @@ contract SymbolicStartPrankStatefulFollowup is Test {
             assert(result != 77);
         } catch {}
     }
+
+    function checkPrankSelfdestructBeneficiaryFindsContractCaller(address who) public {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        uint256 b = address(this).balance;
+        vm.prank(who);
+        bomb.boom();
+        assert(address(this).balance == b);
+    }
+
+    function checkPrankCoinbaseForksContractCaller(address who) public {
+        ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
+        vm.prank(who);
+        consumer.setCoinbaseToContractSender();
+        assert(block.coinbase != address(fundedPeer));
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 68
+    function checkPrankCreateCalldataForksContractCaller(address who) public {
+        ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
+        SimplePingTarget pingA = new SimplePingTarget();
+        SimplePingTarget pingB = new SimplePingTarget();
+        vm.prank(who);
+        bytes memory data = consumer.calldataForSenderPair(address(pingA), address(pingB));
+        if (who == address(pingA)) {
+            (bool ok,) = address(pingA).call(data);
+            assert(!ok || pingA.hits() == 0);
+        }
+    }
 }
 "#,
     );
@@ -11257,18 +11326,21 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 10 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 13 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCoinbaseForksContractCaller(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCreateCalldataForksContractCaller(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructBeneficiaryFindsContractCaller(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundIteUpdatesCodelessBalance(address,bool) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundWithHighBitUpdatesCodelessBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenCreateAliasesFundedCreator(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 1 passed; 12 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

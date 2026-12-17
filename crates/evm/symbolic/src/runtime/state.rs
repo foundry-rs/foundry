@@ -3406,6 +3406,35 @@ impl SymbolicWorld {
                 .any(|pranked| expr.symbolic_address_equivalent(pranked))
     }
 
+    pub(crate) fn has_pranked_addresses(&self) -> bool {
+        !self.pranked_symbolic_addresses.is_empty()
+    }
+
+    /// Returns the unsplit pranked caller and origin words that `expr` mentions, sorted by their
+    /// representative account for deterministic branching.
+    pub(crate) fn pranked_words_in(&self, expr: &SymExpr) -> Vec<SymExpr> {
+        if !self.has_pranked_addresses() {
+            return Vec::new();
+        }
+        let mut vars = SymbolicVars::default();
+        expr.collect_eval_vars(&mut vars);
+        if vars.is_empty() {
+            return Vec::new();
+        }
+        let mut words = self
+            .pranked_symbolic_addresses
+            .iter()
+            .filter(|word| {
+                let mut word_vars = SymbolicVars::default();
+                word.collect_eval_vars(&mut word_vars);
+                word_vars.iter().any(|var| vars.contains(var))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        words.sort_by_key(|word| word.representative_symbolic_address());
+        words
+    }
+
     /// Returns whether the address word `expr` has an alias whose representative account has
     /// code, such as a contract created at a symbolic address.
     pub(crate) fn alias_has_code(&self, expr: &SymExpr) -> bool {
