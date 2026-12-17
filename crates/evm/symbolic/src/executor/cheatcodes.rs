@@ -1108,6 +1108,11 @@ impl SymbolicExecutor {
             {
                 words = self.create_prank_targets(executor, state, words);
             }
+            if selector == coinbaseCall::SELECTOR {
+                let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+                words =
+                    self.known_pranked_words(executor, state, std::slice::from_ref(&word), words);
+            }
             // These take their other arguments as symbolic words, so a guarded word there, such
             // as a storage slot hashed from it, needs no decision.
             if store
@@ -1116,6 +1121,21 @@ impl SymbolicExecutor {
             {
                 return Ok(words);
             }
+        } else if to == Some(SYMBOLIC_VM_COMPAT_ADDRESS)
+            && in_size >= 36
+            && matches!(
+                SymbolicVmCheatcode::from_selector(selector),
+                Some(
+                    SymbolicVmCheatcode::CreateCalldata {
+                        target: CreateCalldataTarget::Address,
+                        ..
+                    } | SymbolicVmCheatcode::EnableSymbolicStorage
+                        | SymbolicVmCheatcode::SnapshotStorage
+                )
+            )
+        {
+            let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+            words = self.known_pranked_words(executor, state, std::slice::from_ref(&word), words);
         }
         if !state.world.has_guarded_addresses() {
             return Ok(words);
@@ -1143,7 +1163,7 @@ impl SymbolicExecutor {
     /// words), also extends each word's candidates with every concrete account the run currently
     /// knows so accounts deployed after a guarded write to the prank word are still checked when
     /// the prank is applied.
-    fn known_guarded_words(
+    pub(super) fn known_guarded_words(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
@@ -1191,6 +1211,41 @@ impl SymbolicExecutor {
                 && state.constrained_word(&mut self.cx, &word).is_none()
             {
                 words.push((word, candidates));
+            }
+        }
+        words
+    }
+
+    /// Adds to `words` any unsplit pranked caller or origin words that `exprs` mention and the
+    /// path does not yet fix, forking them over the known concrete accounts before consumers that
+    /// require a concrete address.
+    pub(super) fn known_pranked_words(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        exprs: &[SymExpr],
+        mut words: Vec<(SymExpr, Vec<Address>)>,
+    ) -> Vec<(SymExpr, Vec<Address>)> {
+        if !state.world.has_pranked_addresses() {
+            return words;
+        }
+        let mut candidates = None;
+        for expr in exprs {
+            let expr_addr = expr.clone().address_operand(&mut self.cx);
+            if state.constrained_word(&mut self.cx, &expr_addr).is_some() {
+                continue;
+            }
+            for pranked in state.world.pranked_words_in(expr) {
+                let address = pranked.clone().address_operand(&mut self.cx);
+                if !words.iter().any(|(known, _)| *known == pranked)
+                    && state.constrained_word(&mut self.cx, &address).is_none()
+                {
+                    let known = candidates
+                        .get_or_insert_with(|| state.world.concrete_alias_candidates(executor));
+                    if !known.is_empty() {
+                        words.push((pranked, known.clone()));
+                    }
+                }
             }
         }
         words
