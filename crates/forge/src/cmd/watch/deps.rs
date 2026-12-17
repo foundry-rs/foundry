@@ -286,7 +286,8 @@ mod tests {
             "#
             );
             fs::write(root.join("test/B.t.sol"), source).unwrap();
-            let selected = affected_tests(&config, std::slice::from_ref(&a));
+            let selected = affected_tests(&config, std::slice::from_ref(&a))
+                .map(|pattern| pattern.replace('\\', "/"));
             assert_eq!(selected.as_deref(), call.is_empty().then_some("{test/A.t.sol}"), "{call}");
         }
     }
@@ -313,7 +314,10 @@ mod tests {
             ]
             .map(path_event),
         );
-        assert_eq!(affected_tests(&config, &batch).as_deref(), Some("{test/A.t.sol}"));
+        assert_eq!(
+            affected_tests(&config, &batch).map(|pattern| pattern.replace('\\', "/")).as_deref(),
+            Some("{test/A.t.sol}")
+        );
         for path in ["foundry.toml", "remappings.txt", ".env", "test/data.json", "old.sol"] {
             assert_eq!(affected_tests(&config, &[a.clone(), path_event(path)]), None);
         }
