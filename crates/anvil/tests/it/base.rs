@@ -1533,6 +1533,63 @@ async fn base_eip8130_txpool_reserves_pending_payer_balance() {
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 }
 
+// An expired transaction waiting for a lower base fee leaves the pool with the next block, freeing
+// its lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_expired_waiting_transaction_leaves_the_pool() {
+    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
+    let (api, handle) = spawn(config).await;
+    let provider = handle.http_provider();
+    let mut wallets = handle.dev_wallets();
+    let signer = wallets.next().unwrap();
+    let other = wallets.next().unwrap().address();
+    api.anvil_set_mining_paused(true).await.unwrap();
+    let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
+    let _expired = provider
+        .send_raw_transaction(
+            &eip8130_envelope_with_nonce_and_fees(
+                &signer,
+                U256::from(30),
+                0,
+                (now + 1) * 1_000,
+                1_000_000_000,
+                1_000_000_000,
+            )
+            .encoded_2718(),
+        )
+        .await
+        .unwrap();
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40_000_000_000u64)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+
+    // The first block past its expiry drops the underpriced transaction.
+    api.evm_increase_time(U256::from(2)).await.unwrap();
+    let tx = TransactionRequest::default()
+        .from(other)
+        .to(other)
+        .max_fee_per_gas(100_000_000_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+
+    // Its lane takes a new transaction with the same tip instead of rejecting it as an underpriced
+    // replacement.
+    let _fresh = provider
+        .send_raw_transaction(
+            &eip8130_envelope_with_nonce_and_fees(
+                &signer,
+                U256::from(30),
+                0,
+                0,
+                40_000_000_000,
+                1_000_000_000,
+            )
+            .encoded_2718(),
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_receipt_reports_partial_phase_revert() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));

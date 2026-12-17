@@ -4715,7 +4715,7 @@ fn restricted_files_resolve_with_their_compiler() {
         resolve(&tmp),
         [
             "Lib 0.7.6+svm",
-            "Lib 0.8.30+commit.3a70399.solar.0.2.0",
+            "Lib 0.8.18+commit.3a70399.solar.0.2.0",
             "Old 0.7.6+svm",
             "Range 0.8.18+commit.3a70399.solar.0.2.0",
         ]

@@ -507,31 +507,20 @@ async fn test_fee_history_historical_next_block_fee() {
     assert_ne!(historical_next_blob_fee, api.backend.fees().base_fee_per_blob_gas());
 }
 
-// Cache entries from the previous chain must not survive `anvil_reset` merely because the new
-// chain reuses the same block number.
+// A reset starts from the configured base fee, even after the live base fee decayed, so fees
+// sized from the reset genesis cover the next block.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fee_history_ignores_stale_cache_after_reset() {
+async fn test_memory_reset_restores_default_base_fee() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    let old_history =
-        api.fee_history(U256::ONE, BlockNumberOrTag::Number(0), vec![]).await.unwrap();
-    api.anvil_set_next_block_base_fee_per_gas(U256::from(123)).await.unwrap();
+    api.anvil_mine(Some(U256::from(100)), None).await.unwrap();
+    assert!(api.base_fee().unwrap().unwrap() < U256::from(INITIAL_BASE_FEE));
     api.anvil_reset(None).await.unwrap();
 
     let genesis = provider.get_block(BlockId::number(0)).await.unwrap().unwrap();
-    let genesis_base_fee = genesis.header.base_fee_per_gas.unwrap() as u128;
-    let new_history =
-        api.fee_history(U256::ONE, BlockNumberOrTag::Number(0), vec![]).await.unwrap();
-
-    assert_eq!(genesis_base_fee, 123);
-    assert_ne!(old_history.base_fee_per_gas[0], genesis_base_fee);
-    assert_eq!(new_history.base_fee_per_gas[0], genesis_base_fee);
+    assert_eq!(genesis.header.base_fee_per_gas, Some(INITIAL_BASE_FEE));
     assert_eq!(api.base_fee().unwrap(), Some(U256::from(INITIAL_BASE_FEE)));
-
-    api.mine_one().await.unwrap();
-    let first = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
-    assert_eq!(first.header.base_fee_per_gas, Some(INITIAL_BASE_FEE));
 }
 
 // Zero gas limits must not serialize gasUsedRatio as null.

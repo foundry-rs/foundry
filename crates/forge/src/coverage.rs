@@ -452,7 +452,7 @@ impl CoverageReporter for DebugReporter {
 
     fn report(&mut self, report: &CoverageReport) -> eyre::Result<()> {
         for (path, items) in report.items_by_file() {
-            let src = fs::read_to_string(path)?;
+            let src = Source::read(path)?.content;
             sh_println!("{}:", path.display())?;
             for item in items {
                 sh_println!("- {}", item.fmt_with_source(Some(&src)))?;
@@ -638,7 +638,8 @@ impl LineNumberCache {
         let line_offsets = match self.line_offsets.entry(path.to_path_buf()) {
             hash_map::Entry::Occupied(o) => o.into_mut(),
             hash_map::Entry::Vacant(v) => {
-                let text = fs::read_to_string(self.root.join(path))?;
+                // Source map offsets refer to the LF-normalized source.
+                let text = Source::read(&self.root.join(path))?.content;
                 let mut line_offsets = vec![0];
                 for line in text.lines() {
                     let line_offset = line.as_ptr() as usize - text.as_ptr() as usize;

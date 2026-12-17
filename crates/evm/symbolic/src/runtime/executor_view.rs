@@ -82,6 +82,9 @@ pub struct ExecutorView<'a> {
     /// Whether a failed assertion cheatcode reverts its call instead of setting the fail slot.
     pub(crate) assertions_revert: bool,
     pub(crate) blob_hashes: Vec<B256>,
+    /// Whether a fork is active while a cheatcode overrides an environment opcode, which Forge's
+    /// `failed()` call under `legacy_assertions` looks up without the fork.
+    pub(crate) env_overrides_on_fork: bool,
     pub(crate) arbitrary_storage_targets: Vec<(Address, bool)>,
     pub(crate) arbitrary_storage_copies: Vec<(Address, Address)>,
     /// Slots of arbitrary storage and copies that `setUp` wrote with `vm.store`.
@@ -94,6 +97,8 @@ pub struct ExecutorView<'a> {
     /// Cheatcode state that `setUp` left behind, which Forge keeps for the test.
     pub(crate) cheatcodes: Option<&'a CheatcodesCore>,
     pub(crate) pranks: Vec<Prank>,
+    /// Whether `setUp` left a broadcast active.
+    pub(crate) broadcasting: bool,
     pub(crate) accesses: Option<&'a RecordAccess>,
     pub(crate) recording_accesses: bool,
     /// Project artifacts, used to find the storage layouts of deployed contracts.
@@ -103,6 +108,8 @@ pub struct ExecutorView<'a> {
     pub(crate) expects_safe_memory: bool,
     /// Accounts the backend marks persistent across fork switches, which `vm.isPersistent` sees.
     pub(crate) persistent_accounts: Vec<Address>,
+    /// The test contract whose `failed()` Forge also calls under `legacy_assertions`.
+    pub(crate) legacy_failed_target: Option<Address>,
 }
 
 /// Block environment values exposed to symbolic execution.
@@ -186,6 +193,8 @@ impl<'a> ExecutorView<'a> {
             blob_hashes: overrides
                 .and_then(|overrides| overrides.blob_hashes.clone())
                 .unwrap_or_else(|| tx.blob_versioned_hashes().unwrap_or_default().to_vec()),
+            env_overrides_on_fork: backend.active_fork_id().is_some()
+                && cheats.is_some_and(|cheats| cheats.env_overrides.is_any_set()),
             arbitrary_storage_targets: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.arbitrary_storage_target_overwrite_modes())
@@ -243,12 +252,14 @@ impl<'a> ExecutorView<'a> {
                 .collect(),
             cheatcodes: cheats.map(|cheats| &cheats.core),
             pranks: cheats.into_iter().flat_map(|cheats| cheats.pranks.values().copied()).collect(),
+            broadcasting: cheats.is_some_and(|cheats| cheats.broadcast.is_some()),
             accesses: cheats.map(|cheats| &cheats.accesses),
             recording_accesses: cheats.is_some_and(|cheats| cheats.recording_accesses),
             known_contracts: None,
             literals: None,
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
+            legacy_failed_target: None,
         }
     }
 
@@ -261,6 +272,12 @@ impl<'a> ExecutorView<'a> {
     ) -> Self {
         self.known_contracts = Some(known_contracts);
         self.literals = Some(literals);
+        self
+    }
+
+    /// Attaches the test contract whose `failed()` Forge also calls under `legacy_assertions`.
+    pub const fn with_legacy_failed_target(mut self, target: Option<Address>) -> Self {
+        self.legacy_failed_target = target;
         self
     }
 

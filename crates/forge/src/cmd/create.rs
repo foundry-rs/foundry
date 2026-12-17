@@ -261,7 +261,11 @@ impl CreateArgs {
         let compiler = compile::ProjectCompiler::new()
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
-            .target_files([target_path.clone()]);
+            .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && compile::dynamic_test_linking_keeps_native(&project, &target_path),
+            );
         let output = compiler.compile(&project)?;
 
         let (abi, bin, id) = find_contract_artifacts(output, &target_path, &self.contract.name)?;

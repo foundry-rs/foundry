@@ -6,6 +6,7 @@
 ## What it does
 
 Reports comparison expressions (`<`, `<=`, `>`, `>=`, `==`, `!=`) involving `block.timestamp`.
+This includes comparisons after assigning `block.timestamp` to a function parameter.
 
 ## Why is this bad?
 

@@ -762,6 +762,10 @@ impl SymbolicExecutor {
                 };
                 state.stack.push(value)?;
             }
+            // Forge's `failed()` call reads block hashes from an empty backend.
+            opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;
@@ -1421,6 +1425,12 @@ impl SymbolicExecutor {
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
+            // Forge's `failed()` call looks environment overrides up without the fork.
+            opcode::CHAINID | opcode::BASEFEE | opcode::GASPRICE | opcode::BLOBHASH
+                if executor.env_overrides_on_fork && state.world.in_legacy_failed_call() =>
+            {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::CHAINID => {
                 let value = state.block.chain_id.clone();
                 state.stack.push(value)?;
@@ -1703,21 +1713,24 @@ impl SymbolicExecutor {
             state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
+            state.test_revert_expected = true;
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
-        // or a `vm.skip` that reaches the top frame discards the run, and a test whose runs all
-        // skip is skipped. Invariant predicates still treat it as a revert. In the test frame, only
-        // the exact revert data of a `vm.skip` skips, and other revert data that starts like it is
-        // an ordinary revert.
+        // that reaches the top frame discards the run. A `vm.skip` skips only a test, and a test
+        // whose runs all skip is skipped; Forge's invariant campaign commits a handler's skip as a
+        // revert. Invariant predicates still treat both as a revert. In the test frame, only the
+        // exact revert data of a `vm.skip` skips, and other revert data that starts like it is an
+        // ordinary revert.
         if !state.invariant_predicate
             && let Ok(data) = data.as_deref()
-            && (data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
         {
-            if data == MAGIC_ASSUME || state.root_calldata.is_none() {
+            if data == MAGIC_ASSUME {
                 return Ok(StepOutcome::AssumeRejected);
             }
-            if state.skip_payloads.iter().any(|payload| payload == data) {
+            if state.root_calldata.is_some()
+                && state.skip_payloads.iter().any(|payload| payload == data)
+            {
                 return Ok(StepOutcome::Skipped);
             }
         }

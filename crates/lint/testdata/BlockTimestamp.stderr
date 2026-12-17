@@ -118,3 +118,11 @@ LL │         return currentTime() < deadline;
    │
    ╰ help: https://getfoundry.sh/forge/linting/block-timestamp
 
+warning[block-timestamp]: usage of `block.timestamp` in a comparison may be manipulated by validators
+   ╭▸ ROOT/testdata/BlockTimestamp.sol:LL:CC
+   │
+LL │         return t >= deadline;
+   │                ━━━━━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/block-timestamp
+

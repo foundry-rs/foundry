@@ -356,6 +356,7 @@ fn format_diff_summary<'a>(name: &str, diff: &'a TextDiff<'a, 'a, str>) -> Strin
             let s =
                 "--------------------------------------------------------------------------------";
             diff_summary.push_str(s);
+            diff_summary.push('\n');
         }
         for op in group {
             for change in diff.iter_inline_changes(&op) {

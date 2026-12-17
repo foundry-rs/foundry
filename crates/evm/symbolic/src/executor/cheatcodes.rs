@@ -1,7 +1,15 @@
 use foundry_cheatcodes_spec::Vm::*;
 use foundry_common::{contracts::ContractsByArtifact, shell, version::SEMVER_VERSION};
 use foundry_evm::{
-    core::{backend::GLOBAL_FAIL_SLOT, decode::ASSERTION_FAILED_PREFIX},
+    core::{
+        backend::GLOBAL_FAIL_SLOT,
+        decode::ASSERTION_FAILED_PREFIX,
+        eip2935::{
+            HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE,
+            forward_fill_start, history_storage_slot,
+        },
+    },
+    executors::ITest,
     inspectors::cheatcodes::current_execution_context,
 };
 
@@ -110,6 +118,69 @@ impl SymbolicExecutor {
             state.constraints = constraints;
         }
         Ok(sat)
+    }
+
+    /// Constrains the path to a true `failed()` return if one is feasible.
+    pub(super) fn legacy_failed(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<bool, SymbolicError> {
+        let Some(target) = executor.legacy_failed_target else { return Ok(false) };
+        if state.test_revert_expected {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() after an expected test revert",
+            ));
+        }
+        // The path cannot distinguish setup hooks from hooks installed by the test.
+        if !state.storage_load_hooks.is_empty()
+            || !state.storage_store_hooks.is_empty()
+            || !state.mapping_storage_store_hooks.is_empty()
+        {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() with active storage hooks",
+            ));
+        }
+        // Forge calls `failed()` with the block environment the test started with, on a state that
+        // holds only the test contract, the cheatcode account, and the slots the test call changed.
+        let mut call_state = state.clone();
+        let root_calldata = call_state.root_calldata.take();
+        call_state.block = SymbolicBlock::from_executor(&mut self.cx, executor);
+        call_state.gas_price = SymExpr::constant(&mut self.cx, U256::from(executor.gas_price));
+        call_state.world.legacy_failed_target = Some(target);
+        let calldata = SymBytes::concrete(&mut self.cx, ITest::failedCall::SELECTOR.to_vec());
+        let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
+        let mut call =
+            self.prepare_sequence_call(executor, call_state, target, CALLER, calldata, vec![])?;
+        // The call is part of the test's own check, not a path of its own.
+        let mut call_paths = 0;
+        while let Some(outcome) =
+            self.execute_sequence_call_next(executor, &mut call, &mut call_paths)?
+        {
+            if outcome.state.world.legacy_failed_unmodeled {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
+            // Forge ignores reverts and returns too short to decode.
+            if outcome.status != CallStatus::Success {
+                continue;
+            }
+            let Some(len) = outcome.state.return_data.len_word.as_const() else {
+                return Err(SymbolicError::Unsupported("symbolic failed() return data length"));
+            };
+            if len < U256::from(32) {
+                continue;
+            }
+            let word = outcome.state.return_data.bytes.word_at(&mut self.cx, 0);
+            let failed = word.nonzero_bool(&mut self.cx);
+            if let Some(constraints) = self.constraints_for_condition(&outcome.state, failed)? {
+                *state = outcome.state;
+                state.world.legacy_failed_target = None;
+                state.root_calldata = root_calldata;
+                state.constraints = constraints;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn handle_full_word_array_assertion(
@@ -2123,6 +2194,21 @@ impl SymbolicExecutor {
                         return Err(SymbolicError::Unsupported("symbolic vm.etch EIP-7702 code"));
                     }
                 }
+                // Forge clears the EIP-2935 history ring when local code other than the history
+                // contract's replaces it. The clear is not modeled for symbolic code, which
+                // could equal the history contract's, for which Forge keeps the ring.
+                let new_code = code.bytes().as_concrete_slice();
+                if target == HISTORY_STORAGE_ADDRESS
+                    && executor.active_fork_id.is_none()
+                    && new_code != Some(&HISTORY_STORAGE_CODE[..])
+                    && state.world.has_eip2935_history(&mut self.cx, executor)?
+                {
+                    let cleared = new_code.is_some()
+                        && state.world.clear_eip2935_ring(&mut self.cx, executor)?;
+                    if !cleared {
+                        state.world.mark_eip2935_history_unknown();
+                    }
+                }
                 state.world.install_code(target, code);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -2417,7 +2503,35 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             rollCall::SELECTOR => {
-                state.block.number = state.memory.load_word(&mut self.cx, in_offset + 4)?;
+                let number = state.memory.load_word(&mut self.cx, in_offset + 4)?;
+                // Like Forge, a roll forward on Prague and later fills the EIP-2935 history.
+                if executor.spec_id >= SpecId::PRAGUE
+                    && state.world.has_eip2935_history(&mut self.cx, executor)?
+                {
+                    match (
+                        state.constrained_word(&mut self.cx, &state.block.number.clone()),
+                        state.constrained_word(&mut self.cx, &number),
+                    ) {
+                        (Some(old), Some(new)) => {
+                            let mut block_number = forward_fill_start(old, new);
+                            while block_number < new {
+                                let hash = state.block.stored_block_hash(
+                                    &mut self.cx,
+                                    executor,
+                                    block_number,
+                                );
+                                let slot = SymExpr::constant(
+                                    &mut self.cx,
+                                    history_storage_slot(block_number),
+                                );
+                                state.world.sstore(HISTORY_STORAGE_ADDRESS, slot, hash);
+                                block_number += U256::from(1);
+                            }
+                        }
+                        _ => state.world.mark_eip2935_history_unknown(),
+                    }
+                }
+                state.block.number = number;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             rollSlotCall::SELECTOR | getSlotNumberCall::SELECTOR
@@ -2448,11 +2562,22 @@ impl SymbolicExecutor {
                     "symbolic vm.setBlockhash block number",
                 )?;
                 let block_hash = state.memory.load_word(&mut self.cx, in_offset + 36)?;
-                if !state.block.set_block_hash(block_number, block_hash)? {
+                if !state.block.set_block_hash(block_number, block_hash.clone())? {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,
                         "vm.setBlockhash: block number must be less than or equal to the current block number",
                     )));
+                }
+                // Like Forge, a hash in the EIP-2935 window also lands in the history contract.
+                let current =
+                    state.block.number.as_const_or("symbolic vm.setBlockhash current number")?;
+                if executor.spec_id >= SpecId::PRAGUE
+                    && block_number < current
+                    && current - block_number <= U256::from(HISTORY_SERVE_WINDOW)
+                    && state.world.has_eip2935_history(&mut self.cx, executor)?
+                {
+                    let slot = SymExpr::constant(&mut self.cx, history_storage_slot(block_number));
+                    state.world.sstore(HISTORY_STORAGE_ADDRESS, slot, block_hash);
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -3534,10 +3659,8 @@ impl SymbolicExecutor {
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateString => {
-                let bytes = state.fresh_printable_ascii_bytes(
-                    &mut self.cx,
-                    self.config.default_dynamic_length as usize,
-                );
+                let bytes =
+                    state.fresh_bytes(&mut self.cx, self.config.default_dynamic_length as usize);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateStringSized => {
@@ -3552,7 +3675,7 @@ impl SymbolicExecutor {
                     .ok()
                     .filter(|len| *len <= self.config.max_calldata_bytes as usize)
                     .ok_or(SymbolicError::Unsupported("symbolic svm.createString length"))?;
-                let bytes = state.fresh_printable_ascii_bytes(&mut self.cx, len);
+                let bytes = state.fresh_bytes(&mut self.cx, len);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateCalldata { target, view_flag } => {

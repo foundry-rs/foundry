@@ -2601,7 +2601,132 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// Like Forge on Prague and later, `vm.roll` and `vm.setBlockhash` write EIP-2935 history storage,
+// and a revert undoes the writes.
+#[forgetest_init]
+fn symbolic_eip2935_history_cheatcodes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicEip2935.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicEip2935 is Test {
+    address constant HIST = 0x0000F90827F1C53a10cb7A02335B175320002935;
+
+    function hist(uint256 n) internal view returns (bool ok, bytes32 value) {
+        bytes memory data;
+        (ok, data) = HIST.staticcall(abi.encode(n));
+        if (ok) value = abi.decode(data, (bytes32));
+    }
+
+    function rollAndRevert() external {
+        vm.roll(10);
+        revert();
+    }
+
+    function checkRollFillsHistory() public {
+        vm.roll(10);
+        (bool ok, bytes32 value) = hist(5);
+        assertTrue(ok);
+        assertEq(value, blockhash(5));
+        assertTrue(value != bytes32(0));
+    }
+
+    function checkRollFillUsesSetBlockhash() public {
+        vm.roll(1000);
+        vm.setBlockhash(1000, bytes32(uint256(0xbeef)));
+        vm.roll(1001);
+        (, bytes32 value) = hist(1000);
+        assertEq(value, bytes32(uint256(0xbeef)));
+    }
+
+    function checkLargeRollWindow() public {
+        vm.roll(20000);
+        (bool ok, bytes32 value) = hist(11809);
+        assertTrue(ok && value != bytes32(0));
+        // Block 19999 shares its ring slot with 11808, before the window.
+        assertEq(vm.load(HIST, bytes32(uint256(3617))), blockhash(19999));
+    }
+
+    function checkSetBlockhashHistory(bytes32 hash) public {
+        vm.roll(10);
+        vm.setBlockhash(9, hash);
+        assertEq(vm.load(HIST, bytes32(uint256(9))), hash);
+        (, bytes32 value) = hist(9);
+        assertEq(value, hash);
+    }
+
+    function checkRollRevertRollsBackHistory() public {
+        try this.rollAndRevert() {} catch {}
+        assertEq(block.number, 10);
+        assertEq(vm.load(HIST, bytes32(uint256(5))), bytes32(0));
+    }
+
+    function checkEtchedHistoryRead() public {
+        vm.roll(10);
+        vm.etch(HIST, hex"00");
+        assertEq(vm.load(HIST, bytes32(uint256(5))), bytes32(0));
+    }
+
+    function checkSymbolicEtchedHistoryRead(bytes1 op) public {
+        vm.roll(10);
+        vm.etch(HIST, abi.encodePacked(op));
+        assertEq(vm.load(HIST, bytes32(uint256(5))), bytes32(0));
+    }
+
+    function checkEtchedHistoryKeepsNewWrites() public {
+        // Stores 7 at slot 0.
+        vm.etch(HIST, hex"6007600055");
+        (bool ok,) = HIST.call("");
+        assertTrue(ok);
+        assertEq(vm.load(HIST, bytes32(0)), bytes32(uint256(7)));
+    }
+
+    function checkSymbolicRoll(uint256 n) public {
+        vm.roll(n);
+        assertEq(block.number, n);
+    }
+
+    function checkSymbolicRollHistoryRead(uint256 n) public {
+        vm.assume(n > 10 && n < 1000);
+        vm.roll(n);
+        (bool ok, bytes32 value) = hist(n - 1);
+        assertTrue(ok && value != bytes32(0));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "prague",
+        "--match-contract",
+        "SymbolicEip2935",
+    ]))
+    .failure()
+    .stdout_eq(
+        str![[r#"
+...
+[PASS] checkEtchedHistoryKeepsNewWrites() ([METRICS])
+[PASS] checkEtchedHistoryRead() ([METRICS])
+[PASS] checkLargeRollWindow() ([METRICS])
+[PASS] checkRollFillUsesSetBlockhash() ([METRICS])
+[PASS] checkRollFillsHistory() ([METRICS])
+[PASS] checkRollRevertRollsBackHistory() ([METRICS])
+[PASS] checkSetBlockhashHistory(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unmodeled EIP-2935 history storage] checkSymbolicEtchedHistoryRead(bytes1) ([METRICS])
+[PASS] checkSymbolicRoll(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unmodeled EIP-2935 history storage] checkSymbolicRollHistoryRead(uint256) ([METRICS])
+...
+"#]]
+        .unordered(),
+    );
+}
+
 // Block environment cheatcodes and the prepared executor environment.
+
 #[forgetest_init]
 fn symbolic_block_environment_cheatcodes(prj: _, cmd: _) {
     prj.add_test(

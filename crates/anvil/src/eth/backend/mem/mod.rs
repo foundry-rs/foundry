@@ -137,7 +137,8 @@ use chrono::Datelike;
 use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
-        access_list_counts, intrinsic_and_floor_gas, validate_floor_gas, validate_intrinsic_gas,
+        access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
+        validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -5985,7 +5986,6 @@ impl<N: Network> Backend<N> {
         let (
             local_gas_limit,
             local_base_fee,
-            local_base_fee_is_explicit,
             local_gas_price,
             local_blob_params,
             local_blob_excess_gas_and_price,
@@ -5995,11 +5995,6 @@ impl<N: Network> Backend<N> {
             (
                 staged_config.gas_limit(),
                 staged_config.get_base_fee(),
-                staged_config.base_fee.is_some()
-                    || staged_config
-                        .genesis
-                        .as_ref()
-                        .is_some_and(|genesis| genesis.base_fee_per_gas.is_some()),
                 staged_config.get_gas_price(),
                 staged_config.get_blob_params(),
                 staged_config.get_blob_excess_gas_and_price(),
@@ -6025,15 +6020,9 @@ impl<N: Network> Backend<N> {
         staged_fees.set_blob_params(local_blob_params);
         staged_fees.set_blob_excess_gas_and_price(local_blob_excess_gas_and_price);
 
-        // Explicit local configuration always wins, while Tempo configuration uses the
-        // hardfork's own seed. An implicit in-memory Ethereum chain otherwise keeps its live base
-        // fee in the reset genesis; returning from a fork restores the local default instead of
-        // leaking remote fee state. Compute this up front so the env, storage, and fee manager all
-        // agree.
-        let preserve_live_base_fee =
-            !reset_from_fork && !local_base_fee_is_explicit && local_tempo_hardfork.is_none();
-        let genesis_base_fee =
-            if preserve_live_base_fee { staged_fees.base_fee() } else { local_base_fee };
+        // The reset genesis uses the configured base fee, as a fresh start does, so the env,
+        // storage, and fee manager all agree.
+        let genesis_base_fee = local_base_fee;
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
@@ -6063,9 +6052,8 @@ impl<N: Network> Backend<N> {
         let staged_storage =
             BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
-        // Seed the next block's fee state. Tempo always advances through its hardfork rule, an
-        // implicit in-memory Ethereum reset restores Anvil's default, and explicit or
-        // fork-to-memory Ethereum resets retain the local configured value.
+        // Seed the next block's fee state. Tempo always advances through its hardfork rule, while
+        // Ethereum resets retain the local configured value.
         staged_fees.set_base_fee(genesis_base_fee);
         if staged_fees.is_eip1559() {
             let next_base_fee = if staged_fees.tempo_hardfork().is_some() {
@@ -6074,8 +6062,6 @@ impl<N: Network> Backend<N> {
                     staged_env.block_env.gas_limit,
                     genesis_base_fee,
                 )
-            } else if preserve_live_base_fee {
-                crate::eth::fees::INITIAL_BASE_FEE
             } else {
                 genesis_base_fee
             };
@@ -7546,6 +7532,10 @@ where
                 invalid,
                 not_yet_valid,
                 account_nonces,
+                timestamp: header.timestamp,
+                base_fee: header.base_fee_per_gas.unwrap_or_default(),
+                blob_base_fee: current_excess_blob_gas_and_price
+                    .map_or(0, |blob| blob.blob_gasprice),
             };
 
             (outcome, header, block_hash)
@@ -12051,20 +12041,21 @@ where
                 return Err(InvalidTransactionError::GasTooLow);
             }
 
-            // Execution rejects a transaction whose gas limit does not cover its calldata
-            // intrinsic gas or EIP-7623 floor, so reject it here instead of dropping it after
-            // admission. Tempo and Monad, and deposit and EIP-8130 transactions, follow their own
-            // gas rules.
+            // Execution rejects a transaction whose gas limit does not cover its intrinsic gas,
+            // including its EIP-7702 authorizations, or its EIP-7623 floor, so reject it here
+            // instead of dropping it after admission. Tempo and Monad, and deposit and EIP-8130
+            // transactions, follow their own gas rules.
             if !self.is_tempo()
                 && !self.is_monad()
                 && !is_deposit_tx
                 && !is_eip8130_tx
                 && !is_tempo_tx
             {
+                let version = Version::new(evm_env.cfg_env.spec);
                 let (accounts, storage_keys) =
                     tx.access_list().map(access_list_counts).unwrap_or_default();
                 let (intrinsic_gas, floor_gas) = intrinsic_and_floor_gas(
-                    &Version::new(evm_env.cfg_env.spec),
+                    &version,
                     *pending.sender(),
                     tx.kind(),
                     tx.input(),
@@ -12072,6 +12063,11 @@ where
                     storage_keys,
                     tx.value(),
                 );
+                let intrinsic_gas = intrinsic_gas
+                    + eip7702_authorization_gas(
+                        &version,
+                        tx.authorization_list().map_or(0, <[_]>::len),
+                    );
                 validate_intrinsic_gas(tx.gas_limit(), intrinsic_gas, 0)
                     .and_then(|()| validate_floor_gas(tx.gas_limit(), floor_gas))
                     .map_err(|err| {

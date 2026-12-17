@@ -61,7 +61,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
-    map::{AddressSet, B256Set, HashMap, HashSet},
+    map::{AddressMap, AddressSet, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{EMPTY_STRING_CODE, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
@@ -510,10 +510,12 @@ impl<N: Network> EthApi<N> {
         // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
-        // Drop the queued transactions that the new nonce made stale, before the ready ones are
+        // Drop the transactions that the new nonce made stale, before the ready ones are
         // relinked.
         self.pool.prune_account_nonces(&[(address, nonce.saturating_to())].into_iter().collect());
         self.pool.set_sender_nonce(address, nonce.saturating_to());
+        // Pruning a stale transaction may unblock its dependents without announcing them.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -569,6 +571,8 @@ impl<N: Network> EthApi<N> {
             .into());
         }
         self.backend.set_base_fee(basefee.saturating_to());
+        // A lower base fee may make waiting transactions mineable.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -992,8 +996,8 @@ impl<N: Network> EthApi<N> {
             self.fee_history_cache.lock().clear();
             warning
         } else {
-            // Unlike fork preparation, memory preparation snapshots live local fee state and does
-            // no remote I/O. Keep that snapshot and its publication under one mining guard.
+            // Unlike fork preparation, memory preparation does no remote I/O. Keep it and its
+            // publication under one mining guard.
             let _mining = self.backend.lock_mining().await;
             let staged = self.backend.prepare_memory_reset().await?;
             self.backend.commit_memory_reset(staged).await?;
@@ -1858,11 +1862,39 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_load_state(&self, buf: Bytes) -> Result<bool> {
         rpc_info!("anvil_loadState");
         let loaded = self.backend.load_state_bytes(buf).await?;
-        #[cfg(feature = "base")]
         if loaded {
+            #[cfg(feature = "base")]
             self.invalidate_base_eip8130_pool();
+            let _mining = self.backend.lock_mining().await;
+            self.prune_pool_to_account_nonces().await;
         }
         Ok(loaded)
+    }
+
+    /// Drops the pooled transactions that the current account nonces made stale and lets the
+    /// miner select the rest again, after the chain state moved without mining them, like a state
+    /// load, reorg or rollback. The caller holds the mining lock.
+    ///
+    /// The state change already took effect, so a sender whose nonce can't be read, e.g. after a
+    /// fork error, is skipped instead of failing the call.
+    async fn prune_pool_to_account_nonces(&self) {
+        let senders = self
+            .pool
+            .ready_transactions()
+            .chain(self.pool.pending_transactions())
+            .map(|tx| *tx.pending_transaction.sender())
+            .collect::<AddressSet>();
+        let mut nonces = AddressMap::default();
+        for sender in senders {
+            match self.backend.current_nonce(sender).await {
+                Ok(nonce) => {
+                    nonces.insert(sender, nonce);
+                }
+                Err(err) => warn!(target: "node", ?sender, ?err, "failed to read nonce for pool"),
+            }
+        }
+        self.pool.prune_account_nonces(&nonces);
+        self.miner.retry_ready_transactions(Duration::ZERO);
     }
 
     async fn block_request(
@@ -2040,6 +2072,7 @@ impl EthApi<FoundryNetwork> {
             self.rollback_block(common_height).await?.ok_or(BlockchainError::BlockNotFound)?;
 
         self.rollback_backend(common_block, &mining_guard).await?;
+        self.prune_pool_to_account_nonces().await;
         Ok(())
     }
 
@@ -5085,6 +5118,7 @@ impl EthApi<FoundryNetwork> {
             }
             self.backend.mine_reorg_block(block_txs, replaced_block, &mining_guard).await?;
         }
+        self.prune_pool_to_account_nonces().await;
         Ok(())
     }
 
@@ -5549,13 +5583,14 @@ impl EthApi<FoundryNetwork> {
     /// Mines exactly one block while the caller holds the mining lock.
     async fn mine_one_locked(&self, pin_timestamp: bool) -> Result<()> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
-        let outcome = self
+        let mut outcome = self
             .backend
             .mine_block_locked(transactions, pin_timestamp, false)
             .await
             .map_err(BlockchainError::redact_fork_request)?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
+        self.pool.add_expired_transactions(&mut outcome);
         if let Some(delay) = self.pool.on_mined_block(outcome) {
             self.miner.retry_ready_transactions(delay);
         }
@@ -5664,6 +5699,15 @@ impl EthApi<FoundryNetwork> {
         if request.kind().is_none() && !is_tempo_batch {
             request.set_kind(TxKind::default());
         }
+        let gas_price = || fee_defaults.map_or_else(|| self.gas_price(), |fees| fees.gas_price);
+        // Pre-London chains have no EIP-1559 fees, so a request without fees is a legacy one.
+        if !self.backend.is_eip1559()
+            && request.preferred_type().is_eip1559()
+            && request.max_fee_per_gas().is_none()
+            && request.max_priority_fee_per_gas().is_none()
+        {
+            request.set_gas_price(gas_price());
+        }
         if request.gas_limit().is_none() {
             let fallback_gas_limit = {
                 let evm_env = self.backend.evm_env().read();
@@ -5682,7 +5726,6 @@ impl EthApi<FoundryNetwork> {
 
         // Fill missing tx type specific fields
         if let Err((tx_type, _)) = request.missing_keys() {
-            let gas_price = || fee_defaults.map_or_else(|| self.gas_price(), |fees| fees.gas_price);
             if tx_type.is_legacy() || tx_type.is_eip2930() {
                 request.gas_price().is_none().then(|| request.set_gas_price(gas_price()));
             }
@@ -5959,6 +6002,9 @@ impl EthApi<FoundryNetwork> {
             ))
         };
         let incoming_cost = max_fee_charge(incoming)?;
+        // An expired transaction can wait in the pool while its fee cap is too low, but it can
+        // never be included, so it reserves nothing.
+        let now = self.backend.eip8130_pool_timestamp_ms();
         let mut reserved = U256::ZERO;
         for pooled in self.pool.all_transactions() {
             if pooled.provides == replacing_markers {
@@ -5969,7 +6015,9 @@ impl EthApi<FoundryNetwork> {
             else {
                 continue;
             };
-            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer {
+            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer
+                || signed.tx().is_expired_at(now)
+            {
                 continue;
             }
             reserved = reserved.saturating_add(max_fee_charge(signed)?);
@@ -6603,22 +6651,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn memory_reset_stages_live_fees_after_active_mining() {
+    async fn memory_reset_waits_for_active_mining() {
         let (api, _handle) = spawn(NodeConfig::test()).await;
         api.backend.set_base_fee(123);
 
         // Model an in-flight miner that publishes its final fee update before completing. Reset
-        // must wait to snapshot that state until mining finishes.
+        // must wait until mining finishes, and the published fee must not leak into the reset.
         let mining = api.backend.lock_mining().await;
         let mut reset = std::pin::pin!(api.anvil_reset(None));
-        assert!(futures::poll!(reset.as_mut()).is_pending());
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut reset).await.is_err());
 
         api.backend.set_base_fee(456);
         drop(mining);
         tokio::time::timeout(Duration::from_secs(5), reset).await.unwrap().unwrap();
 
-        assert_eq!(api.backend.evm_env().read().block_env.basefee, 456);
-        assert_eq!(api.base_fee().unwrap(), Some(U256::from(crate::eth::fees::INITIAL_BASE_FEE)));
+        let initial = crate::eth::fees::INITIAL_BASE_FEE;
+        assert_eq!(api.backend.evm_env().read().block_env.basefee, initial);
+        assert_eq!(api.base_fee().unwrap(), Some(U256::from(initial)));
     }
 
     // Gas estimation runs the call at the highest gas limit, then once per step of a binary
@@ -6759,6 +6808,36 @@ mod tests {
         let rewards = fee_history.reward.unwrap();
         assert_eq!(rewards.len(), count as usize);
         assert!(rewards.iter().all(|reward| reward.len() == 1));
+    }
+
+    // Cache entries from the previous chain must not survive `anvil_reset` merely because the new
+    // chain reuses the same block number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fee_history_ignores_stale_cache_after_reset() {
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let cached = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = api.fee_history_cache.lock().get(&1) {
+                        break item.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        api.anvil_set_next_block_base_fee_per_gas(U256::from(123)).await.unwrap();
+        api.mine_one().await.unwrap();
+        let stale = cached().await;
+
+        api.anvil_reset(None).await.unwrap();
+        api.mine_one().await.unwrap();
+        cached().await;
+        api.fee_history_cache.lock().insert(1, stale);
+
+        let history = api.fee_history(U256::ONE, BlockNumber::Number(1), vec![]).await.unwrap();
+        assert_eq!(history.base_fee_per_gas[0], crate::eth::fees::INITIAL_BASE_FEE as u128);
     }
 
     #[tokio::test(flavor = "multi_thread")]
