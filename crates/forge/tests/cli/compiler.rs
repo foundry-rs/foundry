@@ -148,6 +148,28 @@ fn can_list_resolved_compiler_versions_json(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn can_resolve_compiler_from_subdirectory(prj: _, cmd: _) {
+    prj.update_config(|config| config.src = "sources".into());
+    prj.create_file("sources/ContractA.sol", CONTRACT_A);
+    let subdirectory = prj.root().join("sources");
+    let args = ["compiler", "resolve", "--json"];
+    let expected = str![[r#"{"Solidity":[{"version":"0.8.4"}]}"#]];
+
+    cmd.args(args).assert_json_stdout(expected.clone());
+    cmd.forge_fuse().current_dir(&subdirectory).args(args).assert_json_stdout(expected.clone());
+    cmd.forge_fuse()
+        .current_dir(&subdirectory)
+        .args(args)
+        .args(["--root", ".."])
+        .assert_json_stdout(expected);
+    cmd.forge_fuse()
+        .current_dir(&subdirectory)
+        .args(args)
+        .args(["--root", "."])
+        .assert_json_stdout(str![["{}"]]);
+}
+
+#[forgetest]
 fn can_list_resolved_compiler_versions_verbose(prj: _, cmd: _) {
     prj.add_source("ContractC", CONTRACT_C);
     prj.add_source("ContractD", CONTRACT_D);
